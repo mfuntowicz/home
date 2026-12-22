@@ -5809,3 +5809,116 @@ test "smartthings setup and instance destinations are scoped to vendor UDP ports
         .port = 49154,
     }));
 }
+
+test "UniFi Protect retries a full event window after queue pressure without repeating admitted edges" {
+    const Feed = struct {
+        const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        events: []const u8 = "[]",
+
+        fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const body: []const u8 = if (std.mem.eql(u8, request.key, "GET /proxy/protect/api/bootstrap"))
+                \\{"nvr":{"id":"recorder"},"cameras":[{"id":"front","state":"CONNECTED","isConnected":true}]}
+            else if (std.mem.eql(u8, request.key, "GET /proxy/protect/api/events?limit=100&orderDirection=DESC"))
+                self.events
+            else
+                return error.Unsupported;
+            response.* = .{ .status = 200, .body = body, .verified_peer_id = "sha256:" ++ pin };
+        }
+
+        fn secret(_: *anyopaque, ref: h.SecretRef) h.DriverError![]const u8 {
+            if (!std.mem.eql(u8, ref.scope, "unifi_protect") or !std.mem.eql(u8, ref.key, "api_key")) return error.Unauthorized;
+            return "synthetic-protect-key";
+        }
+
+        fn refresh(engine: *core.Engine, instance: h.PublicId, driver: *release_registry.AnyDriver) h.DriverError!void {
+            var binding = engine.driverSink(instance);
+            var sink = binding.sink();
+            try release_registry.refresh(driver, &sink);
+        }
+    };
+    var feed = Feed{};
+    var harness: AdapterHarness = .{};
+    harness.init(std.testing.allocator);
+    harness.context.transport = .{ .ptr = &feed, .send_fn = Feed.send };
+    harness.context.secrets = .{ .ptr = &feed, .get_fn = Feed.secret };
+    var driver = release_registry.AnyDriver{ .none = {} };
+    defer release_registry.deinitDriver(&driver);
+    try release_registry.initDriver(release_registry.driverIndex("unifi_protect").?, &harness.context, .{
+        .integration_id = "unifi_protect",
+        .external_id = "recorder",
+        .endpoint = "192.0.2.30",
+        .settings = "{\"certificate_sha256\":\"" ++ Feed.pin ++ "\"}",
+        .secret = .{ .scope = "unifi_protect", .key = "api_key" },
+    }, &driver);
+
+    // One camera reports three measurements, leaving room for just one edge.
+    var engine = core.Engine.init(std.testing.allocator, .{ .max_observations = 4 }, .{});
+    defer engine.deinit();
+    const instance = try engine.state.ensureInstance("unifi_protect", "recorder", "Recorder");
+    var tx = try engine.state.beginInventory(instance);
+    defer tx.deinit();
+    var inventory = tx.inventory();
+    try release_registry.enumerate(&driver, &inventory);
+    try tx.commit();
+    const motion = engine.state.resolveKey(instance, .{ .external_device = "camera:front", .endpoint = "motion", .kind = .event }).?;
+    const ring = engine.state.resolveKey(instance, .{ .external_device = "camera:front", .endpoint = "doorbell", .kind = .event }).?;
+    try engine.registerRule(@splat(1), &.{ motion, ring }, null, null);
+    try Feed.refresh(&engine, instance, &driver);
+    try engine.pump();
+
+    feed.events =
+        \\[{"id":"ring-1","type":"ring","camera":"front","start":200},
+        \\ {"id":"motion-1","type":"motion","camera":"front","start":100}]
+    ;
+    try std.testing.expectError(error.Busy, Feed.refresh(&engine, instance, &driver));
+    try engine.pump();
+    try std.testing.expectEqual(@as(u64, 1), engine.state.capabilityById(motion).?.state.revision);
+    try std.testing.expectEqual(@as(u64, 0), engine.state.capabilityById(ring).?.state.revision);
+    try Feed.refresh(&engine, instance, &driver);
+    try engine.pump();
+    try std.testing.expectEqual(@as(u64, 1), engine.state.capabilityById(motion).?.state.revision);
+    try std.testing.expectEqual(@as(u64, 1), engine.state.capabilityById(ring).?.state.revision);
+    try std.testing.expectEqual(@as(usize, 2), engine.rules.cause_log.items.len);
+    for (engine.rules.cause_log.items, [_][]const u8{ "motion-1", "ring-1" }) |cause, id| {
+        var fingerprint: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &fingerprint, .{});
+        try std.testing.expectEqual(fingerprint, cause.vendor_event_fingerprint.?);
+    }
+
+    // After commit, the same vendor ID can legitimately advance to its end.
+    feed.events =
+        \\[{"id":"motion-1","type":"motion","camera":"front","start":100,"end":300}]
+    ;
+    try Feed.refresh(&engine, instance, &driver);
+    try engine.pump();
+    try std.testing.expectEqual(@as(u64, 2), engine.state.capabilityById(motion).?.state.revision);
+}
+
+test "unifi setup and instance destinations accept manual local hostnames on TLS ports only" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const rt = try home.start();
+    defer rt.deinit();
+    const interface = rt.discovery_interfaces[0].name;
+
+    for ([_][]const u8{ "unifi_network", "unifi_protect" }) |integration| {
+        for ([_]u16{ 443, 8443 }) |port| {
+            try rt.validateConfiguredDestination(integration, "192.0.2.50", port);
+            try rt.validateSetupDestinationForIntegration(integration, interface, "192.0.2.50", port);
+            try rt.validateConfiguredDestination(integration, "unifi.local", port);
+            try rt.validateSetupDestinationForIntegration(integration, interface, "unifi.local", port);
+        }
+        for ([_]u16{ 80, 8080, 49154 }) |port| {
+            try std.testing.expectError(error.InvalidConfig, rt.validateConfiguredDestination(integration, "192.0.2.50", port));
+            try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration(integration, interface, "192.0.2.50", port));
+        }
+        for ([_][]const u8{ "127.0.0.1", "localhost", "8.8.8.8", "example.com", "https://192.0.2.50" }) |endpoint| {
+            try std.testing.expectError(error.InvalidConfig, rt.validateConfiguredDestination(integration, endpoint, 443));
+            try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration(integration, interface, endpoint, 443));
+        }
+        try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration(integration, "wlan0", "192.0.2.50", 443));
+    }
+}

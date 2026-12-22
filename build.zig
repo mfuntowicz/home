@@ -1,6 +1,113 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const registry_gen = @import("src/home/registry_gen.zig");
+
+const dnsd_seed: u64 = 0x5eedd05;
+
+const DnsdImport = struct {
+    name: []const u8,
+    module: *std.Build.Module,
+};
+
+const DnsdTest = struct {
+    name: []const u8,
+    artifact: *std.Build.Step.Compile,
+};
+
+const DnsdPaths = struct {
+    root: []const u8,
+    reports: []const u8,
+    manifest: []const u8,
+    schema: []const u8,
+    config: []const u8,
+    fixture: []const u8,
+    initial_red: []const u8,
+    runbook: []const u8,
+    gate_tool: []const u8,
+    release_tool: []const u8,
+};
+
+fn dnsdPath(b: *std.Build, parts: []const []const u8) []const u8 {
+    return std.fs.path.join(b.allocator, parts) catch @panic("out of memory");
+}
+
+fn createDnsdModule(
+    b: *std.Build,
+    root_source_file: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    imports: []const DnsdImport,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(root_source_file),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (imports) |import| module.addImport(import.name, import.module);
+    return module;
+}
+
+fn createDnsdTest(
+    b: *std.Build,
+    name: []const u8,
+    root_source_file: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    imports: []const DnsdImport,
+) *std.Build.Step.Compile {
+    return b.addTest(.{
+        .name = name,
+        .root_module = createDnsdModule(b, root_source_file, target, optimize, imports),
+    });
+}
+
+// Gate steps execute already-compiled test artifacts through run_gate.py so
+// zero tests, per-test failures, unexpected skips and timeouts are machine
+// checked and retained as JSON evidence. Artifact arguments also make each
+// test compilation an explicit dependency of the gate command.
+fn addDnsdGateRun(
+    b: *std.Build,
+    paths: DnsdPaths,
+    gate_id: ?[]const u8,
+    evidence_kind: ?[]const u8,
+    report_basename: []const u8,
+    mode: []const u8,
+    target_triple: []const u8,
+    toolchain_version: []const u8,
+    toolchain_revision: []const u8,
+    binaries: []const DnsdTest,
+) *std.Build.Step.Run {
+    const output = dnsdPath(b, &.{ paths.reports, report_basename });
+    const summary = b.fmt("{s}.summary.txt", .{output});
+    const run = b.addSystemCommand(&.{"python3"});
+    run.setName(b.fmt("dnsd {s}", .{gate_id orelse evidence_kind orelse "evidence"}));
+    run.addArg(paths.gate_tool);
+    if (gate_id) |id| run.addArgs(&.{ "--gate", id });
+    if (evidence_kind) |kind| run.addArgs(&.{ "--evidence-kind", kind });
+    run.addArgs(&.{
+        "--output", output,
+        "--summary-output", summary,
+        "--manifest", paths.manifest,
+        "--schema", paths.schema,
+        "--source-root", paths.root,
+        "--config", paths.config,
+        "--fixture", paths.fixture,
+        "--initial-red", paths.initial_red,
+        "--toolchain-version", toolchain_version,
+        "--toolchain-revision", toolchain_revision,
+        "--mode", mode,
+        "--target", target_triple,
+        "--seed", b.fmt("{d}", .{dnsd_seed}),
+        "--timeout-seconds", "300",
+    });
+    for (binaries) |binary| {
+        run.addArgs(&.{ "--bin", binary.name });
+        run.addArtifactArg2(binary.artifact, .{ .make_absolute = true });
+    }
+    run.expectExitCode(0);
+    return run;
+}
 
 const IntegrationModule = struct {
     id: []const u8,

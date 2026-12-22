@@ -3628,6 +3628,16 @@ const ErrorRecorder = struct {
     }
 };
 
+fn expectMalformedFixture(server: *Server, local_path: []const u8, fixture: []const u8) !void {
+    const client = try connectUnix(local_path);
+    defer _ = linux.close(client);
+    const expected = server.stats().malformed_frames + 1;
+    try sendFrame(client, fixture);
+    try waitForStat(server, .malformed, expected);
+    try expectClientClosed(client);
+    try testing.expectEqual(expected, server.stats().malformed_frames);
+}
+
 fn runValidFixtures(alloc: std.mem.Allocator) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3654,6 +3664,7 @@ fn runValidFixtures(alloc: std.mem.Allocator) !void {
         "protocol/v1/ipc/valid/setup.json",
         "protocol/v1/ipc/valid/setup-typed-form.json",
         "protocol/v1/ipc/valid/snapshot.json",
+        "protocol/v1/ipc/valid/snapshot-unifi.json",
         "protocol/v1/ipc/valid/remote-status.json",
         "protocol/v1/ipc/valid/remote-set-targets.json",
         "protocol/v1/ipc/valid/remote-challenge.json",
@@ -3677,6 +3688,7 @@ fn runValidFixtures(alloc: std.mem.Allocator) !void {
     }
     try testing.expectEqual(@as(u64, 0), server.stats().malformed_frames);
     try testing.expectEqual(valid_files.len, recorder.total());
+    try testing.expectEqual(@as(usize, 2), recorder.counts[@intFromEnum(EnvelopeKind.snapshot)]);
 
     const invalid_files = [_][]const u8{
         "protocol/v1/ipc/invalid/bad-envelope-kind.json",
@@ -3706,16 +3718,23 @@ fn runValidFixtures(alloc: std.mem.Allocator) !void {
         "protocol/v1/ipc/invalid/v-not-1.json",
         "protocol/v1/ipc/invalid/wrong-type.json",
     };
-    var malformed_expected: u64 = 0;
     for (invalid_files) |path| {
         const fixture = try loadFixture(alloc, path);
         defer alloc.free(fixture);
-        const bad_client = try connectUnix(local_path);
-        try sendFrame(bad_client, fixture);
-        malformed_expected += 1;
-        try waitForStat(&server, .malformed, malformed_expected);
-        try expectClientClosed(bad_client);
-        _ = linux.close(bad_client);
+        try expectMalformedFixture(&server, local_path, fixture);
+    }
+    const invalid_snapshots = [_]struct { path: []const u8, expected: ValidateError }{
+        .{ .path = "protocol/v1/ipc/invalid/snapshot-unifi-duplicate-enum.json", .expected = error.InvalidValue },
+        .{ .path = "protocol/v1/ipc/invalid/snapshot-unifi-empty-unit.json", .expected = error.InvalidValue },
+        .{ .path = "protocol/v1/ipc/invalid/snapshot-unifi-unknown-kind.json", .expected = error.InvalidValue },
+        .{ .path = "protocol/v1/ipc/invalid/snapshot-unifi-wrong-type.json", .expected = error.InvalidType },
+    };
+    for (invalid_snapshots) |case| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const fixture = try loadFixture(arena.allocator(), case.path);
+        try testing.expectError(case.expected, parseEnvelope(arena.allocator(), fixture));
+        try expectMalformedFixture(&server, local_path, fixture);
     }
     try testing.expectEqual(valid_files.len, recorder.total());
 }

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "kind": "dnsd-initial-red",
+  "project": "dnsd",
+  "status": "FAIL",
+  "note": "Retained FAIL evidence slot for the original test-only revision. The unimplemented-feature red run was not present when the build gates were wired; this file is scaffolding, never a PASS or a measurement. Replace it with the captured initial red run (including its original source digest and case failures) when that artifact is available.",
+  "cases": []
+}

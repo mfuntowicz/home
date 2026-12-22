@@ -1,0 +1,29 @@
+#!/usr/bin/env bun
+import {resolve} from 'node:path'
+import {compileModel, diagnosticOverlay, serializeModel} from './model.js'
+
+const usage = 'bun tools/compile-model [trace.json] [-o model.json] [--overlay model.svg]'
+async function main(args) {
+  if (args[0] === '--help') return console.log(usage)
+  const input = args[0] && !args[0].startsWith('-') ? args.shift() : `${import.meta.dir}/example.json`
+  let output, overlay
+  while (args.length) {
+    const option = args.shift(), path = args.shift()
+    if ((option === '-o' || option === '--output') && !output && path?.endsWith('.json')) output = path
+    else if (option === '--overlay' && !overlay && path?.endsWith('.svg')) overlay = path
+    else throw new Error(usage)
+  }
+  if (output && resolve(input) === resolve(output)) throw new Error('output cannot replace the input trace')
+  const model = compileModel(await Bun.file(input).json())
+  const encoded = serializeModel(model)
+  if (output) await Bun.write(output, encoded)
+  else await Bun.write(Bun.stdout, encoded)
+  if (overlay) await Bun.write(overlay, diagnosticOverlay(model))
+}
+
+try {
+  await main(Bun.argv.slice(2))
+} catch (error) {
+  console.error('compile-model:', error.message)
+  process.exitCode = 1
+}

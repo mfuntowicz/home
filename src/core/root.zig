@@ -68,9 +68,11 @@ pub const PendingObservation = struct {
     source: home.Source,
     kind: ObservationKind,
     coalescable: bool = false,
+    /// Owned until the queue entry is drained. Never part of projected state.
+    vendor_event_id: []const u8 = &.{},
 
     pub fn bytes(self: *const PendingObservation) usize {
-        return @sizeOf(PendingObservation) + self.value.memoryBytes();
+        return @sizeOf(PendingObservation) + self.value.memoryBytes() + self.vendor_event_id.len;
     }
 };
 
@@ -97,6 +99,8 @@ pub const CauseRecord = struct {
     source: home.Source = .unknown,
     observed_utc_ms: u64 = 0,
     evaluated_mono_ms: u64 = 0,
+    /// Correlation key for the bounded in-memory cause log, never projected.
+    vendor_event_fingerprint: ?[32]u8 = null,
 };
 
 pub const RuleInvocation = struct {
@@ -109,6 +113,8 @@ pub const RuleInvocation = struct {
     revision: u64,
     observed_utc_ms: u64,
     cause: CauseRecord,
+    /// Borrowed for the synchronous hook only, not persisted or replicated.
+    vendor_event_id: []const u8 = &.{},
 };
 
 pub const RuleHook = *const fn (ctx: ?*anyopaque, invocation: *const RuleInvocation) void;
@@ -204,8 +210,24 @@ pub const RuleIndex = struct {
         observed_utc_ms: u64,
         now_mono_ms: u64,
     ) usize {
+        return self.evaluateWithEvent(trigger, handle, value, quality, source, revision, observed_utc_ms, now_mono_ms, &.{});
+    }
+
+    fn evaluateWithEvent(
+        self: *RuleIndex,
+        trigger: home.PublicId,
+        handle: home.Handle,
+        value: home.Value,
+        quality: home.Quality,
+        source: home.Source,
+        revision: u64,
+        observed_utc_ms: u64,
+        now_mono_ms: u64,
+        vendor_event_id: []const u8,
+    ) usize {
         const key = @as(u128, @bitCast(trigger.bytes));
         const dependency_list = self.dependencies.getPtr(key) orelse return 0;
+        const fingerprint = if (vendor_event_id.len != 0) eventFingerprint(vendor_event_id) else null;
         var count: usize = 0;
         // Copy entry indices because hooks are allowed to register more rules.
         const count_snapshot = dependency_list.items.len;
@@ -223,6 +245,7 @@ pub const RuleIndex = struct {
                 .source = source,
                 .observed_utc_ms = observed_utc_ms,
                 .evaluated_mono_ms = now_mono_ms,
+                .vendor_event_fingerprint = fingerprint,
             };
             self.next_cause_id +%= 1;
             self.storeCause(cause);
@@ -236,12 +259,56 @@ pub const RuleIndex = struct {
                 .revision = revision,
                 .observed_utc_ms = observed_utc_ms,
                 .cause = cause,
+                .vendor_event_id = vendor_event_id,
             };
             if (entry.hook) |hook| hook(entry.ctx, &invocation);
             count += 1;
         }
         self.evaluations += count;
         return count;
+    }
+};
+
+fn eventFingerprint(id: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+    return digest;
+}
+
+// A driver commits its cursor only after every callback succeeds. Keep the
+// accepted prefix across failed attempts, even if the queue has since drained.
+// The ring covers both 100-event pages of a UniFi refresh per instance.
+const EventWindow = struct {
+    const capacity = 256;
+    accepted: std.ArrayListUnmanaged([32]u8) = .empty,
+    next: usize = 0,
+    retry: bool = false,
+
+    fn begin(self: *EventWindow) void {
+        // A successful driver can report another version of the same ID in
+        // its next refresh (for example a Protect motion completion).
+        if (self.retry) return;
+        self.accepted.clearRetainingCapacity();
+        self.next = 0;
+    }
+
+    fn reserve(self: *EventWindow, allocator: std.mem.Allocator, fingerprint: *const [32]u8) !bool {
+        self.retry = false;
+        for (self.accepted.items) |*prior| {
+            if (std.mem.eql(u8, prior, fingerprint)) return false;
+        }
+        // Nothing may fail between accepting an observation and recording it.
+        if (self.accepted.items.len < capacity) try self.accepted.ensureUnusedCapacity(allocator, 1);
+        return true;
+    }
+
+    fn commit(self: *EventWindow, fingerprint: [32]u8) void {
+        if (self.accepted.items.len < capacity) {
+            self.accepted.appendAssumeCapacity(fingerprint);
+        } else {
+            self.accepted.items[self.next] = fingerprint;
+            self.next = (self.next + 1) % capacity;
+        }
     }
 };
 
@@ -257,8 +324,13 @@ pub const DriverSink = struct {
         };
     }
 
+    fn markFailed(self: *DriverSink) void {
+        if (self.engine.event_windows.getPtr(state.idKey(self.instance_id))) |window| window.retry = true;
+    }
+
     fn observeHook(ptr: *anyopaque, key: home.Key, value: home.Value, quality: home.Quality, observed_utc_ms: u64) home.DriverError!void {
         const self: *DriverSink = @ptrCast(@alignCast(ptr));
+        errdefer self.markFailed();
         const capability = self.engine.state.resolveKey(self.instance_id, key) orelse return error.InvalidResponse;
         _ = self.engine.enqueueObservation(capability, value, quality, observed_utc_ms, .driver, .measurement) catch |err| {
             return mapDriverError(err);
@@ -266,12 +338,29 @@ pub const DriverSink = struct {
     }
 
     fn eventHook(ptr: *anyopaque, key: home.Key, value: home.Value, vendor_event_id: []const u8) home.DriverError!void {
-        _ = vendor_event_id;
         const self: *DriverSink = @ptrCast(@alignCast(ptr));
+        errdefer self.markFailed();
+        // Covers the largest existing producer (Hue button IDs); reject
+        // instead of truncating two distinct events into the same identity.
+        if (vendor_event_id.len == 0 or vendor_event_id.len > 256) return error.InvalidResponse;
         const capability = self.engine.state.resolveKey(self.instance_id, key) orelse return error.InvalidResponse;
-        _ = self.engine.enqueueObservation(capability, value, .confirmed, self.engine.clock.utc_ms, .driver, .event) catch |err| {
+        // Button presses are independent edges, not a replayable event page.
+        var window: ?*EventWindow = null;
+        var fingerprint: [32]u8 = undefined;
+        if (key.kind == .event) {
+            const entry = try self.engine.event_windows.getOrPut(self.engine.allocator, state.idKey(self.instance_id));
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            fingerprint = eventFingerprint(vendor_event_id);
+            if (!try entry.value_ptr.reserve(self.engine.allocator, &fingerprint)) {
+                home.validateValue(key.kind, value) catch return error.InvalidResponse;
+                return;
+            }
+            window = entry.value_ptr;
+        }
+        _ = self.engine.enqueueWithEvent(capability, value, .confirmed, self.engine.clock.utc_ms, .driver, .event, vendor_event_id) catch |err| {
             return mapDriverError(err);
         };
+        if (window) |accepted| accepted.commit(fingerprint);
     }
 
     fn mapDriverError(err: EnqueueError) home.DriverError {
@@ -294,6 +383,7 @@ pub const Engine = struct {
     ports: Ports,
     rules: RuleIndex,
     observations: std.ArrayListUnmanaged(PendingObservation) = .empty,
+    event_windows: std.AutoHashMapUnmanaged(u128, EventWindow) = .empty,
     observation_bytes: usize = 0,
     stats: Stats = .{},
     input_gap: bool = false,
@@ -326,7 +416,11 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
+        for (self.observations.items) |pending| self.allocator.free(pending.vendor_event_id);
         self.observations.deinit(self.allocator);
+        var windows = self.event_windows.valueIterator();
+        while (windows.next()) |window| window.accepted.deinit(self.allocator);
+        self.event_windows.deinit(self.allocator);
         self.rules.deinit();
         self.timers.deinit();
         self.commands.deinit();
@@ -335,6 +429,7 @@ pub const Engine = struct {
     }
 
     pub fn driverSink(self: *Engine, instance: home.PublicId) DriverSink {
+        if (self.event_windows.getPtr(state.idKey(instance))) |window| window.begin();
         return .{ .engine = self, .instance_id = instance };
     }
 
@@ -353,6 +448,8 @@ pub const Engine = struct {
             .color_temperature,
             .target_temperature,
             .rgb,
+            .client_count,
+            .link_speed,
             => true,
             else => false,
         };
@@ -376,6 +473,19 @@ pub const Engine = struct {
         observed_utc_ms: u64,
         source: home.Source,
         kind: ObservationKind,
+    ) EnqueueError!EnqueueResult {
+        return self.enqueueWithEvent(capability_id, value, quality, observed_utc_ms, source, kind, &.{});
+    }
+
+    fn enqueueWithEvent(
+        self: *Engine,
+        capability_id: home.PublicId,
+        value: home.Value,
+        quality: home.Quality,
+        observed_utc_ms: u64,
+        source: home.Source,
+        kind: ObservationKind,
+        vendor_event_id: []const u8,
     ) EnqueueError!EnqueueResult {
         const capability = self.state.capabilityById(capability_id) orelse return error.UnknownTarget;
         if (capability.tombstoned) return error.Unavailable;
@@ -406,7 +516,7 @@ pub const Engine = struct {
             }
         }
 
-        const entry = PendingObservation{
+        var entry = PendingObservation{
             .capability = capability_id,
             .value = owned,
             .quality = quality,
@@ -415,6 +525,7 @@ pub const Engine = struct {
             .source = source,
             .kind = kind,
             .coalescable = coalescable,
+            .vendor_event_id = vendor_event_id,
         };
         const entry_bytes = entry.bytes();
         if (self.observations.items.len >= self.config.max_observations or
@@ -424,6 +535,8 @@ pub const Engine = struct {
             self.markObservationGap(capability_id);
             return error.Busy;
         }
+        if (vendor_event_id.len != 0) entry.vendor_event_id = try self.allocator.dupe(u8, vendor_event_id);
+        errdefer self.allocator.free(entry.vendor_event_id);
         self.observations.append(self.allocator, entry) catch return error.OutOfMemory;
         self.observation_bytes += entry_bytes;
         self.stats.observations_enqueued += 1;
@@ -467,6 +580,7 @@ pub const Engine = struct {
     pub fn drainObservations(self: *Engine) void {
         while (self.observations.items.len != 0) {
             const observation = self.observations.orderedRemove(0);
+            defer self.allocator.free(observation.vendor_event_id);
             const bytes = observation.bytes();
             if (self.observation_bytes >= bytes) {
                 self.observation_bytes -= bytes;
@@ -502,7 +616,7 @@ pub const Engine = struct {
             self.stats.observations_applied += 1;
             const current = self.state.capabilityById(observation.capability) orelse continue;
             const observed_value = current.state.reported orelse observation.value.toValue();
-            const evaluations = self.rules.evaluate(
+            const evaluations = self.rules.evaluateWithEvent(
                 observation.capability,
                 current.handle,
                 observed_value,
@@ -511,6 +625,7 @@ pub const Engine = struct {
                 current.state.revision,
                 observation.observed_utc_ms,
                 self.clock.mono_ms,
+                observation.vendor_event_id,
             );
             self.stats.rule_evaluations += evaluations;
             self.commands.notifyObservation(
@@ -771,6 +886,78 @@ test "driver sink enqueues without mutating store, and rule index evaluates only
     try testing.expectEqual(@as(usize, 1), rule_b_calls);
     try testing.expectEqual(@as(usize, 2), engine.rules.cause_log.items.len);
     try testing.expectEqual(@as(u64, 2), engine.stats.rule_evaluations);
+}
+
+test "driver event IDs survive borrowed buffers and stay bounded through rule dispatch" {
+    var engine = Engine.init(testing.allocator, .{ .max_observation_bytes = @sizeOf(PendingObservation) + 7 }, .{});
+    defer engine.deinit();
+    const event_id = try addObservationFixture(&engine, .event);
+    const instance = try engine.state.ensureInstance("test", "observation-bridge", "Bridge");
+    const key = home.Key{ .external_device = "sensor-1", .endpoint = "main", .kind = .event };
+    const Hook = struct {
+        fn record(ctx: ?*anyopaque, invocation: *const RuleInvocation) void {
+            const received: *bool = @ptrCast(@alignCast(ctx.?));
+            received.* = std.mem.eql(u8, invocation.vendor_event_id, "event-1");
+        }
+    };
+    var received = false;
+    try engine.registerRule(@splat(1), &.{event_id}, Hook.record, &received);
+    var binding = engine.driverSink(instance);
+    var sink = binding.sink();
+    const edge = home.Value{ .trigger = {} };
+    try testing.expectError(error.InvalidResponse, sink.event(key, edge, ""));
+    const oversized: [257]u8 = @splat('a');
+    try testing.expectError(error.InvalidResponse, sink.event(key, edge, &oversized));
+    try testing.expectError(error.Busy, sink.event(key, edge, "event-10"));
+    var borrowed = "event-1".*;
+    try sink.event(key, edge, &borrowed);
+    @memset(&borrowed, 'x');
+    try engine.pump();
+    try testing.expect(received);
+    try testing.expectEqual(@as(usize, 0), engine.observation_bytes);
+    var fingerprint: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("event-1", &fingerprint, .{});
+    try testing.expectEqual(fingerprint, engine.rules.cause_log.items[0].vendor_event_fingerprint.?);
+    // An undrained event is still owned and freed by engine.deinit.
+    try sink.event(key, edge, "event-2");
+}
+
+test "a pending or retried event ID is local to one instance and never folds button presses" {
+    var engine = Engine.init(testing.allocator, .{ .max_observations = 2 }, .{});
+    defer engine.deinit();
+    const first = try addObservationFixture(&engine, .event);
+    const button = try addObservationFixture(&engine, .button);
+    const key = home.Key{ .external_device = "sensor-1", .endpoint = "main", .kind = .event };
+    const edge = home.Value{ .trigger = {} };
+    const instance = state.instanceId("test", "observation-bridge");
+    const other = try engine.state.ensureInstance("test", "other-bridge", "Other");
+    const device = try engine.state.ensureDevice(other, key.external_device, "Other sensor");
+    const second = try engine.state.ensureCapability(device, key, home.descriptor(.event));
+    var binding = engine.driverSink(instance);
+    var sink = binding.sink();
+    try sink.event(key, edge, "shared");
+    try sink.event(key, edge, "shared");
+    try sink.event(key, edge, "next");
+    try testing.expectError(error.Busy, sink.event(key, edge, "last"));
+    engine.drainObservations();
+
+    var other_binding = engine.driverSink(other);
+    var other_sink = other_binding.sink();
+    try other_sink.event(key, edge, "shared");
+    var retry = engine.driverSink(instance);
+    var retry_sink = retry.sink();
+    for ([_][]const u8{ "shared", "next", "last" }) |id| try retry_sink.event(key, edge, id);
+    engine.drainObservations();
+    try testing.expectEqual(@as(u64, 3), engine.state.capabilityById(first).?.state.revision);
+    try testing.expectEqual(@as(u64, 1), engine.state.capabilityById(second).?.state.revision);
+
+    const button_key = engine.state.capabilityById(button).?.key();
+    try retry_sink.event(button_key, edge, "shared");
+    try retry_sink.event(button_key, edge, "shared");
+    engine.drainObservations();
+    try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(button).?.state.revision);
+    try testing.expectEqual(@as(u64, 1), engine.stats.observations_dropped);
+    try testing.expectEqual(@as(u64, 0), engine.stats.observations_coalesced);
 }
 
 test "engine busy command overload exposes gaps and counters" {

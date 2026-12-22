@@ -1,0 +1,1095 @@
+const std = @import("std");
+const testing = std.testing;
+const upstream = @import("upstream");
+const wire = @import("wire");
+const types = @import("types");
+
+// ---------------------------------------------------------------------------
+// Deterministic fixtures (no sockets, no public traffic, no real sleeps)
+// ---------------------------------------------------------------------------
+
+fn v4(a: u8, b: u8, c: u8, d: u8) types.IpAddress {
+    return .{ .v4 = .{ a, b, c, d } };
+}
+
+fn v6Loopback() types.IpAddress {
+    var bytes: [16]u8 = @splat(0);
+    bytes[15] = 1;
+    return .{ .v6 = bytes };
+}
+
+fn be16(bytes: []const u8, offset: usize) u16 {
+    return (@as(u16, bytes[offset]) << 8) | @as(u16, bytes[offset + 1]);
+}
+
+const FakeClock = struct {
+    now_ms: u64 = 0,
+    sleeps: [32]u64 = @splat(0),
+    sleep_count: usize = 0,
+
+    fn init(start_ms: u64) FakeClock {
+        return .{ .now_ms = start_ms };
+    }
+
+    fn advance(self: *FakeClock, delta_ms: u64) void {
+        self.now_ms +|= delta_ms;
+    }
+
+    fn nowFn(ctx: ?*anyopaque) u64 {
+        const self: *FakeClock = @ptrCast(@alignCast(ctx.?));
+        return self.now_ms;
+    }
+
+    fn sleepFn(ctx: ?*anyopaque, ms: u64) void {
+        const self: *FakeClock = @ptrCast(@alignCast(ctx.?));
+        if (self.sleep_count < self.sleeps.len) {
+            self.sleeps[self.sleep_count] = ms;
+        }
+        self.sleep_count += 1;
+        self.now_ms +|= ms;
+    }
+
+    fn clock(self: *FakeClock) upstream.Clock {
+        return .{ .ctx = self, .now_ms = nowFn, .sleep_ms = sleepFn };
+    }
+};
+
+const ScriptedRandom = struct {
+    txid_calls: usize = 0,
+    source_port_calls: usize = 0,
+
+    fn nextTxid(ctx: ?*anyopaque) u16 {
+        const self: *ScriptedRandom = @ptrCast(@alignCast(ctx.?));
+        self.txid_calls += 1;
+        return 0x2000 + @as(u16, @intCast(self.txid_calls));
+    }
+
+    fn nextSourcePort(ctx: ?*anyopaque) u16 {
+        const self: *ScriptedRandom = @ptrCast(@alignCast(ctx.?));
+        self.source_port_calls += 1;
+        return 40_000 + @as(u16, @intCast(self.source_port_calls));
+    }
+
+    fn entropy(self: *ScriptedRandom) upstream.Entropy {
+        return .{ .ctx = self, .next_txid = nextTxid, .next_source_port = nextSourcePort };
+    }
+};
+
+const Fault = enum {
+    none,
+    timeout,
+    @"unreachable",
+    tls_handshake_failed,
+    malformed_frame,
+    wrong_txid,
+    wrong_question_name,
+    wrong_question_type,
+    wrong_question_class,
+    zero_question,
+    multiple_question,
+    not_response,
+    wrong_peer_address,
+    wrong_peer_port,
+    wrong_family,
+    stale_received_at,
+    stale_clock,
+    udp_truncated,
+    tcp_truncated_flag,
+    nxdomain_with_soa,
+    nodata_with_soa,
+    refused,
+    servfail,
+    additional_record,
+    response_too_large,
+    cancel_and_timeout,
+};
+
+const Step = struct {
+    fault: Fault = .none,
+    rcode: u4 = 0,
+    advance_ms: u64 = 0,
+};
+
+const RecordedRequest = struct {
+    endpoint_id: types.EndpointId = types.endpoint_none,
+    transport: types.Transport = .udp,
+    txid: u16 = 0,
+    source_port: u16 = 0,
+    started_at_ms: u64 = 0,
+    deadline_ms: u64 = 0,
+    timeout_ms: u64 = 0,
+    payload_len: usize = 0,
+    payload_truncated: bool = false,
+    bytes: [512]u8 = undefined,
+
+    fn payload(self: *const RecordedRequest) []const u8 {
+        return self.bytes[0..@min(self.payload_len, self.bytes.len)];
+    }
+};
+
+const TestTlsPeer = struct {
+    server_name: []const u8 = "dns.test",
+    trust_anchor_id: []const u8 = "test-root",
+
+    fn verify(self: *const TestTlsPeer, identity: upstream.TlsIdentity) upstream.TransportError!void {
+        if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id)) {
+            return error.TlsTrustFailed;
+        }
+        if (!std.mem.eql(u8, identity.server_name, self.server_name)) {
+            return error.TlsHostnameMismatch;
+        }
+    }
+};
+
+const soa_rdata = [_]u8{
+    0, 0, // root mname and rname
+    0, 0, 0, 1, // serial
+    0, 0, 0, 2, // refresh
+    0, 0, 0, 3, // retry
+    0, 0, 0, 4, // expire
+    0, 0, 0, 5, // minimum/negative TTL
+};
+
+const ScriptedTransport = struct {
+    clock: *FakeClock,
+    allocator: std.mem.Allocator,
+    steps: [32]Step = undefined,
+    step_count: usize = 0,
+    step_index: usize = 0,
+    recorded: [32]RecordedRequest = undefined,
+    recorded_count: usize = 0,
+    tls_peer: TestTlsPeer = .{},
+    cancel_flag: ?*upstream.CancelFlag = null,
+
+    fn init(clock: *FakeClock, allocator: std.mem.Allocator) ScriptedTransport {
+        return .{ .clock = clock, .allocator = allocator };
+    }
+
+    fn addStep(self: *ScriptedTransport, step: Step) void {
+        if (self.step_count >= self.steps.len) unreachable;
+        self.steps[self.step_count] = step;
+        self.step_count += 1;
+    }
+
+    fn transport(self: *ScriptedTransport) upstream.Transport {
+        return .{ .ctx = self, .exchange = exchangeFn };
+    }
+
+    fn recordRequest(self: *ScriptedTransport, request: *const upstream.ExchangeRequest) void {
+        if (self.recorded_count >= self.recorded.len) return;
+        var entry = RecordedRequest{
+            .endpoint_id = request.endpoint.id,
+            .transport = request.transport,
+            .txid = request.txid,
+            .source_port = request.source_port,
+            .started_at_ms = request.started_at_ms,
+            .deadline_ms = request.deadline_ms,
+            .timeout_ms = request.timeout_ms,
+            .payload_len = request.payload.len,
+        };
+        const copy_len = @min(request.payload.len, entry.bytes.len);
+        if (copy_len > 0) @memcpy(entry.bytes[0..copy_len], request.payload[0..copy_len]);
+        entry.payload_truncated = copy_len != request.payload.len;
+        self.recorded[self.recorded_count] = entry;
+        self.recorded_count += 1;
+    }
+
+    fn queryBytes(request: *const upstream.ExchangeRequest) upstream.TransportError![]const u8 {
+        if (request.transport == .udp) return request.payload;
+        if (request.payload.len < wire.tcp_length_prefix_len) return error.MalformedFrame;
+        const prefix: [2]u8 = request.payload[0..2].*;
+        const declared = wire.tcpLengthFromPrefix(prefix);
+        if (declared == 0) return error.MalformedFrame;
+        if (@as(usize, declared) + wire.tcp_length_prefix_len != request.payload.len) {
+            return error.MalformedFrame;
+        }
+        return request.payload[wire.tcp_length_prefix_len..];
+    }
+
+    fn writeMalformed(request: *const upstream.ExchangeRequest, out: []u8) upstream.TransportError!usize {
+        if (request.transport == .udp) {
+            if (out.len < 3) return error.ResponseTooLarge;
+            out[0] = 1;
+            out[1] = 2;
+            out[2] = 3;
+            return 3;
+        }
+        if (out.len < 5) return error.ResponseTooLarge;
+        out[0] = 0;
+        out[1] = 3;
+        out[2] = 1;
+        out[3] = 2;
+        out[4] = 3;
+        return 5;
+    }
+
+    fn exchangeFn(
+        ctx: ?*anyopaque,
+        request: *const upstream.ExchangeRequest,
+        out: []u8,
+        info: *upstream.ResponseInfo,
+    ) upstream.TransportError!usize {
+        const self: *ScriptedTransport = @ptrCast(@alignCast(ctx.?));
+        if (upstream.isCancelled(request.cancel)) return error.Cancelled;
+        self.recordRequest(request);
+        if (self.step_index >= self.step_count) return error.TransportFailure;
+        const step = self.steps[self.step_index];
+        self.step_index += 1;
+
+        info.from = request.endpoint.bootstrap.address orelse return error.TransportFailure;
+        info.port = request.endpoint.bootstrap.port;
+        info.received_at_ms = null;
+        info.truncated_by_buffer = false;
+
+        if (request.transport == .tls) {
+            const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
+            try self.tls_peer.verify(identity);
+        }
+
+        switch (step.fault) {
+            .timeout => {
+                if (step.advance_ms != 0) self.clock.advance(step.advance_ms);
+                return error.Timeout;
+            },
+            .@"unreachable" => {
+                if (step.advance_ms != 0) self.clock.advance(step.advance_ms);
+                return error.Unreachable;
+            },
+            .tls_handshake_failed => return error.TlsHandshakeFailed,
+            .response_too_large => return error.ResponseTooLarge,
+            .cancel_and_timeout => {
+                if (self.cancel_flag) |flag| flag.store(true, .release);
+                return error.Timeout;
+            },
+            .malformed_frame => return writeMalformed(request, out),
+            else => {},
+        }
+
+        if (step.fault == .wrong_peer_address) info.from = v4(192, 0, 2, 200);
+        if (step.fault == .wrong_peer_port) info.port = request.endpoint.bootstrap.port + 1;
+        if (step.fault == .wrong_family) info.from = v6Loopback();
+        if (step.fault == .stale_received_at) info.received_at_ms = request.started_at_ms -| 1;
+        if (step.fault == .stale_clock) {
+            self.clock.now_ms = request.deadline_ms +| 1;
+            info.received_at_ms = request.deadline_ms;
+        }
+        if (step.advance_ms != 0 and step.fault != .stale_clock) {
+            self.clock.advance(step.advance_ms);
+        }
+        return self.buildResponse(request, step, out);
+    }
+
+    fn buildResponse(
+        self: *ScriptedTransport,
+        request: *const upstream.ExchangeRequest,
+        step: Step,
+        out: []u8,
+    ) upstream.TransportError!usize {
+        const query_bytes = try queryBytes(request);
+        var query_msg = wire.decodeMessage(self.allocator, query_bytes) catch return error.MalformedFrame;
+        defer query_msg.deinit(self.allocator);
+        const question = query_msg.question orelse return error.MalformedFrame;
+
+        var response = wire.Message{
+            .header = .{
+                .id = query_msg.header.id,
+                .flags = wire.flag_qr | wire.flag_ra,
+            },
+            .question = query_msg.question,
+        };
+        response.header.setRd(query_msg.header.rd());
+
+        var answers: [1]wire.Record = undefined;
+        var answer_count: usize = 0;
+        var authorities: [1]wire.Record = undefined;
+        var authority_count: usize = 0;
+        var additionals: [1]wire.Record = undefined;
+        var additional_count: usize = 0;
+
+        const truncated = step.fault == .udp_truncated or step.fault == .tcp_truncated_flag;
+        const no_answer = truncated or
+            step.fault == .zero_question or
+            step.fault == .nxdomain_with_soa or
+            step.fault == .nodata_with_soa or
+            step.fault == .refused or
+            step.fault == .servfail or
+            step.rcode != 0;
+        if (!no_answer) {
+            if (question.qtype == wire.type_aaaa) {
+                answers[0] = .{
+                    .name = question.name,
+                    .rtype = wire.type_aaaa,
+                    .class = wire.class_in,
+                    .ttl = 60,
+                    .data = .{ .aaaa = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+                };
+            } else {
+                answers[0] = .{
+                    .name = question.name,
+                    .rtype = wire.type_a,
+                    .class = wire.class_in,
+                    .ttl = 60,
+                    .data = .{ .a = .{ 192, 0, 2, 1 } },
+                };
+            }
+            answer_count = 1;
+        }
+
+        if (step.fault == .nxdomain_with_soa or step.fault == .nodata_with_soa) {
+            authorities[0] = .{
+                .name = question.name,
+                .rtype = 6,
+                .class = wire.class_in,
+                .ttl = 300,
+                .data = .{ .unknown = soa_rdata[0..] },
+            };
+            authority_count = 1;
+        }
+        if (step.fault == .additional_record) {
+            additionals[0] = .{
+                .name = wire.Name.parse("extra.example.") catch unreachable,
+                .rtype = wire.type_a,
+                .class = wire.class_in,
+                .ttl = 30,
+                .data = .{ .a = .{ 192, 0, 2, 99 } },
+            };
+            additional_count = 1;
+        }
+
+        response.answers = answers[0..answer_count];
+        response.authorities = authorities[0..authority_count];
+        response.additionals = additionals[0..additional_count];
+
+        switch (step.fault) {
+            .nxdomain_with_soa => response.header.setRcode(3),
+            .refused => response.header.setRcode(5),
+            .servfail => response.header.setRcode(2),
+            else => if (step.rcode != 0) response.header.setRcode(step.rcode),
+        }
+        if (step.fault == .wrong_txid) response.header.id ^= 1;
+        if (step.fault == .wrong_question_name) {
+            var changed = question;
+            const other = wire.Name.parse("other.example.") catch unreachable;
+            changed.name = other;
+            changed.original_name = other;
+            response.question = changed;
+        }
+        if (step.fault == .wrong_question_type) {
+            var changed = question;
+            changed.qtype = if (question.qtype == wire.type_a) wire.type_aaaa else wire.type_a;
+            response.question = changed;
+        }
+        if (step.fault == .wrong_question_class) {
+            var changed = question;
+            changed.qclass = if (question.qclass == wire.class_in) wire.class_ch else wire.class_in;
+            response.question = changed;
+        }
+        if (step.fault == .zero_question) response.question = null;
+        if (step.fault == .not_response) response.header.setQr(false);
+        if (truncated) response.header.setTc(true);
+
+        const encoded_len = if (request.transport == .udp) blk: {
+            break :blk wire.encodeMessageInto(&response, out) catch |err| switch (err) {
+                error.NoSpace, error.MessageTooLarge => return error.ResponseTooLarge,
+                else => return error.TransportFailure,
+            };
+        } else blk: {
+            var dns_buf: [2048]u8 = undefined;
+            const dns_len = wire.encodeMessageInto(&response, &dns_buf) catch return error.TransportFailure;
+            break :blk wire.writeTcpFrame(dns_buf[0..dns_len], out) catch |err| switch (err) {
+                error.OutputTooSmall, error.FrameTooLarge => return error.ResponseTooLarge,
+                else => return error.MalformedFrame,
+            };
+        };
+
+        if (step.fault == .multiple_question) {
+            const offset: usize = if (request.transport == .udp) 0 else wire.tcp_length_prefix_len;
+            out[offset + 4] = 0;
+            out[offset + 5] = 2;
+        }
+        return encoded_len;
+    }
+};
+
+const TestRig = struct {
+    clock: FakeClock = .{},
+    random: ScriptedRandom = .{},
+    scripted: ScriptedTransport = undefined,
+    resolver: upstream.Resolver = undefined,
+    out: [4096]u8 = undefined,
+
+    fn init(self: *TestRig, start_ms: u64) void {
+        self.clock = FakeClock.init(start_ms);
+        self.random = .{};
+        self.scripted = ScriptedTransport.init(&self.clock, testing.allocator);
+        self.resolver = upstream.Resolver.init(
+            self.scripted.transport(),
+            self.clock.clock(),
+            self.random.entropy(),
+        );
+    }
+};
+
+fn makeEndpoint(
+    id: types.EndpointId,
+    scope: upstream.EndpointScope,
+    transport: types.Transport,
+    address: types.IpAddress,
+    port: u16,
+) upstream.EndpointConfig {
+    return .{
+        .id = id,
+        .scope = scope,
+        .transport = transport,
+        .bootstrap = .{ .address = address, .port = port },
+    };
+}
+
+fn makeServer(
+    id: types.EndpointId,
+    view: types.ViewId,
+    scope: upstream.EndpointScope,
+    transport: types.Transport,
+    address: types.IpAddress,
+    port: u16,
+) upstream.ServerConfig {
+    return .{
+        .endpoint = makeEndpoint(id, scope, transport, address, port),
+        .view = view,
+    };
+}
+
+fn makeTlsServer(
+    id: types.EndpointId,
+    view: types.ViewId,
+    address: types.IpAddress,
+    port: u16,
+    server_name: []const u8,
+    trust_anchor_id: []const u8,
+) upstream.ServerConfig {
+    var server = makeServer(id, view, .public_recursive, .tls, address, port);
+    server.endpoint.tls = .{
+        .server_name = server_name,
+        .trust_anchor_id = trust_anchor_id,
+    };
+    return server;
+}
+
+fn basicRequest(
+    view: types.ViewId,
+    primary: *const upstream.ServerConfig,
+    name: []const u8,
+) upstream.ResolveRequest {
+    return .{
+        .view = view,
+        .query = .{ .name = name },
+        .primary = primary,
+        .timeout_ms = 1000,
+    };
+}
+
+fn expectReject(expected: upstream.Error, result: upstream.Error!upstream.ValidatedResponse) !void {
+    if (result) |response| {
+        _ = response;
+        return error.ExpectedUpstreamRejection;
+    } else |err| {
+        try testing.expect(err == expected);
+    }
+}
+
+fn expectNoSends(rig: *const TestRig) !void {
+    try testing.expectEqual(@as(usize, 0), rig.scripted.recorded_count);
+}
+
+fn routerServer(id: types.EndpointId, view: types.ViewId, octet: u8) upstream.ServerConfig {
+    return makeServer(id, view, .lan_router, .udp, v4(192, 168, octet, 1), 53);
+}
+
+fn publicUdpServer(id: types.EndpointId, view: types.ViewId) upstream.ServerConfig {
+    var server = makeServer(id, view, .public_recursive, .udp, v4(203, 0, 113, 53), 53);
+    server.endpoint.allow_public_plaintext = true;
+    return server;
+}
+
+// ---------------------------------------------------------------------------
+// N08: response integrity and transport fallback
+// ---------------------------------------------------------------------------
+
+test "N08 wrong transaction question peer family and stale replies are rejected" {
+    const Case = struct { fault: Fault, expected: upstream.Error };
+    const cases = [_]Case{
+        .{ .fault = .wrong_txid, .expected = error.WrongTransactionId },
+        .{ .fault = .wrong_question_name, .expected = error.WrongQuestion },
+        .{ .fault = .wrong_question_type, .expected = error.WrongQuestion },
+        .{ .fault = .wrong_question_class, .expected = error.WrongQuestion },
+        .{ .fault = .zero_question, .expected = error.WrongQuestion },
+        .{ .fault = .multiple_question, .expected = error.WrongQuestion },
+        .{ .fault = .wrong_peer_address, .expected = error.WrongPeer },
+        .{ .fault = .wrong_peer_port, .expected = error.WrongPeer },
+        .{ .fault = .wrong_family, .expected = error.WrongFamily },
+        .{ .fault = .stale_received_at, .expected = error.StaleResponse },
+        .{ .fault = .stale_clock, .expected = error.StaleResponse },
+        .{ .fault = .malformed_frame, .expected = error.MalformedResponse },
+        .{ .fault = .not_response, .expected = error.NotAResponse },
+        .{ .fault = .response_too_large, .expected = error.ResponseTooLarge },
+    };
+
+    for (cases) |case| {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.resolver.limits.max_attempts_per_server = 1;
+        rig.resolver.limits.max_total_attempts = 1;
+        rig.scripted.addStep(.{ .fault = case.fault });
+        var primary = publicUdpServer(4, 10);
+        var request = basicRequest(10, &primary, "www.example.com.");
+        try expectReject(case.expected, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+    }
+}
+
+test "N08 truncated UDP response retries over TCP on same route with wire framing" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.scripted.addStep(.{ .fault = .udp_truncated });
+    rig.scripted.addStep(.{});
+    var primary = routerServer(1, 10, 10);
+    var request = basicRequest(10, &primary, "tv.home.home.arpa.");
+
+    const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+    try testing.expect(response.transport == .tcp);
+    try testing.expectEqual(@as(u8, 2), response.attempts);
+    try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+    try testing.expectEqual(@as(usize, 2), rig.random.txid_calls);
+    try testing.expectEqual(@as(usize, 2), rig.random.source_port_calls);
+
+    const first = &rig.scripted.recorded[0];
+    const second = &rig.scripted.recorded[1];
+    try testing.expect(first.transport == .udp);
+    try testing.expect(second.transport == .tcp);
+    try testing.expectEqual(first.endpoint_id, second.endpoint_id);
+    try testing.expect(first.txid != second.txid);
+    try testing.expect(first.source_port != second.source_port);
+    try testing.expectEqual(first.txid, be16(first.payload(), 0));
+    try testing.expectEqual(second.txid, be16(second.payload(), wire.tcp_length_prefix_len));
+
+    const second_payload = second.payload();
+    const prefix: [2]u8 = second_payload[0..2].*;
+    try testing.expectEqual(@as(usize, wire.tcpLengthFromPrefix(prefix)) + wire.tcp_length_prefix_len, second_payload.len);
+    try testing.expectEqual(second.txid, be16(response.wire, 0));
+    try testing.expect(response.responseClass() == .answer);
+    try testing.expectEqual(@as(usize, 0), rig.clock.sleep_count);
+}
+
+test "N08 truncated TCP response is rejected without accepting partial payload" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 1;
+    rig.resolver.limits.max_total_attempts = 1;
+    rig.scripted.addStep(.{ .fault = .tcp_truncated_flag });
+    var primary = makeServer(1, 10, .lan_router, .tcp, v4(192, 168, 10, 1), 53);
+    var request = basicRequest(10, &primary, "tv.home.home.arpa.");
+    try expectReject(error.TruncatedTcpResponse, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+}
+
+test "N08 mixed-case question matches canonical response question" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.scripted.addStep(.{});
+    var primary = publicUdpServer(4, 10);
+    var request = basicRequest(10, &primary, "WWW.Example.COM.");
+    const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+    try testing.expect(response.responseClass() == .answer);
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+}
+
+test "N08 unrelated additional records are excluded from cache payload" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.scripted.addStep(.{ .fault = .additional_record });
+    var primary = publicUdpServer(4, 10);
+    var request = basicRequest(10, &primary, "www.example.com.");
+    const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+    try testing.expectEqual(@as(u16, 1), response.answer_count);
+    try testing.expectEqual(@as(u16, 1), response.additional_count);
+
+    var original = try wire.decodeMessage(testing.allocator, response.wire);
+    defer original.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), original.additionals.len);
+
+    var cache_buf: [4096]u8 = undefined;
+    const cache_len = try response.encodeCacheable(testing.allocator, cache_buf[0..]);
+    var cached = try wire.decodeMessage(testing.allocator, cache_buf[0..cache_len]);
+    defer cached.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), cached.answers.len);
+    try testing.expectEqual(@as(usize, 0), cached.additionals.len);
+    try testing.expect(cached.edns == null);
+    try testing.expectEqual(original.header.id, cached.header.id);
+    try testing.expectEqual(original.question.?.qtype, cached.question.?.qtype);
+}
+
+// ---------------------------------------------------------------------------
+// N04: negative/failure answers, budgets and authorized failover
+// ---------------------------------------------------------------------------
+
+test "N04 NXDOMAIN NODATA and REFUSED preserve rcode authority and TTL" {
+    const Case = struct { fault: Fault, class: upstream.ResponseClass, rcode: u4, authority: u16 };
+    const cases = [_]Case{
+        .{ .fault = .nxdomain_with_soa, .class = .nxdomain, .rcode = 3, .authority = 1 },
+        .{ .fault = .nodata_with_soa, .class = .nodata, .rcode = 0, .authority = 1 },
+        .{ .fault = .refused, .class = .refused, .rcode = 5, .authority = 0 },
+    };
+    for (cases) |case| {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.scripted.addStep(.{ .fault = case.fault });
+        var primary = routerServer(1, 10, 10);
+        var request = basicRequest(10, &primary, "missing.home.home.arpa.");
+        const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+        try testing.expect(response.responseClass() == case.class);
+        try testing.expectEqual(case.rcode, response.rcode_raw);
+        try testing.expectEqual(case.authority, response.authority_count);
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+
+        var decoded = try wire.decodeMessage(testing.allocator, response.wire);
+        defer decoded.deinit(testing.allocator);
+        try testing.expectEqual(case.rcode, decoded.header.rcode());
+        if (case.authority != 0) {
+            try testing.expectEqual(@as(usize, 1), decoded.authorities.len);
+            try testing.expectEqual(@as(u16, 6), decoded.authorities[0].rtype);
+            try testing.expectEqual(@as(u32, 300), decoded.authorities[0].ttl);
+        }
+
+        var cache_buf: [4096]u8 = undefined;
+        const cache_len = try response.encodeCacheable(testing.allocator, cache_buf[0..]);
+        var cached = try wire.decodeMessage(testing.allocator, cache_buf[0..cache_len]);
+        defer cached.deinit(testing.allocator);
+        try testing.expectEqual(case.authority, @as(u16, @intCast(cached.authorities.len)));
+        if (case.authority != 0) {
+            try testing.expectEqual(@as(u32, 300), cached.authorities[0].ttl);
+        }
+    }
+}
+
+test "N04 unreachable and exhausted retry budget produce SERVFAIL not NXDOMAIN" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 2;
+    rig.resolver.limits.max_total_attempts = 2;
+    rig.resolver.limits.attempt_timeout_ms = 50;
+    rig.resolver.limits.backoff_base_ms = 10;
+    rig.resolver.limits.backoff_max_ms = 20;
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 50 });
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 50 });
+    var primary = routerServer(1, 10, 10);
+    var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+    try expectReject(error.UpstreamTimeout, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+    try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+    try testing.expectEqual(@as(usize, 1), rig.clock.sleep_count);
+    try testing.expect(rig.clock.sleeps[0] <= 20);
+    try testing.expect(upstream.classifyFailure(error.UpstreamTimeout) == .temporary);
+    try testing.expect(upstream.serverResultForFailure(error.UpstreamTimeout) == .servfail);
+    try testing.expect(upstream.serverResultForFailure(error.AttemptBudgetExhausted) == .servfail);
+    try testing.expect(upstream.serverResultForFailure(error.UpstreamTimeout) != .nxdomain);
+
+    var unreachable_rig = TestRig{};
+    unreachable_rig.init(1000);
+    unreachable_rig.resolver.limits.max_attempts_per_server = 1;
+    unreachable_rig.resolver.limits.max_total_attempts = 1;
+    unreachable_rig.scripted.addStep(.{ .fault = .@"unreachable" });
+    var unreachable_request = basicRequest(10, &primary, "printer.home.home.arpa.");
+    try expectReject(error.UpstreamUnreachable, unreachable_rig.resolver.exchange(testing.allocator, &unreachable_request, unreachable_rig.out[0..]));
+    try testing.expectEqual(@as(usize, 1), unreachable_rig.scripted.recorded_count);
+    try testing.expect(upstream.serverResultForFailure(error.UpstreamUnreachable) == .servfail);
+
+    var deadline_rig = TestRig{};
+    deadline_rig.init(1000);
+    deadline_rig.resolver.limits.max_attempts_per_server = 2;
+    deadline_rig.resolver.limits.max_total_attempts = 4;
+    deadline_rig.resolver.limits.attempt_timeout_ms = 25;
+    deadline_rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 70 });
+    var deadline_request = basicRequest(10, &primary, "printer.home.home.arpa.");
+    deadline_request.timeout_ms = 60;
+    try expectReject(error.DeadlineExceeded, deadline_rig.resolver.exchange(testing.allocator, &deadline_request, deadline_rig.out[0..]));
+    try testing.expectEqual(@as(usize, 1), deadline_rig.scripted.recorded_count);
+    try testing.expect(upstream.serverResultForFailure(error.DeadlineExceeded) == .servfail);
+
+    // The same absolute deadline also bounds failover; it is never reset per server.
+    var failover_rig = TestRig{};
+    failover_rig.init(1000);
+    failover_rig.resolver.limits.max_attempts_per_server = 1;
+    failover_rig.resolver.limits.max_total_attempts = 4;
+    failover_rig.resolver.limits.attempt_timeout_ms = 20;
+    failover_rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 40 });
+    failover_rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 40 });
+    var failover_primary = routerServer(1, 10, 10);
+    var failover_backup = makeServer(2, 10, .lan_router, .udp, v4(192, 168, 10, 2), 53);
+    failover_backup.authorized_failover = true;
+    var failover_targets = [_]*const upstream.ServerConfig{&failover_backup};
+    var failover_request = basicRequest(10, &failover_primary, "printer.home.home.arpa.");
+    failover_request.failover = failover_targets[0..];
+    failover_request.timeout_ms = 60;
+    try expectReject(error.DeadlineExceeded, failover_rig.resolver.exchange(testing.allocator, &failover_request, failover_rig.out[0..]));
+    try testing.expectEqual(@as(usize, 2), failover_rig.scripted.recorded_count);
+}
+
+test "N04 failover uses only explicitly authorized same-view route servers" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 1;
+    rig.resolver.limits.max_total_attempts = 2;
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 1 });
+    rig.scripted.addStep(.{});
+    var primary = routerServer(1, 10, 10);
+    var backup = makeServer(2, 10, .lan_router, .udp, v4(192, 168, 10, 2), 53);
+    backup.authorized_failover = true;
+    var failovers = [_]*const upstream.ServerConfig{&backup};
+    var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+    request.failover = failovers[0..];
+
+    const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+    try testing.expectEqual(@as(types.EndpointId, 2), response.endpoint_id);
+    try testing.expectEqual(@as(u8, 2), response.attempts);
+    try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+    try testing.expectEqual(@as(types.EndpointId, 1), rig.scripted.recorded[0].endpoint_id);
+    try testing.expectEqual(@as(types.EndpointId, 2), rig.scripted.recorded[1].endpoint_id);
+    try testing.expectEqual(@as(usize, 0), rig.clock.sleep_count);
+}
+
+test "N04 unauthorized failover and protected public fallback are denied before egress" {
+    // Unauthorized failover flag.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = routerServer(1, 10, 10);
+        var backup = makeServer(2, 10, .lan_router, .udp, v4(192, 168, 10, 2), 53);
+        var failovers = [_]*const upstream.ServerConfig{&backup};
+        var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+        request.failover = failovers[0..];
+        try expectReject(error.UnauthorizedFailover, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+    // Cross-view failover is never authorized.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = routerServer(1, 10, 10);
+        var backup = routerServer(2, 20, 20);
+        backup.authorized_failover = true;
+        var failovers = [_]*const upstream.ServerConfig{&backup};
+        var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+        request.failover = failovers[0..];
+        try expectReject(error.UnauthorizedFailover, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+    // Public fallback from a protected local route requires explicit permission.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = routerServer(1, 10, 10);
+        var public = publicUdpServer(4, 10);
+        public.authorized_failover = true;
+        var failovers = [_]*const upstream.ServerConfig{&public};
+        var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+        request.failover = failovers[0..];
+        try expectReject(error.PublicFallbackDenied, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+
+        request.protected_local = true;
+        request.allow_public_fallback = true;
+        try expectReject(error.PublicFallbackDenied, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+    // A protected name cannot use a public primary either.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var public = publicUdpServer(4, 10);
+        var request = basicRequest(10, &public, "printer.home.home.arpa.");
+        request.protected_local = true;
+        try expectReject(error.PublicFallbackDenied, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+}
+
+test "N04 public resolution continues independently while router is unavailable" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 1;
+    rig.resolver.limits.max_total_attempts = 1;
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 1 });
+    rig.scripted.addStep(.{});
+    var router = routerServer(1, 10, 10);
+    var router_request = basicRequest(10, &router, "printer.home.home.arpa.");
+    try expectReject(error.UpstreamTimeout, rig.resolver.exchange(testing.allocator, &router_request, rig.out[0..]));
+
+    var public = publicUdpServer(4, 10);
+    var public_request = basicRequest(10, &public, "www.example.com.");
+    const response = try rig.resolver.exchange(testing.allocator, &public_request, rig.out[0..]);
+    try testing.expect(response.responseClass() == .answer);
+    try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+    try testing.expectEqual(@as(types.EndpointId, 4), rig.scripted.recorded[1].endpoint_id);
+}
+
+// ---------------------------------------------------------------------------
+// N08: TLS identity/trust and cleartext policy
+// ---------------------------------------------------------------------------
+
+test "N08 TLS trust and hostname failures never downgrade to cleartext" {
+    // A correctly authenticated test-only TLS peer succeeds over TLS framing.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.scripted.addStep(.{});
+        var primary = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "test-root");
+        var request = basicRequest(10, &primary, "www.example.com.");
+        const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+        try testing.expect(response.transport == .tls);
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+        try testing.expect(rig.scripted.recorded[0].transport == .tls);
+    }
+    // Hostname mismatch is explicit, one TLS attempt, no cleartext retry.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.scripted.addStep(.{});
+        var primary = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "wrong.example", "test-root");
+        var request = basicRequest(10, &primary, "www.example.com.");
+        try expectReject(error.TlsHostnameMismatch, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+        try testing.expect(rig.scripted.recorded[0].transport == .tls);
+        try testing.expectEqual(@as(usize, 1), rig.random.txid_calls);
+    }
+    // Trust-anchor mismatch is also explicit and never downgraded.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.scripted.addStep(.{});
+        var primary = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "other-root");
+        var request = basicRequest(10, &primary, "www.example.com.");
+        try expectReject(error.TlsTrustFailed, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+        try testing.expect(rig.scripted.recorded[0].transport == .tls);
+    }
+    // An explicitly authorized same-view TLS failover remains allowed; it is
+    // not a cleartext downgrade.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.scripted.addStep(.{});
+        rig.scripted.addStep(.{});
+        var primary = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "wrong.example", "test-root");
+        var backup = makeTlsServer(5, 10, v4(203, 0, 113, 54), 853, "dns.test", "test-root");
+        backup.authorized_failover = true;
+        var failovers = [_]*const upstream.ServerConfig{&backup};
+        var request = basicRequest(10, &primary, "www.example.com.");
+        request.failover = failovers[0..];
+        const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+        try testing.expectEqual(@as(types.EndpointId, 5), response.endpoint_id);
+        try testing.expect(response.transport == .tls);
+        try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+        try testing.expect(rig.scripted.recorded[0].transport == .tls);
+        try testing.expect(rig.scripted.recorded[1].transport == .tls);
+    }
+    // A TLS primary cannot fail over to a cleartext public server, even when
+    // that server was explicitly configured for public plaintext.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "test-root");
+        var cleartext = publicUdpServer(5, 10);
+        cleartext.authorized_failover = true;
+        var failovers = [_]*const upstream.ServerConfig{&cleartext};
+        var request = basicRequest(10, &primary, "www.example.com.");
+        request.failover = failovers[0..];
+        try expectReject(error.CleartextDowngradeDenied, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+    // The same rule applies to a TCP cleartext failover target.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "test-root");
+        var cleartext = makeServer(5, 10, .public_recursive, .tcp, v4(203, 0, 113, 54), 53);
+        cleartext.endpoint.allow_public_plaintext = true;
+        cleartext.authorized_failover = true;
+        var failovers = [_]*const upstream.ServerConfig{&cleartext};
+        var request = basicRequest(10, &primary, "www.example.com.");
+        request.failover = failovers[0..];
+        try expectReject(error.CleartextDowngradeDenied, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+}
+
+test "N08 explicit public TCP uses length-prefixed framing" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.scripted.addStep(.{});
+    var primary = makeServer(4, 10, .public_recursive, .tcp, v4(203, 0, 113, 53), 53);
+    primary.endpoint.allow_public_plaintext = true;
+    var request = basicRequest(10, &primary, "www.example.com.");
+    const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
+    try testing.expect(response.transport == .tcp);
+    try testing.expect(response.responseClass() == .answer);
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+    const recorded_request = &rig.scripted.recorded[0];
+    const recorded = recorded_request.payload();
+    const prefix: [2]u8 = recorded[0..2].*;
+    try testing.expectEqual(@as(usize, wire.tcpLengthFromPrefix(prefix)) + wire.tcp_length_prefix_len, recorded.len);
+}
+
+test "N08 plaintext router public opt-in and self-bootstrap rules fail closed" {
+    // Router plaintext is allowed only for an explicitly configured LAN address.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = makeServer(1, 10, .lan_router, .udp, v4(203, 0, 113, 53), 53);
+        var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+        try expectReject(error.LanRouterAddressRequired, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+    // Public plaintext requires explicit opt-in; an explicit UDP public route works.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var denied = makeServer(4, 10, .public_recursive, .udp, v4(203, 0, 113, 53), 53);
+        var denied_request = basicRequest(10, &denied, "www.example.com.");
+        try expectReject(error.PlaintextPublicDenied, rig.resolver.exchange(testing.allocator, &denied_request, rig.out[0..]));
+        try expectNoSends(&rig);
+
+        var allowed = publicUdpServer(4, 10);
+        rig.scripted.addStep(.{});
+        var allowed_request = basicRequest(10, &allowed, "www.example.com.");
+        const response = try rig.resolver.exchange(testing.allocator, &allowed_request, rig.out[0..]);
+        try testing.expect(response.responseClass() == .answer);
+    }
+    // TLS requires explicit bootstrap IP, server name and trust-anchor identity.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        var missing_bootstrap = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "test-root");
+        missing_bootstrap.endpoint.bootstrap.address = null;
+        var request = basicRequest(10, &missing_bootstrap, "www.example.com.");
+        try expectReject(error.MissingBootstrap, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+
+        var missing_name = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "", "test-root");
+        request = basicRequest(10, &missing_name, "www.example.com.");
+        try expectReject(error.InvalidTlsIdentity, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+
+        var missing_anchor = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "");
+        request = basicRequest(10, &missing_anchor, "www.example.com.");
+        try expectReject(error.InvalidTlsIdentity, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+
+        var missing_tls = makeServer(4, 10, .public_recursive, .tls, v4(203, 0, 113, 53), 853);
+        request = basicRequest(10, &missing_tls, "www.example.com.");
+        try expectReject(error.InvalidTlsIdentity, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+    // Wildcard listeners and local interface addresses are self-bootstrap targets.
+    {
+        var rig = TestRig{};
+        rig.init(1000);
+        const listeners = [_]upstream.LocalListener{.{ .address = v4(0, 0, 0, 0), .port = 53 }};
+        rig.resolver.self_exclusions.listeners = listeners[0..];
+        var loopback_primary = makeServer(1, 10, .lan_router, .udp, v4(127, 0, 0, 1), 53);
+        var loopback_request = basicRequest(10, &loopback_primary, "printer.home.home.arpa.");
+        try expectReject(error.SelfBootstrapForbidden, rig.resolver.exchange(testing.allocator, &loopback_request, rig.out[0..]));
+        try expectNoSends(&rig);
+
+        var primary = routerServer(1, 10, 10);
+        var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+        const local_addresses = [_]types.IpAddress{v4(192, 168, 10, 1)};
+        rig.resolver.self_exclusions.local_addresses = local_addresses[0..];
+        try expectReject(error.SelfBootstrapForbidden, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+
+        rig.resolver.self_exclusions.listeners = &.{};
+        try expectReject(error.SelfBootstrapForbidden, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+        try expectNoSends(&rig);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F01: cancellation, allocation failure and bounded resources
+// ---------------------------------------------------------------------------
+
+test "F01 cancellation before and during exchange stops bounded work" {
+    var rig = TestRig{};
+    rig.init(1000);
+    var primary = publicUdpServer(4, 10);
+    var cancelled = upstream.CancelFlag.init(true);
+    var request = basicRequest(10, &primary, "www.example.com.");
+    request.cancel = &cancelled;
+    try expectReject(error.Cancelled, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+    try expectNoSends(&rig);
+    try testing.expectEqual(@as(usize, 0), rig.clock.sleep_count);
+
+    var during = TestRig{};
+    during.init(1000);
+    var during_flag = upstream.CancelFlag.init(false);
+    during.scripted.cancel_flag = &during_flag;
+    during.scripted.addStep(.{ .fault = .cancel_and_timeout });
+    var during_request = basicRequest(10, &primary, "www.example.com.");
+    during_request.cancel = &during_flag;
+    try expectReject(error.Cancelled, during.resolver.exchange(testing.allocator, &during_request, during.out[0..]));
+    try testing.expectEqual(@as(usize, 1), during.scripted.recorded_count);
+    try testing.expectEqual(@as(usize, 1), during.random.txid_calls);
+}
+
+test "F01 allocation failure and size limits are reported without partial answers" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.scripted.addStep(.{});
+    var primary = publicUdpServer(4, 10);
+    var request = basicRequest(10, &primary, "www.example.com.");
+
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try expectReject(error.OutOfMemory, rig.resolver.exchange(failing.allocator(), &request, rig.out[0..]));
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+
+    var tiny: [4]u8 = undefined;
+    try expectReject(error.OutputTooSmall, rig.resolver.exchange(testing.allocator, &request, tiny[0..]));
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+
+    var bounded = TestRig{};
+    bounded.init(1000);
+    bounded.resolver.limits.max_udp_query_len = wire.header_len + 1;
+    var bounded_request = basicRequest(10, &primary, "www.example.com.");
+    try expectReject(error.QueryTooLarge, bounded.resolver.exchange(testing.allocator, &bounded_request, bounded.out[0..]));
+    try expectNoSends(&bounded);
+
+    var invalid = TestRig{};
+    invalid.init(1000);
+    invalid.resolver.limits.max_total_attempts = 0;
+    var invalid_request = basicRequest(10, &primary, "www.example.com.");
+    try expectReject(error.InvalidLimits, invalid.resolver.exchange(testing.allocator, &invalid_request, invalid.out[0..]));
+    try expectNoSends(&invalid);
+}
+
+test "F01 retries backoff and source randomization hooks remain bounded" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 3;
+    rig.resolver.limits.max_total_attempts = 3;
+    rig.resolver.limits.attempt_timeout_ms = 10;
+    rig.resolver.limits.backoff_base_ms = 10;
+    rig.resolver.limits.backoff_max_ms = 15;
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 1 });
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 1 });
+    rig.scripted.addStep(.{ .fault = .timeout, .advance_ms = 1 });
+    var primary = routerServer(1, 10, 10);
+    var request = basicRequest(10, &primary, "printer.home.home.arpa.");
+    try expectReject(error.UpstreamTimeout, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
+
+    try testing.expectEqual(@as(usize, 3), rig.scripted.recorded_count);
+    try testing.expectEqual(@as(usize, 3), rig.random.txid_calls);
+    try testing.expectEqual(@as(usize, 3), rig.random.source_port_calls);
+    try testing.expectEqual(@as(usize, 2), rig.clock.sleep_count);
+    try testing.expectEqual(@as(u64, 10), rig.clock.sleeps[0]);
+    try testing.expectEqual(@as(u64, 15), rig.clock.sleeps[1]);
+    try testing.expect(rig.scripted.recorded[0].txid != rig.scripted.recorded[1].txid);
+    try testing.expect(rig.scripted.recorded[1].txid != rig.scripted.recorded[2].txid);
+    try testing.expect(rig.scripted.recorded[0].source_port != rig.scripted.recorded[1].source_port);
+}

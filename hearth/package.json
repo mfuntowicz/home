@@ -1,0 +1,15 @@
+{
+  "name": "hearth-maison",
+  "version": "0.2.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "bun --bun vite --host 127.0.0.1",
+    "compile-model": "bun ./tools/compile-model tools/example.json -o dist/model.json --overlay dist/model.svg",
+    "build": "bun --bun vite build && bun run compile-model",
+    "test": "bun test",
+    "offline": "bun tools/offline.mjs"
+  },
+  "dependencies": {"@lucide/svelte": "1.77.0", "svelte": "5.60.2"},
+  "devDependencies": {"@sveltejs/vite-plugin-svelte": "6.2.4", "vite": "7.3.1"}
+}

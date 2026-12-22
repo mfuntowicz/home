@@ -669,6 +669,8 @@ fn wireUnit(descriptor: h.Descriptor) []const u8 {
         .watt => "W",
         .rgb => "rgb",
         .seconds => "seconds",
+        .count => "count",
+        .mbps => "Mbps",
     };
 }
 
@@ -1452,15 +1454,173 @@ fn destinationProtocolForIntegration(integration: []const u8, port: u16, setup: 
     return if (port == 80 or port == 8080) .http else .https;
 }
 
+const UniFi = enum {
+    network,
+    protect,
+
+    fn fromIntegration(id: []const u8) ?UniFi {
+        if (std.mem.eql(u8, id, "unifi_network")) return .network;
+        if (std.mem.eql(u8, id, "unifi_protect")) return .protect;
+        return null;
+    }
+
+    fn probeKey(self: UniFi) []const u8 {
+        return switch (self) {
+            .network => "GET /proxy/network/api/s/default/stat/device",
+            .protect => "GET /proxy/protect/api/bootstrap",
+        };
+    }
+
+    fn channel(self: UniFi) replication.Channel {
+        return switch (self) {
+            .network => .network_identifiers,
+            .protect => .occupancy,
+        };
+    }
+};
+
+// Scope the entire device, not just its first descriptor. This also covers
+// reachability before enumeration finishes and kinds shared with Hue.
+const ReplicationDeviceChannels = struct {
+    unifi: ?UniFi = null,
+    primary: ?replication.Channel = null,
+
+    fn device(self: ReplicationDeviceChannels) replication.Channel {
+        return if (self.unifi) |product| product.channel() else self.primary orelse .sensors;
+    }
+
+    fn capability(self: ReplicationDeviceChannels, kind: h.Kind) replication.Channel {
+        if (self.primary == .raw_inventory) return .raw_inventory;
+        return if (self.unifi) |product| product.channel() else replication.defaultChannelForKind(kind);
+    }
+
+    fn name(self: ReplicationDeviceChannels, local_name: []const u8) []const u8 {
+        // Vendor labels may themselves be a MAC, hostname or camera ID.
+        return switch (self.unifi orelse return local_name) {
+            .network => "Network device",
+            .protect => "Camera",
+        };
+    }
+};
+
+fn hostnameAllowedForIntegration(integration: []const u8) bool {
+    return std.mem.eql(u8, integration, "smartthings") or UniFi.fromIntegration(integration) != null;
+}
+
+// Borrow only this invocation's typed form. A driver cannot substitute a
+// different (even otherwise allowed) LAN host, credential or leaf pin.
+const UniFiProbe = struct {
+    endpoint: []const u8,
+    port: u16,
+    api_key: []const u8,
+    pin: [64]u8,
+    verified: bool = false,
+
+    fn fromFields(fields: []const h.FieldValue) ?UniFiProbe {
+        var endpoint: ?[]const u8 = null;
+        var port: ?u16 = null;
+        var api_key: ?[]const u8 = null;
+        var pin: [64]u8 = undefined;
+        var digits: usize = 0;
+        for (fields) |field| {
+            if (std.mem.eql(u8, field.id, "host")) {
+                if (endpoint != null or field.value != .host) return null;
+                endpoint = field.value.host;
+            } else if (std.mem.eql(u8, field.id, "port")) {
+                if (port != null or field.value != .text) return null;
+                const text = std.mem.trim(u8, field.value.text, " \t\r\n\x0b\x0c");
+                port = if (text.len == 0) 443 else std.fmt.parseInt(u16, text, 10) catch return null;
+            } else if (std.mem.eql(u8, field.id, "api_key")) {
+                if (api_key != null or field.value != .secret) return null;
+                const key = field.value.secret;
+                if (key.len == 0 or key.len > 512) return null;
+                for (key) |c| if (c < 0x21 or c > 0x7e) return null;
+                api_key = key;
+            } else if (std.mem.eql(u8, field.id, "certificate_sha256")) {
+                if (digits != 0 or field.value != .text) return null;
+                for (field.value.text) |c| {
+                    if (c == ':' or c == ' ' or (c >= '\t' and c <= '\r')) continue;
+                    if (digits == pin.len or !std.ascii.isHex(c)) return null;
+                    pin[digits] = std.ascii.toLower(c);
+                    digits += 1;
+                }
+                if (digits != pin.len) return null;
+            } else return null;
+        }
+        if (digits != pin.len) return null;
+        return .{
+            .endpoint = endpoint orelse return null,
+            .port = port orelse 443,
+            .api_key = api_key orelse return null,
+            .pin = pin,
+        };
+    }
+
+    fn permits(self: *const UniFiProbe, product: UniFi, request: h.TransportRequest) bool {
+        const peer = request.tls_peer orelse return false;
+        const prefix = "sha256:";
+        if (request.http_peer != null or request.body.len != 0 or !std.mem.eql(u8, request.key, product.probeKey()) or
+            peer.port != self.port or !std.mem.eql(u8, peer.endpoint, self.endpoint) or
+            !std.mem.eql(u8, peer.certificate_sha256 orelse return false, &self.pin) or
+            !std.mem.startsWith(u8, peer.external_id, prefix) or !std.mem.eql(u8, peer.external_id[prefix.len..], &self.pin))
+            return false;
+
+        var key_seen = false;
+        var accept_seen = false;
+        for (request.headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "X-API-KEY")) {
+                if (key_seen or !std.mem.eql(u8, header.value, self.api_key)) return false;
+                key_seen = true;
+            } else if (std.ascii.eqlIgnoreCase(header.name, "Accept")) {
+                if (accept_seen or !std.mem.eql(u8, header.value, "application/json")) return false;
+                accept_seen = true;
+            } else return false;
+        }
+        return key_seen;
+    }
+
+    fn matchesCompletion(self: *const UniFiProbe, allocator: std.mem.Allocator, result: h.Step.Completion) bool {
+        // The driver verifies the vendor ID in the authenticated response.
+        // Never substitute the (rotatable) TLS identity as the instance ID.
+        const identity = result.external_id orelse return false;
+        if (!self.verified or identity.len == 0 or std.mem.startsWith(u8, identity, "sha256:") or
+            result.endpoint_is_account or result.no_secret or (result.port orelse 443) != self.port or
+            !std.mem.eql(u8, result.endpoint orelse return false, self.endpoint) or
+            !std.mem.eql(u8, result.secret_value orelse self.api_key, self.api_key)) return false;
+        const settings = std.json.parseFromSliceLeaky(struct { certificate_sha256: []const u8 }, allocator, result.settings_json orelse return false, .{
+            .duplicate_field_behavior = .@"error",
+        }) catch return false;
+        return std.mem.eql(u8, settings.certificate_sha256, &self.pin);
+    }
+};
+
 const SetupFlowHost = struct {
     runtime: *Runtime,
     session: *SetupSession,
+    probe: ?UniFiProbe = null,
 
     fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
         const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
         const session = host.session;
         const ad = session.advertisement;
+        if (UniFi.fromIntegration(session.integration)) |product| {
+            if (ad.transport != .manual) return error.Unauthorized;
+            const probe = if (host.probe) |*binding| binding else return error.Unauthorized;
+            probe.verified = false;
+            if (!probe.permits(product, request)) return error.Unauthorized;
+            try host.ready();
+            host.runtime.validateSetupDestination(session, probe.endpoint, probe.port) catch return error.InvalidConfig;
+            var reply: h.TransportResponse = .{ .status = 0, .body = "" };
+            try host.runtime.transport.send(request, &reply);
+            if (!std.mem.eql(u8, reply.verified_peer_id orelse return error.Unauthorized, request.tls_peer.?.external_id))
+                return error.Unauthorized;
+            probe.verified = reply.status >= 200 and reply.status < 300;
+            response.* = reply;
+            return;
+        }
         if (request.tls_peer) |peer| {
+            // Discovered identities authenticate by CN, never by a supplied pin.
+            if (peer.certificate_sha256 != null) return error.Unauthorized;
             if (ad.addresses.len == 0 or ad.expires_mono_ms <= host.runtime.clock_view.mono_ms) return error.Offline;
             const same_identity = if (std.mem.eql(u8, session.integration, "hue"))
                 std.ascii.eqlIgnoreCase(peer.external_id, session.identity)
@@ -1828,7 +1988,7 @@ pub const Runtime = struct {
     replication_synced_devices: std.AutoHashMapUnmanaged(u128, bool) = .empty,
     replication_dirty_caps: DirtyIndices = .{},
     replication_dirty_devices: DirtyIndices = .{},
-    replication_device_channels: std.ArrayList(?replication.Channel) = .empty,
+    replication_device_channels: std.ArrayList(ReplicationDeviceChannels) = .empty,
     replication_filter_generation: u32 = 0,
     replication_checks: u64 = 0,
     replication_inventory_dirty: bool = false,
@@ -3325,6 +3485,11 @@ pub const Runtime = struct {
         .{ .first = 5684, .last = 5684 },
     };
     const smartthings_allowed_protocols = [_]lan.Protocol{.vendor_udp};
+    const unifi_allowed_ports = [_]lan.PortRange{
+        .{ .first = 443, .last = 443 },
+        .{ .first = 8443, .last = 8443 },
+    };
+    const unifi_allowed_protocols = [_]lan.Protocol{.https};
 
     fn discoveryIdentifyHook(_: ?*anyopaque, driver_index: usize, ad: h.Advertisement) ?h.Hint {
         return registry.identify(driver_index, ad);
@@ -3345,7 +3510,7 @@ pub const Runtime = struct {
         for (names, 0..) |name, index| {
             self.discovery_interfaces[index] = .{ .name = name };
         }
-        self.discovery_integration_policies = self.allocator.alloc(lan.IntegrationPolicy, 1) catch return error.OutOfMemory;
+        self.discovery_integration_policies = self.allocator.alloc(lan.IntegrationPolicy, 3) catch return error.OutOfMemory;
         errdefer {
             self.allocator.free(self.discovery_integration_policies);
             self.discovery_integration_policies = &.{};
@@ -3358,6 +3523,20 @@ pub const Runtime = struct {
                 .allowed_protocols = &smartthings_allowed_protocols,
                 .is_lan_protocol = true,
             },
+        };
+        const unifi_policy: lan.Policy = .{
+            .allowed_interfaces = self.discovery_interfaces,
+            .allowed_ports = &unifi_allowed_ports,
+            .allowed_protocols = &unifi_allowed_protocols,
+            .is_lan_protocol = true,
+        };
+        self.discovery_integration_policies[1] = .{
+            .integration_id = "unifi_network",
+            .policy = unifi_policy,
+        };
+        self.discovery_integration_policies[2] = .{
+            .integration_id = "unifi_protect",
+            .policy = unifi_policy,
         };
 
         self.discovery_index = lan.indexFromGenerated(self.allocator, registry.service_index) catch return error.OutOfMemory;
@@ -3937,7 +4116,7 @@ pub const Runtime = struct {
             }
             var value_opt: ?h.Value = null;
             if (op.get("value")) |raw_value| {
-                if (raw_value == .string and std.mem.eql(u8, raw_value.string, "trigger") and capability.kind == .button) {
+                if (raw_value == .string and std.mem.eql(u8, raw_value.string, "trigger") and (capability.kind == .button or capability.kind == .event)) {
                     value_opt = .{ .trigger = {} };
                 } else {
                     value_opt = stimulusValue(raw_value) catch {
@@ -5011,7 +5190,7 @@ pub const Runtime = struct {
             }
             var observation = self.currentObservation(capability, reported);
             observation.batch = switch (capability.kind) {
-                .power, .motion, .contact, .button, .climate_mode, .fan_mode, .cover_action, .machine_state, .machine_action, .wrinkle_prevention, .sanitize, .machine_remote_control => .transition,
+                .power, .motion, .contact, .button, .climate_mode, .fan_mode, .cover_action, .machine_state, .machine_action, .wrinkle_prevention, .sanitize, .machine_remote_control, .device_status, .wan_status, .port_state, .recording_state, .event => .transition,
                 else => .telemetry,
             };
             writes.at(writes.len).set(observation);
@@ -5727,24 +5906,24 @@ pub const Runtime = struct {
         var observations = std.ArrayList(replication.RawObservation).empty;
         for (self.engine.state.devices.items) |*device| {
             if (device.tombstoned) continue;
-            const channel = self.replication_device_channels.items[device.handle.index] orelse .sensors;
+            const channels = self.replication_device_channels.items[device.handle.index];
             const instance_id = try idString(alloc, device.instance_id);
             try devices.append(alloc, .{
                 .device = .{
                     .id = try idString(alloc, device.id),
                     .instance_id = instance_id,
-                    .name = device.name,
+                    .name = channels.name(device.name),
                     .area_id = if (device.area_id) |id| try idString(alloc, id) else null,
                     .available = device.reachability != .@"unreachable",
                 },
-                .channel = channel,
+                .channel = channels.device(),
             });
         }
         for (self.engine.state.capabilities.items) |*capability| {
             if (capability.tombstoned) continue;
             const device = self.engine.state.deviceById(capability.device_id) orelse continue;
             if (device.tombstoned) continue;
-            const channel = replication.defaultChannelForKind(capability.kind);
+            const channel = self.replication_device_channels.items[device.handle.index].capability(capability.kind);
             var target_buf: [32]u8 = undefined;
             const target = try alloc.dupe(u8, encodeHex16(capability.id.bytes, &target_buf));
             var device_buf: [32]u8 = undefined;
@@ -5798,16 +5977,29 @@ pub const Runtime = struct {
     fn indexReplicationChannels(self: *Runtime) void {
         const state = &self.engine.state;
         const channels = self.replication_device_channels.items[0..state.devices.items.len];
-        @memset(channels, null);
+        for (state.devices.items, channels) |*device, *entry| {
+            const instance = state.instanceById(device.instance_id) orelse {
+                entry.* = .{ .primary = .raw_inventory };
+                continue;
+            };
+            entry.* = .{ .unifi = UniFi.fromIntegration(instance.integration_id) };
+        }
         for (state.capabilities.items) |*capability| {
             if (capability.tombstoned) continue;
             const device = state.device_index.get(core.state.idKey(capability.device_id)) orelse continue;
-            if (channels[device]) |channel| {
+            const entry = &channels[device];
+            if (entry.unifi != null or entry.primary == .raw_inventory) continue;
+            if (entry.primary) |channel| {
                 const board = self.replication orelse continue;
                 if (board.projectionFilter().allowsChannel(channel)) continue;
             }
-            channels[device] = replication.defaultChannelForKind(capability.kind);
+            entry.primary = replication.defaultChannelForKind(capability.kind);
         }
+    }
+
+    fn replicationCapabilityChannel(self: *Runtime, capability: *const core.state.Capability) replication.Channel {
+        const index = self.engine.state.device_index.get(core.state.idKey(capability.device_id)) orelse return .raw_inventory;
+        return self.replication_device_channels.items[index].capability(capability.kind);
     }
 
     fn cacheReplicationState(self: *Runtime) void {
@@ -5819,7 +6011,7 @@ pub const Runtime = struct {
         self.replication_filter_generation = board.projectionFilter().policy.generation;
         for (self.engine.state.capabilities.items) |*capability| {
             if (capability.tombstoned) continue;
-            if (!board.projectionFilter().allowsChannel(replication.defaultChannelForKind(capability.kind))) continue;
+            if (!board.projectionFilter().allowsChannel(self.replicationCapabilityChannel(capability))) continue;
             if (capability.state.reported) |reported| {
                 self.replication_synced_caps.putAssumeCapacity(core.state.idKey(capability.id), .{
                     .value = reported,
@@ -5833,7 +6025,7 @@ pub const Runtime = struct {
         }
         for (self.engine.state.devices.items) |*device| {
             if (device.tombstoned) continue;
-            const channel = self.replication_device_channels.items[device.handle.index] orelse .sensors;
+            const channel = self.replication_device_channels.items[device.handle.index].device();
             if (!board.projectionFilter().allowsChannel(channel)) continue;
             self.replication_synced_devices.putAssumeCapacity(core.state.idKey(device.id), device.reachability != .@"unreachable");
         }
@@ -5875,7 +6067,7 @@ pub const Runtime = struct {
             const capability = &self.engine.state.capabilities.items[index];
             if (capability.tombstoned) continue;
             const reported = capability.state.reported orelse continue;
-            const channel = replication.defaultChannelForKind(capability.kind);
+            const channel = self.replicationCapabilityChannel(capability);
             if (!board.projectionFilter().allowsChannel(channel)) continue;
             const key = core.state.idKey(capability.id);
             const current = ReplicationSyncedCap{
@@ -5930,7 +6122,7 @@ pub const Runtime = struct {
             if (self.replication_synced_devices.get(key)) |previous| {
                 if (previous == available) continue;
             }
-            const channel = self.replication_device_channels.items[index] orelse .sensors;
+            const channel = self.replication_device_channels.items[index].device();
             if (!board.projectionFilter().allowsChannel(channel)) continue;
             var id_buf: [32]u8 = undefined;
             const id_text = encodeHex16(device.id.bytes, &id_buf);
@@ -7499,6 +7691,8 @@ pub const Runtime = struct {
         var outcome: h.trace.Outcome = .failed;
         defer span.finish(outcome);
         var host = SetupFlowHost{ .runtime = self, .session = session };
+        const unifi = UniFi.fromIntegration(session.integration) != null;
+        if (unifi and input == .fields) host.probe = UniFiProbe.fromFields(input.fields.values);
         var flow = h.Flow{
             .ptr = &host,
             .integration_id = session.integration,
@@ -7527,6 +7721,11 @@ pub const Runtime = struct {
                 self.logger.warn("setup call failed for {s}: {s}", .{ session.integration, @errorName(err) });
                 return error.Internal;
             };
+        if (unifi and step == .completion and
+            (host.probe == null or !host.probe.?.matchesCompletion(flow.allocator, step.completion)))
+        {
+            step = self.makeSetupFailure(session, setupFailureMessage(error.IdentityMismatch));
+        }
         if (step == .completion) {
             // Driver init and enumeration may reset scratch and reuse the
             // transport response. Copy all borrowed data before either call.
@@ -8004,8 +8203,8 @@ pub const Runtime = struct {
     }
 
     /// Public setup-policy check used by host wrappers and deterministic
-    /// destination tests. SmartThings manual hostnames and literals share the
-    /// same vendor-UDP port gate as literal discovered addresses.
+    /// destination tests. SmartThings and UniFi manual hostnames and literals
+    /// share the integration-scoped port gate as literal discovered addresses.
     pub fn validateSetupDestinationForIntegration(
         self: *Runtime,
         integration: []const u8,
@@ -8020,7 +8219,7 @@ pub const Runtime = struct {
             endpoint,
             port,
             protocol,
-            std.mem.eql(u8, integration, "smartthings"),
+            hostnameAllowedForIntegration(integration),
         );
     }
 
@@ -8028,7 +8227,7 @@ pub const Runtime = struct {
         const ad = session.advertisement;
         if (ad.transport != .manual and (!advertises(ad, endpoint) or setupPort(session) != port)) return error.DestinationRejected;
         const interface = if (ad.transport == .manual) self.discovery_interfaces[0].name else ad.interface;
-        const hostname_allowed = ad.transport == .manual and std.mem.eql(u8, session.integration, "smartthings");
+        const hostname_allowed = ad.transport == .manual and hostnameAllowedForIntegration(session.integration);
         return self.validateSetupPolicy(session.integration, interface, endpoint, port, protocol, hostname_allowed);
     }
 
@@ -8646,6 +8845,276 @@ pub const Runtime = struct {
         self.allocator.destroy(self);
     }
 };
+
+fn testRuntime(env: *std.process.Environ.Map) !*Runtime {
+    const allocator = std.testing.allocator;
+    const runtime = try allocator.create(Runtime);
+    runtime.* = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .environ_map = env,
+        .options = .{ .simulator_enabled = true },
+        .mono_start = std.Io.Timestamp.now(std.testing.io, .awake),
+        .secret_store = SecretStore.init(allocator),
+    };
+    return runtime;
+}
+
+test "UniFi snapshots, live changes and availability require separate opt-ins without exposing vendor identifiers" {
+    const testing = std.testing;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const rt = try testRuntime(&env);
+    defer rt.deinit();
+    rt.engine = core.Engine.init(testing.allocator, .{ .max_observations = 16 }, .{});
+    rt.engine_initialized = true;
+    const state = &rt.engine.state;
+    const network = try state.ensureInstance("unifi_network", "vendor-gateway", "Gateway");
+    const protect = try state.ensureInstance("unifi_protect", "vendor-nvr", "NVR");
+    const hue = try state.ensureInstance("hue", "bridge", "Hue");
+    const gateway = try state.ensureDevice(network, "device:aabbccddeeff", "aa:bb:cc:dd:ee:ff");
+    const camera = try state.ensureDevice(protect, "vendor-camera", "vendor-camera");
+    const empty = try state.ensureDevice(protect, "vendor-empty", "vendor-empty");
+    const lamp = try state.ensureDevice(hue, "lamp", "Hall lamp");
+    const rows = [_]struct { device: h.PublicId, kind: h.Kind, value: h.Value }{
+        .{ .device = gateway, .kind = .device_status, .value = .{ .symbol = "online" } },
+        .{ .device = gateway, .kind = .wan_status, .value = .{ .symbol = "up" } },
+        .{ .device = gateway, .kind = .client_count, .value = .{ .integer = 9 } },
+        .{ .device = gateway, .kind = .port_state, .value = .{ .symbol = "up" } },
+        .{ .device = gateway, .kind = .link_speed, .value = .{ .integer = 1000 } },
+        .{ .device = gateway, .kind = .event, .value = .{ .trigger = {} } },
+        .{ .device = camera, .kind = .device_status, .value = .{ .symbol = "online" } },
+        .{ .device = camera, .kind = .recording_state, .value = .{ .symbol = "recording" } },
+        .{ .device = camera, .kind = .motion, .value = .{ .boolean = true } },
+        .{ .device = camera, .kind = .event, .value = .{ .trigger = {} } },
+        .{ .device = lamp, .kind = .motion, .value = .{ .boolean = false } },
+        .{ .device = lamp, .kind = .power, .value = .{ .boolean = true } },
+    };
+    for (rows) |row| {
+        const id = try state.ensureCapability(row.device, .{
+            .external_device = state.deviceById(row.device).?.external_id,
+            .endpoint = "main",
+            .kind = row.kind,
+        }, h.descriptor(row.kind));
+        _ = try rt.engine.observe(id, row.value, .confirmed, 100, .driver);
+    }
+    try rt.reserveTracking(rows.len, state.devices.items.len);
+    try rt.pump();
+    try rt.initReplication();
+    const board = rt.replication.?;
+    _ = try board.connect("owner");
+    try testing.expectEqual(@as(usize, 1), board.state.devices.items.len);
+    try testing.expectEqualStrings("Hall lamp", board.state.devices.items[0].name);
+    try testing.expectEqual(@as(usize, 2), board.state.descriptors.items.len);
+    try testing.expectEqual(@as(usize, 2), board.state.observations.items.len);
+    for (board.state.descriptors.items) |descriptor| {
+        try testing.expect(decodePublicId(descriptor.device_id).?.eql(lamp));
+    }
+    var saw_lamp = false;
+    while (board.takeOutbound()) |wire| {
+        defer testing.allocator.free(wire);
+        saw_lamp = saw_lamp or std.mem.find(u8, wire, "Hall lamp") != null;
+        for ([_]h.PublicId{ gateway, camera, empty }) |id| {
+            var buf: [32]u8 = undefined;
+            try testing.expect(std.mem.find(u8, wire, encodePublicId(id, &buf)) == null);
+        }
+    }
+    try testing.expect(saw_lamp);
+    for (state.capabilities.items, rows) |capability, row| {
+        if (row.device.eql(lamp)) continue;
+        _ = try rt.engine.observe(capability.id, row.value, .confirmed, 200, .driver);
+    }
+    for ([_]h.PublicId{ gateway, camera, empty }) |id| {
+        const device = state.deviceById(id).?;
+        device.reachability = .@"unreachable";
+        rt.replication_dirty_devices.mark(device.handle.index);
+    }
+    try rt.pump();
+    rt.syncReplication();
+    try testing.expectEqual(@as(u64, 0), board.currentRevision());
+    try testing.expect(board.ring.items.len == 0 and board.outbox.items.len == 0);
+
+    try board.setChannel(.network_identifiers, true);
+    rt.syncReplication();
+    try testing.expectEqual(@as(usize, 2), board.state.devices.items.len);
+    try testing.expectEqual(@as(usize, 8), board.state.observations.items.len);
+    for (board.state.observations.items) |observation| {
+        const device_id = decodePublicId(observation.device_id).?;
+        if (device_id.eql(lamp)) continue;
+        try testing.expect(device_id.eql(gateway));
+        try testing.expectEqual(@as(u64, 200), observation.observed_utc_ms);
+    }
+    try board.setChannel(.occupancy, true);
+    rt.syncReplication();
+    try testing.expectEqual(rows.len, board.state.observations.items.len);
+    try testing.expectEqual(@as(usize, 4), board.state.devices.items.len);
+    var saw_camera = false;
+    while (board.takeOutbound()) |wire| {
+        defer testing.allocator.free(wire);
+        saw_camera = saw_camera or std.mem.find(u8, wire, "recording_state") != null;
+        for ([_][]const u8{ "aa:bb:cc:dd:ee:ff", "aabbccddeeff", "vendor-" }) |identifier| {
+            try testing.expect(std.mem.find(u8, wire, identifier) == null);
+        }
+    }
+    try testing.expect(saw_camera);
+}
+
+test "manual UniFi setup only sends the submitted pinned read-only identity probe" {
+    const testing = std.testing;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const rt = try testRuntime(&env);
+    defer rt.deinit();
+    try rt.initDiscovery();
+    const Recorder = struct {
+        calls: usize = 0,
+        wrong_peer: bool = false,
+        status: u16 = 200,
+
+        fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            response.* = .{
+                .status = self.status,
+                .body = "{}",
+                .verified_peer_id = if (self.wrong_peer) "other" else request.tls_peer.?.external_id,
+            };
+        }
+    };
+    var recorder = Recorder{};
+    rt.transport = .{ .ptr = &recorder, .send_fn = Recorder.send };
+    const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const other_pin = "f" ++ pin[1..];
+    const key_header = h.TransportRequest.Header{ .name = "X-API-KEY", .value = "test-key" };
+    const accept = h.TransportRequest.Header{ .name = "Accept", .value = "application/json" };
+    var response: h.TransportResponse = .{ .status = 0, .body = "" };
+    var session = SetupSession{ .id = &.{}, .driver_index = 0, .integration = &.{}, .candidate_id = &.{}, .identity = &.{} };
+    var host = SetupFlowHost{ .runtime = rt, .session = &session };
+    const transport = h.Transport{ .ptr = &host, .send_fn = SetupFlowHost.send };
+    for ([_][]const u8{ "unifi_network", "unifi_protect" }) |integration| {
+        session.integration = @constCast(integration);
+        const network = std.mem.eql(u8, integration, "unifi_network");
+        const port: u16 = if (network) 443 else 8443;
+        const endpoint: []const u8 = if (network) "gateway.local" else "192.168.1.23";
+        var fields = [_]h.FieldValue{
+            .{ .id = "host", .value = .{ .host = endpoint } },
+            .{ .id = "port", .value = .{ .text = if (network) "" else "8443" } },
+            .{ .id = "api_key", .value = .{ .secret = key_header.value } },
+            .{ .id = "certificate_sha256", .value = .{ .text = "01:23456789ABCDEF 0123456789ABCDEF 0123456789ABCDEF 0123456789ABCDEF" } },
+        };
+        const valid = h.TransportRequest{
+            .key = if (network) "GET /proxy/network/api/s/default/stat/device" else "GET /proxy/protect/api/bootstrap",
+            .headers = &.{ key_header, accept },
+            .tls_peer = .{ .endpoint = endpoint, .port = port, .external_id = "sha256:" ++ pin, .certificate_sha256 = pin },
+        };
+        host.probe = UniFiProbe.fromFields(&fields);
+        recorder = .{};
+        var bad = valid;
+        bad.tls_peer.?.certificate_sha256 = null;
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad.tls_peer.?.certificate_sha256 = other_pin;
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad.tls_peer.?.external_id = "sha256:" ++ other_pin;
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        bad.tls_peer.?.external_id = "vendor-controller";
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        bad.tls_peer.?.endpoint = "other.local";
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        bad.tls_peer.?.port = if (network) 8443 else 443;
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        bad.http_peer = .{ .endpoint = endpoint, .port = 80 };
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad.tls_peer = null;
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        bad.body = "{}";
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        bad.key = "POST /proxy/protect/api/bootstrap";
+        try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        bad = valid;
+        for ([_][]const h.TransportRequest.Header{
+            &.{accept},
+            &.{ key_header, key_header },
+            &.{ key_header, .{ .name = "Authorization", .value = "secret" } },
+            &.{.{ .name = "X-API-KEY", .value = "other-key" }},
+            &.{ key_header, .{ .name = "Accept", .value = "application/json\r\nX: injected" } },
+        }) |headers| {
+            bad.headers = headers;
+            try testing.expectError(error.Unauthorized, transport.send(bad, &response));
+        }
+        bad = valid;
+        for ([_][]const u8{ "8.8.8.8", "localhost", "example.com", "169.254.169.254", "fd00:ec2::254", "fe80::1%eth0" }) |blocked| {
+            fields[0].value.host = blocked;
+            host.probe = UniFiProbe.fromFields(&fields);
+            bad.tls_peer.?.endpoint = blocked;
+            try testing.expectError(error.InvalidConfig, transport.send(bad, &response));
+        }
+        fields[0].value.host = endpoint;
+        fields[1].value.text = "8080";
+        host.probe = UniFiProbe.fromFields(&fields);
+        bad = valid;
+        bad.tls_peer.?.port = 8080;
+        try testing.expectError(error.InvalidConfig, transport.send(bad, &response));
+        try testing.expectEqual(@as(usize, 0), recorder.calls);
+
+        fields[1].value.text = if (network) "" else "8443";
+        host.probe = UniFiProbe.fromFields(&fields);
+        var completion = h.Step.Completion{
+            .token = @splat(1),
+            .external_id = "vendor-controller",
+            .endpoint = endpoint,
+            .port = port,
+            .settings_json = "{\"certificate_sha256\":\"" ++ pin ++ "\"}",
+            .secret_key = "api_key",
+            .secret_value = key_header.value,
+        };
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
+        try testing.expect(!host.probe.?.matchesCompletion(scratch.allocator(), completion));
+        try transport.send(valid, &response);
+        try testing.expectEqual(@as(usize, 1), recorder.calls);
+        try testing.expect(host.probe.?.matchesCompletion(scratch.allocator(), completion));
+        completion.external_id = "sha256:" ++ pin;
+        try testing.expect(!host.probe.?.matchesCompletion(scratch.allocator(), completion));
+        completion.external_id = "vendor-controller";
+        recorder.status = 401;
+        try transport.send(valid, &response);
+        try testing.expect(!host.probe.?.matchesCompletion(scratch.allocator(), completion));
+        recorder.wrong_peer = true;
+        try testing.expectError(error.Unauthorized, transport.send(valid, &response));
+    }
+
+    // A pin cannot replace the discovered bridge's CN or reviewed address.
+    recorder = .{};
+    session.integration = @constCast("hue");
+    session.identity = @constCast("bridge-01");
+    session.advertisement = .{
+        .transport = .mdns,
+        .interface = rt.discovery_interfaces[0].name,
+        .addresses = &.{"192.168.1.24"},
+        .port = 443,
+        .expires_mono_ms = std.math.maxInt(u64),
+    };
+    var hue = h.TransportRequest{
+        .key = "GET /api/config",
+        .tls_peer = .{ .endpoint = "192.168.1.24", .port = 443, .external_id = "BRIDGE-01" },
+    };
+    try transport.send(hue, &response);
+    hue.tls_peer.?.certificate_sha256 = pin;
+    try testing.expectError(error.Unauthorized, transport.send(hue, &response));
+    hue.tls_peer.?.certificate_sha256 = null;
+    hue.tls_peer.?.external_id = "bridge-02";
+    try testing.expectError(error.Unauthorized, transport.send(hue, &response));
+    hue.tls_peer.?.external_id = "bridge-01";
+    hue.tls_peer.?.endpoint = "192.168.1.25";
+    try testing.expectError(error.Unauthorized, transport.send(hue, &response));
+    try testing.expectEqual(@as(usize, 1), recorder.calls);
+}
 
 var shutdown_requested = std.atomic.Value(bool).init(false);
 

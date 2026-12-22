@@ -10,3 +10,9 @@ ui/build/
 **/.env
 **/.env.*
 **/*.secrets
+# dnsd generated gate evidence; retain initial-red.json and manually supplied evidence.
+dnsd/reports/g[0-6].json
+dnsd/reports/g[0-6].samples.jsonl
+dnsd/reports/*.summary.txt
+dnsd/reports/fuzz-smoke.json
+dnsd/reports/release-summary.json

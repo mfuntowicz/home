@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "project": "dnsd",
+  "template_status": "placeholders-only; replace every angle-bracket value before use",
+  "deployment_invariant": "The existing router owns DHCP on every VLAN. dnsd never runs DHCP and never changes router configuration automatically.",
+  "validation": {
+    "offline_required": true,
+    "reject_unresolved_placeholders": true,
+    "require_explicit_cidr": true,
+    "default_visibility": "deny",
+    "reject_public_catch_all": true,
+    "reject_self_target": true,
+    "require_listener_scoping": true,
+    "require_transactional_publication": true,
+    "notes": [
+      "The semantic validation command must validate routes, views, visibility and loop/self-target rules without opening sockets.",
+      "The route explanation command is read-only: it reports a decision for supplied input and sends no DNS packets.",
+      "Do not put production addresses, credentials, private keys or unredacted client inventories in this template or in CI fixtures."
+    ]
+  },
+  "listeners": [
+    {
+      "id": "<listener-id-vlan10-ipv4>",
+      "view": "<view-name-vlan10>",
+      "address": "<dnsd-listen-ipv4-vlan10>",
+      "port": "<dnsd-dns-port>",
+      "transports": ["udp", "tcp"],
+      "family": "ipv4",
+      "trusted_ingress": "<ingress-interface-vlan10>"
+    },
+    {
+      "id": "<listener-id-vlan10-ipv6>",
+      "view": "<view-name-vlan10>",
+      "address": "<dnsd-listen-ipv6-vlan10>",
+      "port": "<dnsd-dns-port>",
+      "transports": ["udp", "tcp"],
+      "family": "ipv6",
+      "trusted_ingress": "<ingress-interface-vlan10>"
+    },
+    {
+      "id": "<listener-id-vlan20-ipv4>",
+      "view": "<view-name-vlan20>",
+      "address": "<dnsd-listen-ipv4-vlan20>",
+      "port": "<dnsd-dns-port>",
+      "transports": ["udp", "tcp"],
+      "family": "ipv4",
+      "trusted_ingress": "<ingress-interface-vlan20>"
+    },
+    {
+      "id": "<listener-id-vlan20-ipv6>",
+      "view": "<view-name-vlan20>",
+      "address": "<dnsd-listen-ipv6-vlan20>",
+      "port": "<dnsd-dns-port>",
+      "transports": ["udp", "tcp"],
+      "family": "ipv6",
+      "trusted_ingress": "<ingress-interface-vlan20>"
+    },
+    {
+      "id": "<listener-id-vlan30-ipv4>",
+      "view": "<view-name-vlan30>",
+      "address": "<dnsd-listen-ipv4-vlan30>",
+      "port": "<dnsd-dns-port>",
+      "transports": ["udp", "tcp"],
+      "family": "ipv4",
+      "trusted_ingress": "<ingress-interface-vlan30>"
+    },
+    {
+      "id": "<listener-id-vlan30-ipv6>",
+      "view": "<view-name-vlan30>",
+      "address": "<dnsd-listen-ipv6-vlan30>",
+      "port": "<dnsd-dns-port>",
+      "transports": ["udp", "tcp"],
+      "family": "ipv6",
+      "trusted_ingress": "<ingress-interface-vlan30>"
+    }
+  ],
+  "views": [
+    {
+      "name": "<view-name-vlan10>",
+      "vlan_id": "<vlan10-id>",
+      "ipv6_configured": "<true-or-false-vlan10>",
+      "local_suffix": "<vlan10-local-suffix>",
+      "trusted_networks": [
+        "<vlan10-client-ipv4-cidr>",
+        "<vlan10-client-ipv6-cidr>"
+      ],
+      "allowed_destinations": [
+        "<router-view-vlan10>",
+        "<router-view-vlan20-if-explicitly-authorized>"
+      ]
+    },
+    {
+      "name": "<view-name-vlan20>",
+      "vlan_id": "<vlan20-id>",
+      "ipv6_configured": "<true-or-false-vlan20>",
+      "local_suffix": "<vlan20-local-suffix>",
+      "trusted_networks": [
+        "<vlan20-client-ipv4-cidr>",
+        "<vlan20-client-ipv6-cidr>"
+      ],
+      "allowed_destinations": [
+        "<router-view-vlan20>"
+      ]
+    },
+    {
+      "name": "<view-name-vlan30>",
+      "vlan_id": "<vlan30-id>",
+      "ipv6_configured": "<true-or-false-vlan30>",
+      "local_suffix": "<vlan30-local-suffix>",
+      "trusted_networks": [
+        "<vlan30-client-ipv4-cidr>",
+        "<vlan30-client-ipv6-cidr>"
+      ],
+      "allowed_destinations": [
+        "<router-view-vlan30>"
+      ]
+    }
+  ],
+  "protected_prefixes": [
+    "<all-internal-ipv4-prefix>",
+    "<all-internal-ipv6-prefix>",
+    "<vlan10-client-ipv4-cidr>",
+    "<vlan10-client-ipv6-cidr>",
+    "<vlan20-client-ipv4-cidr>",
+    "<vlan20-client-ipv6-cidr>",
+    "<vlan30-client-ipv4-cidr>",
+    "<vlan30-client-ipv6-cidr>",
+    "<ula-and-locally-served-reverse-prefixes>"
+  ],
+  "protected_suffixes": [
+    "<home-arpa-suffix>",
+    "<vlan10-local-suffix>",
+    "<vlan20-local-suffix>",
+    "<vlan30-local-suffix>",
+    "<locally-served-reverse-suffixes>",
+    "<mdns-local-suffix-kept-off-unicast-dns>"
+  ],
+  "router_endpoints": [
+    {
+      "name": "<router-view-vlan10>",
+      "address": "<router-vlan10-ipv4-endpoint>",
+      "port": "<router-vlan10-dns-port>",
+      "views": ["<view-name-vlan10>"]
+    },
+    {
+      "name": "<router-view-vlan20>",
+      "address": "<router-vlan20-ipv4-endpoint>",
+      "port": "<router-vlan20-dns-port>",
+      "views": ["<view-name-vlan20>"]
+    },
+    {
+      "name": "<router-view-vlan30>",
+      "address": "<router-vlan30-ipv4-endpoint>",
+      "port": "<router-vlan30-dns-port>",
+      "views": ["<view-name-vlan30>"]
+    }
+  ],
+  "routes": [
+    {
+      "view": "<view-name-vlan10>",
+      "network": "<vlan10-client-ipv4-cidr>",
+      "server": "<router-vlan10-ipv4-endpoint>",
+      "port": "<router-vlan10-dns-port>",
+      "suffix": "<vlan10-local-suffix>",
+      "enabled": true,
+      "allowed_views": ["<view-name-vlan10>"],
+      "failover": null
+    },
+    {
+      "view": "<view-name-vlan10>",
+      "network": "<vlan10-client-ipv6-cidr>",
+      "server": "<router-vlan10-ipv4-endpoint>",
+      "port": "<router-vlan10-dns-port>",
+      "suffix": "<vlan10-local-suffix>",
+      "enabled": true,
+      "allowed_views": ["<view-name-vlan10>"],
+      "failover": null
+    },
+    {
+      "view": "<view-name-vlan20>",
+      "network": "<vlan20-client-ipv4-cidr>",
+      "server": "<router-vlan20-ipv4-endpoint>",
+      "port": "<router-vlan20-dns-port>",
+      "suffix": "<vlan20-local-suffix>",
+      "enabled": true,
+      "allowed_views": ["<view-name-vlan20>"],
+      "failover": null
+    },
+    {
+      "view": "<view-name-vlan20>",
+      "network": "<vlan20-client-ipv6-cidr>",
+      "server": "<router-vlan20-ipv4-endpoint>",
+      "port": "<router-vlan20-dns-port>",
+      "suffix": "<vlan20-local-suffix>",
+      "enabled": true,
+      "allowed_views": ["<view-name-vlan20>"],
+      "failover": null
+    },
+    {
+      "view": "<view-name-vlan10>",
+      "network": "<vlan20-client-ipv4-cidr>",
+      "server": "<router-vlan20-ipv4-endpoint>",
+      "port": "<router-vlan20-dns-port>",
+      "suffix": "<vlan20-local-suffix>",
+      "enabled": "<true-only-if-home-to-iot-is-approved>",
+      "allowed_views": ["<view-name-vlan10>"],
+      "failover": null
+    },
+    {
+      "view": "<view-name-vlan30>",
+      "network": "<vlan30-client-ipv4-cidr>",
+      "server": "<router-vlan30-ipv4-endpoint>",
+      "port": "<router-vlan30-dns-port>",
+      "suffix": "<vlan30-local-suffix>",
+      "enabled": true,
+      "allowed_views": ["<view-name-vlan30>"],
+      "failover": null
+    },
+    {
+      "view": "<view-name-vlan30>",
+      "network": "<vlan30-client-ipv6-cidr>",
+      "server": "<router-vlan30-ipv4-endpoint>",
+      "port": "<router-vlan30-dns-port>",
+      "suffix": "<vlan30-local-suffix>",
+      "enabled": true,
+      "allowed_views": ["<view-name-vlan30>"],
+      "failover": null
+    }
+  ],
+  "shared_suffix_constraints": {
+    "default_policy": "default-deny inter-VLAN visibility",
+    "require_explicit_per_view_routes": true,
+    "reject_equally_specific_conflicting_destinations": true,
+    "merge_only_equivalent_suffix_routes_to_same_endpoint": true,
+    "shared_endpoint_requires_proven_view_enforcement": true,
+    "when_router_cannot_enforce_views": "restrict the shared suffix to explicitly trusted views; DNS routing alone cannot partition a shared namespace",
+    "recheck_visibility_before_client_response": true,
+    "withdrawn_or_disabled_namespaces_remain_protected": true,
+    "never_forward_protected_names_to_public_upstream": true,
+    "shared_suffix_inventory": [
+      {
+        "suffix": "<intentionally-shared-local-suffix>",
+        "views": ["<view-name-vlan10>", "<view-name-vlan20>"],
+        "endpoint": "<shared-router-endpoint>",
+        "router_view_enforcement": "<proven-or-unproven>",
+        "permitted_if_unproven": false,
+        "evidence": "<router-view-enforcement-test-reference>"
+      }
+    ]
+  },
+  "public_upstream": {
+    "name": "<public-upstream-name>",
+    "address": "<public-upstream-ip>",
+    "port": "<public-upstream-dot-port>",
+    "transport": "tls",
+    "bootstrap_addresses": ["<public-upstream-bootstrap-ip>"],
+    "tls_server_name": "<public-upstream-tls-server-name>",
+    "certificate_identity": "<public-upstream-certificate-identity>",
+    "plaintext_router_dns_only_for_configured_lan_endpoints": true,
+    "no_cleartext_downgrade": true
+  },
+  "operator_commands": {
+    "syntax_only_json_check": "python3 -m json.tool <config-path>",
+    "offline_semantic_validation": "dnsd config validate --offline --config <config-path>",
+    "read_only_route_explanation": "dnsd route explain --read-only --config <config-path> --view <view-name> --source <client-ip> --qname <query-name> --qtype <A|AAAA|PTR>",
+    "direct_router_forward_check": "dig @<router-ip> -p <router-port> <local-fqdn> A",
+    "direct_router_reverse_check": "dig @<router-ip> -p <router-port> -x <lease-ip>",
+    "dnsd_forward_check": "dig @<dnsd-ip> <local-fqdn> AAAA +tcp",
+    "dnsd_reverse_check": "dig @<dnsd-ip> -x <lease-ip>",
+    "command_constraints": "The semantic validation and route explanation commands are offline/read-only interfaces. They must not open production listeners, emit DNS traffic, alter DHCP, alter router state or require secrets."
+  },
+  "evidence_fields": {
+    "configuration_digest": "<sha256-of-validated-config>",
+    "source_digest": "<sha256-of-source-tree>",
+    "operator": "<authorizing-operator-id>",
+    "validated_at": "<utc-timestamp>",
+    "hardware_status": "<tested-on-target-or-missing-unverified>"
+  }
+}

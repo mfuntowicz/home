@@ -1,0 +1,73 @@
+{
+  "listeners": [
+    {"id": 1, "address": "127.0.0.1", "port": 1053},
+    {"id": 2, "address": "::1", "port": 1053}
+  ],
+  "views": [
+    {
+      "name": "home",
+      "id": 10,
+      "local_suffix": "home.home.arpa.",
+      "trusted": [
+        {"prefix": "192.168.10.0/24", "listener_id": 1},
+        {"prefix": "fd42:10::/64", "listener_id": 2}
+      ]
+    },
+    {
+      "name": "iot",
+      "id": 20,
+      "local_suffix": "iot.home.arpa.",
+      "trusted": [
+        {"prefix": "192.168.20.0/24", "listener_id": 1},
+        {"prefix": "fd42:20::/64", "listener_id": 2}
+      ]
+    },
+    {
+      "name": "guest",
+      "id": 30,
+      "local_suffix": "guest.home.arpa.",
+      "trusted": [
+        {"prefix": "192.168.30.0/24", "listener_id": 1}
+      ]
+    }
+  ],
+  "destinations": [
+    {"name": "R10", "address": "192.168.10.1", "port": 53},
+    {"name": "R20", "address": "192.168.20.1", "port": 5354},
+    {"name": "R30", "address": "192.168.30.1", "port": 53}
+  ],
+  "revservers": [
+    {"view": "home", "destination": "R10", "line": "true,192.168.10.0/24,192.168.10.1,home.home.arpa"},
+    {"view": "home", "destination": "R10", "line": "true,fd42:10::/64,192.168.10.1,home.home.arpa"},
+    {"view": "iot", "destination": "R20", "line": "true,192.168.20.0/24,192.168.20.1#5354,iot.home.arpa"},
+    {"view": "iot", "destination": "R20", "line": "true,fd42:20::/64,192.168.20.1#5354,iot.home.arpa"},
+    {"view": "guest", "destination": "R30", "line": "true,192.168.30.0/24,192.168.30.1,guest.home.arpa"}
+  ],
+  "allow": [
+    {"view": "home", "destination": "R10"},
+    {"view": "home", "destination": "R20"},
+    {"view": "iot", "destination": "R20"},
+    {"view": "guest", "destination": "R30"}
+  ],
+  "protected_prefixes": [
+    "192.168.10.0/24",
+    "192.168.20.0/24",
+    "192.168.30.0/24",
+    "fd42:10::/64",
+    "fd42:20::/64"
+  ],
+  "protected_suffixes": [
+    "home.arpa.",
+    "home.home.arpa.",
+    "iot.home.arpa.",
+    "guest.home.arpa.",
+    "local."
+  ],
+  "public_upstream": {
+    "name": "P",
+    "address": "203.0.113.53",
+    "port": 853,
+    "tls_server_name": "dns.fixture"
+  },
+  "enrichment_enabled": false
+}

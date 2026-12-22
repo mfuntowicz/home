@@ -1,0 +1,20 @@
+# Synthetic blocklist fixture for dnsd unit tests only.
+# License: CC0-1.0. This file is not a production blocklist.
+# All names use reserved example domains and are intended for offline testing.
+# Bare plain-domain entries use the compiler's default subtree mode.
+# exact:name matches only the literal name; subtree:name includes its children.
+# Case, trailing dots, comments and duplicate entries are intentional.
+exact:metrics.example.net.
+subtree:metrics.example.net # same canonical name with explicit subtree mode
+ads.example.com
+ADS.EXAMPLE.COM. # duplicate after lowercase and trailing-dot normalization
+tracker.example.com
+tracker.example.com.
+telemetry.example.org
+exact:telemetry.example.org
+exact:strict.example.net
+subtree:children.example.org
+ads-near.example.com
+notads.example.com
+nested.tracker.example.com
+; final comment line

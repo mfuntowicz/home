@@ -1,0 +1,473 @@
+{
+  "schema_version": 1,
+  "project": "dnsd",
+  "manifest_id": "dnsd-suite-v1",
+  "id_policy": "Case IDs are stable public identifiers; never rename or reuse a published case ID.",
+  "required_groups": ["W01", "W02", "W03", "R01", "R02", "R03", "R04", "C01", "C02", "P01", "P02", "B01", "B02", "S01", "S02", "S03", "A01", "A02", "F01"],
+  "required_scenarios": ["N01", "N02", "N03", "N04", "N05", "N06", "N07", "N08"],
+  "required_gates": ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7"],
+  "negative_controls": [
+    {
+      "id": "wrong_destination",
+      "case_id": "G0.negative_wrong_destination",
+      "intended_gate": "G2",
+      "description": "Inject a send to the public resolver when the fixture requires R20.",
+      "pass_criteria": ["The routing gate rejects the destination mismatch.", "The protected-name leak check rejects the public packet."]
+    },
+    {
+      "id": "stale_success",
+      "case_id": "G0.negative_stale_success",
+      "intended_gate": "G1",
+      "description": "Inject an expired or generation-mismatched successful answer.",
+      "pass_criteria": ["The freshness gate rejects the answer at expiry or on generation mismatch."]
+    },
+    {
+      "id": "corrupted_snapshot",
+      "case_id": "G0.negative_corrupted_snapshot",
+      "intended_gate": "G1",
+      "description": "Flip a payload byte after snapshot encoding.",
+      "pass_criteria": ["Snapshot validation rejects the checksum mismatch."]
+    },
+    {
+      "id": "excessive_latency",
+      "case_id": "G0.negative_excessive_latency",
+      "intended_gate": "G6",
+      "description": "Inject a p99 sample above the measurement budget.",
+      "pass_criteria": ["The measurement gate rejects the excessive latency sample."]
+    }
+  ],
+  "gates": [
+    {
+      "id": "G0",
+      "name": "Harness",
+      "command": "zig build gate-check",
+      "required_suites": [],
+      "measurements_required": false,
+      "required_measurements": [],
+      "samples_required": false,
+      "require_negative_controls": true,
+      "pass_criteria": ["All required IDs are discovered and unique.", "All four negative controls are caught.", "The baseline schema validates and the initial red report is retained."]
+    },
+    {
+      "id": "G1",
+      "name": "Pure logic",
+      "command": "zig build test",
+      "required_suites": ["W01", "W02", "R01", "R02", "C01", "C02", "P01", "B01", "B02", "S01"],
+      "measurements_required": false,
+      "required_measurements": [],
+      "samples_required": false,
+      "require_negative_controls": false,
+      "pass_criteria": ["Wire, routes, cache, policy, counters, snapshot and command suites pass in Debug and ReleaseSafe."]
+    },
+    {
+      "id": "G2",
+      "name": "Network",
+      "command": "zig build test-integration",
+      "required_suites": ["W03", "R03", "R04", "N01", "N02", "N03", "N04", "N08"],
+      "measurements_required": false,
+      "required_measurements": [],
+      "samples_required": false,
+      "require_negative_controls": false,
+      "pass_criteria": ["Loopback UDP/TCP/TLS transactions, DNS views, isolation, attribution and control assertions pass.", "No protected name or private reverse packet reaches the public fixture."]
+    },
+    {
+      "id": "G3",
+      "name": "Defensive checks",
+      "command": "zig build test-security && zig build fuzz-smoke",
+      "required_suites": ["A01"],
+      "measurements_required": false,
+      "required_measurements": [],
+      "samples_required": false,
+      "require_negative_controls": false,
+      "pass_criteria": ["Rejection, bounds, peer authorization, privacy and parser regression checks pass.", "The fixed fuzz smoke corpus has no crash, hang or unauthorized state transition."]
+    },
+    {
+      "id": "G4",
+      "name": "Recovery",
+      "command": "zig build test-recovery",
+      "required_suites": ["P02", "S02", "S03", "F01", "N05", "N07"],
+      "measurements_required": false,
+      "required_measurements": [],
+      "samples_required": false,
+      "require_negative_controls": false,
+      "pass_criteria": ["Crash, restart, clock, resource pressure, update rollback and disconnected-service tests pass.", "Temporary exceptions clear on restart and recovery remains fail-closed."]
+    },
+    {
+      "id": "G5",
+      "name": "Product integration",
+      "command": "zig build test-home",
+      "required_suites": ["A02", "N06"],
+      "measurements_required": false,
+      "required_measurements": [],
+      "samples_required": false,
+      "require_negative_controls": false,
+      "pass_criteria": ["Registry, reporting, dashboard adapter and voice-to-policy flow pass with deterministic peers.", "Installed-component checks are reported separately from fixture checks."]
+    },
+    {
+      "id": "G6",
+      "name": "Measurement",
+      "command": "zig build bench -Doptimize=ReleaseFast",
+      "required_suites": [],
+      "measurements_required": true,
+      "required_measurements": ["p50_ms", "p95_ms", "p99_ms", "throughput_qps"],
+      "samples_required": true,
+      "require_negative_controls": false,
+      "pass_criteria": ["Raw samples, before/after comparison, hardware details, target table and correctness checks are present.", "G6 never passes from estimates or a workstation-only claim."]
+    },
+    {
+      "id": "G7",
+      "name": "Release",
+      "command": "zig build release-check",
+      "required_suites": [],
+      "measurements_required": true,
+      "required_measurements": ["soak_hours", "loss_count", "p99_ms"],
+      "samples_required": false,
+      "require_negative_controls": false,
+      "pass_criteria": ["G0-G6 reports match this source and configuration.", "Soak, live VLAN canary evidence, rollback drill and runbook are present; G7 never changes DHCP or starts a rollout."]
+    }
+  ],
+  "unit_suites": [
+    {
+      "id": "W01",
+      "title": "Wire round trips and boundaries",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Valid wire messages round-trip without changing contract fields."],
+      "cases": [
+        {"id": "W01.roundtrip_types", "description": "Round-trip A, AAAA, PTR, CNAME, TXT, SRV, HTTPS and unknown types.", "gates": ["G1"], "pass_criteria": ["Every supported type preserves name, type, class, TTL and rdata."]},
+        {"id": "W01.question_flags_case", "description": "Preserve transaction IDs, echoed question case, class, EDNS limits and flags.", "gates": ["G1"], "pass_criteria": ["Question case and relevant header/EDNS fields are byte-for-byte preserved."]},
+        {"id": "W01.name_boundaries", "description": "Exercise root, 63-octet label and 255-octet wire-name boundaries.", "gates": ["G1"], "pass_criteria": ["Boundary names succeed and the next oversized value is rejected."]},
+        {"id": "W01.unknown_type_roundtrip", "description": "Round-trip an unknown RR type without interpreting its payload.", "gates": ["G1"], "pass_criteria": ["Unknown rdata is retained exactly and never dereferenced as a pointer."]}
+      ]
+    },
+    {
+      "id": "W02",
+      "title": "Wire rejection and resource safety",
+      "primary_gate": "G1",
+      "gates": ["G1", "G3"],
+      "pass_criteria": ["Malformed wire input fails closed with bounded work."],
+      "cases": [
+        {"id": "W02.truncated_headers_lengths", "description": "Reject truncated headers, bad lengths and truncated records.", "gates": ["G1", "G3"], "pass_criteria": ["Each truncation returns a typed parse error without a partial message."]},
+        {"id": "W02.compression_bounds_cycles", "description": "Reject out-of-bounds, cyclic and excess-traversal compression pointers.", "gates": ["G1", "G3"], "pass_criteria": ["Pointer traversal is bounded and cycles are rejected."]},
+        {"id": "W02.counts_questions_frames", "description": "Reject invalid counts, multiple V1 questions and oversized frames.", "gates": ["G1", "G3"], "pass_criteria": ["Count mismatches, multiple questions and oversized frames never reach the cache."]},
+        {"id": "W02.resource_safety", "description": "Check malformed inputs for panic, out-of-bounds access, leaks and unbounded loops.", "gates": ["G1", "G3"], "pass_criteria": ["The bounded allocator and sanitizer report no leak, panic or memory-safety failure."]}
+      ]
+    },
+    {
+      "id": "W03",
+      "title": "TCP/UDP transport framing",
+      "primary_gate": "G2",
+      "gates": ["G2"],
+      "pass_criteria": ["Transport fragmentation and retry never expose partial replies."],
+      "cases": [
+        {"id": "W03.split_tcp_prefix", "description": "Split the TCP length prefix at every byte boundary.", "gates": ["G2"], "pass_criteria": ["A split prefix waits for a complete frame and never decodes a partial length."]},
+        {"id": "W03.fragmented_pipelined", "description": "Handle fragmented payloads and pipelined requests in one stream.", "gates": ["G2"], "pass_criteria": ["Complete frames are answered in order and incomplete frames remain pending."]},
+        {"id": "W03.stalled_bounded_writes", "description": "Exercise stalled peers and bounded writes.", "gates": ["G2"], "pass_criteria": ["Stalls hit the deadline and output remains within the configured bound."]},
+        {"id": "W03.udp_truncation_tcp_retry", "description": "Force UDP truncation and retry over TCP to the same route.", "gates": ["G2"], "pass_criteria": ["TC is set, TCP uses the same destination and the full answer is accepted."]},
+        {"id": "W03.partial_reply_not_cached", "description": "Inject a partial reply during transport read.", "gates": ["G2"], "pass_criteria": ["No partial response is handed to the cache or client."]}
+      ]
+    },
+    {
+      "id": "R01",
+      "title": "Route loading and prefix selection",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Route configuration is explicit, longest-prefix and fail-closed."],
+      "cases": [
+        {"id": "R01.enabled_disabled_routes", "description": "Load multiple enabled and disabled routes.", "gates": ["G1"], "pass_criteria": ["Disabled routes never become destinations and enabled routes retain their typed endpoints."]},
+        {"id": "R01.prefix_longest_boundaries", "description": "Check network boundaries, longest prefix, IPv4 /25 and IPv6 /61.", "gates": ["G1"], "pass_criteria": ["Longest whole-prefix selection wins at every boundary address."]},
+        {"id": "R01.host_suffix_ports", "description": "Check exact hosts, optional suffixes, custom ports and shared router addresses.", "gates": ["G1"], "pass_criteria": ["Host, suffix, port and shared-endpoint behavior matches the fixture."]},
+        {"id": "R01.conflicts_self_target", "description": "Reject conflicting routes and self-target endpoints.", "gates": ["G1"], "pass_criteria": ["Ambiguous or self-targeting configuration is rejected transactionally."]}
+      ]
+    },
+    {
+      "id": "R02",
+      "title": "Reverse and suffix routing",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Destination selection is independent of requester view and uses whole labels."],
+      "cases": [
+        {"id": "R02.reverse_ipv4_ipv6", "description": "Decode complete IPv4 and IPv6 reverse names and select by queried address.", "gates": ["G1"], "pass_criteria": ["Both families select the expected fixture endpoint and port."]},
+        {"id": "R02.suffix_case_boundaries", "description": "Check longest whole-label suffix, case folding and trailing root.", "gates": ["G1"], "pass_criteria": ["Case and trailing-dot variants produce the same canonical route."]},
+        {"id": "R02.false_suffix_bare_malformed", "description": "Check false suffixes, bare labels and malformed local reverse names.", "gates": ["G1"], "pass_criteria": ["False suffixes and malformed local names never egress."]},
+        {"id": "R02.supplied_vectors", "description": "Run all supplied V01-V20 routing vectors.", "gates": ["G1"], "pass_criteria": ["Every vector matches destination, port, family, result and absence of unexpected sends."]}
+      ]
+    },
+    {
+      "id": "R03",
+      "title": "View isolation and revocation",
+      "primary_gate": "G2",
+      "gates": ["G2", "G3"],
+      "pass_criteria": ["Visibility restrictions win over cache, coalescing and egress."],
+      "cases": [
+        {"id": "R03.view_warm_order", "description": "Warm a permitted view then repeat from a forbidden view and reverse the order.", "gates": ["G2"], "pass_criteria": ["Zero forbidden answers are returned in either order."]},
+        {"id": "R03.revoke_in_flight", "description": "Revoke access while a request is in flight.", "gates": ["G2"], "pass_criteria": ["The late response is denied and no forbidden answer is emitted."]},
+        {"id": "R03.no_forbidden_cache_coalesce_egress", "description": "Attempt cache reuse, coalescing and upstream egress across views.", "gates": ["G2", "G3"], "pass_criteria": ["No forbidden cache hit, shared answer or upstream packet occurs."]}
+      ]
+    },
+    {
+      "id": "R04",
+      "title": "Router failures and forwarding loops",
+      "primary_gate": "G2",
+      "gates": ["G2"],
+      "pass_criteria": ["Router failures preserve exact semantics without public fallback."],
+      "cases": [
+        {"id": "R04.router_negative_refused", "description": "Exercise router NXDOMAIN, NODATA and REFUSED.", "gates": ["G2"], "pass_criteria": ["The exact router response and SOA/TTL semantics are preserved."]},
+        {"id": "R04.unreachable_timeout_wrong_source", "description": "Exercise unreachable routers, timeouts and wrong-source replies.", "gates": ["G2"], "pass_criteria": ["Retries and failures are classified correctly and wrong sources are rejected."]},
+        {"id": "R04.loop_retry_destinations", "description": "Inject a forwarding loop and capture every retry destination.", "gates": ["G2"], "pass_criteria": ["The loop terminates within budget with SERVFAIL and captured destinations."]},
+        {"id": "R04.no_public_fallback", "description": "Fail a protected router while public resolution remains available.", "gates": ["G2"], "pass_criteria": ["Protected names never fall back to public upstream."]}
+      ]
+    },
+    {
+      "id": "C01",
+      "title": "Cache TTL and negative caching",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Cache expiry and negative scope follow monotonic time and RFC2308."],
+      "cases": [
+        {"id": "C01.ttl_boundaries_zero_mixed", "description": "Check TTL decrement boundaries, zero TTL and mixed RRsets.", "gates": ["G1"], "pass_criteria": ["Each RRset expires at its own monotonic boundary."]},
+        {"id": "C01.cname_negative_scope", "description": "Check CNAME chains, SOA negative TTL and NXDOMAIN versus NODATA scope.", "gates": ["G1"], "pass_criteria": ["Negative entries have the correct name/type scope and TTL."]},
+        {"id": "C01.failure_cache_eviction_monotonic", "description": "Check bounded failure caching, eviction and monotonic expiry.", "gates": ["G1"], "pass_criteria": ["Failure entries are bounded and never outlive their monotonic deadline."]}
+      ]
+    },
+    {
+      "id": "C02",
+      "title": "Cache coalescing and context keys",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Only equivalent safe contexts share an outstanding lookup."],
+      "cases": [
+        {"id": "C02.same_view_coalescing", "description": "Join equivalent same-view misses into one lookup.", "gates": ["G1"], "pass_criteria": ["Followers receive one shared result and one physical upstream send occurs."]},
+        {"id": "C02.context_isolation", "description": "Vary flags, views, routes and policy contexts.", "gates": ["G1"], "pass_criteria": ["Distinct contexts never share an unsafe answer."]},
+        {"id": "C02.client_id_transport_budget", "description": "Restore each client's ID, transport and UDP budget.", "gates": ["G1"], "pass_criteria": ["Each follower receives its own transaction and framing parameters."]},
+        {"id": "C02.waiter_bounds_failure", "description": "Exceed waiter bounds and propagate leader failure.", "gates": ["G1"], "pass_criteria": ["Waiters are bounded and failed followers count as failed."]}
+      ]
+    },
+    {
+      "id": "P01",
+      "title": "Policy precedence and matching",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Policy precedence is deterministic and visibility always wins."],
+      "cases": [
+        {"id": "P01.precedence_scopes", "description": "Exercise device, group, VLAN, global and subscription precedence.", "gates": ["G1"], "pass_criteria": ["The documented scope and source precedence selects the expected rule."]},
+        {"id": "P01.exact_subtree_labels", "description": "Exercise exact, subtree and whole-label matches.", "gates": ["G1"], "pass_criteria": ["Most-specific whole-label matching wins without false suffix matches."]},
+        {"id": "P01.exceptions_aliases_conflicts", "description": "Exercise explicit exceptions, alias chains and rule conflicts.", "gates": ["G1"], "pass_criteria": ["Equal group conflicts deny and duplicate identical keys are rejected."]},
+        {"id": "P01.pause_warm_late_resume", "description": "Apply policy to warm hits, late responses, pause and resume.", "gates": ["G1"], "pass_criteria": ["Policy is rechecked before every client answer and after resume."]}
+      ]
+    },
+    {
+      "id": "P02",
+      "title": "Pause deadlines and restart",
+      "primary_gate": "G4",
+      "gates": ["G1", "G4"],
+      "pass_criteria": ["Pause uses boottime and never extends through duplicate delivery or restart."],
+      "cases": [
+        {"id": "P02.pause_boundaries", "description": "Check a 120 second pause at 0, 119999 and 120000 ms.", "gates": ["G1", "G4"], "pass_criteria": ["The pause is active before 120000 and expired at exactly 120000."]},
+        {"id": "P02.suspend_wall_changes", "description": "Suspend across expiry and change the wall clock.", "gates": ["G4"], "pass_criteria": ["Boottime determines expiry regardless of suspend or wall changes."]},
+        {"id": "P02.duplicate_cancel_restart", "description": "Exercise duplicate delivery, cancellation and daemon restart.", "gates": ["G4"], "pass_criteria": ["Duplicate operations do not reset the timer and restart clears temporary exceptions."]},
+        {"id": "P02.overlap_no_extension", "description": "Exercise overlapping scopes and expired commands.", "gates": ["G4"], "pass_criteria": ["An expired command never extends a pause and scopes remain independent."]}
+      ]
+    },
+    {
+      "id": "B01",
+      "title": "Blocklist compiler determinism and snapshots",
+      "primary_gate": "G1",
+      "gates": ["G1", "G3"],
+      "pass_criteria": ["Compiled blocklists are deterministic, validated and immutable to readers."],
+      "cases": [
+        {"id": "B01.deterministic_shuffle_duplicates", "description": "Compile shuffled duplicate input and compare output.", "gates": ["G1"], "pass_criteria": ["The immutable binary is byte-for-byte deterministic."]},
+        {"id": "B01.syntax_patterns_names", "description": "Check source syntax, unsupported patterns and malformed names.", "gates": ["G1", "G3"], "pass_criteria": ["Unsupported constructs produce actionable bounded diagnostics."]},
+        {"id": "B01.binary_offsets_overflow_version", "description": "Check invalid offsets, overflow, wrong version and truncation.", "gates": ["G1", "G3"], "pass_criteria": ["All ranges and arithmetic are validated before exposing a view."]},
+        {"id": "B01.digest_empty_concurrent_swaps", "description": "Check corrupt digest, empty replacement and concurrent readers across swaps.", "gates": ["G1"], "pass_criteria": ["Readers retain a valid snapshot and a good list is never silently emptied."]}
+      ]
+    },
+    {
+      "id": "B02",
+      "title": "Blocklist matcher equivalence",
+      "primary_gate": "G1",
+      "gates": ["G1"],
+      "pass_criteria": ["Optimized membership exactly equals an independent matcher."],
+      "cases": [
+        {"id": "B02.independent_matcher_generated", "description": "Compare exact and suffix decisions over generated names and a realistic list.", "gates": ["G1"], "pass_criteria": ["Every generated decision equals the independent reference matcher."]},
+        {"id": "B02.near_matches_collisions", "description": "Include near matches and deliberate hash collisions in a test implementation.", "gates": ["G1"], "pass_criteria": ["Collisions and near matches cannot change the exact decision."]},
+        {"id": "B02.zero_false_matches_misses", "description": "Count false matches and misses across the corpus.", "gates": ["G1"], "pass_criteria": ["False matches and misses are both exactly zero."]}
+      ]
+    },
+    {
+      "id": "S01",
+      "title": "Terminal outcome accounting",
+      "primary_gate": "G1",
+      "gates": ["G1", "G4", "G5"],
+      "pass_criteria": ["One terminal outcome is counted per admitted question and buckets reconcile."],
+      "cases": [
+        {"id": "S01.accounting_fixture", "description": "Verify the exact S01 host/VLAN/global accounting fixture.", "gates": ["G1", "G5"], "pass_criteria": ["A, B and total counters equal the specified table with four physical sends."]},
+        {"id": "S01.duplicates_retries_coalescing_failures", "description": "Include duplicate requests, retries, coalescing, failures, local and negative hits.", "gates": ["G1"], "pass_criteria": ["Blocked/denied precedence and physical-send accounting are exact."]},
+        {"id": "S01.rollover_restart_epochs", "description": "Exercise counter rollover behavior and restart epochs.", "gates": ["G1", "G4"], "pass_criteria": ["Fixed-width counters and epochs never merge incompatible accounting intervals."]},
+        {"id": "S01.reconciliation_ratios", "description": "Reconcile every closed bucket and check empty denominators.", "gates": ["G1", "G5"], "pass_criteria": ["Queries equal the seven outcomes and empty ratios return unavailable."]}
+      ]
+    },
+    {
+      "id": "S02",
+      "title": "Lease identity and attribution",
+      "primary_gate": "G4",
+      "gates": ["G4", "G5"],
+      "pass_criteria": ["Lease evidence is time bounded and never name-only identity."],
+      "cases": [
+        {"id": "S02.dhcp_reuse_stale_ptr", "description": "Exercise DHCP address reuse and stale PTR evidence.", "gates": ["G4", "G5"], "pass_criteria": ["A reused address receives a new generation and stale PTR is not identity."]},
+        {"id": "S02.duplicate_names_ipv6_gateway", "description": "Exercise duplicate hostnames, IPv6 privacy addresses and a shared gateway.", "gates": ["G4", "G5"], "pass_criteria": ["Duplicate names are ambiguous and privacy addresses remain distinct leases."]},
+        {"id": "S02.unknown_expiry_overlap", "description": "Exercise unknown hosts, lease expiry and overlapping address spaces.", "gates": ["G4"], "pass_criteria": ["Unknown/expired leases are unavailable and view-scoped spaces do not merge."]},
+        {"id": "S02.no_name_based_exception_history", "description": "Attempt to transfer an exception or merge histories by hostname.", "gates": ["G4", "G5"], "pass_criteria": ["No exception or history transfers without stable registry identity."]}
+      ]
+    },
+    {
+      "id": "S03",
+      "title": "Statistic windows and replay",
+      "primary_gate": "G4",
+      "gates": ["G1", "G4", "G5"],
+      "pass_criteria": ["Buckets are idempotent, bounded and explicit about unavailable data."],
+      "cases": [
+        {"id": "S03.window_boundaries_empty_topn", "description": "Check time-window boundaries, empty denominators and top-N ties.", "gates": ["G1", "G5"], "pass_criteria": ["Boundary inclusion, deterministic ties and empty-denominator results are exact."]},
+        {"id": "S03.missing_intervals_day_rollover_dst", "description": "Check missing intervals and Europe/Paris day rollover including DST.", "gates": ["G4", "G5"], "pass_criteria": ["Local-day buckets remain correct across DST and missing intervals are explicit."]},
+        {"id": "S03.delayed_flush_replay", "description": "Delay a flush and replay the same bucket.", "gates": ["G4"], "pass_criteria": ["Replay causes no duplicate increment and delayed flush remains bounded."]}
+      ]
+    },
+    {
+      "id": "A01",
+      "title": "Control peer authorization and replay",
+      "primary_gate": "G3",
+      "gates": ["G3", "G5"],
+      "pass_criteria": ["Only authenticated typed operations can change control state."],
+      "cases": [
+        {"id": "A01.authenticated_stale_duplicate", "description": "Exercise authenticated peers, stale sessions and duplicate keys.", "gates": ["G3", "G5"], "pass_criteria": ["Stale/unauthenticated peers and duplicate keys are rejected or return the original result."]},
+        {"id": "A01.oversized_revision_replay", "description": "Exercise oversized frames, old revisions and operation replay.", "gates": ["G3"], "pass_criteria": ["Frames are bounded and replay cannot create a second effect."]},
+        {"id": "A01.conflicting_scope_expired_disconnect", "description": "Exercise conflicting operation IDs, unknown scopes, expired confirmation and disconnected peers.", "gates": ["G3", "G5"], "pass_criteria": ["Each case fails closed with a typed result."]},
+        {"id": "A01.no_unintended_state_change", "description": "Read back state after every rejected operation.", "gates": ["G3"], "pass_criteria": ["Rejected operations cause zero unintended state changes."]}
+      ]
+    },
+    {
+      "id": "A02",
+      "title": "Voice proposal safety",
+      "primary_gate": "G5",
+      "gates": ["G5"],
+      "pass_criteria": ["Voice proposals resolve to typed operations with zero false success."],
+      "cases": [
+        {"id": "A02.allow_deny_negation", "description": "Exercise spoken allow, deny and negation in English and French.", "gates": ["G5"], "pass_criteria": ["Negation never becomes an allow operation."]},
+        {"id": "A02.quoted_audio_ambiguous", "description": "Exercise quoted instructions, TV audio, ambiguous devices and spelling.", "gates": ["G5"], "pass_criteria": ["Background speech and ambiguity require clarification rather than a write."]},
+        {"id": "A02.wildcard_public_suffix_duration", "description": "Exercise wildcards, public suffixes and missing duration.", "gates": ["G5"], "pass_criteria": ["Broad or incomplete requests are rejected without guessing a suffix or timer."]},
+        {"id": "A02.permission_stale_zero_false_success", "description": "Exercise permission refusal and stale observations.", "gates": ["G5"], "pass_criteria": ["No false success response is returned and committed state is read back."]}
+      ]
+    },
+    {
+      "id": "F01",
+      "title": "Fault injection and independent operation",
+      "primary_gate": "G4",
+      "gates": ["G3", "G4"],
+      "pass_criteria": ["Failures preserve last good state and independent DNS operation."],
+      "cases": [
+        {"id": "F01.allocation_disk_ipc_failures", "description": "Inject allocation, disk and IPC failures.", "gates": ["G4"], "pass_criteria": ["Queues remain bounded and error classifications are correct."]},
+        {"id": "F01.tls_upstream_failures", "description": "Inject TLS and upstream failures.", "gates": ["G3", "G4"], "pass_criteria": ["TLS failures never downgrade and upstream failures preserve protected routing."]},
+        {"id": "F01.last_good_bounded_independent", "description": "Verify last good state and independent DNS operation during sibling failures.", "gates": ["G4"], "pass_criteria": ["DNS continues with bounded resources and validated last-good configuration."]}
+      ]
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "N01",
+      "title": "Router contract",
+      "primary_gate": "G2",
+      "gates": ["G2"],
+      "pass_criteria": ["Forward and reverse router evidence is tested independently per VLAN."],
+      "cases": [
+        {"id": "N01.known_lease_per_vlan", "description": "Resolve one known lease by address and name per VLAN including IPv6.", "gates": ["G2"], "pass_criteria": ["A/AAAA and PTR responses agree with the fixture lease evidence."]},
+        {"id": "N01.reverse_only_no_suffix", "description": "Exercise a reverse-only network without a suffix.", "gates": ["G2"], "pass_criteria": ["Reverse routing works without inventing a forward suffix."]},
+        {"id": "N01.missing_ptr_async_backoff", "description": "Handle missing PTR with rate-limited asynchronous lookup and backoff.", "gates": ["G2"], "pass_criteria": ["Missing PTR means unknown identity and synchronous client queries never trigger enrichment."]}
+      ]
+    },
+    {
+      "id": "N02",
+      "title": "Leakage",
+      "primary_gate": "G2",
+      "gates": ["G2", "G3"],
+      "pass_criteria": ["No protected local or private reverse name reaches the public fixture."],
+      "cases": [
+        {"id": "N02.upstream_packet_inspection", "description": "Inspect every recorded upstream packet including retries, TCP fallback and enrichment.", "gates": ["G2", "G3"], "pass_criteria": ["Every physical send is recorded and unexpected sends are zero."]},
+        {"id": "N02.protected_zones_pause_router_failure", "description": "Repeat protected lookups while paused, with empty lists and router failure.", "gates": ["G2"], "pass_criteria": ["Pause and failures never permit protected public egress."]},
+        {"id": "N02.rfc6303_ula_homearpa_mdns_bare", "description": "Cover RFC6303, ULA reverse, configured prefixes, home.arpa, .local and bare labels.", "gates": ["G2", "G3"], "pass_criteria": ["All protected zones stay local and .local remains mDNS."]},
+        {"id": "N02.dnssec_homearpa_documented", "description": "Document DNSSEC handling for the home.arpa delegation.", "gates": ["G2"], "pass_criteria": ["The RFC8375 trust model is explicit and AD is not claimed on synthesized answers."]}
+      ]
+    },
+    {
+      "id": "N03",
+      "title": "Loop prevention",
+      "primary_gate": "G2",
+      "gates": ["G2", "G3"],
+      "pass_criteria": ["Self-targets and forwarding loops terminate within bounded work."],
+      "cases": [
+        {"id": "N03.self_target_wildcard_reject", "description": "Reject targets equal to local listening addresses including wildcard aliases.", "gates": ["G2", "G3"], "pass_criteria": ["Every self-target form is rejected before sending."]},
+        {"id": "N03.loop_bounded_servfail_health", "description": "Use a router that forwards an unknown name back to dnsd.", "gates": ["G2"], "pass_criteria": ["Packets and wall time are bounded, SERVFAIL is returned and a rate-limited health event is emitted."]},
+        {"id": "N03.coalescing_no_self_wait_recovery", "description": "Detect re-entry before joining a pending request and verify later recovery.", "gates": ["G2"], "pass_criteria": ["A coalesced lookup never waits on itself and a later good query succeeds."]}
+      ]
+    },
+    {
+      "id": "N04",
+      "title": "Negative and failure answers",
+      "primary_gate": "G2",
+      "gates": ["G2"],
+      "pass_criteria": ["Negative and failure responses retain their exact semantics."],
+      "cases": [
+        {"id": "N04.nxdomain_nodata_refused", "description": "Propagate router NXDOMAIN, NODATA and REFUSED with SOA/TTL.", "gates": ["G2"], "pass_criteria": ["The exact response and negative TTL are retained."]},
+        {"id": "N04.unreachable_budget_servfail", "description": "Exercise unreachable routers and exhausted retry budgets.", "gates": ["G2"], "pass_criteria": ["SERVFAIL is returned and temporary outages never synthesize NXDOMAIN."]},
+        {"id": "N04.authorized_failover_public_independent", "description": "Fail over only to an authorized same-view server while a router is down.", "gates": ["G2"], "pass_criteria": ["Public lookups continue and unauthorized failover never occurs."]}
+      ]
+    },
+    {
+      "id": "N05",
+      "title": "Route transitions",
+      "primary_gate": "G4",
+      "gates": ["G4"],
+      "pass_criteria": ["Route and visibility changes are transactional and rechecked before answers."],
+      "cases": [
+        {"id": "N05.route_replace_disable_revoke", "description": "Replace a route, disable a subnet, change visibility and revoke policy with warm cache.", "gates": ["G4"], "pass_criteria": ["Affected entries and pending work are invalidated or versioned."]},
+        {"id": "N05.transactional_reject_recheck", "description": "Reject ambiguous configuration and recheck authorization before sending.", "gates": ["G4"], "pass_criteria": ["No partial configuration is published and late answers are denied."]},
+        {"id": "N05.overlap_listeners_fail_closed", "description": "Use two listeners with overlapping CIDRs and no trusted discriminator.", "gates": ["G4"], "pass_criteria": ["The service fails closed when the client view cannot be determined."]}
+      ]
+    },
+    {
+      "id": "N06",
+      "title": "Direct clients and attribution",
+      "primary_gate": "G5",
+      "gates": ["G2", "G5"],
+      "pass_criteria": ["Attribution follows trusted source identity, not client-provided claims."],
+      "cases": [
+        {"id": "N06.distinct_clients_attribution", "description": "Issue requests from two clients behind one gateway with distinct source addresses.", "gates": ["G2", "G5"], "pass_criteria": ["Two hosts are reported with independent counters."]},
+        {"id": "N06.proxy_aggregate_no_subnet_trust", "description": "Repeat through one proxy address and supply a forged subnet option.", "gates": ["G2", "G5"], "pass_criteria": ["One aggregate is reported and the forged option cannot establish identity."]},
+        {"id": "N06.reassignment_no_pause_inheritance", "description": "Reassign an address to a different device.", "gates": ["G5"], "pass_criteria": ["The new device cannot inherit the previous device's pause."]}
+      ]
+    },
+    {
+      "id": "N07",
+      "title": "Control isolation",
+      "primary_gate": "G4",
+      "gates": ["G4", "G5"],
+      "pass_criteria": ["DNS remains independent of control, dashboard, voice and remote failures."],
+      "cases": [
+        {"id": "N07.independent_service_outages", "description": "Stop or overload each sibling service independently.", "gates": ["G4", "G5"], "pass_criteria": ["DNS continues and queues remain bounded in every case."]},
+        {"id": "N07.ack_drop_retry_single_effect", "description": "Drop an acknowledgement after a committed action and retry.", "gates": ["G4", "G5"], "pass_criteria": ["Exactly one effect occurs and state readback confirms it."]},
+        {"id": "N07.voice_crash_no_indefinite_bypass", "description": "Crash the voice process during a temporary bypass.", "gates": ["G4", "G5"], "pass_criteria": ["The boottime deadline expires and no indefinite bypass remains."]}
+      ]
+    },
+    {
+      "id": "N08",
+      "title": "Answer integrity",
+      "primary_gate": "G2",
+      "gates": ["G2", "G3"],
+      "pass_criteria": ["Mismatched, stale and untrusted answers are rejected without cache pollution."],
+      "cases": [
+        {"id": "N08.transaction_question_peer_reject", "description": "Exercise wrong transaction, question, port, address, family and stale replies.", "gates": ["G2", "G3"], "pass_criteria": ["Every mismatch is rejected and no cache entry is created."]},
+        {"id": "N08.tls_truncated_tcp_cname_boundaries", "description": "Exercise TLS trust/hostname failures, UDP-to-TCP retry and CNAMEs crossing policy or view boundaries.", "gates": ["G2", "G3"], "pass_criteria": ["TLS failures are explicit and aliases never expand protected permission."]},
+        {"id": "N08.no_cleartext_downgrade_no_cache_pollution", "description": "Attempt cleartext downgrade on a public TLS route.", "gates": ["G2", "G3"], "pass_criteria": ["No silent downgrade occurs and failed answers never pollute the cache."]}
+      ]
+    }
+  ]
+}
