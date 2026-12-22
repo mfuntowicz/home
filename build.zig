@@ -123,20 +123,20 @@ fn addDnsdGateRun(
     if (gate_id) |id| run.addArgs(&.{ "--gate", id });
     if (evidence_kind) |kind| run.addArgs(&.{ "--evidence-kind", kind });
     run.addArgs(&.{
-        "--output", output,
-        "--summary-output", summary,
-        "--manifest", paths.manifest,
-        "--schema", paths.schema,
-        "--source-root", paths.root,
-        "--config", paths.config,
-        "--fixture", paths.fixture,
-        "--initial-red", paths.initial_red,
-        "--toolchain-version", toolchain_version,
+        "--output",             output,
+        "--summary-output",     summary,
+        "--manifest",           paths.manifest,
+        "--schema",             paths.schema,
+        "--source-root",        paths.root,
+        "--config",             paths.config,
+        "--fixture",            paths.fixture,
+        "--initial-red",        paths.initial_red,
+        "--toolchain-version",  toolchain_version,
         "--toolchain-revision", toolchain_revision,
-        "--mode", mode,
-        "--target", target_triple,
-        "--seed", b.fmt("{d}", .{dnsd_seed}),
-        "--timeout-seconds", "300",
+        "--mode",               mode,
+        "--target",             target_triple,
+        "--seed",               b.fmt("{d}", .{dnsd_seed}),
+        "--timeout-seconds",    "300",
     });
     for (binaries) |binary| {
         run.addArgs(&.{ "--bin", binary.name });
@@ -385,6 +385,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     ai_mod.addImport("home", home_mod);
+    const engine_mod = b.addModule("engine", .{
+        .root_source_file = b.path("src/engine/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const discovery_mod = b.addModule("discovery", .{
         .root_source_file = b.path("src/discovery/root.zig"),
         .target = target,
@@ -547,6 +552,19 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_module,
     });
     b.installArtifact(exe);
+
+    const engine_bench_exe = b.addExecutable(.{
+        .name = "engine-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/cpu_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const engine_bench_run = b.addRunArtifact(engine_bench_exe);
+    engine_bench_run.stdio = .inherit;
+    const engine_bench_step = b.step("bench-engine", "Run engine CPU microbenchmarks");
+    engine_bench_step.dependOn(&engine_bench_run.step);
 
     // dnsd shares one module instance per source file across executables and
     // tests. In particular, named `types` imports in different test roots must
@@ -888,6 +906,21 @@ pub fn build(b: *std.Build) void {
     const ai_tests = b.addTest(.{ .name = "ai_tests", .root_module = ai_test_module });
     test_step.dependOn(&b.addRunArtifact(ai_tests).step);
 
+    const voice_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/voice_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    voice_test_module.addImport("home", home_mod);
+    voice_test_module.addImport("ai", ai_mod);
+    const voice_tests = b.addTest(.{ .name = "voice_tests", .root_module = voice_test_module });
+    test_step.dependOn(&b.addRunArtifact(voice_tests).step);
+
+    const engine_unit_tests = b.addTest(.{ .name = "engine_unit_tests", .root_module = engine_mod });
+    const engine_test_run = b.addRunArtifact(engine_unit_tests);
+    engine_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
+    test_step.dependOn(&engine_test_run.step);
+
     // Runtime tests compile a separate runtime module against the fixture
     // registry so driver lifecycle, adapters and transports are exercised.
     const runtime_fixture_module = b.createModule(.{
@@ -995,12 +1028,12 @@ pub fn build(b: *std.Build) void {
     release_run.setName("dnsd G7 release evidence");
     release_run.addArg(dnsd_paths.release_tool);
     release_run.addArgs(&.{
-        "--reports", dnsd_paths.reports,
-        "--source-root", dnsd_paths.root,
-        "--runbook", dnsd_paths.runbook,
+        "--reports",       dnsd_paths.reports,
+        "--source-root",   dnsd_paths.root,
+        "--runbook",       dnsd_paths.runbook,
         "--artifact-root", dnsd_paths.reports,
-        "--format", "both",
-        "--json-output", dnsdPath(b, &.{ dnsd_paths.reports, "release-summary.json" }),
+        "--format",        "both",
+        "--json-output",   dnsdPath(b, &.{ dnsd_paths.reports, "release-summary.json" }),
     });
     release_run.expectExitCode(0);
     const release_step = b.step("release-check", "Validate dnsd G0-G7 reports and release evidence without live changes");

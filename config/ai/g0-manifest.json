@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "status": "blocked",
+  "runtime": {
+    "engine": "voiced-unified-zig",
+    "zig_version": "0.17.1",
+    "provisioning": "out-of-band",
+    "downloader": false,
+    "immutable_model_store": true,
+    "gguf_mmap": "read-only-private",
+    "c_inference_runtime": false,
+    "onnx_runtime": false,
+    "tflite_runtime": false
+  },
+  "lfm3_omni": {
+    "family": "LFM3-Omni-2B",
+    "license": "LFM Open License v1.0",
+    "redistribution_review": "pending",
+    "gguf": {
+      "source_url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF",
+      "revision": "d508b88f08a5b4286f2d2805a6a8d69a0ff44c72",
+      "q4_0": {
+        "backbone": {
+          "name": "LFM3-Omni-2B-Q4_0.gguf",
+          "size_bytes": 1049617920,
+          "sha256": "6d2273a383b92dd7c5db0eb4c8dfeae13e805b485a6621c4b391ae179c2b5f28"
+        },
+        "mmproj": {
+          "name": "mmproj-LFM3-Omni-2B-Q4_0.gguf",
+          "size_bytes": 270576544,
+          "sha256": "c7341273f1757b33ccd9e6f8b17007eb81307d26c90d8c36c22efb45fd3d82eb"
+        }
+      },
+      "q8_0": {
+        "backbone": {
+          "name": "LFM3-Omni-2B-Q8_0.gguf",
+          "size_bytes": 1846240768,
+          "sha256": "59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4"
+        },
+        "mmproj": {
+          "name": "mmproj-LFM3-Omni-2B-Q8_0.gguf",
+          "size_bytes": 506842528,
+          "sha256": "8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1"
+        }
+      }
+    },
+    "base": {
+      "source_url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+      "revision": "481be81f08f3a8f6bec402b3f413a8f07fa9f660",
+      "config": {
+        "name": "config.json",
+        "size_bytes": 5912,
+        "sha256": "17e3792551ef56b37e85bbd1e6e968f70dc5b4b14c96f1339d0be85e0ba46875"
+      },
+      "tokenizer_config": {
+        "name": "tokenizer_config.json",
+        "size_bytes": 674,
+        "sha256": "ee4860abad5b84284f816d2812fc23a7477ce827ed6b4708af9a02c68ed00c7c"
+      },
+      "chat_template": {
+        "name": "chat_template.jinja",
+        "size_bytes": 13847,
+        "sha256": "9afb22cfc3d1ea4335003a51a53e84b8d5e39694b7f10327e80357ba936ce643"
+      },
+      "processor_config": {
+        "name": "processor_config.json",
+        "size_bytes": 2374,
+        "sha256": "dd756829f85a10d343c4488c7d3479d3dc782e6f35721b7dae2fb588f781fc4a"
+      },
+      "feature_extraction": {
+        "name": "feature_extraction_lfm3_omni.py",
+        "size_bytes": 8935,
+        "sha256": "bafd4bcf85d17c0bbf5cf213633935a6b03c731e55a348e70b0ecaf5a876ef5e"
+      },
+      "tokenizer": {
+        "name": "tokenizer.json",
+        "size_bytes": 17908634,
+        "sha256": "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"
+      }
+    }
+  },
+  "llama_cpp": {
+    "role": "offline-reference-only",
+    "source_url": "https://github.com/ggml-org/llama.cpp",
+    "version": "v0.8.0",
+    "revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+    "build_flags": "pending"
+  },
+  "zztok": {
+    "source_url": "https://github.com/mfuntowicz/zztok",
+    "revision": "df6e55008d4ca884879000f22ab406d0ef80c022788f50e40bfa6543502a1e50",
+    "license": "not-yet-selected",
+    "lfm3_tokenizer_support": "pending"
+  },
+  "wake_word": {
+    "status": "pending-selection",
+    "reason": "Wake model, weights, phrase, thresholds, negative corpus and licenses are unresolved."
+  },
+  "silero_vad": {
+    "family": "Silero VAD",
+    "source_url": "https://github.com/snakers4/silero-vad",
+    "repository_license": "MIT",
+    "status": "pending-selection",
+    "reason": "Silero reference graph and weights, weight license, offline export and reference vectors are unverified."
+  },
+  "platform": {
+    "linux_image": "pending",
+    "drivers": "pending",
+    "firmware": "pending"
+  }
+}

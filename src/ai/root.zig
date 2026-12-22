@@ -15,6 +15,7 @@ pub const adapter = @import("adapter.zig");
 pub const fake = @import("fake.zig");
 pub const explain = @import("explain.zig");
 pub const propose = @import("propose.zig");
+pub const voice = @import("voice.zig");
 pub const measurement = @import("measurement.zig");
 
 pub const Error = types.Error;
