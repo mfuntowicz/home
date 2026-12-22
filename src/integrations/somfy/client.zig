@@ -124,13 +124,18 @@ pub const Client = struct {
         if (!codec.validCredential(credential)) return error.Unauthorized;
         try ctx.checkCancelled();
 
+        const gateway_id = try ctx.allocator.dupe(u8, config.external_id);
+        errdefer ctx.allocator.free(gateway_id);
+        const endpoint = try ctx.allocator.dupe(u8, config.endpoint);
+        errdefer ctx.allocator.free(endpoint);
         var transport = h.Transport.Authenticated{
             .base = ctx.transport,
             .name = "Authorization",
             .value = try std.fmt.allocPrint(ctx.allocator, "Bearer {s}", .{credential}),
+            .tls_peer = .{ .endpoint = endpoint, .port = config.port orelse 8443, .external_id = gateway_id },
         };
         errdefer transport.deinit(ctx.allocator);
-        var response: h.TransportResponse = undefined;
+        var response: h.TransportResponse = .{ .status = 0, .body = "" };
         transport.send(.{
             .key = gateway_request_key,
             .body = &.{},
@@ -141,6 +146,8 @@ pub const Client = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return err,
         };
+        const peer = response.verified_peer_id orelse return error.Unauthorized;
+        if (!std.mem.eql(u8, peer, gateway_id)) return error.Unauthorized;
         if (response.status == 401 or response.status == 403) {
             ctx.logger.warn("Somfy gateway authentication failed; local reauthentication required", .{});
             return error.Unauthorized;
@@ -170,11 +177,6 @@ pub const Client = struct {
             ctx.logger.warn("Somfy gateway developer mode is disabled", .{});
             return error.Unsupported;
         }
-
-        const gateway_id = try ctx.allocator.dupe(u8, config.external_id);
-        errdefer ctx.allocator.free(gateway_id);
-        const endpoint = try ctx.allocator.dupe(u8, config.endpoint);
-        errdefer ctx.allocator.free(endpoint);
 
         return .{
             .allocator = ctx.allocator,
@@ -1083,6 +1085,31 @@ fn checkWriteAuthFailure(auth_body: ?[]const u8) !void {
     try std.testing.expectError(error.Unauthorized, client.enumerate(&inv));
     try std.testing.expectEqual(after_auth, harness.transport.requestCount());
     try std.testing.expect(!harness.logger.contains(token));
+}
+
+test "authenticated Somfy initialization requires TLS attestation independent of the gateway JSON" {
+    const Impostor = struct {
+        attested: ?[]const u8,
+        bound: bool = false,
+
+        fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const peer = request.tls_peer orelse return error.Unauthorized;
+            self.bound = peer.port == fx.port and std.mem.eql(u8, peer.external_id, fx.gateway_id) and
+                std.mem.eql(u8, peer.endpoint, fx.endpoint_moved);
+            response.* = .{ .status = 200, .body = fx.gateway_info, .verified_peer_id = self.attested };
+        }
+    };
+    var harness: fx.Harness = .{};
+    harness.init(std.testing.allocator);
+    defer harness.deinit();
+    try TestHelper.putSecret(&harness);
+    for ([_]?[]const u8{ null, fx.other_gateway_id }) |wrong_peer| {
+        var impostor = Impostor{ .attested = wrong_peer };
+        harness.context.transport = .{ .ptr = &impostor, .send_fn = Impostor.send };
+        try std.testing.expectError(error.Unauthorized, Client.open(&harness.context, TestHelper.baseConfig(fx.endpoint_moved, fx.settings_json)));
+        try std.testing.expect(impostor.bound);
+    }
 }
 
 test "init rejects changed gateway identity, unsupported model and disabled developer mode" {

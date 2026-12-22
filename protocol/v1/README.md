@@ -60,6 +60,8 @@ Each IPC message is:
 
 The browser API uses same-origin HTTPS REST and server-sent events. Every endpoint is authenticated except login and a minimal liveness probe. The remote build hides unsupported routes at the server router. REST request and response bodies are UTF-8 JSON. `GET` requests have no JSON body; documented query fields are encoded as query parameters. SSE event data is UTF-8 JSON; the SSE `id:` field carries `event_id`, and resume uses `Last-Event-ID` or a snapshot request.
 
+Open the SSE subscription before requesting a fresh snapshot. Buffer events while the request is in flight, apply the snapshot, then consume the buffered events in order. Deduplicate by `event_id` within an epoch, not by revision: several updates can have the same aggregate revision. A `resync` event has only `type`, `event_id`, `epoch` and `revision`. It invalidates the projection after a replica replacement. Record its cursor before resuming, disable writes and fetch a new snapshot; do not apply the marker as a state change. Check pending command IDs with `GET /v1/commands/{id}` rather than resubmitting them.
+
 ### Replication frames
 
 The board initiates WSS to exactly one configured `wss://<space>.hf.space/v1/connect` endpoint over port 443. There is no home WAN listener, router forwarding, VPN, mTLS, or general reverse proxy. Each WebSocket message contains one replication frame, without the Unix socket length prefix. The required envelope keys are `{v, kind, request_id, body}` on both hops. `request_id` is always a non-empty string; for unsolicited frames such as heartbeat and delta it is a unique sender-generated frame ID.
@@ -67,6 +69,7 @@ The board initiates WSS to exactly one configured `wss://<space>.hf.space/v1/con
 - The wide snapshot limit is separate from the command limit: snapshot and general frames are capped at 256 KiB (262144 bytes), while `command` frames are capped at 8 KiB (8192 bytes), including the JSON envelope.
 - The board sends heartbeats every 15 s by default and the connection is marked offline after 45 s without a valid frame.
 - Reconnect uses jittered 1–60 s backoff. Duplicate frames are dropped. On a gap or stale epoch, writes stop and a resync is requested. A consistent snapshot is captured at revision R, later deltas are buffered, and R+1 onward is delivered. Replay from a bounded ring if possible; otherwise replace state atomically from a full snapshot.
+- `challenge_id`, `grant_id` and `freshness_token` are each 16 bytes encoded as **32 lowercase hexadecimal characters**. A grant's `scope` contains 1–256 distinct target IDs within the frame limit.
 - The board initiates the connection; the Space relays commands on the established connection. Unsupported directions and message kinds are rejected. The Space never queues offline device commands.
 
 ## Envelope contract
@@ -125,7 +128,7 @@ In a `typed_form` step, `fields[].options` contains objects with exactly two non
 
 Command statuses are `accepted`, `submitted`, `confirmed`, `assumed`, `unknown`, `failed`, `rejected`, `expired`, and `conflict`. A confirmed status requires fresh device evidence. An uncertain delivery is reported as `unknown`, never blindly replayed.
 
-Remote-control fixtures are local-owner only. Requests carry `action`; responses omit `action` and contain only the documented result fields. Numeric remote policy values use `[min, max]` inclusive integers; enum, boolean and rgb values use typed value arrays. `challenge_b64` is standard padded base64, `challenge_id` and `grant_id` are 32 lowercase hex characters, and `fingerprint` is 64 lowercase hex characters. Remote sockets and non-local identities cannot send this kind.
+Remote-control fixtures are local-owner only. Requests carry `action`; responses omit `action` and contain only the documented result fields. Numeric remote policy values use `[min, max]` inclusive integers; enum, boolean and rgb values use typed value arrays. `challenge_b64` is 32 bytes encoded as 44 standard base64 characters including the trailing `=`. `challenge_id` and `grant_id` are 32 lowercase hex characters, and `fingerprint` is 64 lowercase hex characters. Remote sockets and non-local identities cannot send this kind.
 
 ### Local requests and replies
 
@@ -167,7 +170,7 @@ These exchanges are restricted to the authenticated local service on `local.sock
 |---|---|---|---|
 | `GET /v1/session` | none | `protocol/v1/api/valid/session-response.json` | `protocol/v1/schemas/api-responses.schema.json` |
 | `GET /v1/snapshot` | none | `protocol/v1/api/valid/snapshot-response.json` | `protocol/v1/schemas/api-responses.schema.json` |
-| `GET /v1/events` | `Last-Event-ID` header, or snapshot fallback | `protocol/v1/api/valid/events-delta.json`, `protocol/v1/api/valid/events-command-result.json`, `protocol/v1/api/valid/events-availability.json` | `protocol/v1/schemas/api-responses.schema.json` |
+| `GET /v1/events` | `Last-Event-ID` header, or snapshot fallback | `protocol/v1/api/valid/events-delta.json`, `protocol/v1/api/valid/events-command-result.json`, `protocol/v1/api/valid/events-availability.json`, `protocol/v1/api/valid/events-resync.json` | `protocol/v1/schemas/api-responses.schema.json` |
 | `POST /v1/commands` | `protocol/v1/api/valid/command-request.json` | `protocol/v1/api/valid/commands-response.json` | `protocol/v1/schemas/command-request.schema.json`, `protocol/v1/schemas/api-responses.schema.json` |
 | `GET /v1/commands/{id}` | path `id` | `protocol/v1/api/valid/commands-response.json` | `protocol/v1/schemas/api-responses.schema.json` |
 | `GET /v1/history` | `protocol/v1/api/valid/history-query.json` | `protocol/v1/api/valid/history-response.json` | `protocol/v1/schemas/api-query.schema.json`, `protocol/v1/schemas/api-responses.schema.json` |
@@ -354,6 +357,7 @@ Every invalid fixture violates exactly one documented rejection rule. Each is de
 
 | Fixture | Rejected rule |
 |---|---|
+| `protocol/v1/replication/invalid/authorize-bad-challenge-id.json` | Assertion `challenge_id` is empty. |
 | `protocol/v1/replication/invalid/authorize-bad-freshness-expiry.json` | Grant `freshness_expires_utc_ms` is a string instead of an integer. |
 | `protocol/v1/replication/invalid/authorize-bad-freshness-token.json` | Grant `freshness_token` is empty. |
 | `protocol/v1/replication/invalid/authorize-bad-grant-expiry.json` | Grant `expires_utc_ms` is negative. |

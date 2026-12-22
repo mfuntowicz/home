@@ -102,7 +102,19 @@ For actions needing stronger assurance, require a separate trusted confirmation
 surface showing the exact target and operation, or keep those actions local. Do
 not claim end-to-end command integrity against a compromised UI.
 
-Additional known gaps (unverified in this environment): real HF Bucket/Xet
-deployment, real private Space OIDC/header forwarding, AArch64 production build,
-physical device control, NPU/GenieX inference. See
+The LAN device transport (`home-http transport`) accepts a self-signed vendor
+leaf whose issuer is not sent only when its exact CN/SAN matches the request's
+`tls_external_id`; it verifies validity, identity and TLS key possession but not
+an independent vendor CA chain. A network attacker able to impersonate the
+device identity could therefore pass this check unless certificate pinning is
+added. Public/cloud requests use WebPKI validation, redirects are not followed,
+metadata destinations are rejected, and Space/connector modes remain TLS 1.3
+only.
+
+Additional known gaps: real HF Bucket/Xet deployment, real private Space
+OIDC/header forwarding, physical Hue button pairing/actuation, physical BLE
+battery GATT, Somfy/Daikin hardware, NPU/GenieX inference, and systemd unit
+installation/hardening on the board. AArch64 builds/tests, io_uring selection,
+measurement/restore runs, real Hue discovery/TLS identity transport and real
+BlueZ discovery were verified on the board. See
 [hardware-matrix.md](hardware-matrix.md).

@@ -73,6 +73,9 @@ test "developer token and endpoint policy validation" {
     try std.testing.expect(!validEndpoint("127.0.0.1"));
     try std.testing.expect(!validEndpoint("localhost"));
     try std.testing.expect(!validEndpoint("169.254.169.254"));
+    for ([_][]const u8{ "169.254.170.2", "169.254.1.1", "100.100.100.200", "::ffff:6464:64c8", "::ffff:a9fe:aa02", "fe80::a9fe:aa02%eth0", "fd00:ec2::254" }) |host| {
+        try std.testing.expect(!validEndpoint(host));
+    }
     try std.testing.expect(!validEndpoint("8.8.8.8"));
     try std.testing.expect(!validEndpoint("224.0.0.1"));
     try std.testing.expect(!validEndpoint("0.0.0.0"));
@@ -560,119 +563,7 @@ pub fn validCredential(value: []const u8) bool {
     return true;
 }
 
-/// Validates a host (no URL scheme, path, userinfo or port) for a LAN driver.
-/// Loopback, unspecified, multicast and link-local metadata endpoints are
-/// rejected. Private LAN ranges and documentation ranges are allowed.
-pub fn validEndpoint(raw: []const u8) bool {
-    if (raw.len == 0 or raw.len > 253) return false;
-    if (std.mem.find(u8, raw, "://") != null) return false;
-    if (std.ascii.startsWithIgnoreCase(raw, "file:")) return false;
-    for (raw) |char| {
-        if (char <= 0x20 or char >= 0x7f) return false;
-        const forbidden = char == '/' or char == '\\' or char == '?' or char == '#' or char == '@' or
-            char == '[' or char == ']';
-        if (forbidden) return false;
-    }
-    if (std.ascii.eqlIgnoreCase(raw, "localhost")) return false;
-
-    if (std.mem.findScalar(u8, raw, ':')) |_| {
-        var address_text = raw;
-        if (std.mem.findScalar(u8, raw, '%')) |zone| {
-            if (zone == 0 or zone + 1 >= raw.len) return false;
-            const zone_part = raw[zone + 1 ..];
-            for (zone_part) |char| {
-                if (!((char >= 'a' and char <= 'z') or (char >= 'A' and char <= 'Z') or
-                    (char >= '0' and char <= '9') or char == '_' or char == '-'))
-                {
-                    return false;
-                }
-            }
-            address_text = raw[0..zone];
-        }
-        const ip6 = std.Io.net.Ip6Address.parse(address_text, 0) catch return false;
-        if (ip6.isLoopBack() or ip6.isMultiCast()) return false;
-        var all_zero = true;
-        for (ip6.bytes) |byte| {
-            if (byte != 0) all_zero = false;
-        }
-        if (all_zero) return false;
-        if (isIp4MappedMetadata(ip6.bytes)) return false;
-        if (isIp4MappedAllowed(ip6.bytes)) return true;
-        if (isIp6Metadata(ip6.bytes)) return false;
-        const bytes = ip6.bytes;
-        if (ip6.isLinkLocal()) return true;
-        if ((bytes[0] & 0xfe) == 0xfc) return true;
-        const docs_prefix = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 };
-        if (std.mem.eql(u8, bytes[0..4], &docs_prefix)) return true;
-        return false;
-    }
-
-    if (std.Io.net.Ip4Address.parse(raw, 0)) |ip4| {
-        const b = ip4.bytes;
-        if (b[0] == 0 or b[0] == 127) return false;
-        if (b[0] >= 224 and b[0] <= 239) return false;
-        if (b[0] == 255 and b[1] == 255 and b[2] == 255 and b[3] == 255) return false;
-        if (b[0] == 169 and b[1] == 254 and b[2] == 169 and b[3] == 254) return false;
-        if (isPublicIp4(b)) return false;
-        return true;
-    } else |_| {}
-
-    if (!validHostname(raw)) return false;
-    if (std.mem.findScalarLast(u8, raw, '.')) |dot| {
-        const suffix = raw[dot..];
-        if (!(std.ascii.eqlIgnoreCase(suffix, ".local") or
-            std.ascii.eqlIgnoreCase(suffix, ".lan") or
-            std.ascii.eqlIgnoreCase(suffix, ".home")))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-fn isIp4MappedMetadata(bytes: [16]u8) bool {
-    const mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-    if (!std.mem.eql(u8, bytes[0..12], &mapped_prefix)) return false;
-    return isPublicIp4(bytes[12..16].*);
-}
-
-fn isIp4MappedAllowed(bytes: [16]u8) bool {
-    const mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-    if (!std.mem.eql(u8, bytes[0..12], &mapped_prefix)) return false;
-    const ip4_bytes = bytes[12..16].*;
-    if (ip4_bytes[0] == 127 or ip4_bytes[0] == 0 or ip4_bytes[0] >= 224) return false;
-    if (ip4_bytes[0] == 169 and ip4_bytes[1] == 254 and ip4_bytes[2] == 169 and ip4_bytes[3] == 254) return false;
-    return !isPublicIp4(ip4_bytes);
-}
-
-fn isIp6Metadata(bytes: [16]u8) bool {
-    const metadata = [_]u8{ 0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 };
-    return std.mem.eql(u8, &bytes, &metadata);
-}
-
-fn isPublicIp4(bytes: [4]u8) bool {
-    if (bytes[0] == 10) return false;
-    if (bytes[0] == 172 and bytes[1] >= 16 and bytes[1] <= 31) return false;
-    if (bytes[0] == 192 and bytes[1] == 168) return false;
-    if (bytes[0] == 100 and bytes[1] >= 64 and bytes[1] <= 127) return false;
-    if (bytes[0] == 192 and bytes[1] == 0 and bytes[2] == 2) return false;
-    if (bytes[0] == 198 and bytes[1] == 51 and bytes[2] == 100) return false;
-    if (bytes[0] == 203 and bytes[1] == 0 and bytes[2] == 113) return false;
-    if (bytes[0] == 169 and bytes[1] == 254) return false;
-    return bytes[0] != 0 and bytes[0] < 240;
-}
-
-fn validHostname(raw: []const u8) bool {
-    if (raw.len == 0 or raw.len > 253) return false;
-    for (raw) |char| {
-        const ok = (char >= 'a' and char <= 'z') or (char >= 'A' and char <= 'Z') or
-            (char >= '0' and char <= '9') or char == '-' or char == '.';
-        if (!ok) return false;
-    }
-    if (raw[0] == '-' or raw[0] == '.' or raw[raw.len - 1] == '-' or raw[raw.len - 1] == '.') return false;
-    if (std.mem.find(u8, raw, "..") != null) return false;
-    return true;
-}
+pub const validEndpoint = h.lan_address.validEndpoint;
 
 pub fn portAllowed(port: ?u16) bool {
     return port == null or port.? == 443 or port.? == 8443;

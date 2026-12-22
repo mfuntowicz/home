@@ -402,6 +402,32 @@
       }
     },
     {
+      "title": "Resync event",
+      "type": "object",
+      "description": "GET /v1/events SSE marker requiring a fresh snapshot after a replica replacement.",
+      "required": [
+        "type",
+        "event_id",
+        "epoch",
+        "revision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "resync"
+        },
+        "event_id": {
+          "$ref": "#/$defs/id"
+        },
+        "epoch": {
+          "$ref": "#/$defs/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/revision"
+        }
+      }
+    },
+    {
       "title": "Availability event",
       "type": "object",
       "description": "GET /v1/events SSE availability frame, kept separate from value quality.",

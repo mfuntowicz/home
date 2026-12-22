@@ -1,16 +1,17 @@
 [Unit]
 Description=Home controller daemon (homed)
 Documentation=file:/opt/home/docs/systemd.md
-After=network.target
-Wants=network.target
+After=network.target home-http-transport.service
+Wants=network.target home-http-transport.service
 
 [Service]
 Type=exec
 User=homed
 Group=home-ipc
-SupplementaryGroups=homed
+SupplementaryGroups=homed home-http-transport
 RuntimeDirectory=homed
 RuntimeDirectoryMode=0750
+Environment=HOME_TRANSPORT_SOCKET=/run/home-http-transport/transport.sock
 EnvironmentFile=/etc/home/homed.env
 ExecStart=/opt/home/bin/homed --socket-dir /run/homed --db /var/lib/home/homed.db \
     --secrets /var/lib/home/homed.secrets --config /etc/home/homed.json --rules /etc/home/rules.json \

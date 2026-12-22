@@ -193,12 +193,6 @@ fn syncIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-fn sleepMs(ms: u64) void {
-    var req = linux.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    var rem = linux.timespec{ .sec = 0, .nsec = 0 };
-    _ = linux.nanosleep(&req, &rem);
-}
-
 fn mapErrno(err: linux.E) h.DriverError {
     return switch (err) {
         .SUCCESS => error.InvalidResponse,
@@ -211,15 +205,20 @@ fn mapErrno(err: linux.E) h.DriverError {
     };
 }
 
-fn waitFd(fd: i32, events: i16, deadline_mono_ms: u64) h.DriverError!void {
+fn waitFd(fd: i32, events: i16, deadline_mono_ms: u64, wake_fd: i32) h.DriverError!void {
     while (true) {
-        const remaining_ms = if (deadline_mono_ms <= monoMs()) 0 else @min(deadline_mono_ms - monoMs(), 1000);
-        if (deadline_mono_ms <= monoMs()) return error.Timeout;
-        var fds = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-        const rc = linux.poll(&fds, 1, @intCast(remaining_ms));
+        const now = monoMs();
+        if (deadline_mono_ms <= now) return error.Timeout;
+        const remaining_ms = @min(deadline_mono_ms - now, std.math.maxInt(i32));
+        var fds = [_]linux.pollfd{
+            .{ .fd = fd, .events = events, .revents = 0 },
+            .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const rc = linux.poll(&fds, fds.len, @intCast(remaining_ms));
         const err = linux.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS) return mapErrno(err);
+        if (fds[1].revents != 0) return error.Cancelled;
         if (rc == 0) {
             if (monoMs() >= deadline_mono_ms) return error.Timeout;
             continue;
@@ -232,9 +231,10 @@ fn waitFd(fd: i32, events: i16, deadline_mono_ms: u64) h.DriverError!void {
     }
 }
 
-fn socketWriteAll(fd: i32, bytes: []const u8, deadline_mono_ms: u64) h.DriverError!void {
+fn socketWriteAll(fd: i32, bytes: []const u8, deadline_mono_ms: u64, wake_fd: i32) h.DriverError!void {
     var sent: usize = 0;
     while (sent < bytes.len) {
+        if (monoMs() >= deadline_mono_ms) return error.Timeout;
         const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
         const err = linux.errno(rc);
         if (err == .SUCCESS) {
@@ -244,28 +244,22 @@ fn socketWriteAll(fd: i32, bytes: []const u8, deadline_mono_ms: u64) h.DriverErr
         }
         if (err == .INTR) continue;
         if (err == .AGAIN) {
-            try waitFd(fd, linux.POLL.OUT, deadline_mono_ms);
+            try waitFd(fd, linux.POLL.OUT, deadline_mono_ms, wake_fd);
             continue;
         }
         return mapErrno(err);
     }
 }
 
-fn socketReadSome(fd: i32, buf: []u8, deadline_mono_ms: u64, allow_timeout: bool) h.DriverError!usize {
+fn socketReadSome(fd: i32, buf: []u8, deadline_mono_ms: u64, wake_fd: i32) h.DriverError!usize {
     while (true) {
         const rc = linux.recvfrom(fd, buf.ptr, buf.len, linux.MSG.DONTWAIT, null, null);
         const err = linux.errno(rc);
-        if (err == .SUCCESS) return rc;
+        if (err == .SUCCESS) return if (rc == 0) error.Offline else rc;
         if (err == .INTR) continue;
         if (err == .AGAIN) {
-            if (deadline_mono_ms <= monoMs()) {
-                if (allow_timeout) return 0;
-                return error.Timeout;
-            }
-            waitFd(fd, linux.POLL.IN, deadline_mono_ms) catch |wait_err| {
-                if (allow_timeout and wait_err == error.Timeout) return 0;
-                return wait_err;
-            };
+            if (deadline_mono_ms == 0) return error.Timeout;
+            try waitFd(fd, linux.POLL.IN, deadline_mono_ms, wake_fd);
             continue;
         }
         if (err == .CONNRESET or err == .PIPE) return error.Offline;
@@ -275,19 +269,16 @@ fn socketReadSome(fd: i32, buf: []u8, deadline_mono_ms: u64, allow_timeout: bool
 
 const SocketByteIo = struct {
     fd: i32,
+    wake_fd: i32,
 
     fn read(ptr: *anyopaque, buf: []u8, deadline_mono_ms: u64) h.DriverError!usize {
         const self: *SocketByteIo = @ptrCast(@alignCast(ptr));
-        while (true) {
-            const count = try socketReadSome(self.fd, buf, deadline_mono_ms, false);
-            if (count == 0) return error.Offline;
-            return count;
-        }
+        return socketReadSome(self.fd, buf, deadline_mono_ms, self.wake_fd);
     }
 
     fn write(ptr: *anyopaque, bytes: []const u8, deadline_mono_ms: u64) h.DriverError!void {
         const self: *SocketByteIo = @ptrCast(@alignCast(ptr));
-        try socketWriteAll(self.fd, bytes, deadline_mono_ms);
+        try socketWriteAll(self.fd, bytes, deadline_mono_ms, self.wake_fd);
     }
 };
 
@@ -323,6 +314,8 @@ pub const SystemBus = struct {
     reset_requested: bool = false,
     connected: bool = false,
     fd: i32 = -1,
+    wake_fd: i32,
+    busy: bool = false,
 
     connect_requested_seq: u64 = 0,
     connect_done_seq: u64 = 0,
@@ -349,15 +342,16 @@ pub const SystemBus = struct {
         errdefer allocator.destroy(self);
         const path = allocator.dupe(u8, socket_path) catch return error.OutOfMemory;
         errdefer allocator.free(path);
+        const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
+        const wake_fd: i32 = @intCast(rc);
+        errdefer _ = linux.close(wake_fd);
         self.* = .{
             .allocator = allocator,
             .socket_path = path,
+            .wake_fd = wake_fd,
         };
-        self.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{self}) catch {
-            allocator.free(path);
-            allocator.destroy(self);
-            return error.Transport;
-        };
+        self.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{self}) catch return error.Transport;
         return self;
     }
 
@@ -366,12 +360,14 @@ pub const SystemBus = struct {
         const io = syncIo();
         self.mutex.lockUncancelable(io);
         self.closing = true;
-        self.cond.broadcast(io);
+        self.wake();
+        while (self.busy) self.cond.waitUncancelable(io, &self.mutex);
         self.mutex.unlock(io);
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
         }
+        _ = linux.close(self.wake_fd);
         self.freeEvents();
         self.worker_rx.deinit(std.heap.smp_allocator);
         self.worker_rx = .empty;
@@ -410,8 +406,9 @@ pub const SystemBus = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         // Only the worker may close the socket: it polls outside this lock.
+        if (self.closing) return;
         self.reset_requested = true;
-        self.cond.signal(io);
+        self.wake();
         while (self.reset_requested and !self.closing) self.cond.waitUncancelable(io, &self.mutex);
     }
 
@@ -423,24 +420,26 @@ pub const SystemBus = struct {
             self.mutex.unlock(io);
             return error.Offline;
         }
+        if (self.busy or self.reset_requested) {
+            self.mutex.unlock(io);
+            return error.Busy;
+        }
         if (self.connected) {
             self.mutex.unlock(io);
             return;
         }
+        self.busy = true;
         self.connect_requested_seq += 1;
         const seq = self.connect_requested_seq;
         self.connect_timeout_ms = timeout_ms;
-        self.cond.signal(io);
-        self.mutex.unlock(io);
-
-        self.mutex.lockUncancelable(io);
-        while (self.connect_done_seq < seq and !self.closing) {
+        self.wake();
+        while (self.connect_done_seq < seq) {
             self.cond.waitUncancelable(io, &self.mutex);
         }
-        const completed = self.connect_done_seq >= seq;
+        self.busy = false;
+        self.cond.broadcast(io);
         const result_error = self.connect_error;
         self.mutex.unlock(io);
-        if (!completed) return error.Offline;
         if (result_error) |err| return err;
     }
 
@@ -453,24 +452,30 @@ pub const SystemBus = struct {
             self.mutex.unlock(io);
             return error.Offline;
         }
+        if (self.busy or self.reset_requested) {
+            self.mutex.unlock(io);
+            return error.Busy;
+        }
+        self.busy = true;
         self.call_requested_seq += 1;
         const seq = self.call_requested_seq;
         self.call_in = call_bytes;
         self.call_out = reply_buf;
         self.call_out_len = 0;
         self.call_timeout_ms = timeout_ms;
-        self.cond.signal(io);
-        self.mutex.unlock(io);
-
-        self.mutex.lockUncancelable(io);
-        while (self.call_done_seq < seq and !self.closing) {
+        self.wake();
+        // Request and reply buffers remain borrowed until the worker has
+        // acknowledged completion, including cancellation during shutdown.
+        while (self.call_done_seq < seq) {
             self.cond.waitUncancelable(io, &self.mutex);
         }
-        const completed = self.call_done_seq >= seq;
+        self.busy = false;
+        self.call_in = &.{};
+        self.call_out = &.{};
+        self.cond.broadcast(io);
         const result_error = self.call_error;
         const out_len = self.call_out_len;
         self.mutex.unlock(io);
-        if (!completed) return error.Offline;
         if (result_error) |err| return err;
         reply_len.* = out_len;
     }
@@ -547,6 +552,42 @@ pub const SystemBus = struct {
         self.event_bytes += bytes.len;
     }
 
+    // The mutex protects publishing work and consuming its wake. While a call
+    // is in flight, only reset/close can signal: their wake cancels waitFd.
+    fn wake(self: *SystemBus) void {
+        const one: u64 = 1;
+        while (linux.errno(linux.write(self.wake_fd, std.mem.asBytes(&one), @sizeOf(u64))) == .INTR) {}
+    }
+
+    fn consumeWake(self: *SystemBus) void {
+        var value: u64 = undefined;
+        while (linux.errno(linux.read(self.wake_fd, std.mem.asBytes(&value), @sizeOf(u64))) == .INTR) {}
+    }
+
+    fn waitIdle(self: *SystemBus, fd: i32) void {
+        // A read can contain several frames, including a partial final one.
+        // Drain complete frames already buffered before blocking for more.
+        const bytes = self.worker_rx.items;
+        if (fd >= 0 and bytes.len >= 16 and (descriptorLength(bytes[0..16]) catch 0) <= bytes.len) {
+            self.workerPumpSocket(&self.worker_rx, fd);
+            return;
+        }
+        var fds = [_]linux.pollfd{
+            .{ .fd = self.wake_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const rc = linux.poll(&fds, fds.len, -1);
+        if (linux.errno(rc) == .INTR) return;
+        if (linux.errno(rc) != .SUCCESS) {
+            const io = syncIo();
+            self.mutex.lockUncancelable(io);
+            self.closing = true;
+            self.mutex.unlock(io);
+            return;
+        }
+        if (fds[0].revents == 0 and fds[1].revents != 0) self.workerPumpSocket(&self.worker_rx, fd);
+    }
+
     fn workerMain(self: *SystemBus) void {
         var last_connect_seq: u64 = 0;
         var last_call_seq: u64 = 0;
@@ -554,10 +595,21 @@ pub const SystemBus = struct {
             const io = syncIo();
             self.mutex.lockUncancelable(io);
             if (self.closing) {
+                self.connect_done_seq = self.connect_requested_seq;
+                self.connect_error = error.Cancelled;
+                self.call_done_seq = self.call_requested_seq;
+                self.call_error = error.Cancelled;
+                self.cond.broadcast(io);
                 self.mutex.unlock(io);
                 break;
             }
             if (self.reset_requested) {
+                self.consumeWake();
+                if (self.connect_requested_seq != last_connect_seq) {
+                    last_connect_seq = self.connect_requested_seq;
+                    self.connect_done_seq = last_connect_seq;
+                    self.connect_error = error.Cancelled;
+                }
                 self.markDisconnectedLocked();
                 self.freeEvents();
                 self.worker_rx.clearRetainingCapacity();
@@ -573,16 +625,13 @@ pub const SystemBus = struct {
             const pending_call = call_seq > last_call_seq;
             const need_call = pending_call and connected_now;
             const failed_call = pending_call and !connected_now;
-            const missing_connect_result = !connected_now and self.connect_done_seq < connect_seq;
-            if (!need_connect and !need_call and !failed_call and !missing_connect_result) {
+            if (!need_connect and !pending_call) {
+                const fd = self.fd;
                 self.mutex.unlock(io);
-                if (connected_now) {
-                    self.workerPumpSocket(&self.worker_rx, 10);
-                } else {
-                    sleepMs(10);
-                }
+                self.waitIdle(fd);
                 continue;
             }
+            self.consumeWake();
             if (need_connect) {
                 last_connect_seq = connect_seq;
                 const timeout = self.connect_timeout_ms;
@@ -632,13 +681,6 @@ pub const SystemBus = struct {
                 self.mutex.unlock(io);
                 continue;
             }
-            if (missing_connect_result) {
-                self.connect_done_seq = connect_seq;
-                self.connect_error = error.Offline;
-                self.cond.broadcast(io);
-                self.mutex.unlock(io);
-                continue;
-            }
             self.mutex.unlock(io);
         }
     }
@@ -655,7 +697,7 @@ pub const SystemBus = struct {
     fn doConnect(self: *SystemBus, timeout_ms: u32) h.DriverError!void {
         const path = self.socket_path;
         if (path.len == 0 or path.len >= 108) return error.InvalidConfig;
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         const err = linux.errno(rc);
         if (err != .SUCCESS) return mapErrno(err);
         const fd: i32 = @intCast(rc);
@@ -675,7 +717,7 @@ pub const SystemBus = struct {
         if (connect_err != .SUCCESS) return mapErrno(connect_err);
 
         const deadline = monoMs() + @as(u64, timeout_ms);
-        var socket_io = SocketByteIo{ .fd = fd };
+        var socket_io = SocketByteIo{ .fd = fd, .wake_fd = self.wake_fd };
         const byte_io = ByteIo{
             .ptr = &socket_io,
             .read_fn = SocketByteIo.read,
@@ -706,11 +748,12 @@ pub const SystemBus = struct {
         if (!connected or fd < 0) return error.Offline;
         const call_msg = codec.parseMessage(call_bytes, codec.max_message_bytes_default) catch return error.InvalidResponse;
         const deadline = monoMs() + @as(u64, timeout_ms);
-        try socketWriteAll(fd, call_bytes, deadline);
+        try socketWriteAll(fd, call_bytes, deadline, self.wake_fd);
 
         const rx = &self.worker_rx;
         while (true) {
-            const frame = try self.readFrame(rx, fd, deadline, false);
+            if (monoMs() >= deadline) return error.Timeout;
+            const frame = try self.readFrame(rx, fd, deadline);
             const message = codec.parseMessage(frame, codec.max_message_bytes_default) catch return error.Transport;
             const is_reply = (message.msg_type == .method_return or message.msg_type == .@"error") and
                 message.header.reply_serial != null and message.header.reply_serial.? == call_msg.serial;
@@ -739,8 +782,7 @@ pub const SystemBus = struct {
         }
     }
 
-    fn readFrame(self: *SystemBus, rx: *std.ArrayListUnmanaged(u8), fd: i32, deadline: u64, allow_timeout: bool) h.DriverError![]const u8 {
-        _ = self;
+    fn readFrame(self: *SystemBus, rx: *std.ArrayListUnmanaged(u8), fd: i32, deadline: u64) h.DriverError![]const u8 {
         while (true) {
             if (rx.items.len >= 16) {
                 const total = try descriptorLength(rx.items[0..16]);
@@ -752,11 +794,7 @@ pub const SystemBus = struct {
             if (chunk_capacity == 0) return error.InvalidResponse;
             var temp: [16384]u8 = undefined;
             const want = @min(chunk_capacity, temp.len);
-            const count = try socketReadSome(fd, temp[0..want], deadline, allow_timeout);
-            if (count == 0) {
-                if (allow_timeout) return error.Timeout;
-                return error.Offline;
-            }
+            const count = try socketReadSome(fd, temp[0..want], deadline, self.wake_fd);
             try rx.appendSlice(std.heap.smp_allocator, temp[0..count]);
             if (rx.items.len >= 16) {
                 const total = try descriptorLength(rx.items[0..16]);
@@ -766,17 +804,11 @@ pub const SystemBus = struct {
         }
     }
 
-    fn workerPumpSocket(self: *SystemBus, rx: *std.ArrayListUnmanaged(u8), wait_ms: u64) void {
+    fn workerPumpSocket(self: *SystemBus, rx: *std.ArrayListUnmanaged(u8), fd: i32) void {
         const io = syncIo();
-        self.mutex.lockUncancelable(io);
-        const fd = self.fd;
-        const connected = self.connected;
-        self.mutex.unlock(io);
-        if (!connected or fd < 0) return;
-        const deadline = monoMs() + wait_ms;
         var frames_read: usize = 0;
         while (frames_read < 8) : (frames_read += 1) {
-            const frame = self.readFrame(rx, fd, deadline, true) catch |err| {
+            const frame = self.readFrame(rx, fd, 0) catch |err| {
                 if (err == error.Timeout) return;
                 self.mutex.lockUncancelable(io);
                 if (!self.closing) self.markDisconnectedLocked();
@@ -802,7 +834,28 @@ test "system bus worker connects and reports Offline for an absent socket" {
     defer bus.deinit();
     const handle = bus.bus();
     try std.testing.expectError(error.Offline, handle.connect(50));
+    handle.reset();
+    try std.testing.expectError(error.Offline, handle.connect(50));
     handle.close();
+    try std.testing.expectError(error.Offline, handle.connect(50));
+}
+
+test "a pending wake cancels blocked socket I/O while EOF and a partial idle frame remain distinguishable" {
+    var pair: [2]i32 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer _ = linux.close(pair[0]);
+    defer _ = linux.close(pair[1]);
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const wake_fd: i32 = @intCast(rc);
+    defer _ = linux.close(wake_fd);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.Timeout, socketReadSome(pair[0], &buf, 0, wake_fd));
+    const one: u64 = 1;
+    try std.testing.expectEqual(@as(usize, 8), linux.write(wake_fd, std.mem.asBytes(&one), 8));
+    try std.testing.expectError(error.Cancelled, socketReadSome(pair[0], &buf, monoMs() + 1000, wake_fd));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(pair[1], linux.SHUT.WR)));
+    try std.testing.expectError(error.Offline, socketReadSome(pair[0], &buf, 0, wake_fd));
 }
 
 const LocalBusServer = struct {

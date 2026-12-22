@@ -26,7 +26,7 @@ pub const MAX_ASSERTION_LEN: usize = 16_384;
 pub const MAX_SNAPSHOT_PARTS: usize = 64;
 pub const MAX_SNAPSHOT_ITEMS: usize = 100_000;
 pub const MAX_DELTA_CHANGES: usize = 4_096;
-pub const MAX_SCOPE_ITEMS: usize = 64;
+pub const MAX_SCOPE_ITEMS: usize = 256;
 pub const MAX_ENUM_VALUES: usize = 128;
 
 /// Header carrying the distinct application device credential. Never put secrets in URLs.

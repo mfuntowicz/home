@@ -2248,6 +2248,7 @@ const Listener = struct {
 const Connection = struct {
     fd: linux.fd_t = -1,
     open: bool = false,
+    generation: u64 = 0,
     kind: SocketKind = .local,
     identity: Identity = .local_service,
     origin: Origin = .local,
@@ -2263,6 +2264,33 @@ const Connection = struct {
     stop_reading: bool = false,
 };
 
+/// An owned reply address, valid only while the original connection lives.
+/// Release it before deinitializing the server. No decoded request data or
+/// pointers into the dispatch arena are retained.
+pub const DeferredReply = struct {
+    server: *Server,
+    conn_index: usize,
+    generation: u64,
+    kind: EnvelopeKind,
+    request_id: []u8,
+    trace_context: ?home.TraceContext,
+
+    pub fn deinit(self: DeferredReply) void {
+        self.server.allocator.free(self.request_id);
+    }
+
+    pub fn connected(self: DeferredReply) bool {
+        return self.server.connectionOpen(self.conn_index) and
+            self.server.conns[self.conn_index].generation == self.generation;
+    }
+
+    pub fn sendJsonBody(self: *const DeferredReply, kind: EnvelopeKind, body_json: []const u8) HandlerError!void {
+        if (!self.connected()) return error.Disconnected;
+        if (kind != self.kind) return error.Denied;
+        try self.server.queueJsonBody(self.conn_index, kind, self.request_id, self.trace_context, body_json);
+    }
+};
+
 pub const Call = struct {
     server: *Server,
     conn_index: usize,
@@ -2273,6 +2301,19 @@ pub const Call = struct {
     kind: EnvelopeKind,
     request_id: []const u8,
     body: Body,
+
+    pub fn deferReply(self: *const Call) HandlerError!DeferredReply {
+        if (!self.server.connectionOpen(self.conn_index)) return error.Disconnected;
+        if (!identityAllowsKind(self.socket_kind, self.identity, self.kind)) return error.Denied;
+        return .{
+            .server = self.server,
+            .conn_index = self.conn_index,
+            .generation = self.server.conns[self.conn_index].generation,
+            .kind = self.kind,
+            .request_id = try self.server.allocator.dupe(u8, self.request_id),
+            .trace_context = self.server.request_context,
+        };
+    }
 
     pub fn sendError(self: *Call, code: ErrorCode, retryable: bool) HandlerError!void {
         return self.server.queueErrorFrame(self.conn_index, self.request_id, code, retryable);
@@ -2395,19 +2436,7 @@ pub const Call = struct {
 
     pub fn sendJsonBody(self: *Call, kind: EnvelopeKind, body_json: []const u8) HandlerError!void {
         if (!identityAllowsKind(self.socket_kind, self.identity, kind)) return error.Denied;
-        var arena = std.heap.ArenaAllocator.init(self.server.allocator);
-        defer arena.deinit();
-        const parsed = parseJson(arena.allocator(), body_json) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidRequest,
-        };
-        if (parsed != .object) return error.InvalidRequest;
-        var out = std.Io.Writer.Allocating.init(self.server.allocator);
-        defer out.deinit();
-        writeEnvelopeStart(&out.writer, kind, self.request_id, self.server.request_context) catch return error.OutOfMemory;
-        out.writer.writeAll(body_json) catch return error.OutOfMemory;
-        out.writer.writeByte('}') catch return error.OutOfMemory;
-        try self.server.queueJsonFrame(self.conn_index, out.written());
+        try self.server.queueJsonBody(self.conn_index, kind, self.request_id, self.server.request_context, body_json);
     }
 };
 
@@ -2824,6 +2853,22 @@ pub const Server = struct {
         return self.queueFrameBytes(conn_index, json);
     }
 
+    fn queueJsonBody(self: *Server, conn_index: usize, kind: EnvelopeKind, request_id: []const u8, context: ?home.TraceContext, body_json: []const u8) HandlerError!void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const parsed = parseJson(arena.allocator(), body_json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRequest,
+        };
+        if (parsed != .object) return error.InvalidRequest;
+        var out = std.Io.Writer.Allocating.init(self.allocator);
+        defer out.deinit();
+        writeEnvelopeStart(&out.writer, kind, request_id, context) catch return error.OutOfMemory;
+        out.writer.writeAll(body_json) catch return error.OutOfMemory;
+        out.writer.writeByte('}') catch return error.OutOfMemory;
+        try self.queueJsonFrame(conn_index, out.written());
+    }
+
     fn queueErrorFrame(
         self: *Server,
         conn_index: usize,
@@ -3128,6 +3173,7 @@ pub const Server = struct {
             conn.* = .{
                 .fd = fd,
                 .open = true,
+                .generation = conn.generation +% 1,
                 .kind = kind,
                 .identity = matched,
                 .origin = if (kind == .remote) .remote else .local,

@@ -49,6 +49,7 @@ import error503Fixture from "../../../protocol/v1/api/valid/error-503.json";
 import eventsAvailabilityFixture from "../../../protocol/v1/api/valid/events-availability.json";
 import eventsCommandResultFixture from "../../../protocol/v1/api/valid/events-command-result.json";
 import eventsDeltaFixture from "../../../protocol/v1/api/valid/events-delta.json";
+import eventsResyncFixture from "../../../protocol/v1/api/valid/events-resync.json";
 import historyQueryFixture from "../../../protocol/v1/api/valid/history-query.json";
 import historyResponseFixture from "../../../protocol/v1/api/valid/history-response.json";
 import ignoreRequestFixture from "../../../protocol/v1/api/valid/ignore-request.json";
@@ -95,6 +96,7 @@ export const protocolFixtures = {
     validateSseEvent(eventsDeltaFixture),
     validateSseEvent(eventsCommandResultFixture),
     validateSseEvent(eventsAvailabilityFixture),
+    validateSseEvent(eventsResyncFixture),
   ],
   historyQuery: validateHistoryQuery(historyQueryFixture),
   history: validateHistoryResponse(historyResponseFixture),

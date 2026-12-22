@@ -48,7 +48,7 @@ export function indicatorForCommand(
         tone: "pending",
         terminal: false,
         blocksTarget: true,
-        requiresStatusCheck: false,
+        requiresStatusCheck: true,
       };
     case "submitted":
       return {
@@ -56,7 +56,7 @@ export function indicatorForCommand(
         tone: "pending",
         terminal: false,
         blocksTarget: true,
-        requiresStatusCheck: false,
+        requiresStatusCheck: true,
       };
     case "unknown":
       return {
@@ -170,6 +170,20 @@ function statusFromApiError(error: ApiError): CommandStatus {
   }
 }
 
+const TERMINAL = 4;
+
+// REST responses and SSE results for one command can arrive in either order.
+// Only a definite outcome resolves uncertainty; never reopen a terminal ID.
+function progress(status: LocalCommandStatus): number {
+  switch (status) {
+    case "submitting": return 0;
+    case "accepted": return 1;
+    case "submitted": return 2;
+    case "unknown": return 3;
+    default: return TERMINAL;
+  }
+}
+
 export class CommandCoordinator {
   readonly commands: Map<string, PendingCommand>;
   private readonly client: HomeClient;
@@ -198,11 +212,22 @@ export class CommandCoordinator {
       if (this.commands.size <= MAX_RETAINED_COMMANDS) {
         break;
       }
-      const indicator = indicatorForCommand(command);
-      if (indicator?.terminal) {
+      if (progress(command.status) === TERMINAL) {
         this.commands.delete(key);
       }
     }
+  }
+
+  private merge(
+    commandId: string,
+    status: CommandStatus,
+    message = status === "unknown" ? "Delivery uncertain; check status before retrying." : null,
+  ): PendingCommand | undefined {
+    const latest = this.commands.get(commandId);
+    if (latest === undefined || progress(status) <= progress(latest.status)) {
+      return latest;
+    }
+    return this.save({ ...latest, status, uncertain: status === "unknown", message });
   }
 
   async submit(requestBody: CommandRequest): Promise<PendingCommand> {
@@ -219,65 +244,43 @@ export class CommandCoordinator {
     this.save(initial);
     try {
       const response = await this.client.postCommand(request);
-      return this.save({
-        ...initial,
-        status: response.status,
-        uncertain: response.status === "unknown",
-        message:
-          response.status === "unknown"
-            ? "Delivery uncertain; check status before retrying."
-            : null,
-      });
+      return this.merge(request.command_id, response.status) ?? initial;
     } catch (error) {
+      const latest = this.commands.get(request.command_id);
+      if (latest !== initial) {
+        return latest ?? initial;
+      }
       if (error instanceof ApiError) {
-        return this.save({
-          ...initial,
-          status: statusFromApiError(error),
-          message: error.message,
-        });
+        return this.merge(request.command_id, statusFromApiError(error), error.message) ?? initial;
       }
       // The acknowledgement may have been lost after durable acceptance.
       // Query the existing command ID before presenting any new action.
       try {
         const existing = await this.client.getCommand(request.command_id);
-        return this.save({
-          ...initial,
-          status: existing.status,
-          uncertain: existing.status === "unknown",
-          message:
-            existing.status === "unknown"
-              ? "Delivery uncertain; check status before retrying."
-              : null,
-        });
+        return this.merge(request.command_id, existing.status) ?? initial;
       } catch {
-        return this.save({
-          ...initial,
-          status: "unknown",
-          uncertain: true,
-          message:
-            "Acknowledgement lost; delivery is uncertain. Check status before retrying.",
-        });
+        const latest = this.commands.get(request.command_id);
+        if (latest !== initial) return latest ?? initial;
+        return this.merge(
+          request.command_id,
+          "unknown",
+          "Acknowledgement lost; delivery is uncertain. Check status before retrying.",
+        ) ?? initial;
       }
     }
   }
 
   async refresh(commandId: string): Promise<PendingCommand | undefined> {
     const current = this.commands.get(commandId);
-    if (current === undefined) {
-      return undefined;
+    if (current === undefined || progress(current.status) === TERMINAL) {
+      return current;
     }
     try {
       const response = await this.client.getCommand(commandId);
-      return this.save({
-        ...current,
-        status: response.status,
-        uncertain: response.status === "unknown",
-        message:
-          response.status === "unknown"
-            ? "Delivery uncertain; check status before retrying."
-            : null,
-      });
+      return this.merge(commandId, response.status);
     } catch (error) {
+      const latest = this.commands.get(commandId);
+      if (latest !== current) return latest;
       const message =
         error instanceof Error
           ? `Status check failed: ${error.message}`
@@ -286,20 +289,16 @@ export class CommandCoordinator {
     }
   }
 
-  applyCommandResult(event: CommandResultEvent): PendingCommand | undefined {
-    const current = this.commands.get(event.command_id);
-    if (current === undefined) {
-      return undefined;
+  async reconcilePending(): Promise<void> {
+    for (const command of this.commands.values()) {
+      if (command.status !== "submitting" && progress(command.status) !== TERMINAL) {
+        await this.refresh(command.commandId);
+      }
     }
-    return this.save({
-      ...current,
-      status: event.status,
-      uncertain: event.status === "unknown",
-      message:
-        event.status === "unknown"
-          ? "Delivery uncertain; check status before retrying."
-          : null,
-    });
+  }
+
+  applyCommandResult(event: CommandResultEvent): PendingCommand | undefined {
+    return this.merge(event.command_id, event.status);
   }
 
   indicatorForTarget(target: string): CommandIndicator | null {
@@ -318,7 +317,7 @@ export class CommandCoordinator {
 
   blockingForTarget(target: string): PendingCommand | undefined {
     for (const command of this.commands.values()) {
-      if (command.target === target && indicatorForCommand(command)?.blocksTarget) {
+      if (command.target === target && progress(command.status) !== TERMINAL) {
         return command;
       }
     }

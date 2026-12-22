@@ -1,7 +1,9 @@
 //! Scoped secret persistence for paired instances. SQLite stores only the
 //! `scope:key` reference; values live in a local 0600 file or the environment.
 const std = @import("std");
-const h = @import("home");
+const fsutil = @import("archive").fsutil;
+
+const max_file_bytes = 64 * 1024;
 
 pub const StoredSecret = struct {
     scope: []u8,
@@ -19,10 +21,7 @@ pub fn freeSecrets(allocator: std.mem.Allocator, secrets: []StoredSecret) void {
 }
 
 fn readFileAlloc(io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
-    var file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &buffer);
@@ -38,7 +37,7 @@ pub fn loadFile(
     io: std.Io,
     path: []const u8,
 ) ![]StoredSecret {
-    const text = readFileAlloc(io, allocator, path, 64 * 1024) catch |err| switch (err) {
+    const text = readFileAlloc(io, allocator, path, max_file_bytes) catch |err| switch (err) {
         error.FileNotFound => return allocator.alloc(StoredSecret, 0) catch return error.OutOfMemory,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidConfig,
@@ -47,7 +46,7 @@ pub fn loadFile(
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{
         .duplicate_field_behavior = .@"error",
-        .max_value_len = 64 * 1024,
+        .max_value_len = max_file_bytes,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidConfig,
@@ -104,13 +103,16 @@ fn lessSecret(_: void, a: StoredSecret, b: StoredSecret) bool {
     return std.mem.order(u8, a.key, b.key) == .lt;
 }
 
-/// Writes all secrets atomically enough for a local credential store, with
-/// mode 0600 applied before any bytes are written.
+/// Publish only a complete, synced 0600 sibling. Until rename succeeds the
+/// existing credentials are untouched, including on short writes or ENOSPC.
+/// Signal publication even if the subsequent directory sync fails so pairing
+/// can restore the previous credential set in its error path.
 pub fn saveFile(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
     secrets: []const StoredSecret,
+    published: ?*bool,
 ) !void {
     const sorted = allocator.dupe(StoredSecret, secrets) catch return error.OutOfMemory;
     defer allocator.free(sorted);
@@ -133,12 +135,12 @@ pub fn saveFile(
     }
     writer.writeByte('}') catch return error.OutOfMemory;
 
-    var file = if (std.fs.path.isAbsolute(path))
-        std.Io.Dir.createFileAbsolute(io, path, .{}) catch return error.SecretsWriteFailed
-    else
-        std.Io.Dir.cwd().createFile(io, path, .{}) catch return error.SecretsWriteFailed;
-    defer file.close(io);
-    file.setPermissions(io, .fromMode(0o600)) catch return error.SecretsWriteFailed;
-    file.writeStreamingAll(io, out.written()) catch return error.SecretsWriteFailed;
-    file.sync(io) catch return error.SecretsWriteFailed;
+    if (out.written().len > max_file_bytes) return error.SecretsWriteFailed;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return error.SecretsWriteFailed;
+    defer dir.close(io);
+    var temp = fsutil.TempFile.create(io, dir, .fromMode(0o600)) catch return error.SecretsWriteFailed;
+    defer temp.deinit();
+    temp.file.writeStreamingAll(io, out.written()) catch return error.SecretsWriteFailed;
+    temp.commit(std.fs.path.basename(path), .{ .renamed = published }) catch return error.SecretsWriteFailed;
 }

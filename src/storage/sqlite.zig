@@ -165,6 +165,12 @@ fn sqlSliceZ(sql: []const u8, stack: *[2048]u8) Error![:0]const u8 {
 
 pub const Db = struct {
     handle: *sqlite3,
+    cached: [32]Cached = undefined,
+    cached_len: usize = 0,
+
+    // Owned by this connection's single writer. A null handle is checked out;
+    // neither nested calls nor a full cache can evict a live cursor.
+    const Cached = struct { sql: [*:0]const u8, idle: ?*sqlite3_stmt };
 
     pub fn open(path: [:0]const u8, flags: c_int, busy_timeout_ms: u32) Error!Db {
         var handle: ?*sqlite3 = null;
@@ -183,6 +189,11 @@ pub const Db = struct {
     }
 
     pub fn close(self: *Db) void {
+        for (self.cached[0..self.cached_len]) |entry| {
+            std.debug.assert(entry.idle != null);
+            _ = sqlite3_finalize(entry.idle);
+        }
+        self.cached_len = 0;
         _ = sqlite3_close_v2(self.handle);
     }
 
@@ -215,7 +226,38 @@ pub const Db = struct {
         var stmt: ?*sqlite3_stmt = null;
         const rc = sqlite3_prepare_v2(self.handle, sql.ptr, -1, &stmt, null);
         if (rc != SQLITE_OK) return self.extendedErrcode();
-        return .{ .handle = stmt.?, .db = self.handle };
+        return .{ .handle = stmt orelse return error.SqliteError, .db = self.handle };
+    }
+
+    /// Only static single statements may be retained. As with other Db calls,
+    /// the owner serializes access and finalizes each lease before moving or
+    /// closing the connection. SQLite v2 re-prepares on schema changes.
+    pub fn prepareCached(self: *Db, comptime sql: [:0]const u8) Error!Stmt {
+        return self.borrowStatic(sql);
+    }
+
+    fn borrowStatic(self: *Db, sql: [:0]const u8) Error!Stmt {
+        for (self.cached[0..self.cached_len]) |*entry| {
+            if (entry.sql != sql.ptr) continue;
+            const handle = entry.idle orelse return self.prepare(sql);
+            entry.idle = null;
+            return .{ .handle = handle, .db = self.handle, .return_to = &entry.idle };
+        }
+        var stmt = try self.prepare(sql);
+        if (self.cached_len < self.cached.len) {
+            const entry = &self.cached[self.cached_len];
+            self.cached_len += 1;
+            entry.* = .{ .sql = sql.ptr, .idle = null };
+            stmt.return_to = &entry.idle;
+        }
+        return stmt;
+    }
+
+    /// Transaction control only: one statement, no rows or trailing SQL.
+    pub fn execCached(self: *Db, comptime sql: [:0]const u8) Error!void {
+        var stmt = try self.prepareCached(sql);
+        defer stmt.finalize();
+        if (try stmt.step()) return error.SqliteError;
     }
 
     pub fn pragmaInt(self: *Db, sql: [:0]const u8) Error!i64 {
@@ -280,8 +322,17 @@ pub const Db = struct {
 pub const Stmt = struct {
     handle: *sqlite3_stmt,
     db: *sqlite3,
+    return_to: ?*?*sqlite3_stmt = null,
 
     pub fn finalize(self: *Stmt) void {
+        if (self.return_to) |slot| {
+            std.debug.assert(slot.* == null);
+            // reset reports the preceding step's error (already mapped by
+            // step) but still rewinds the VM. It does not clear bindings.
+            self.reset();
+            slot.* = self.handle;
+            return;
+        }
         _ = sqlite3_finalize(self.handle);
     }
 
@@ -535,4 +586,85 @@ test "sqlite wrapper exposes compiled library and pragmas" {
     try configureForeignKeys(&db);
     try db.exec("PRAGMA synchronous = FULL;");
     try std.testing.expectEqual(@as(i64, 2), try db.pragmaInt("PRAGMA synchronous;"));
+}
+
+test "cached statements isolate connections and nested cursors, reset and forget bindings" {
+    const testing = std.testing;
+    const flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    var first = try Db.open(":memory:", flags, 0);
+    defer first.close();
+    var second = try Db.open(":memory:", flags, 0);
+    defer second.close();
+    try first.exec("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2);");
+    try second.exec("CREATE TABLE t(x); INSERT INTO t VALUES (3);");
+    const sql = "SELECT x, ? FROM t ORDER BY x;";
+    {
+        var outer = try first.prepareCached(sql);
+        defer outer.finalize();
+        try outer.bindText(1, "outer");
+        try testing.expect(try outer.step());
+        try testing.expectEqual(@as(i64, 1), outer.columnInt(0));
+        var inner = try first.prepareCached(sql);
+        defer inner.finalize();
+        try inner.bindText(1, "inner");
+        try testing.expect(try inner.step());
+        try testing.expectEqualStrings("inner", inner.columnText(1).?);
+        try testing.expect(try outer.step());
+        try testing.expectEqual(@as(i64, 2), outer.columnInt(0));
+        try testing.expectEqualStrings("outer", outer.columnText(1).?);
+    }
+    for ([_]*Db{ &first, &second }, [_]i64{ 1, 3 }) |db, expected| {
+        var stmt = try db.prepareCached(sql);
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(expected, stmt.columnInt(0));
+        try testing.expect(stmt.columnIsNull(1));
+    }
+}
+
+test "cached writes preserve extended constraint errors, rollback and schema changes" {
+    const testing = std.testing;
+    var db = try Db.open(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
+    defer db.close();
+    try db.exec("CREATE TABLE t(x INTEGER UNIQUE);");
+    const sql = "INSERT INTO t(x) VALUES (?);";
+    try db.execCached("BEGIN IMMEDIATE;");
+    for (0..2) |index| {
+        var stmt = try db.prepareCached(sql);
+        defer stmt.finalize();
+        try stmt.bindInt(1, 7);
+        if (index == 0) {
+            try testing.expect(!try stmt.step());
+        } else {
+            try testing.expectError(error.UniqueConstraint, stmt.step());
+        }
+    }
+    try db.exec("ROLLBACK; ALTER TABLE t ADD COLUMN y INTEGER DEFAULT 8;");
+    try db.execCached("BEGIN IMMEDIATE;");
+    {
+        var stmt = try db.prepareCached(sql);
+        defer stmt.finalize();
+        try stmt.bindInt(1, 7);
+        try testing.expect(!try stmt.step());
+    }
+    try db.execCached("COMMIT;");
+    try testing.expectEqual(@as(i64, 15), try db.pragmaInt("SELECT sum(x+y) FROM t;"));
+    try testing.expectError(error.SqliteError, db.prepareCached("SELECT missing FROM t;"));
+}
+
+test "cached statements execute again on the same virtual machine" {
+    const Status = struct {
+        const run = 6; // SQLITE_STMTSTATUS_RUN
+        extern fn sqlite3_stmt_status(stmt: *sqlite3_stmt, op: c_int, reset: c_int) c_int;
+    };
+    var db = try Db.open(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
+    defer db.close();
+    for (1..5) |n| {
+        var stmt = try db.prepareCached("SELECT ?1;");
+        defer stmt.finalize();
+        try stmt.bindU64(1, n);
+        try std.testing.expect(try stmt.step());
+        try std.testing.expectEqual(@as(i64, @intCast(n)), stmt.columnInt(0));
+        try std.testing.expectEqual(@as(c_int, @intCast(n)), Status.sqlite3_stmt_status(stmt.handle, Status.run, 0));
+    }
 }

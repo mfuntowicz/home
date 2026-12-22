@@ -131,6 +131,118 @@ async fn snapshot_route_and_live_events_follow_requested_multipart_refreshes() {
 }
 
 #[tokio::test]
+async fn large_inventory_refresh_preserves_delta_and_removed_device_order() {
+    let inventory = |rev: &str, ids: Vec<i64>| {
+        let mut frame = default_snapshot_envelope("boot-6dd9", rev);
+        let EnvelopeBody::Snapshot(body) = &mut frame.body else { unreachable!() };
+        let device = body.devices.pop().unwrap();
+        let descriptor = body.descriptors.pop().unwrap();
+        let observation = body.observations.pop().unwrap();
+        for id in ids {
+            let device_id = format!("lamp-{id}");
+            let target = format!("{device_id}/brightness");
+            let mut available = id % 2 == 0;
+            if rev == "35" && matches!(id, 19 | 20) {
+                available = !available;
+            }
+            body.devices.push(Device { id: device_id.clone(), available, ..device.clone() });
+            body.descriptors.push(Descriptor {
+                target: target.clone(), device_id: device_id.clone(), ..descriptor.clone()
+            });
+            let mut item = Observation {
+                device_id, target, revision: revision("34"), ..observation.clone()
+            };
+            if rev == "35" {
+                match id {
+                    94 => item.value = TypedValue::Int(15),
+                    11 => item.quality = "stale".into(),
+                    _ => {}
+                }
+            }
+            body.observations.push(item);
+        }
+        frame
+    };
+    let mut env = TestEnv::new("api-inventory", default_board_handler()).await;
+    let peer = env.connect_and_snapshot(Some(inventory("34", (0..128).collect()))).await;
+    let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
+    let mut stream = SseReader::new(open_events(&env, &session, None).await.into_body());
+    let next = inventory("35", (0..=128).rev().filter(|&id| id != 2 && id != 7).collect());
+    peer.send(&next);
+
+    let delta = stream.next_frame(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(delta.event.as_deref(), Some("delta"));
+    assert_eq!(delta.data["revision"], "35");
+    let EnvelopeBody::Snapshot(body) = next.body else { unreachable!() };
+    let mut expected = Vec::new();
+    for id in [128, 94, 11] {
+        let target = format!("lamp-{id}/brightness");
+        let observation = body.observations.iter().find(|item| item.target == target).unwrap();
+        let mut change = serde_json::to_value(observation).unwrap();
+        change["type"] = "observation".into();
+        expected.push(change);
+    }
+    // New/changed devices follow current order. Removals follow previous
+    // order, even when the removed device was already unavailable.
+    for (id, available) in [(128, true), (20, false), (19, true), (2, false), (7, false)] {
+        let device_id = format!("lamp-{id}");
+        expected.push(json!({"type":"availability", "device_id":device_id, "available":available}));
+        let event = stream.next_frame(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(event.event.as_deref(), Some("availability"));
+        assert_eq!(event.data["device_id"], device_id);
+        assert_eq!(event.data["available"], available);
+        assert_eq!(event.data["revision"], "35");
+    }
+    assert_eq!(delta.data["changes"], Value::Array(expected));
+}
+
+#[tokio::test]
+async fn color_temperature_requires_bounded_mired_integers_before_dispatch() {
+    let mut snapshot = default_snapshot_envelope("boot-6dd9", "34");
+    let EnvelopeBody::Snapshot(body) = &mut snapshot.body else { unreachable!() };
+    let descriptor = &mut body.descriptors[0];
+    descriptor.kind = "color_temperature".into();
+    descriptor.target = "lamp/color_temperature".into();
+    descriptor.unit = "mired".into();
+    descriptor.min = Some(175);
+    descriptor.max = Some(420);
+    body.observations[0].target = descriptor.target.clone();
+    body.observations[0].value = TypedValue::Int(250);
+    let unknown = Descriptor {
+        target: "lamp/unknown".into(), unit: "unknown".into(), ..descriptor.clone()
+    };
+    body.descriptors.push(unknown);
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let handler: FrameHandler = Arc::new(move |request, peer| {
+        if let EnvelopeBody::Command(command) = request.body {
+            peer.send(&result_envelope(&request.request_id, &command.command_id, "confirmed"));
+            tx.send(command).unwrap();
+        }
+    });
+    let mut env = TestEnv::new("api-mired", handler).await;
+    env.connect_and_snapshot(Some(snapshot)).await;
+    let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
+    for (id, target, value) in [
+        ("too-low", "lamp/color_temperature", json!(174)),
+        ("too-high", "lamp/color_temperature", json!(421)),
+        ("string", "lamp/color_temperature", json!("250")),
+        ("unknown", "lamp/unknown", json!(250)),
+    ] {
+        let request = command_json(id, target, value);
+        let (status, _, error) = env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {error}");
+        assert_error_shape(&error, "invalid_value");
+    }
+    let request = command_json("valid", "lamp/color_temperature", json!(420));
+    let (status, _, _) = env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let command = commands.try_recv().unwrap();
+    assert_eq!(command.target, "lamp/color_temperature");
+    assert_eq!(command.value, TypedValue::Int(420));
+    assert!(commands.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();

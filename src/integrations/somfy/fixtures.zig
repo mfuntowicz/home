@@ -317,6 +317,8 @@ pub const FakeTransport = struct {
 
     fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
         const self: *FakeTransport = @ptrCast(@alignCast(ptr));
+        const peer = request.tls_peer orelse return error.Unauthorized;
+        if (peer.port != port or !std.mem.eql(u8, peer.external_id, gateway_id)) return error.Unauthorized;
         if (request.headers.len != 1 or
             !std.mem.eql(u8, request.headers[0].name, "Authorization") or
             !std.mem.eql(u8, request.headers[0].value, self.expected_authorization)) return error.Unauthorized;
@@ -331,6 +333,7 @@ pub const FakeTransport = struct {
             if (reply.err) |err| return err;
             response.status = reply.status;
             response.body = reply.body;
+            response.verified_peer_id = gateway_id;
             return;
         }
         return error.Transport;

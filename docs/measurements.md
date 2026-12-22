@@ -226,9 +226,35 @@ All observed gaps were recovered. No unnoticed loss, duplicate physical
 dispatch, unbounded growth, or unrecovered healthy sources were observed in
 the final soak run.
 
-## Hardware gap
+## Board measurements (VENTUNO Q, AArch64)
 
-No VENTUNO Q board measurements exist for this work. All latency, memory,
-restart, I/O backend, BLE, Hub and AI numbers are WSL2 x64 host simulations.
-Native NPU acceptance, physical radio behavior, real device confirmation timing
-and board power-loss behavior remain unverified hardware gaps.
+A board pass on `ventuno-01` (Ubuntu 24.04.5, kernel `6.8.0-1089-qcom`
+aarch64, Zig 0.17.1, Rust 1.100.1, Bun 1.5.0) ran
+`python3 tests/measurements.py --cycles 10 --workload-only` with all six
+workloads passing. The automatic backend selected `linux_io_uring` with fallback
+reason `none`; the forced fallback workload matched effects and event sequence.
+Peak RSS was about 11.5 MiB (empty baseline) and 12.6 MiB (prefilled baseline);
+startup-to-ready was approximately 0.28–0.70 s. Board `fsync` measured ~5.4 ms
+p50. `python3 tests/restore_drill.py` passed on the board.
+
+A controlled board micro-benchmark (8 s direct toggle commands) improved from
+163 commands (avg 46.46 ms, p50 46.27 ms; 3.75 s task-clock) before the Wave 2
+storage/AI optimizations to 226 commands in the final-tree run (avg 32.93 ms,
+p50 32.59 ms; 3.00 s task-clock; an earlier Wave 2 run measured 246 commands at
+avg 29.81 ms): roughly +39–51% throughput and −29–36% average command latency,
+with WAL and `synchronous=FULL` unchanged. Perf moved the dominant cost from
+repeated SQLite prepare/constraint compilation to `sqlite3VdbeExec`.
+`home-http local` `/healthz` baseline measured 1,379 keep-alive requests in 6 s
+(~4.34 ms avg) on the board.
+
+The board originally exposed a harness issue: Python 3.12/sqlite3 3.45.1
+read-write connections removed the running daemon's SQLite 3.55 `-wal`/`-shm`
+files on close. The Python test harness now opens live database reads through
+read-only URI connections and keeps writable connections only when `homed` is
+stopped; the board workloads pass with that fix.
+
+Remaining hardware gaps: systemd unit installation/hardening, physical
+power-loss/storage-exhaustion behavior, the physical Hue pairing/control flow,
+a physical BLE battery peripheral, Somfy/Daikin devices, NPU/GenieX acceptance
+and real HF Bucket/Xet export were not verified on the board. See
+[hardware-matrix.md](hardware-matrix.md).

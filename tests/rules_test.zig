@@ -61,9 +61,10 @@ const CommandPersistence = struct {
         return false;
     }
 
-    fn intentHook(ctx: *anyopaque, record: *const core.CommandRecord) core.commands.PersistenceError!void {
+    fn intentHook(ctx: *anyopaque, record: *const core.CommandRecord) core.commands.PersistenceError!core.commands.IntentResult {
         const self: *CommandPersistence = @ptrCast(@alignCast(ctx));
         try self.intents.append(self.allocator, record.*);
+        return .{ .inserted = true, .status = record.status };
     }
 
     fn outcomeHook(ctx: *anyopaque, record: *const core.CommandRecord) core.commands.PersistenceError!void {
@@ -150,6 +151,7 @@ const FakeRulePersistence = struct {
     removed_timers: std.ArrayListUnmanaged([]const u8) = .empty,
     overrides: std.ArrayListUnmanaged(rules.OverrideRecord) = .empty,
     removed_overrides: std.ArrayListUnmanaged([]const u8) = .empty,
+    fail_removals: bool = false,
 
     fn init(allocator: std.mem.Allocator) FakeRulePersistence {
         return .{ .allocator = allocator, .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -208,6 +210,7 @@ const FakeRulePersistence = struct {
 
     fn removeTimerHook(ctx: *anyopaque, id: []const u8) rules.PersistenceError!void {
         const self: *FakeRulePersistence = @ptrCast(@alignCast(ctx));
+        if (self.fail_removals) return error.StorageFailed;
         const copy = self.arena.allocator().dupe(u8, id) catch return error.OutOfMemory;
         self.removed_timers.append(self.allocator, copy) catch return error.OutOfMemory;
     }
@@ -230,6 +233,7 @@ const FakeRulePersistence = struct {
 
     fn removeOverrideHook(ctx: *anyopaque, id: []const u8) rules.PersistenceError!void {
         const self: *FakeRulePersistence = @ptrCast(@alignCast(ctx));
+        if (self.fail_removals) return error.StorageFailed;
         const copy = self.arena.allocator().dupe(u8, id) catch return error.OutOfMemory;
         self.removed_overrides.append(self.allocator, copy) catch return error.OutOfMemory;
     }
@@ -1277,6 +1281,55 @@ test "scene returns individual action results including partial failures" {
     try testing.expectEqualStrings("lamp-2", step_two.?.capText());
 }
 
+test "failed timer deletion retains a cancellation tombstone until storage recovers" {
+    const h = try Harness.create(testing.allocator);
+    defer h.destroy();
+    _ = try h.save(
+        \\{"v":1,"id":"delayed","when":{"cap":"motion-1","becomes":true},"then":[{"timer":{"name":"light","after_s":1,"then":[{"cap":"lamp-1","set":true}]}}]}
+    , &.{}, 0);
+    h.setClock(1_000, 1_767_636_000_000);
+    h.observeSample(h.motion, .{ .boolean = false });
+    h.advance(100);
+    h.observeSample(h.motion, .{ .boolean = true });
+    h.pump(4);
+    const id = h.rule_persistence.timers.items[0].id;
+    h.rule_persistence.fail_removals = true;
+    try testing.expectError(error.StorageFailed, h.rule_engine.cancelTimer("delayed", "light"));
+    h.advance(2_000);
+    h.pump(4);
+    try testing.expectEqual(@as(usize, 0), h.executor.logs.items.len);
+    try testing.expectEqual(@as(usize, 0), h.rule_persistence.removed_timers.items.len);
+    h.rule_persistence.fail_removals = false;
+    h.rule_engine.tick(&h.engine, h.engine.clock);
+    try testing.expectEqual(@as(usize, 1), h.rule_persistence.removed_timers.items.len);
+    try testing.expectEqualStrings(id, h.rule_persistence.removed_timers.items[0]);
+    try testing.expectEqual(@as(usize, 0), h.executor.logs.items.len);
+}
+
+test "a due timer cannot actuate before its durable row has been retired" {
+    const h = try Harness.create(testing.allocator);
+    defer h.destroy();
+    _ = try h.save(
+        \\{"v":1,"id":"once","when":{"cap":"motion-1","becomes":true},"then":[{"timer":{"name":"light","after_s":1,"then":[{"cap":"lamp-1","set":true}]}}]}
+    , &.{}, 0);
+    h.setClock(1_000, 1_767_636_000_000);
+    h.observeSample(h.motion, .{ .boolean = false });
+    h.advance(100);
+    h.observeSample(h.motion, .{ .boolean = true });
+    h.pump(4);
+    h.rule_persistence.fail_removals = true;
+    h.advance(1_000);
+    h.pump(4);
+    try testing.expectEqual(rules.DecisionOutcome.persistence_failed, h.rule_engine.lastDecision().?.outcome);
+    try testing.expectEqual(@as(usize, 0), h.executor.logs.items.len);
+    try testing.expectEqual(@as(usize, 0), h.rule_persistence.removed_timers.items.len);
+    h.rule_persistence.fail_removals = false;
+    h.rule_engine.tick(&h.engine, h.engine.clock);
+    h.pump(4);
+    try testing.expectEqualStrings("once:timer:light", h.rule_persistence.removed_timers.items[0]);
+    try testing.expectEqual(@as(usize, 0), h.executor.logs.items.len);
+}
+
 test "named timer schedules with UTC deadline, rechecks conditions and is cancellable" {
     const h = try Harness.create(testing.allocator);
     defer h.destroy();
@@ -1320,8 +1373,8 @@ test "named timer schedules with UTC deadline, rechecks conditions and is cancel
     h.observeSample(h.lux, .{ .integer = 30 });
     h.observeSample(h.motion, .{ .boolean = true });
     h.pump(6);
-    try testing.expect(h.rule_engine.cancelTimer("named-timer", "off-delay"));
-    try testing.expect(!h.rule_engine.cancelTimer("named-timer", "off-delay"));
+    try testing.expect(try h.rule_engine.cancelTimer("named-timer", "off-delay"));
+    try testing.expect(!try h.rule_engine.cancelTimer("named-timer", "off-delay"));
     h.advance(30_000);
     h.pump(6);
     try testing.expectEqual(@as(usize, 0), h.executor.logs.items.len);
@@ -1435,7 +1488,7 @@ test "restart skips missed physical actions and restores future timers on monoto
     _ = try restarted.save(rule_json, &.{}, 0);
     restarted.setClock(100_000, base_utc + 60_000);
     restarted.rule_engine.start(&restarted.engine, restarted.engine.clock);
-    restarted.rule_engine.restoreTimers(&restarted.engine, restarted.engine.clock, &.{persisted_record});
+    try restarted.rule_engine.restoreTimers(&restarted.engine, restarted.engine.clock, &.{persisted_record});
     restarted.pump(6);
     try testing.expectEqual(@as(usize, 0), restarted.executor.logs.items.len);
     const skipped = restarted.rule_engine.lastDecision().?;
@@ -1450,7 +1503,7 @@ test "restart skips missed physical actions and restores future timers on monoto
     future_record.due_utc_ms = base_utc + 60_000;
     future.setClock(100_000, base_utc);
     future.rule_engine.start(&future.engine, future.engine.clock);
-    future.rule_engine.restoreTimers(&future.engine, future.engine.clock, &.{future_record});
+    try future.rule_engine.restoreTimers(&future.engine, future.engine.clock, &.{future_record});
     // UTC jumps ten minutes forward, but the monotonic deadline is 60 s away.
     future.setClock(100_000 + 59_999, base_utc + 600_000);
     future.pump(4);
@@ -1572,7 +1625,11 @@ test "explicit override, policy restriction and equipment protections win ahead 
     try testing.expectEqual(core.Reason.manual_override, suppressed.action_results[0].policy_reason);
 
     // Clearing the override restores rule execution.
-    try testing.expect(h.rule_engine.clearOverride(h.lamp1));
+    h.rule_persistence.fail_removals = true;
+    try testing.expectError(error.StorageFailed, h.rule_engine.clearOverride(h.lamp1));
+    try testing.expect(h.rule_engine.isOverridden(h.lamp1, h.engine.clock));
+    h.rule_persistence.fail_removals = false;
+    try testing.expect(try h.rule_engine.clearOverride(h.lamp1));
     h.observeSample(h.motion, .{ .boolean = false });
     h.advance(1_000);
     h.observeSample(h.motion, .{ .boolean = true });

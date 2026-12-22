@@ -88,6 +88,8 @@ pub const Inference = struct {
     last_ttft_us: ?u64 = null,
     last_rss_bytes: ?u64 = null,
 
+    probe_cancel: home.Cancellation = .{},
+
     active: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     peak: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     admitted: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -219,9 +221,8 @@ pub const Inference = struct {
         };
     }
 
-    /// Starts the supervised worker with one bounded health probe. It never
-    /// sleeps or blocks a control path; failures schedule an independent
-    /// restart backoff.
+    /// Performs one synchronous, bounded probe. The daemon calls this only
+    /// from HealthWorker, never from the control loop.
     pub fn start(self: *Inference) Error!void {
         {
             self.mutex.lock();
@@ -236,17 +237,7 @@ pub const Inference = struct {
             self.worker_state = .starting;
             self.mutex.unlock();
         }
-        const health = self.probeHealth() catch |err| {
-            self.noteUnavailable();
-            return err;
-        };
-        self.mutex.lock();
-        self.worker_state = .healthy;
-        self.backend = health.backend;
-        self.fallback = health.fallback;
-        self.restart_attempts = 0;
-        self.next_restart_at_ns = 0;
-        self.mutex.unlock();
+        _ = try self.checkFromState(.starting);
     }
 
     pub fn stop(self: *Inference) void {
@@ -264,12 +255,19 @@ pub const Inference = struct {
     /// Independent health check. It does not admit inference work and does not
     /// change queue accounting.
     pub fn healthCheck(self: *Inference) Error!types.WorkerStatus {
+        return self.checkFromState(self.workerStatus().state);
+    }
+
+    fn checkFromState(self: *Inference, expected: types.WorkerState) Error!types.WorkerStatus {
         const health = self.probeHealth() catch |err| {
-            self.noteUnavailable();
+            self.noteUnavailable(expected);
             return err;
         };
         self.mutex.lock();
         defer self.mutex.unlock();
+        // A completion can time out while a periodic check is in flight.
+        // Never let its older response cancel a stall, stop or backoff.
+        if (self.worker_state != expected) return error.AdapterUnavailable;
         self.worker_state = .healthy;
         self.backend = health.backend;
         self.fallback = health.fallback;
@@ -302,7 +300,12 @@ pub const Inference = struct {
             self.mutex.unlock();
         }
         const health = self.probeHealth() catch {
+            _ = self.failures.fetchAdd(1, .acq_rel);
             self.mutex.lock();
+            if (self.worker_state != .starting) {
+                self.mutex.unlock();
+                return error.NotStalled;
+            }
             self.worker_state = .stalled;
             self.backend = .unavailable;
             self.fallback = .worker_unavailable;
@@ -313,6 +316,7 @@ pub const Inference = struct {
         };
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.worker_state != .starting) return error.NotStalled;
         self.worker_state = .healthy;
         self.backend = health.backend;
         self.fallback = health.fallback;
@@ -492,27 +496,19 @@ pub const Inference = struct {
             .timeout_ms = self.config.health_timeout_ms,
             .connect_timeout_ms = self.config.connect_timeout_ms,
             .max_response_bytes = 4096,
+            .cancellation = &self.probe_cancel,
         };
         var response = self.send(request) catch |err| return mapHttpError(err);
         defer response.deinit(self.allocator);
         if (response.status != 200) return error.AdapterUnavailable;
-        return self.parseHealth(response.body) catch |err| {
-            self.noteFailureFromError(err, self.clock.nowNs());
-            return err;
-        };
+        return self.parseHealth(response.body);
     }
 
     fn parseHealth(self: *Inference, body: []const u8) Error!HealthInfo {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const value = json.parseStrict(arena.allocator(), body, .{ .max_bytes = 4096 }) catch |err| {
-            self.noteFailureFromError(err, self.clock.nowNs());
-            return error.InvalidResponse;
-        };
-        const fields = json.expectObject(value) catch |err| {
-            self.noteFailureFromError(err, self.clock.nowNs());
-            return error.InvalidResponse;
-        };
+        const value = json.parseStrict(arena.allocator(), body, .{ .max_bytes = 4096 }) catch return error.InvalidResponse;
+        const fields = json.expectObject(value) catch return error.InvalidResponse;
         const status_value = json.findField(fields, "status") orelse return error.AdapterUnavailable;
         const status = json.expectString(status_value, 32) catch return error.AdapterUnavailable;
         if (!std.mem.eql(u8, status, "ok")) return error.AdapterUnavailable;
@@ -543,15 +539,16 @@ pub const Inference = struct {
     }
 
 
-    fn noteUnavailable(self: *Inference) void {
+    fn noteUnavailable(self: *Inference, expected: types.WorkerState) void {
         const now = self.clock.nowNs();
         self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.worker_state != expected) return;
         self.worker_state = .backoff;
         self.backend = .unavailable;
         self.fallback = .transport_unavailable;
         self.restart_attempts = 0;
         self.next_restart_at_ns = self.backoffDeadline(1, now);
-        self.mutex.unlock();
         _ = self.failures.fetchAdd(1, .acq_rel);
     }
 
@@ -560,23 +557,6 @@ pub const Inference = struct {
         switch (err) {
             error.Timeout => self.markStalled(),
             error.Unavailable, error.TransportFailure => {
-                self.mutex.lock();
-                self.worker_state = .backoff;
-                self.backend = .unavailable;
-                self.fallback = .transport_unavailable;
-                self.next_restart_at_ns = self.backoffDeadline(1, self.clock.nowNs());
-                self.mutex.unlock();
-            },
-            else => {},
-        }
-    }
-
-    fn noteFailureFromError(self: *Inference, err: Error, start_ns: u64) void {
-        _ = start_ns;
-        _ = self.failures.fetchAdd(1, .acq_rel);
-        switch (err) {
-            error.Timeout => self.markStalled(),
-            error.AdapterUnavailable => {
                 self.mutex.lock();
                 self.worker_state = .backoff;
                 self.backend = .unavailable;
@@ -620,6 +600,108 @@ pub const Inference = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.fallback;
+    }
+};
+
+/// One supervisor thread and a single request/completion slot per enabled
+/// adapter. The owner calls start/tick/deinit; only the thread does HTTP.
+/// The service and this struct must stay at stable addresses until deinit.
+pub const HealthWorker = struct {
+    io: std.Io,
+    service: *Inference,
+    thread: std.Thread = undefined,
+    wake: std.Io.Event = .unset,
+    finished: std.Io.Event = .unset,
+    stopping: bool = false,
+    result: Result = undefined,
+
+    // Control-loop state, never accessed by the worker.
+    interval_ms: u64,
+    next_mono_ms: u64 = 0,
+    started: bool = false,
+    in_flight: bool = false,
+
+    pub const Result = enum { checked, restart, deferred };
+
+    pub fn init(self: *HealthWorker, io: std.Io, service: *Inference, interval_ms: u64) !void {
+        self.* = .{ .io = io, .service = service, .interval_ms = interval_ms };
+        self.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{self});
+    }
+
+    pub fn deinit(self: *HealthWorker) void {
+        // Only shutdown may wait. Finish the handoff before reusing the wake
+        // event so even a stop racing initial startup cannot lose a wakeup.
+        if (self.in_flight) {
+            self.service.probe_cancel.cancel();
+            self.finished.waitUncancelable(self.io);
+        }
+        self.stopping = true;
+        self.wake.set(self.io);
+        self.thread.join();
+        self.service.probe_cancel.reset();
+    }
+
+    pub fn start(self: *HealthWorker) void {
+        if (self.started) return;
+        self.started = true;
+        self.schedule();
+    }
+
+    fn schedule(self: *HealthWorker) void {
+        std.debug.assert(!self.in_flight);
+        self.in_flight = true;
+        self.wake.set(self.io);
+    }
+
+    pub fn tick(self: *HealthWorker, now_mono_ms: u64) ?Result {
+        if (self.in_flight) {
+            if (!self.finished.isSet()) return null;
+            self.finished.reset();
+            self.in_flight = false;
+            self.next_mono_ms = now_mono_ms +| self.interval_ms;
+            return self.result;
+        }
+        if (!self.started) {
+            self.start();
+        } else if (now_mono_ms >= self.next_mono_ms) {
+            self.schedule();
+        }
+        return null;
+    }
+
+    fn run(self: *HealthWorker) void {
+        while (true) {
+            self.wake.waitUncancelable(self.io);
+            self.wake.reset();
+            if (self.stopping) return;
+            self.result = self.probe();
+            self.finished.set(self.io);
+        }
+    }
+
+    fn probe(self: *HealthWorker) Result {
+        const service = self.service;
+        if (service.probe_cancel.isCancelled()) return .deferred;
+        const status = service.workerStatus();
+        if (status.next_restart_at_ns != 0 and status.next_restart_at_ns > service.clock.nowNs()) return .deferred;
+        switch (status.state) {
+            .starting => return .deferred,
+            .stalled => {
+                service.restartStalledWorker() catch |err| switch (err) {
+                    error.BackoffActive, error.NotStalled => return .deferred,
+                    else => {},
+                };
+                return .restart;
+            },
+            .backoff, .stopped => {
+                service.start() catch {};
+                return if (status.state == .backoff) .restart else .checked;
+            },
+            .healthy => {
+                _ = service.checkFromState(.healthy) catch return .checked;
+                return .checked;
+            },
+        }
     }
 };
 

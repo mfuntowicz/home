@@ -217,6 +217,9 @@ pub const EnrollmentRequest = struct {
     verification_token: ?[]const u8 = null,
     security: SecurityRequirements = .{},
     pair: bool = false,
+    /// One owner approval for protected characteristics of the selected
+    /// driver, consumed when its services first resolve. Never grants trust.
+    pair_if_required: bool = false,
     trust: bool = false,
     writes_enabled: bool = false,
     auto_reconnect: bool = true,
@@ -278,6 +281,7 @@ pub const EnrollmentView = struct {
     stale: bool,
     writes_enabled: bool,
     rotation_pending: bool,
+    connect_deadline_mono_ms: u64,
 };
 
 pub const IdentityKind = enum { vendor_id, bluez_bonded, verified_device, local_reconciliation };
@@ -545,8 +549,22 @@ const CharFlags = struct {
     indicate: bool = false,
     encrypt_read: bool = false,
     encrypt_write: bool = false,
-    authenticated: bool = false,
+    encrypt_notify: bool = false,
     broadcast: bool = false,
+};
+
+/// Host-local evidence for one live Device1 object. Do not expose raw
+/// addresses or derive lasting identities from object paths or generations.
+pub const DeviceIdentity = struct {
+    address: [17]u8,
+    address_type: h.BleAddressType,
+    paired: bool,
+    bonded: bool,
+    generation: u64,
+
+    pub fn stable(self: DeviceIdentity) bool {
+        return self.address_type == .public or (self.address_type == .random and self.bonded and self.paired);
+    }
 };
 
 const DeviceRecord = struct {
@@ -554,6 +572,7 @@ const DeviceRecord = struct {
     adapter_id: []u8,
     address: [17]u8,
     address_type: h.BleAddressType = .unknown,
+    generation: u64 = 0,
     name: ?[]u8 = null,
     uuids: std.ArrayListUnmanaged([16]u8) = .empty,
     manufacturer: std.ArrayListUnmanaged(OwnedManufacturer) = .empty,
@@ -677,6 +696,7 @@ const Enrollment = struct {
     identity: OwnedIdentity,
     verified: bool,
     security: SecurityRequirements,
+    pair_if_required: bool = false,
     writes_enabled: bool,
     auto_reconnect: bool,
     bound_address: [17]u8,
@@ -699,7 +719,7 @@ const Enrollment = struct {
         if (self.bound_address_type != device.address_type or !std.mem.eql(u8, &self.bound_address, &device.address)) return false;
         return switch (self.identity) {
             .vendor_id => |vendor| device.vendorCompany(vendor.id) == vendor.company,
-            .bluez_bonded => device.bonded or device.paired,
+            .bluez_bonded => device.paired and (device.address_type == .public or device.bonded),
             // Owner verification is scoped to the original object. It cannot
             // transfer to another adapter or undo an explicit device removal.
             .verified_device, .local_reconciliation => !self.rotation_pending and
@@ -872,6 +892,7 @@ pub const Host = struct {
     last_tick_mono_ms: u64 = 0,
 
     serial: u32 = 1,
+    device_generation: u64 = 0,
     frame_buf: []u8 = &.{},
     reply_buf: []u8 = &.{},
     gatt_buf: []u8 = &.{},
@@ -1260,6 +1281,41 @@ pub const Host = struct {
         return false;
     }
 
+    pub fn deviceIdentity(self: *const Host, path: []const u8) ?DeviceIdentity {
+        const device = self.findDeviceConst(path) orelse return null;
+        return .{
+            .address = device.address,
+            .address_type = device.address_type,
+            .paired = device.paired,
+            .bonded = device.bonded,
+            .generation = device.generation,
+        };
+    }
+
+    pub fn hasBinding(self: *Host, path: []const u8) bool {
+        const device = self.findDeviceConst(path) orelse return false;
+        for (self.enrollments.items) |*enrollment| {
+            if (enrollment.rotation_pending) continue;
+            if (enrollment.isBoundTo(device)) return true;
+            if (device.address_type != .public and !(device.paired and device.bonded)) continue;
+            if (enrollment.bound_address_type == device.address_type and
+                std.mem.eql(u8, &enrollment.bound_address, &device.address)) return true;
+        }
+        return false;
+    }
+
+    /// Only after an explicit request to bond the selected, still-live
+    /// peripheral. Do not treat a successful method reply alone as a bond.
+    pub fn bondForIdentity(self: *Host, path: []const u8, generation: u64, now: u64) h.DriverError!DeviceIdentity {
+        const device = self.findDevice(path) orelse return error.Offline;
+        if (!self.isSelectedAdapterId(device.adapter_id) or self.hasBinding(path) or
+            device.address_type != .random or device.generation != generation) return error.Unauthorized;
+        _ = try self.pairDevice(device, now);
+        const identity = self.deviceIdentity(path) orelse return error.Offline;
+        if (!identity.stable() or identity.generation != generation or self.hasBinding(path)) return error.Unauthorized;
+        return identity;
+    }
+
     pub fn enrollmentView(self: *const Host, endpoint: []const u8) ?EnrollmentView {
         const record = self.findEnrollmentConst(endpoint) orelse return null;
         return .{
@@ -1273,6 +1329,7 @@ pub const Host = struct {
             .stale = record.state == .stale or record.state == .backoff,
             .writes_enabled = record.writes_enabled,
             .rotation_pending = record.rotation_pending,
+            .connect_deadline_mono_ms = record.connect_deadline_mono_ms,
         };
     }
 
@@ -1464,8 +1521,7 @@ pub const Host = struct {
                     dispatched += 1;
                 },
                 .gatt => |*queued| {
-                    const binding = self.findEnrollmentConst(queued.endpoint);
-                    if (binding == null or binding.?.state != .connected or binding.?.generation != queued.generation) {
+                    if (!self.deliveryAllowed(queued)) {
                         self.stats.stale_notifications_dropped += 1;
                         continue;
                     }
@@ -1496,6 +1552,22 @@ pub const Host = struct {
             }
         }
         return dispatched;
+    }
+
+    fn deliveryAllowed(self: *Host, queued: *const QueuedGatt) bool {
+        const binding = self.findEnrollmentConst(queued.endpoint) orelse return false;
+        if (binding.state != .connected or binding.generation != queued.generation or !self.adapterReadyFor(binding)) return false;
+        const device = self.findDeviceConst(binding.device_path) orelse return false;
+        if (!device.connected or !device.services_resolved) return false;
+        const characteristic = self.resolveCharacteristic(binding.device_path, queued.service_uuid, queued.characteristic_uuid) orelse return false;
+        if (!self.securityAllows(binding, device, characteristic, false)) return false;
+        if (queued.fresh) return characteristic.flags.read;
+        if (!characteristic.flags.notify and !characteristic.flags.indicate) return false;
+        for (binding.subscriptions.items) |subscription| {
+            if (subscription.active and subscription.generation == binding.generation and
+                std.mem.eql(u8, subscription.char_path orelse continue, characteristic.path)) return true;
+        }
+        return false;
     }
 
     fn logWarn(self: *Host, comptime format: []const u8, args: anytype) void {
@@ -2023,10 +2095,8 @@ pub const Host = struct {
                 self.bindDevice(enrollment, device, now_mono_ms) catch {
                     self.requireReconciliation(enrollment, now_mono_ms);
                 };
-            } else if (self.findDevice(enrollment.device_path) != null) {
+            } else if (self.findDevice(enrollment.device_path) != null or self.findAdapterById(enrollment.adapter_id) != null) {
                 self.requireReconciliation(enrollment, now_mono_ms);
-            } else if (enrollment.identity == .vendor_id or enrollment.identity == .bluez_bonded) {
-                enrollment.rotation_pending = true;
             }
         }
     }
@@ -2373,9 +2443,10 @@ pub const Host = struct {
                 const new_resolved = if (bag.services_resolved_set) bag.services_resolved else false;
                 outcome.connected_changed = new_connected != record.connected;
                 outcome.paired_changed = new_paired != record.paired;
+                outcome.bonded_changed = new_bonded != record.bonded;
                 outcome.services_resolved_changed = new_resolved != record.services_resolved;
                 outcome.flags_changed = outcome.connected_changed or outcome.paired_changed or outcome.services_resolved_changed or
-                    new_bonded != record.bonded or new_trusted != record.trusted;
+                    outcome.bonded_changed or new_trusted != record.trusted;
                 outcome.activity = outcome.payload_changed or outcome.identity_changed or bag.rssi_set or bag.name_set or bag.uuids_set or bag.manufacturer_set or bag.service_data_set;
             } else {
                 outcome.payload_changed = true;
@@ -2484,6 +2555,7 @@ pub const Host = struct {
         }
         if (bag.bonded_set and record.bonded != bag.bonded) {
             record.bonded = bag.bonded;
+            outcome.bonded_changed = true;
             outcome.flags_changed = true;
         }
         if (bag.trusted_set and record.trusted != bag.trusted) {
@@ -2499,6 +2571,10 @@ pub const Host = struct {
     }
 
     fn afterDeviceFlagChanges(self: *Host, device: *DeviceRecord, outcome: DeviceApplyOutcome, now_mono_ms: u64) void {
+        if (outcome.identity_changed or device.generation == 0) {
+            self.device_generation +%= 1;
+            device.generation = self.device_generation;
+        }
         if (outcome.services_resolved_changed and device.services_resolved) {
             self.pending_finalize = true;
         }
@@ -2509,19 +2585,31 @@ pub const Host = struct {
                 self.tearDownConnected(enrollment, .service_lost, now_mono_ms, true);
             }
         }
-        if (outcome.paired_changed and !device.paired) {
+        if ((outcome.paired_changed and !device.paired) or
+            (outcome.bonded_changed and !device.bonded and device.address_type == .random))
+        {
             for (self.enrollments.items) |*enrollment| {
-                if (enrollment.state != .connected and enrollment.state != .connecting) continue;
                 if (!std.mem.eql(u8, enrollment.device_path, device.path)) continue;
-                if (enrollment.security.require_paired or enrollment.security.require_encryption) {
-                    self.tearDownConnected(enrollment, .security_rejected, now_mono_ms, true);
+                if (enrollment.identity == .bluez_bonded or enrollment.security.require_paired or enrollment.security.require_encryption) {
+                    if (enrollment.identity == .bluez_bonded or enrollment.identity == .verified_device) {
+                        // Losing a bond revokes the old authorization, even if
+                        // an object at the very same path is paired later.
+                        enrollment.identity = .verified_device;
+                        enrollment.security.require_paired = true;
+                        enrollment.pair_if_required = false;
+                        self.requireReconciliation(enrollment, now_mono_ms);
+                    } else {
+                        self.tearDownConnected(enrollment, .security_rejected, now_mono_ms, true);
+                    }
                 }
             }
         }
     }
 
     fn emitDeviceAfterApply(self: *Host, device: *DeviceRecord, outcome: DeviceApplyOutcome, now_mono_ms: u64) void {
-        if (!device.has_emitted or outcome.payload_changed or outcome.identity_changed) {
+        if (!device.has_emitted or outcome.payload_changed or outcome.identity_changed or
+            ((outcome.paired_changed or outcome.bonded_changed) and !self.hasBinding(device.path)))
+        {
             self.emitDeviceReport(device, now_mono_ms, true);
         } else if (outcome.activity) {
             self.emitDeviceReport(device, now_mono_ms, false);
@@ -3004,6 +3092,9 @@ pub const Host = struct {
                 record.rssi = null;
             }
             outcome.activity = true;
+        } else if (std.mem.eql(u8, key, "Address") or std.mem.eql(u8, key, "AddressType")) {
+            record.address_type = .unknown;
+            outcome.identity_changed = true;
         } else if (std.mem.eql(u8, key, "Connected")) {
             if (record.connected) {
                 record.connected = false;
@@ -3019,6 +3110,7 @@ pub const Host = struct {
         } else if (std.mem.eql(u8, key, "Bonded")) {
             if (record.bonded) {
                 record.bonded = false;
+                outcome.bonded_changed = true;
                 outcome.flags_changed = true;
             }
         } else if (std.mem.eql(u8, key, "Trusted")) {
@@ -3114,7 +3206,7 @@ pub const Host = struct {
             if (outcome.payload_changed or outcome.identity_changed or outcome.flags_changed) {
                 self.bindEnrollmentsToDevice(device, now_mono_ms, true);
             }
-            if (outcome.activity or outcome.payload_changed or outcome.identity_changed) {
+            if (outcome.activity or outcome.payload_changed or outcome.identity_changed or outcome.paired_changed or outcome.bonded_changed) {
                 self.emitDeviceAfterApply(device, outcome, now_mono_ms);
             } else if (outcome.flags_changed) {
                 self.pending_finalize = true;
@@ -3134,6 +3226,7 @@ pub const Host = struct {
                 characteristic.service_path = copy;
             }
             for (invalidated_keys[0..invalidated_count]) |key| {
+                if (std.mem.eql(u8, key, "Flags")) characteristic.flags = .{};
                 if (std.mem.eql(u8, key, "Value")) {
                     if (characteristic.value) |value| {
                         self.allocator.free(value);
@@ -3172,10 +3265,15 @@ pub const Host = struct {
             self.stats.oversized_fields += 1;
             return;
         }
+        if (!characteristic.flags.notify and !characteristic.flags.indicate) {
+            self.stats.stale_notifications_dropped += 1;
+            return;
+        }
         for (self.enrollments.items) |*enrollment| {
             if (enrollment.state != .connected) continue;
             if (!std.mem.eql(u8, enrollment.device_path, characteristic.device_path)) continue;
             const device = self.findDeviceConst(enrollment.device_path) orelse continue;
+            if (!device.connected or !device.services_resolved) continue;
             if (!self.adapterReadyFor(enrollment) or !self.securityAllows(enrollment, device, characteristic, false)) continue;
             for (enrollment.subscriptions.items) |*subscription| {
                 if (!subscription.active) continue;
@@ -3879,19 +3977,64 @@ pub const Host = struct {
         }
         if (!enrollment.isBoundTo(device)) return false;
         if (characteristic) |record| {
-            if (record.flags.authenticated and !device.paired) return false;
-            if (for_write) {
-                if (record.flags.encrypt_write and !device.paired) return false;
-            } else {
-                if (record.flags.encrypt_read and !device.paired) return false;
-            }
+            // BlueZ enforces the negotiated ATT encryption/authentication
+            // level on the actual method. Never substitute Trusted for pairing.
+            if (!device.paired and (if (for_write) record.flags.encrypt_write else
+                record.flags.encrypt_read or record.flags.encrypt_notify)) return false;
         }
         return true;
     }
 
+    fn needsPairing(self: *Host, enrollment: *const Enrollment) bool {
+        for (self.characteristics.items) |*characteristic| {
+            if (!characteristic.flags.encrypt_read and !characteristic.flags.encrypt_notify and
+                !(enrollment.writes_enabled and characteristic.flags.encrypt_write)) continue;
+            if (!std.mem.eql(u8, characteristic.device_path, enrollment.device_path)) continue;
+            const service = self.findService(characteristic.service_path) orelse continue;
+            if (!std.mem.eql(u8, service.device_path, enrollment.device_path)) continue;
+            const matches = self.index.service_map.get(@bitCast(service.uuid)) orelse continue;
+            for (matches.items) |index| {
+                if (self.index.entries[index].driver_index == enrollment.driver_index) return true;
+            }
+        }
+        return false;
+    }
+
+    fn pairDevice(self: *Host, device: *DeviceRecord, now: u64) h.DriverError!*DeviceRecord {
+        if (device.paired and (device.address_type != .random or device.bonded)) return device;
+        if (!self.session_connected or !self.bluez_available) return error.Offline;
+        // Pair can queue removal, replacement and security signals. No pointer
+        // into the device table may survive processing those signals.
+        var path_buf: [max_path_len]u8 = undefined;
+        const path = path_buf[0..device.path.len];
+        @memcpy(path, device.path);
+        const generation = device.generation;
+        self.stats.pair_attempts += 1;
+        errdefer self.stats.pair_failures += 1;
+        const reply = self.callMethod("org.bluez", path, "org.bluez.Device1", "Pair", "", &.{}, self.config.connect_timeout_ms);
+        if (reply.transport_error != null or reply.error_name.len != 0) return mapDbusError(reply);
+        self.drainBusEvents(now, self.config.max_events_per_tick);
+        if (!self.session_connected or !self.bluez_available or self.pending_owner_lost) return error.Offline;
+        const refreshed = self.findDevice(path) orelse return error.Offline;
+        if (refreshed.generation != generation or !refreshed.paired) return error.Unauthorized;
+        return refreshed;
+    }
+
     fn finalizeConnected(self: *Host, now_mono_ms: u64, enrollment: *Enrollment) h.DriverError!void {
-        const device = self.findDevice(enrollment.device_path) orelse return error.Offline;
+        var device = self.findDevice(enrollment.device_path) orelse return error.Offline;
         if (!device.connected or !device.services_resolved) return error.Offline;
+        if (enrollment.pair_if_required) {
+            enrollment.pair_if_required = false;
+            if (!enrollment.isBoundTo(device)) return error.Unauthorized;
+            if (self.needsPairing(enrollment)) {
+                enrollment.security = .{ .require_paired = true, .require_encryption = true };
+                device = self.pairDevice(device, now_mono_ms) catch |err| {
+                    self.handleSecurityFailurePublic(enrollment, now_mono_ms);
+                    return err;
+                };
+                if (!device.connected or !device.services_resolved or !self.adapterReadyFor(enrollment)) return error.Offline;
+            }
+        }
         if (!self.securityAllows(enrollment, device, null, false)) {
             self.stats.security_rejections += 1;
             self.handleSecurityFailure(enrollment, now_mono_ms);
@@ -4438,7 +4581,7 @@ pub const Host = struct {
                 device_opt = device;
             }
         }
-        const device = device_opt orelse {
+        var device = device_opt orelse {
             self.stats.enroll_rejections += 1;
             return error.Offline;
         };
@@ -4461,20 +4604,20 @@ pub const Host = struct {
                 return error.Unauthorized;
             };
         } else null;
-        if (request.pair and !device.paired) {
-            if (!self.session_connected or !self.bluez_available) {
+        if (request.identity == .verified_device and !validIdentifier(request.verification_token orelse "", 128)) {
+            self.stats.enroll_rejections += 1;
+            return error.Unauthorized;
+        }
+        if (request.pair_if_required and request.identity != .verified_device and request.identity != .bluez_bonded) {
+            self.stats.enroll_rejections += 1;
+            return error.Unauthorized;
+        }
+        if (request.pair) {
+            device = self.pairDevice(device, now_mono_ms) catch |err| {
                 self.stats.enroll_rejections += 1;
-                return error.Offline;
-            }
-            self.stats.pair_attempts += 1;
-            const reply = self.callMethod("org.bluez", device.path, "org.bluez.Device1", "Pair", "", &.{}, self.config.connect_timeout_ms);
-            if (reply.transport_error != null or reply.error_name.len != 0) {
-                self.stats.pair_failures += 1;
-                self.stats.enroll_rejections += 1;
-                return mapDbusError(reply);
-            }
-            device.paired = true;
-            device.bonded = true;
+                return err;
+            };
+            if (request.identity == .vendor_id and device.vendorCompany(request.identity.vendor_id) != vendor_company) return error.Unauthorized;
         }
         var verified = false;
         var identity: OwnedIdentity = undefined;
@@ -4487,7 +4630,7 @@ pub const Host = struct {
                 verified = true;
             },
             .bluez_bonded => {
-                if (!device.paired and !device.bonded) {
+                if (!device.paired or (device.address_type != .public and !device.bonded)) {
                     self.stats.enroll_rejections += 1;
                     return error.Unauthorized;
                 }
@@ -4495,14 +4638,6 @@ pub const Host = struct {
                 verified = true;
             },
             .verified_device => {
-                const token = request.verification_token orelse {
-                    self.stats.enroll_rejections += 1;
-                    return error.Unauthorized;
-                };
-                if (!validIdentifier(token, 128)) {
-                    self.stats.enroll_rejections += 1;
-                    return error.Unauthorized;
-                }
                 identity = .{ .verified_device = {} };
                 verified = true;
             },
@@ -4531,6 +4666,7 @@ pub const Host = struct {
             .identity = identity,
             .verified = verified,
             .security = request.security,
+            .pair_if_required = request.pair_if_required,
             .writes_enabled = request.writes_enabled,
             .auto_reconnect = request.auto_reconnect,
             .bound_address = device.address,
@@ -4563,10 +4699,26 @@ pub const Host = struct {
         removed.deinit(self.allocator);
     }
 
+    /// Used when an owner-approved locator could not be committed. Invalidate
+    /// all work for the new binding before another host tick can reconnect.
+    pub fn suspendForReconciliation(self: *Host, endpoint: []const u8, now: u64) void {
+        const enrollment = self.findEnrollment(endpoint) orelse return;
+        self.releaseConnection(enrollment, true);
+        // A newly bonded address is not a committed pin. Prevent a queued
+        // PropertiesChanged or adapter resync from silently accepting it.
+        if (enrollment.identity == .bluez_bonded) {
+            enrollment.identity = .verified_device;
+            enrollment.security.require_paired = true;
+        }
+        enrollment.pair_if_required = false;
+        self.requireReconciliation(enrollment, now);
+    }
+
     pub fn reconcileRotation(self: *Host, endpoint: []const u8, new_device_path: []const u8, proof: RotationProof, now_mono_ms: u64) h.DriverError!void {
         const enrollment = self.findEnrollment(endpoint) orelse return error.InvalidConfig;
-        const device = self.findDevice(new_device_path) orelse return error.Offline;
+        var device = self.findDevice(new_device_path) orelse return error.Offline;
         if (!std.mem.eql(u8, device.adapter_id, enrollment.adapter_id)) return error.InvalidConfig;
+        if (!self.isSelectedAdapterId(device.adapter_id) or self.findBoundEnrollment(device) != null) return error.Unauthorized;
         switch (proof) {
             .vendor_id => |provided| {
                 const stored = switch (enrollment.identity) {
@@ -4577,13 +4729,28 @@ pub const Host = struct {
             },
             .bluez_bonded => {
                 if (enrollment.identity != .bluez_bonded) return error.Unauthorized;
-                if (!device.paired and !device.bonded) return error.Unauthorized;
+                if (!enrollment.matchesBinding(device)) return error.Unauthorized;
             },
             .owner_confirmed => {
-                if (enrollment.identity != .local_reconciliation and enrollment.identity != .verified_device) return error.Unauthorized;
+                if (!enrollment.rotation_pending or enrollment.identity == .vendor_id) return error.Unauthorized;
+                if (enrollment.identity != .local_reconciliation) {
+                    if (device.address_type == .unknown) return error.Unauthorized;
+                    if (device.address_type == .random or enrollment.identity == .bluez_bonded or
+                        enrollment.security.require_paired or enrollment.security.require_encryption)
+                    {
+                        device = try self.pairDevice(device, now_mono_ms);
+                        if (device.address_type == .random and !device.bonded) return error.Unauthorized;
+                        if (!enrollment.rotation_pending or self.findBoundEnrollment(device) != null) return error.Unauthorized;
+                    }
+                    enrollment.pair_if_required = true;
+                }
             },
         }
         try self.bindDevice(enrollment, device, now_mono_ms);
+        if (proof == .owner_confirmed and device.address_type == .random and enrollment.identity == .verified_device) {
+            enrollment.security = .{ .require_paired = true, .require_encryption = true };
+            enrollment.identity = .bluez_bonded;
+        }
         self.stats.rotation_reconciliations += 1;
         if (enrollment.state == .failed or enrollment.state == .stale or enrollment.state == .backoff) {
             enrollment.state = .backoff;
@@ -4919,6 +5086,7 @@ const DeviceApplyOutcome = struct {
     activity: bool = false,
     connected_changed: bool = false,
     paired_changed: bool = false,
+    bonded_changed: bool = false,
     services_resolved_changed: bool = false,
     flags_changed: bool = false,
 };
@@ -4948,27 +5116,21 @@ fn parseCharacteristicFlag(flags: *CharFlags, text: []const u8) void {
         flags.notify = true;
     } else if (std.mem.eql(u8, text, "indicate")) {
         flags.indicate = true;
-    } else if (std.mem.eql(u8, text, "encrypt-read")) {
+    } else if (std.mem.eql(u8, text, "encrypt-read") or std.mem.eql(u8, text, "encrypt-authenticated-read") or std.mem.eql(u8, text, "secure-read")) {
         flags.read = true;
         flags.encrypt_read = true;
-    } else if (std.mem.eql(u8, text, "encrypt-write")) {
+    } else if (std.mem.eql(u8, text, "encrypt-notify") or std.mem.eql(u8, text, "encrypt-authenticated-notify") or std.mem.eql(u8, text, "secure-notify")) {
+        flags.notify = true;
+        flags.encrypt_notify = true;
+    } else if (std.mem.eql(u8, text, "encrypt-indicate") or std.mem.eql(u8, text, "encrypt-authenticated-indicate") or std.mem.eql(u8, text, "secure-indicate")) {
+        flags.indicate = true;
+        flags.encrypt_notify = true;
+    } else if (std.mem.eql(u8, text, "encrypt-write") or std.mem.eql(u8, text, "encrypt-authenticated-write") or std.mem.eql(u8, text, "secure-write")) {
         flags.write = true;
         flags.encrypt_write = true;
-    } else if (std.mem.eql(u8, text, "encrypt-authenticated-read")) {
-        flags.read = true;
-        flags.encrypt_read = true;
-        flags.authenticated = true;
-    } else if (std.mem.eql(u8, text, "encrypt-authenticated-write")) {
-        flags.write = true;
-        flags.encrypt_write = true;
-        flags.authenticated = true;
-    } else if (std.mem.eql(u8, text, "encrypt-write-without-response")) {
+    } else if (std.mem.eql(u8, text, "encrypt-write-without-response") or std.mem.eql(u8, text, "encrypt-authenticated-write-without-response")) {
         flags.write_no_response = true;
         flags.encrypt_write = true;
-    } else if (std.mem.eql(u8, text, "encrypt-authenticated-write-without-response")) {
-        flags.write_no_response = true;
-        flags.encrypt_write = true;
-        flags.authenticated = true;
     } else if (std.mem.eql(u8, text, "broadcast")) {
         flags.broadcast = true;
     }

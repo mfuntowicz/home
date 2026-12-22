@@ -9,6 +9,7 @@ mod replica;
 mod replication;
 mod space;
 mod tls;
+mod transport;
 
 use std::fmt;
 use std::process::ExitCode;
@@ -63,6 +64,7 @@ async fn run(mode: Mode) -> Result<(), RunError> {
         Mode::Local => local::run().await.map_err(RunError::Local),
         Mode::Connect => connect::run().await.map_err(RunError::Connect),
         Mode::Space => space::run().await.map_err(RunError::Space),
+        Mode::Transport => transport::run().await.map_err(RunError::Io),
     }
 }
 

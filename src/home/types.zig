@@ -272,9 +272,17 @@ pub const TransportRequest = struct {
     timeout_ms: u32 = 3_000,
     /// Sensitive, borrowed only until send returns. Never record header values.
     headers: []const Header = &.{},
+    /// Explicit, unauthenticated LAN HTTP only. Network transports require
+    /// exactly one peer; in-process simulators may also handle non-HTTP keys.
+    http_peer: ?HttpPeer = null,
     /// When present, authenticate this device with the vendor's TLS trust
     /// roots before sending any bytes. Never redirect a bound request.
     tls_peer: ?TlsPeer = null,
+
+    pub const HttpPeer = struct {
+        endpoint: []const u8,
+        port: u16,
+    };
 
     pub const TlsPeer = struct {
         endpoint: []const u8,
@@ -289,6 +297,7 @@ pub const TransportRequest = struct {
 };
 
 pub const TransportResponse = struct {
+    /// Response slices are borrowed until the next send or transport shutdown.
     status: u16,
     body: []const u8,
     /// Verified by the host transport, never sourced from the HTTP body.
@@ -298,6 +307,9 @@ pub const TransportResponse = struct {
 pub const Transport = struct {
     ptr: ?*anyopaque = null,
     send_fn: ?*const fn (*anyopaque, TransportRequest, *TransportResponse) DriverError!void = null,
+    /// Only deterministic in-process transports can route simulated cloud
+    /// accounts. An account ID is never a network destination.
+    simulated: bool = false,
 
     /// Bind one owned credential to every request for this instance, including
     /// stream setup and teardown. Drivers validate the secret before binding.
@@ -308,7 +320,8 @@ pub const Transport = struct {
         tls_peer: ?TransportRequest.TlsPeer = null,
 
         pub fn send(self: *const Authenticated, request: TransportRequest, response: *TransportResponse) DriverError!void {
-            if (request.headers.len != 0 or request.tls_peer != null) return error.InvalidConfig;
+            if (request.headers.len != 0 or request.tls_peer != null or request.http_peer != null) return error.InvalidConfig;
+            if (self.tls_peer == null and !self.base.simulated) return error.Unsupported;
             var bound = request;
             bound.tls_peer = self.tls_peer;
             bound.headers = &.{.{ .name = self.name, .value = self.value }};

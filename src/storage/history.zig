@@ -111,6 +111,7 @@ const Accumulator = struct {
     bucket_end_utc_ms: u64,
     effective_end_utc_ms: u64,
     sample_count: u64 = 0,
+    last_sample_utc_ms: u64 = 0,
     coverage_ms: u64 = 0,
     weighted_sum: i128 = 0,
     min_value: ?i64 = null,
@@ -248,6 +249,7 @@ const Accumulator = struct {
 
         try self.setLast(sample);
         self.sample_count += 1;
+        self.last_sample_utc_ms = t;
 
         switch (sample.value) {
             .integer => |v| {
@@ -641,8 +643,7 @@ fn lookupCapabilityKind(db: *sqlite.Db, capability_id: home.PublicId) Error!?hom
     defer stmt.finalize();
     try bindId(&stmt, 1, capability_id);
     if (!try stmt.step()) return null;
-    const text = stmt.columnText(0) orelse return error.SqliteError;
-    return std.meta.stringToEnum(home.Kind, text) orelse error.SqliteError;
+    return try capabilityKind(&stmt, 0);
 }
 
 fn decodeSampleRow(stmt: *sqlite.Stmt, allocator: std.mem.Allocator) Error!Sample {
@@ -670,49 +671,100 @@ fn decodeSampleRow(stmt: *sqlite.Stmt, allocator: std.mem.Allocator) Error!Sampl
 // Dirty tracking and summary building
 // ---------------------------------------------------------------------------
 
-pub fn markDirtyOnDb(db: *sqlite.Db, capability_id: home.PublicId, observed_utc_ms: u64) Error!void {
+pub fn markDirtyOnDb(db: *sqlite.Db, capability_id: home.PublicId, observed_utc_ms: u64, sequence: u64) Error!void {
     try validateTimestamp(observed_utc_ms);
-    const hour_start = (observed_utc_ms / hour_ms) * hour_ms;
-    const day_start = (observed_utc_ms / day_ms) * day_ms;
+    try markBuckets(db, capability_id, observed_utc_ms, observed_utc_ms);
 
-    var hourly = try db.prepare(
-        \\INSERT INTO history_dirty (capability_id, resolution, bucket_start_utc_ms, marked_utc_ms)
-        \\VALUES (?, 'hourly', ?, ?)
-        \\ON CONFLICT(capability_id, resolution, bucket_start_utc_ms) DO UPDATE SET
-        \\  marked_utc_ms = excluded.marked_utc_ms;
+    // A late sample can also change the prior value of the next occupied
+    // bucket, even across a gap. A newer sample in this hour shields it.
+    var next = try db.prepareCached(
+        \\SELECT observed_utc_ms FROM samples
+        \\WHERE capability_id = ? AND (observed_utc_ms, sequence) > (?, ?)
+        \\ORDER BY observed_utc_ms, sequence LIMIT 1;
     );
-    defer hourly.finalize();
-    try bindId(&hourly, 1, capability_id);
-    try hourly.bindU64(2, hour_start);
-    try hourly.bindU64(3, observed_utc_ms);
-    _ = try hourly.step();
+    defer next.finalize();
+    try bindId(&next, 1, capability_id);
+    try next.bindU64(2, observed_utc_ms);
+    try next.bindU64(3, sequence);
+    if (try next.step()) {
+        const following = try colU64(&next, 0);
+        if (following / hour_ms != observed_utc_ms / hour_ms) {
+            try markBuckets(db, capability_id, following, observed_utc_ms);
+        }
+    }
+}
 
-    var daily = try db.prepare(
+fn markBuckets(db: *sqlite.Db, id: home.PublicId, at: u64, changed_at: u64) Error!void {
+    // Preserve the earliest change since the last successful build. Later
+    // appends in a burst need neither a second marker nor an UPDATE.
+    var stmt = try db.prepareCached(
         \\INSERT INTO history_dirty (capability_id, resolution, bucket_start_utc_ms, marked_utc_ms)
-        \\VALUES (?, 'daily', ?, ?)
+        \\VALUES (?1, 'hourly', ?2, ?4), (?1, 'daily', ?3, ?4)
         \\ON CONFLICT(capability_id, resolution, bucket_start_utc_ms) DO UPDATE SET
-        \\  marked_utc_ms = excluded.marked_utc_ms;
+        \\  marked_utc_ms = excluded.marked_utc_ms
+        \\WHERE excluded.marked_utc_ms < history_dirty.marked_utc_ms;
     );
-    defer daily.finalize();
-    try bindId(&daily, 1, capability_id);
-    try daily.bindU64(2, day_start);
-    try daily.bindU64(3, observed_utc_ms);
-    _ = try daily.step();
+    defer stmt.finalize();
+    try bindId(&stmt, 1, id);
+    try stmt.bindU64(2, at / hour_ms * hour_ms);
+    try stmt.bindU64(3, at / day_ms * day_ms);
+    try stmt.bindU64(4, changed_at);
+    _ = try stmt.step();
 }
 
 const BuildTicket = struct {
     capability_id: home.PublicId,
     resolution: Resolution,
     bucket_start_utc_ms: u64,
+    kind: home.Kind,
+    dirty_from_utc_ms: ?u64 = null, // explicit ranges always recompute
 };
 
 const RebuildOutcome = struct {
     samples_read: u64 = 0,
     wrote: bool = false,
+    rebuilt: bool,
+    pending_utc_ms: ?u64 = null,
+};
+
+/// Writer-local, disposable exact prefixes. No rounded averages or projected
+/// durations are fed back into a later build. Eviction just costs a raw scan.
+pub const SummaryCache = struct {
+    entries: [32]Accumulator = undefined,
+    len: usize = 0,
+    next: usize = 0,
+
+    pub fn clear(self: *SummaryCache) void {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    fn find(self: *SummaryCache, ticket: BuildTicket) ?*Accumulator {
+        for (self.entries[0..self.len]) |*entry| {
+            if (entry.bucket_start_utc_ms == ticket.bucket_start_utc_ms and
+                entry.resolution == ticket.resolution and entry.capability_id.eql(ticket.capability_id)) return entry;
+        }
+        return null;
+    }
+
+    fn save(self: *SummaryCache, existing: ?*Accumulator, acc: *const Accumulator) void {
+        // Never retain an allocated symbol or a pointer to SQLite row data.
+        if (acc.last_value == null or acc.last_value.? == .symbol) {
+            if (existing) |entry| entry.sample_count = 0;
+            return;
+        }
+        const slot = existing orelse blk: {
+            const replacement = &self.entries[self.next];
+            self.next = (self.next + 1) % self.entries.len;
+            self.len = @min(self.len + 1, self.entries.len);
+            break :blk replacement;
+        };
+        slot.* = acc.*;
+    }
 };
 
 fn writeSummaryOnDb(db: *sqlite.Db, summary: *const Summary, built_utc_ms: u64) Error!void {
-    var stmt = try db.prepare(
+    var stmt = try db.prepareCached(
         \\INSERT INTO history_summaries
         \\  (capability_id, resolution, bucket_start_utc_ms, bucket_end_utc_ms, sample_count,
         \\   coverage_ms, average_micros, min_value, max_value, duration_true_ms,
@@ -763,50 +815,61 @@ fn writeSummaryOnDb(db: *sqlite.Db, summary: *const Summary, built_utc_ms: u64) 
 fn rebuildSummaryOnDb(
     db: *sqlite.Db,
     allocator: std.mem.Allocator,
-    capability_id: home.PublicId,
-    resolution: Resolution,
-    bucket_start_utc_ms: u64,
+    ticket: BuildTicket,
+    cache: *SummaryCache,
     now_ms: u64,
 ) Error!RebuildOutcome {
-    const kind = (try lookupCapabilityKind(db, capability_id)) orelse return .{};
-    const width = try resolution.bucketMs();
-    const bucket_end = std.math.add(u64, bucket_start_utc_ms, width) catch return error.InvalidArgument;
+    const capability_id = ticket.capability_id;
+    const bucket_start_utc_ms = ticket.bucket_start_utc_ms;
+    const bucket_end = try bucketEnd(ticket.resolution, bucket_start_utc_ms);
     try validateTimestamp(bucket_start_utc_ms);
     try validateTimestamp(bucket_end);
 
     const capped = if (now_ms == 0) bucket_end else @min(bucket_end, now_ms);
     const effective_end = if (capped < bucket_start_utc_ms) bucket_start_utc_ms else capped;
-    var acc = Accumulator.init(
+    const cached = cache.find(ticket);
+    // Strict inequality: corrections or new sequences at the same timestamp
+    // must be read back in (observed_utc_ms, sequence) order.
+    const extend = if (cached) |entry|
+        entry.sample_count != 0 and entry.kind == ticket.kind and
+            entry.last_sample_utc_ms <= effective_end and
+            (ticket.dirty_from_utc_ms orelse 0) > entry.last_sample_utc_ms
+    else
+        false;
+    var acc = if (extend) cached.?.* else Accumulator.init(
         allocator,
         capability_id,
-        kind,
-        resolution,
+        ticket.kind,
+        ticket.resolution,
         bucket_start_utc_ms,
         bucket_end,
         effective_end,
     );
+    acc.effective_end_utc_ms = effective_end;
     defer acc.deinit();
 
-    // The last sample before the bucket establishes the initial value/duration
-    // state and the cumulative meter baseline.
-    var prior_stmt = try db.prepare(
-        \\SELECT observed_utc_ms, sequence, value_kind, bool_value, int_value,
-        \\       symbol_value, rgb_value, quality, source
-        \\FROM samples
-        \\WHERE capability_id = ? AND observed_utc_ms < ?
-        \\ORDER BY observed_utc_ms DESC, sequence DESC
-        \\LIMIT 1;
-    );
-    defer prior_stmt.finalize();
-    try bindId(&prior_stmt, 1, capability_id);
-    try prior_stmt.bindU64(2, bucket_start_utc_ms);
-    if (try prior_stmt.step()) {
-        const prior = try decodeSampleRow(&prior_stmt, allocator);
-        defer freeValue(allocator, prior.value);
-        acc.setPrior(prior);
+    if (!extend and acc.class != .latest) {
+        // The last sample before the bucket establishes the initial
+        // value/duration state and the cumulative meter baseline.
+        var prior_stmt = try db.prepareCached(
+            \\SELECT observed_utc_ms, sequence, value_kind, bool_value, int_value,
+            \\       symbol_value, rgb_value, quality, source
+            \\FROM samples
+            \\WHERE capability_id = ? AND observed_utc_ms < ?
+            \\ORDER BY observed_utc_ms DESC, sequence DESC
+            \\LIMIT 1;
+        );
+        defer prior_stmt.finalize();
+        try bindId(&prior_stmt, 1, capability_id);
+        try prior_stmt.bindU64(2, bucket_start_utc_ms);
+        if (try prior_stmt.step()) {
+            const prior = try decodeSampleRow(&prior_stmt, allocator);
+            defer freeValue(allocator, prior.value);
+            acc.setPrior(prior);
+        }
     }
 
-    var samples_stmt = try db.prepare(
+    var samples_stmt = try db.prepareCached(
         \\SELECT observed_utc_ms, sequence, value_kind, bool_value, int_value,
         \\       symbol_value, rgb_value, quality, source
         \\FROM samples
@@ -815,28 +878,33 @@ fn rebuildSummaryOnDb(
     );
     defer samples_stmt.finalize();
     try bindId(&samples_stmt, 1, capability_id);
-    try samples_stmt.bindU64(2, bucket_start_utc_ms);
+    try samples_stmt.bindU64(2, if (extend) acc.last_sample_utc_ms + 1 else bucket_start_utc_ms);
     try samples_stmt.bindU64(3, bucket_end);
 
-    var samples_read: u64 = 0;
+    var result = RebuildOutcome{ .rebuilt = !extend };
     while (try samples_stmt.step()) {
+        const at = try colU64(&samples_stmt, 0);
+        if (now_ms != 0 and at > now_ms) {
+            result.pending_utc_ms = at;
+            break;
+        }
         const sample = try decodeSampleRow(&samples_stmt, allocator);
-        acc.add(sample) catch |err| {
-            freeValue(allocator, sample.value);
-            return err;
-        };
-        freeValue(allocator, sample.value);
-        samples_read += 1;
+        defer freeValue(allocator, sample.value);
+        try acc.add(sample);
+        result.samples_read += 1;
     }
 
+    // takeSummary projects the last segment to now and transfers last_value.
+    // Keep only the exact prefix up to the last actual observation.
+    cache.save(cached, &acc);
     const maybe_summary = try acc.takeSummary();
     if (maybe_summary) |summary_initial| {
         var summary = summary_initial;
         defer summary.deinit(allocator);
         try writeSummaryOnDb(db, &summary, now_ms);
-        return .{ .samples_read = samples_read, .wrote = true };
+        result.wrote = true;
     }
-    return .{ .samples_read = samples_read, .wrote = false };
+    return result;
 }
 
 fn collectRangeTickets(
@@ -854,11 +922,11 @@ fn collectRangeTickets(
     const width = try resolution.bucketMs();
     const fetch_limit: u64 = @as(u64, remaining) + 1;
 
-    var stmt = try db.prepare(
-        \\SELECT DISTINCT capability_id, (observed_utc_ms / ?) * ? AS bucket
-        \\FROM samples
+    var stmt = try db.prepareCached(
+        \\SELECT DISTINCT s.capability_id, (observed_utc_ms / ?) * ? AS bucket, c.kind
+        \\FROM samples s JOIN capabilities c ON c.id = s.capability_id
         \\WHERE observed_utc_ms >= ? AND observed_utc_ms < ?
-        \\  AND (? IS NULL OR capability_id = ?)
+        \\  AND (? IS NULL OR s.capability_id = ?)
         \\ORDER BY bucket ASC, capability_id ASC
         \\LIMIT ?;
     );
@@ -889,15 +957,22 @@ fn collectRangeTickets(
             .capability_id = .{ .bytes = cap_bytes },
             .resolution = resolution,
             .bucket_start_utc_ms = bucket,
+            .kind = try capabilityKind(&stmt, 2),
         });
         accepted += 1;
     }
+}
+
+fn capabilityKind(stmt: *sqlite.Stmt, col: c_int) Error!home.Kind {
+    const text = stmt.columnText(col) orelse return error.SqliteError;
+    return std.meta.stringToEnum(home.Kind, text) orelse error.SqliteError;
 }
 
 pub fn buildSummariesOnDb(
     db: *sqlite.Db,
     allocator: std.mem.Allocator,
     options: BuildOptions,
+    cache: *SummaryCache,
 ) Error!BuildReport {
     if (options.max_buckets == 0) return error.InvalidArgument;
     const range_mode = options.range_start_utc_ms != null or options.range_end_utc_ms != null;
@@ -936,13 +1011,14 @@ pub fn buildSummariesOnDb(
             if (resolution == .raw) return error.InvalidArgument;
             break :blk resolution.name();
         } else null;
-        var stmt = try db.prepare(
-            \\SELECT capability_id, resolution, bucket_start_utc_ms
-            \\FROM history_dirty
-            \\WHERE (? IS NULL OR capability_id = ?)
-            \\  AND (? IS NULL OR resolution = ?)
-            \\ORDER BY bucket_start_utc_ms ASC, capability_id ASC, resolution ASC
-            \\LIMIT ?;
+        var stmt = try db.prepareCached(
+            \\SELECT d.capability_id, d.resolution, d.bucket_start_utc_ms, d.marked_utc_ms, c.kind
+            \\FROM history_dirty d JOIN capabilities c ON c.id = d.capability_id
+            \\WHERE (? IS NULL OR d.capability_id = ?)
+            \\  AND (? IS NULL OR d.resolution = ?)
+            \\  AND (?5 = 0 OR (d.marked_utc_ms <= ?5 AND d.bucket_start_utc_ms <= ?5))
+            \\ORDER BY d.bucket_start_utc_ms ASC, d.capability_id ASC, d.resolution ASC
+            \\LIMIT ?6;
         );
         defer stmt.finalize();
         if (options.capability_id) |cap| {
@@ -960,7 +1036,8 @@ pub fn buildSummariesOnDb(
             try stmt.bindNull(3);
             try stmt.bindNull(4);
         }
-        try stmt.bindU64(5, @as(u64, max_buckets) + 1);
+        try stmt.bindU64(5, options.now_ms);
+        try stmt.bindU64(6, @as(u64, max_buckets) + 1);
         while (try stmt.step()) {
             if (tickets.items.len >= max_buckets) {
                 report.has_more = true;
@@ -975,24 +1052,38 @@ pub fn buildSummariesOnDb(
                 .capability_id = .{ .bytes = cap_bytes },
                 .resolution = resolution,
                 .bucket_start_utc_ms = bucket,
+                .dirty_from_utc_ms = try colU64(&stmt, 3),
+                .kind = try capabilityKind(&stmt, 4),
             });
         }
     }
 
+    var rebuilds: u64 = 0;
     for (tickets.items) |ticket| {
-        const outcome = try rebuildSummaryOnDb(
-            db,
-            allocator,
-            ticket.capability_id,
-            ticket.resolution,
-            ticket.bucket_start_utc_ms,
-            options.now_ms,
-        );
+        const outcome = try rebuildSummaryOnDb(db, allocator, ticket, cache, options.now_ms);
+        if (outcome.rebuilt) rebuilds += 1;
         report.buckets_processed += 1;
         report.samples_read += outcome.samples_read;
         if (outcome.wrote) report.summaries_written += 1;
 
-        var del = try db.prepare(
+        if (outcome.pending_utc_ms) |next| {
+            // A future-dated sample was deliberately excluded. Keep it due
+            // across restarts without making it crowd out ready buckets.
+            var pending = try db.prepareCached(
+                \\INSERT INTO history_dirty (capability_id, resolution, bucket_start_utc_ms, marked_utc_ms)
+                \\VALUES (?, ?, ?, ?)
+                \\ON CONFLICT(capability_id, resolution, bucket_start_utc_ms) DO UPDATE SET
+                \\  marked_utc_ms = excluded.marked_utc_ms;
+            );
+            defer pending.finalize();
+            try bindId(&pending, 1, ticket.capability_id);
+            try pending.bindText(2, ticket.resolution.name());
+            try pending.bindU64(3, ticket.bucket_start_utc_ms);
+            try pending.bindU64(4, next);
+            _ = try pending.step();
+            continue;
+        }
+        var del = try db.prepareCached(
             \\DELETE FROM history_dirty
             \\WHERE capability_id = ? AND resolution = ? AND bucket_start_utc_ms = ?;
         );
@@ -1004,14 +1095,14 @@ pub fn buildSummariesOnDb(
         if (db.changes() > 0) report.dirty_cleared += 1;
     }
 
-    try db.exec("INSERT OR IGNORE INTO history_counters (id) VALUES (1);");
-    var counters = try db.prepare(
-        \\UPDATE history_counters
-        \\SET summary_rebuilds = summary_rebuilds + ?, last_build_utc_ms = ?
-        \\WHERE id = 1;
+    var counters = try db.prepareCached(
+        \\INSERT INTO history_counters (id, summary_rebuilds, last_build_utc_ms) VALUES (1, ?, ?)
+        \\ON CONFLICT(id) DO UPDATE SET
+        \\  summary_rebuilds = history_counters.summary_rebuilds + excluded.summary_rebuilds,
+        \\  last_build_utc_ms = excluded.last_build_utc_ms;
     );
     defer counters.finalize();
-    try counters.bindU64(1, report.buckets_processed);
+    try counters.bindU64(1, rebuilds);
     try counters.bindU64(2, options.now_ms);
     _ = try counters.step();
 

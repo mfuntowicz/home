@@ -34,8 +34,8 @@ fn validateCandidate(candidate: h.Candidate) bool {
     }
     if (ad.addresses.len == 0 or !codec.portAllowed(ad.port)) return false;
     for (ad.addresses) |address| {
-        if (!codec.validEndpoint(address)) return false;
-    }
+        if (codec.validEndpoint(address)) break;
+    } else return false;
     const bridge_id = codec.extractBridgeId(ad.attributes) orelse return false;
     if (candidate.hint) |hint| {
         if (hint.external_id) |id| {
@@ -53,14 +53,44 @@ fn failure(flow: *h.Flow, message: []const u8, recoverable: bool) h.Step {
     } };
 }
 
+fn selectBridge(flow: *h.Flow, bridge_id: []const u8) h.DriverError!?[]const u8 {
+    const addresses = flow.candidate.advertisement.addresses;
+    var first: ?[]const u8 = null;
+    for (addresses) |address| {
+        if (!codec.validEndpoint(address)) continue;
+        if (first != null) break;
+        first = address;
+    } else return first;
+
+    // A pairing POST may have succeeded despite a timeout. Only probe using
+    // idempotent, unauthenticated GETs; send the POST once to the verified peer.
+    for (addresses) |address| {
+        if (!codec.validEndpoint(address)) continue;
+        var response: h.TransportResponse = .{ .status = 0, .body = "" };
+        flow.transport.send(.{
+            .key = "GET /api/config",
+            .tls_peer = .{ .endpoint = address, .port = 443, .external_id = bridge_id },
+        }, &response) catch |err| switch (err) {
+            error.Offline, error.Timeout, error.Transport, error.InvalidConfig, error.InvalidResponse, error.Unauthorized => continue,
+            else => return err,
+        };
+        if (response.status == 200 and std.ascii.eqlIgnoreCase(bridge_id, response.verified_peer_id orelse continue)) return address;
+    }
+    return null;
+}
+
 fn pair(flow: *h.Flow) h.DriverError!h.Step {
     const ad = flow.candidate.advertisement;
-    const bridge_id = codec.extractBridgeId(ad.attributes).?;
+    // The TXT value is hexadecimal in either case; the certificate CN is
+    // lowercase and the transport intentionally performs an exact match.
+    var canonical: [16]u8 = undefined;
+    const bridge_id = std.ascii.lowerString(&canonical, codec.extractBridgeId(ad.attributes).?);
+    const endpoint = try selectBridge(flow, bridge_id) orelse return failure(flow, pairing_failed_message, true);
     var response: h.TransportResponse = .{ .status = 0, .body = "" };
     flow.transport.send(.{
         .key = "POST /api",
         .body = "{\"devicetype\":\"home#homed\"}",
-        .tls_peer = .{ .endpoint = ad.addresses[0], .port = 443, .external_id = bridge_id },
+        .tls_peer = .{ .endpoint = endpoint, .port = 443, .external_id = bridge_id },
     }, &response) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return failure(flow, pairing_failed_message, true),
@@ -83,6 +113,8 @@ fn pair(flow: *h.Flow) h.DriverError!h.Step {
     if (!validCredential(username)) return failure(flow, pairing_failed_message, true);
     return .{ .completion = .{
         .token = flow.nextToken(),
+        .endpoint = endpoint,
+        .port = 443,
         .secret_key = credential_key,
         .secret_value = username,
     } };
@@ -112,7 +144,7 @@ pub fn setup(flow: *h.Flow, input: h.Input) h.DriverError!h.Step {
 test "setup prompts for bridge button and completes only with verified candidate" {
     const fx = @import("fixtures.zig");
     const root = @import("root.zig");
-    const addresses = [_][]const u8{ "192.0.2.10", "2001:db8::10" };
+    const addresses = [_][]const u8{ "169.254.10.59", "192.0.2.10" };
     const candidate = h.Candidate{ .advertisement = .{
         .transport = .mdns,
         .service_type = "_hue._tcp.local.",
@@ -147,6 +179,7 @@ test "setup prompts for bridge button and completes only with verified candidate
     try std.testing.expectEqual(@as(usize, 1), transport.requestCount());
     try std.testing.expectEqualStrings("{\"devicetype\":\"home#homed\"}", transport.lastRequest().?.body);
     try std.testing.expectEqualStrings(credential_key, confirmed.completion.secret_key.?);
+    try std.testing.expectEqualStrings("192.0.2.10", confirmed.completion.endpoint.?);
     try std.testing.expectEqualStrings(transport.expected_application_key, confirmed.completion.secret_value.?);
 
     var retry_flow = fx.FakeFlow{};
@@ -163,6 +196,54 @@ test "setup prompts for bridge button and completes only with verified candidate
     const cancelled = try retry_flow.dispatchSetup(root, .cancel);
     try std.testing.expect(cancelled == .failure);
     try std.testing.expect(!cancelled.failure.recoverable);
+}
+
+test "Hue skips an invalid first probe and never replays a possibly delivered pairing POST" {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    const Probe = struct {
+        const ula = "fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f";
+        posts: usize = 0,
+        probes: usize = 0,
+        malformed_first: bool,
+
+        fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const peer = request.tls_peer orelse return error.Unauthorized;
+            if (request.headers.len != 0 or !std.mem.eql(u8, peer.external_id, fx.primary_bridge_id)) return error.Unauthorized;
+            if (std.mem.eql(u8, request.key, "GET /api/config")) {
+                self.probes += 1;
+                if (!std.mem.eql(u8, peer.endpoint, ula)) {
+                    if (self.malformed_first) return error.InvalidResponse;
+                    return error.Offline;
+                }
+                response.* = .{ .status = 200, .body = "{}", .verified_peer_id = fx.primary_bridge_id };
+                return;
+            }
+            self.posts += 1;
+            if (!std.mem.eql(u8, peer.endpoint, ula) or !std.mem.eql(u8, request.key, "POST /api")) return error.Unauthorized;
+            if (!self.malformed_first) return error.Timeout;
+            response.* = .{ .status = 200, .body = fx.pairing_success, .verified_peer_id = fx.primary_bridge_id };
+        }
+    };
+    for ([_]bool{ false, true }) |malformed_first| {
+        var probe = Probe{ .malformed_first = malformed_first };
+        var flow = fx.FakeFlow{};
+        flow.init(integration_id, .{ .advertisement = .{
+            .transport = .mdns, .service_type = "_hue._tcp.local.", .instance_name = "Hue",
+            .addresses = &.{ "192.0.2.10", Probe.ula, "192.0.2.11" }, .port = 443, .attributes = fx.discovery_txt,
+        } });
+        flow.flow.transport = .{ .ptr = &probe, .send_fn = Probe.send };
+        _ = try flow.dispatchSetup(root, .start);
+        const step = try flow.dispatchSetup(root, .{ .confirmation = .{ .token = flow.current_token.? } });
+        if (malformed_first) {
+            try std.testing.expectEqualStrings(Probe.ula, step.completion.endpoint.?);
+        } else {
+            try std.testing.expect(step == .failure and step.failure.recoverable);
+        }
+        try std.testing.expectEqual(@as(usize, 2), probe.probes);
+        try std.testing.expectEqual(@as(usize, 1), probe.posts);
+    }
 }
 
 test "Hue pairing rejects unverified peers, link errors, malformed successes and timeouts without replay" {

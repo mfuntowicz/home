@@ -1,9 +1,18 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use rustls::crypto::aws_lc_rs;
-use rustls::crypto::CryptoProvider;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
+    SignatureScheme, SupportedCipherSuite,
+};
+use tokio::net::TcpStream;
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use x509_cert::Certificate;
+use x509_cert::der::{Decode, asn1::ObjectIdentifier};
+use x509_cert::ext::pkix::{SubjectAltName, name::GeneralName};
 
 /// TLS configuration failures that prevent the process from serving or connecting.
 #[derive(Debug)]
@@ -48,7 +57,9 @@ impl From<rustls::Error> for TlsError {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(aws_lc_rs::default_provider())
+    let mut provider = aws_lc_rs::default_provider();
+    provider.cipher_suites.retain(|suite| matches!(suite, SupportedCipherSuite::Tls13(_)));
+    Arc::new(provider)
 }
 
 /// Builds the outbound TLS client configuration.
@@ -92,6 +103,123 @@ pub fn server_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, Tl
     config.max_early_data_size = 0;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
+}
+
+// One verifier per explicit LAN identity. Some bridges send only a leaf
+// issued by an unavailable vendor root. The trust decision here is the
+// configured exact device name plus TLS proof of key possession, not a
+// publicly trusted issuer. Never install this verifier on a shared client.
+struct DeviceVerifier {
+    expected: String,
+    verified: OnceLock<String>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for DeviceVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceVerifier")
+    }
+}
+
+impl ServerCertVerifier for DeviceVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let cert = Certificate::from_der(leaf.as_ref()).map_err(|_| CertificateError::BadEncoding)?;
+        let tbs = cert.tbs_certificate();
+        let validity = tbs.validity();
+        if now.as_secs() < validity.not_before.to_unix_duration().as_secs() {
+            return Err(CertificateError::NotValidYet.into());
+        }
+        if now.as_secs() > validity.not_after.to_unix_duration().as_secs() {
+            return Err(CertificateError::Expired.into());
+        }
+
+        const CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+        if tbs.subject().iter().filter(|attr| attr.oid == CN).count() != 1 {
+            return Err(CertificateError::NotValidForName.into());
+        }
+        let cn = tbs.subject().common_name()
+            .map_err(|_| CertificateError::BadEncoding)?
+            .ok_or(CertificateError::NotValidForName)?;
+        let name = cn.value();
+        if name != self.expected {
+            return Err(CertificateError::NotValidForName.into());
+        }
+        if let Some((_, san)) = tbs.get_extension::<SubjectAltName>()
+            .map_err(|_| CertificateError::BadEncoding)?
+        {
+            let names = san.as_ref();
+            if names.is_empty() || !names.iter().all(|entry| {
+                matches!(entry, GeneralName::DnsName(dns) if dns.as_str() == self.expected)
+            }) {
+                return Err(CertificateError::NotValidForName.into());
+            }
+        }
+        if tbs.subject() == tbs.issuer() {
+            // A self-signed leaf must actually verify with its own key.
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(leaf.as_ref()))?;
+            rustls::client::verify_server_cert_signed_by_trust_anchor(
+                &rustls::server::ParsedCertificate::try_from(leaf)?,
+                &roots, &[], now, self.algorithms.all,
+            )?;
+        }
+        self.verified.set(name.into_owned())
+            .map_err(|_| CertificateError::ApplicationVerificationFailure)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// Return the leaf's actual CN only after rustls has verified the handshake.
+pub(crate) async fn connect_device(
+    tcp: TcpStream,
+    name: ServerName<'static>,
+    external_id: String,
+) -> Result<(TlsStream<TcpStream>, String), TlsError> {
+    let provider = aws_lc_rs::default_provider();
+    let verifier = Arc::new(DeviceVerifier {
+        expected: external_id,
+        verified: OnceLock::new(),
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    let stream = TlsConnector::from(Arc::new(config)).connect(name, tcp).await?;
+    let identity = verifier.verified.get().ok_or(TlsError::NoCertificates)?;
+    Ok((stream, identity.clone()))
 }
 
 #[cfg(test)]

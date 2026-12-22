@@ -633,6 +633,7 @@ fn completeForm(flow: *h.Flow, values: []const h.FieldValue) h.DriverError!h.Ste
     };
     if (settings.len > codec.max_settings_bytes) return failure(flow, invalid_fields_message, true);
     const cloud = std.mem.eql(u8, findValue(values, field_protocol).?.@"enum", "onecta_cloud");
+    if (cloud and !flow.transport.simulated) return failure(flow, "ONECTA cloud transport is unavailable.", true);
     const port: ?u16 = if (cloud) null else if (textValue(values, field_port)) |text| parsePortText(text).? else 80;
     return .{ .completion = .{
         .token = flow.nextToken(),

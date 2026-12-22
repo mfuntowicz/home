@@ -2,24 +2,19 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Semaphore};
-use tokio_rustls::server::{TlsAcceptor, TlsStream};
+use tokio::net::TcpListener;
+use tokio_rustls::server::TlsAcceptor;
 
 use crate::api::{self, ApiConfig, AppState};
 use crate::auth::{AuthConfig, AuthError, AuthService, SystemClock};
 use crate::ipc_client::{IpcClient, IpcConfig};
+use crate::mode::TlsListener;
 use crate::tls;
 
 const DEFAULT_LOCAL_ADDR: &str = "127.0.0.1:8787";
 const DEFAULT_STATIC_DIR: &str = "ui/build";
 const DEFAULT_LOCAL_SOCKET: &str = "/run/homed/local.sock";
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PENDING_TLS_CONNECTIONS: usize = 64;
-const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 
 #[derive(Debug)]
 pub enum LocalError {
@@ -231,84 +226,6 @@ fn config_from_env() -> Result<LocalConfig, LocalError> {
         machine_token,
         enrollment_code,
     })
-}
-
-struct TlsListener {
-    tcp: TcpListener,
-    acceptor: TlsAcceptor,
-    ready_tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
-    ready_rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-    handshakes: Arc<Semaphore>,
-}
-
-impl TlsListener {
-    fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
-        let (ready_tx, ready_rx) = mpsc::channel(MAX_PENDING_TLS_CONNECTIONS);
-        Self {
-            tcp,
-            acceptor,
-            ready_tx,
-            ready_rx,
-            handshakes: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
-        }
-    }
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            tokio::select! {
-                ready = self.ready_rx.recv() => {
-                    match ready {
-                        Some(connection) => return connection,
-                        None => {
-                            tracing::error!("local TLS connection channel closed");
-                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                        }
-                    }
-                }
-                accepted = self.tcp.accept() => {
-                    match accepted {
-                        Err(err) => {
-                            tracing::warn!(error = %err, "local TCP accept failed");
-                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                        }
-                        Ok((stream, addr)) => {
-                            let Ok(permit) = self.handshakes.clone().acquire_owned().await else {
-                                tracing::error!("local TLS handshake semaphore closed");
-                                continue;
-                            };
-                            let acceptor = self.acceptor.clone();
-                            let ready_tx = self.ready_tx.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                                    Ok(Ok(tls_stream)) => {
-                                        if ready_tx.send((tls_stream, addr)).await.is_err() {
-                                            tracing::debug!("local TLS listener receiver stopped");
-                                        }
-                                    }
-                                    Ok(Err(err)) => {
-                                        tracing::debug!(error = %err, %addr, "TLS handshake failed");
-                                    }
-                                    Err(_) => {
-                                        tracing::debug!(%addr, "TLS handshake timed out");
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.tcp.local_addr()
-    }
 }
 
 async fn shutdown_signal() {

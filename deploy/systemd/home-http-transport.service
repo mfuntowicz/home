@@ -1,0 +1,44 @@
+[Unit]
+Description=Home outbound device transport (home-http transport)
+Documentation=file:/opt/home/docs/systemd.md
+After=network.target
+Before=homed.service
+
+[Service]
+Type=exec
+User=home-http-transport
+Group=home-http-transport
+# homed belongs to this private group via home-users.conf.
+RuntimeDirectory=home-http-transport
+RuntimeDirectoryMode=0750
+Environment=HOME_HTTP_TRANSPORT_SOCKET=/run/home-http-transport/transport.sock
+EnvironmentFile=/etc/home/home-http-transport.env
+ExecStart=/opt/home/bin/home-http transport
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0007
+LimitCORE=0
+LimitNOFILE=256
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SocketBindDeny=any
+ReadWritePaths=/run/home-http-transport
+
+[Install]
+WantedBy=multi-user.target

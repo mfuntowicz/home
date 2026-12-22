@@ -740,10 +740,10 @@ test "engine busy command overload exposes gaps and counters" {
     const allocator = testing.allocator;
     const FakePersistence = struct {
         intents: usize = 0,
-        fn persistIntent(ctx: *anyopaque, record: *const CommandRecord) commands.PersistenceError!void {
-            _ = record;
+        fn persistIntent(ctx: *anyopaque, record: *const CommandRecord) commands.PersistenceError!commands.IntentResult {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.intents += 1;
+            return .{ .inserted = true, .status = record.status };
         }
         fn port(self: *@This()) Persistence {
             return .{ .ptr = self, .persist_intent_fn = persistIntent };

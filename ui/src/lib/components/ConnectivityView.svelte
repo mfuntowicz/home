@@ -12,6 +12,7 @@
     remoteCredentialDisplay,
     remoteGrantDisplay,
     remoteKillSwitchLabel,
+    remotePolicyEditable,
     remoteTargetOptions,
     validateRemoteEnrollmentFinish,
     validateRemoteEnrollmentStart,
@@ -56,7 +57,7 @@
       : "never",
   );
 
-  let remoteStatus = $state<RemoteStatusResponse | null>(null);
+  let remoteStatus = $state.raw<RemoteStatusResponse | null>(null);
   let remoteLoading = $state(false);
   let remoteError = $state<string | null>(null);
   let remoteNotice = $state<string | null>(null);
@@ -76,6 +77,9 @@
   let selectedTargets = $state<Record<string, ApiValue[]>>({});
   let textValues = $state<Record<string, string>>({});
   let remoteInitialized = $state(false);
+  let remoteBusy = $derived(remoteLoading || policyBusy || killBusy);
+  let policyDisabled = $derived(!remotePolicyEditable(remoteStatus, status.stale, remoteBusy));
+  let authorizationDisabled = $derived(policyDisabled || !remoteStatus?.enabled || enrollmentBusy);
 
   $effect(() => {
     if (remoteAdminVisible && !remoteInitialized) {
@@ -149,6 +153,7 @@
 
   function applyRemoteStatus(next: RemoteStatusResponse): void {
     remoteStatus = next;
+    if (next.kill_switch || !next.enabled) clearChallenge();
     policyEnabled = next.enabled;
     const nextSelected: Record<string, ApiValue[]> = {};
     const nextText: Record<string, string> = {};
@@ -184,6 +189,7 @@
       const next = await client.getRemoteStatus();
       applyRemoteStatus(next);
     } catch (cause) {
+      remoteStatus = null;
       remoteError = describeError(cause);
     } finally {
       remoteLoading = false;
@@ -191,6 +197,7 @@
   }
 
   async function savePolicy(): Promise<void> {
+    if (policyDisabled) return;
     remoteError = null;
     remoteNotice = null;
     let request;
@@ -220,7 +227,7 @@
 
   async function toggleKillSwitch(): Promise<void> {
     const current = remoteStatus;
-    if (current === null) {
+    if (current === null || remoteBusy || status.stale) {
       return;
     }
     remoteError = null;
@@ -230,10 +237,12 @@
       await client.setRemoteKillSwitch(killSwitchRequest(current.kill_switch));
       clearChallenge();
       remoteNotice = current.kill_switch
-        ? "Kill switch released."
+        ? "Kill switch released; remote control remains disabled."
         : "Kill switch engaged; grants revoked and connector stopped.";
       await loadRemoteStatus();
     } catch (cause) {
+      // A lost response does not imply the switch stayed released.
+      remoteStatus = null;
       remoteError = describeError(cause);
     } finally {
       killBusy = false;
@@ -262,7 +271,7 @@
   }
 
   async function startEnrollment(): Promise<void> {
-    if (enrollmentBusy || status.stale) return;
+    if (authorizationDisabled) return;
     clearChallenge();
     remoteNotice = null;
     enrollmentError = null;
@@ -293,7 +302,7 @@
 
   async function finishEnrollment(): Promise<void> {
     const pending = challenge;
-    if (!pending || enrollmentBusy || !fingerprintConfirmed || status.stale) return;
+    if (!pending || authorizationDisabled || !fingerprintConfirmed) return;
     enrollmentError = null;
     remoteError = null;
     enrollmentBusy = true;
@@ -301,7 +310,7 @@
       const assertion = pending.origin === window.location.origin
         ? await getRemoteAssertion(pending)
         : parseRemoteAssertionText(assertionText);
-      if (challenge !== pending || status.stale) {
+      if (challenge !== pending || policyDisabled || !remoteStatus?.enabled) {
         throw new Error("The challenge changed or the connection is stale. Start again.");
       }
       const request = validateRemoteEnrollmentFinish({
@@ -382,14 +391,14 @@
         <div class="row">
           <button
             type="button"
-            disabled={remoteLoading}
+            disabled={remoteBusy}
             onclick={() => void loadRemoteStatus()}
           >
             {remoteLoading ? "Refreshing…" : "Refresh remote status"}
           </button>
           <button
             type="button"
-            disabled={killBusy || remoteLoading || status.stale || remoteStatus === null}
+            disabled={remoteBusy || status.stale || remoteStatus === null}
             onclick={() => void toggleKillSwitch()}
           >
             {remoteKillSwitchLabel(remoteStatus?.kill_switch === true)}
@@ -422,21 +431,22 @@
           <dt>Policy version</dt>
           <dd class="mono">{remoteStatus.policy_version}</dd>
         </dl>
+        {#if remoteStatus.kill_switch}
+          <p class="hint">Release the kill switch before editing remote policy.</p>
+        {/if}
 
         <form
           class="policy-form"
           onsubmit={(event) => {
             event.preventDefault();
-            if (!status.stale) {
-              void savePolicy();
-            }
+            void savePolicy();
           }}
         >
           <label class="inline-field">
             <input
               type="checkbox"
               checked={policyEnabled}
-              disabled={policyBusy || remoteLoading || status.stale}
+              disabled={policyDisabled}
               onchange={(event) => (policyEnabled = event.currentTarget.checked)}
             />
             Enable remote control for selected targets
@@ -452,7 +462,7 @@
                     <input
                       type="checkbox"
                       checked={isTargetSelected(option.target)}
-                      disabled={policyBusy || remoteLoading || status.stale}
+                      disabled={policyDisabled}
                       onchange={() => toggleTarget(option)}
                     />
                     <span>{option.label}</span>
@@ -466,7 +476,7 @@
                             <input
                               type="checkbox"
                               checked={selectedValues(option.target).includes(choice.value)}
-                              disabled={policyBusy || remoteLoading || status.stale}
+                              disabled={policyDisabled}
                               onchange={() => toggleBooleanValue(option.target, choice.value)}
                             />
                             {choice.label}
@@ -480,7 +490,7 @@
                             <input
                               type="checkbox"
                               checked={selectedValues(option.target).includes(choice.value)}
-                              disabled={policyBusy || remoteLoading || status.stale}
+                              disabled={policyDisabled}
                               onchange={() => toggleClimateValue(option.target, choice.value)}
                             />
                             {choice.label}
@@ -493,7 +503,7 @@
                         <input
                           type="text"
                           value={textFor(option.target)}
-                          disabled={policyBusy || remoteLoading || status.stale}
+                          disabled={policyDisabled}
                           oninput={(event) => updateTextValue(option.target, event.currentTarget.value)}
                         />
                       </label>
@@ -505,7 +515,7 @@
           {/if}
 
           <div class="row">
-            <button type="submit" disabled={policyBusy || remoteLoading || status.stale}>
+            <button type="submit" disabled={policyDisabled}>
               {policyBusy ? "Saving…" : "Save remote policy"}
             </button>
           </div>
@@ -593,7 +603,7 @@
       <div class="row">
         <button
           type="button"
-          disabled={enrollmentBusy || status.stale || !credentialId || !origin || !rpId}
+          disabled={authorizationDisabled || !credentialId || !origin || !rpId}
           onclick={() => void startEnrollment()}
         >
           {enrollmentBusy ? "Working…" : challenge ? "Start a new challenge" : "Start authorization"}
@@ -651,7 +661,7 @@
           <div class="row">
             <button
               type="button"
-              disabled={enrollmentBusy || status.stale || !fingerprintConfirmed ||
+              disabled={authorizationDisabled || !fingerprintConfirmed ||
                 (challenge.origin !== window.location.origin && !assertionText.trim())}
               onclick={() => void finishEnrollment()}
             >

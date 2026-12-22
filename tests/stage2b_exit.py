@@ -27,7 +27,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import stat
 import struct
 import subprocess
@@ -35,6 +34,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from harness_db import open_readonly
 
 REPO = Path(__file__).resolve().parent.parent
 ZIG = Path.home() / ".zig" / "latest" / "zig"
@@ -350,7 +351,7 @@ def setup_advance(rpc, setup_id, step_token, input_value, request_id):
 
 
 def db_instance_rows(db_path):
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         return conn.execute(
             "SELECT lower(hex(id)), integration, external_id, config_json, secret_ref "
@@ -361,7 +362,7 @@ def db_instance_rows(db_path):
 
 
 def db_device_capability_map(db_path):
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         rows = conn.execute(
             "SELECT d.external_device_id, lower(hex(d.id)), c.kind, c.endpoint, lower(hex(c.id)) "

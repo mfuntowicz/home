@@ -16,7 +16,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -27,6 +26,8 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+from harness_db import open_readonly
 
 REPO = Path(__file__).resolve().parent.parent
 HOMED = REPO / "zig-out" / "bin" / "homed"
@@ -381,9 +382,10 @@ def connect_ipc(proc, sock_path, log_path, timeout=20.0):
     raise ExitTestFailure(f"timed out waiting for IPC socket {sock_path}: {last_error}")
 
 
-def wait_until(predicate, timeout, label, interval=0.05):
+def wait_until(predicate, timeout, label, interval=0.05, *, clock_path=None):
     deadline = time.monotonic() + timeout
     last_value = None
+    clock = read_json(clock_path) if clock_path is not None else None
     while time.monotonic() < deadline:
         try:
             value = predicate()
@@ -392,6 +394,11 @@ def wait_until(predicate, timeout, label, interval=0.05):
                 return value
         except Exception as exc:  # pragma: no cover - diagnostic
             last_value = repr(exc)
+        if clock is not None:
+            # Drive maintenance and upload backoff without crossing a UTC
+            # partition or changing receipt timestamps. Timeout stays real.
+            clock["mono_ms"] += 250
+            atomic_write_json(clock_path, clock)
         time.sleep(interval)
     raise ExitTestFailure(f"timed out waiting for {label}: last={last_value!r}")
 
@@ -420,7 +427,8 @@ def initial_sim_state(lamp_on=False, motion=False, motion_valid=True, lux=10):
 
 
 def write_clock(paths, utc_ms):
-    mono_ms = MONO_BASE + (utc_ms - UTC_BASE)
+    previous = read_json(paths["clock"])
+    mono_ms = previous["mono_ms"] + (utc_ms - previous["utc_ms"])
     atomic_write_json(paths["clock"], {"mono_ms": mono_ms, "utc_ms": utc_ms})
 
 
@@ -447,12 +455,8 @@ def advance(paths, utc_ms, lamp=None, motion=None, motion_valid=None, lux=None):
         mutate_state(paths, lamp=lamp, motion=motion, motion_valid=motion_valid, lux=lux)
 
 
-def db_connect(path):
-    return sqlite3.connect(str(path), timeout=10.0)
-
-
 def db_scalar(path, sql, params=()):
-    conn = db_connect(path)
+    conn = open_readonly(path)
     try:
         return conn.execute(sql, params).fetchone()[0]
     finally:
@@ -562,7 +566,7 @@ def wait_snapshot_ready(rpc, timeout=20.0):
 
 
 def cap_id_hex(paths, endpoint):
-    conn = db_connect(paths["db"])
+    conn = open_readonly(paths["db"])
     try:
         row = conn.execute(
             "SELECT c.id FROM capabilities c "
@@ -583,7 +587,7 @@ def wait_archive_job(paths, status, timeout=20.0):
             "SELECT count(*) FROM archive_jobs WHERE status = ?;",
             (status,),
         ) >= 1
-    return wait_until(found, timeout, f"archive job with status {status}")
+    return wait_until(found, timeout, f"archive job with status {status}", clock_path=paths["clock"])
 
 
 def wait_spool_file(paths, timeout=20.0):
@@ -593,7 +597,7 @@ def wait_spool_file(paths, timeout=20.0):
             return files if files else None
         except OSError:
             return None
-    return wait_until(found, timeout, "spool sealed file")
+    return wait_until(found, timeout, "spool sealed file", clock_path=paths["clock"])
 
 
 def run_homed_cli(args, env_extra=None, timeout=30):
@@ -612,7 +616,7 @@ def run_homed_cli(args, env_extra=None, timeout=30):
 
 
 def archive_rows(path):
-    db = db_connect(path)
+    db = open_readonly(path)
     try:
         jobs = set(db.execute("SELECT id, status, sha256_hex FROM archive_jobs"))
         records = set(db.execute("SELECT commit_seq, stream, kind FROM archive_records"))
@@ -622,7 +626,7 @@ def archive_rows(path):
 
 
 def check_publication(paths, hub):
-    db = db_connect(paths["db"])
+    db = open_readonly(paths["db"])
     try:
         jobs = db.execute(
             "SELECT stream, day_utc, part, sha256_hex, spool_path, status FROM archive_jobs"
@@ -688,7 +692,7 @@ def main():
         advance(base_off, UTC_BASE + 1000, motion=True, lux=10)
         wait_until(lambda: db_scalar(base_off["db"],
                    "SELECT count(*) FROM events WHERE kind = 'rule_decision';") >= 1,
-                   20, "rule decision event (export off)")
+                   20, "rule decision event (export off)", clock_path=base_off["clock"])
         # Advance past the day boundary so the completed day seals locally.
         advance(base_off, UTC_BASE + DAY_MS + 2000)
         wait_spool_file(base_off)
@@ -721,7 +725,7 @@ def main():
         advance(base, UTC_BASE + 1000, motion=True, lux=10)
         wait_until(lambda: db_scalar(base["db"],
                    "SELECT count(*) FROM events WHERE kind = 'rule_decision';") >= 1,
-                   20, "hallway rule decision")
+                   20, "hallway rule decision", clock_path=base["clock"])
         # Seal the completed day.
         advance(base, UTC_BASE + DAY_MS + 2000)
         spool_files = wait_spool_file(base)
@@ -731,7 +735,7 @@ def main():
         # manifest is guaranteed to be the last commit, not a mid-publish read.
         wait_until(lambda: db_scalar(base["db"],
                    "SELECT count(*) FROM archive_jobs WHERE status = 'sealed';") == 0,
-                   30, "all archive jobs published")
+                   30, "all archive jobs published", clock_path=base["clock"])
 
         check_publication(base, hub_state)
 
@@ -742,8 +746,9 @@ def main():
         purge_time = UTC_BASE + DAY_MS + 2000 + TEN_YEARS_MS
         advance(base, purge_time)
         wait_until(lambda: db_scalar(base["db"],
-                   "SELECT last_purge_utc_ms FROM history_counters WHERE id = 1") >= purge_time,
-                   30, "ten-year purge")
+                   "SELECT last_purge_utc_ms FROM history_counters WHERE id = 1") >= purge_time
+                   and db_scalar(base["db"], "SELECT count(*) FROM events WHERE id = ?", (decision,)) == 0,
+                   30, "ten-year purge", clock_path=base["clock"])
         code = stop_homed(proc, log_handle, conn)
         check(code == 0, "homed exits cleanly in archive phase", f"code={code}")
         check(db_scalar(base["db"], "SELECT count(*) FROM events WHERE id = ?", (decision,)) == 0,
@@ -794,11 +799,11 @@ def main():
         advance(base_ds, UTC_BASE + 1000, motion=True, lux=10)
         wait_until(lambda: db_scalar(base_ds["db"],
                    "SELECT count(*) FROM events WHERE kind = 'rule_decision';") >= 1,
-                   20, "dataset phase rule decision")
+                   20, "dataset phase rule decision", clock_path=base_ds["clock"])
         advance(base_ds, UTC_BASE + DAY_MS + 2000)
         # Dataset projection writes an approved readable file from the local spool.
         wait_until(lambda: (base_ds["projection"] / "dataset_semantic_events_schema_v1.jsonl").exists(),
-                   30, "dataset projection file")
+                   30, "dataset projection file", clock_path=base_ds["clock"])
         projection = (base_ds["projection"] / "dataset_semantic_events_schema_v1.jsonl").read_text()
         proj_lines = [ln for ln in projection.splitlines() if ln.strip()]
         check(len(proj_lines) >= 1, "dataset projection contains approved rows", f"{len(proj_lines)}")
@@ -817,7 +822,7 @@ def main():
         # An unrelated cold-stream receipt is not evidence of operations export.
         wait_until(lambda: db_scalar(base_ds["db"],
                    "SELECT count(*) FROM archive_jobs WHERE stream = 'operations' AND status = 'verified'") > 0,
-                   30, "verified operations dataset job")
+                   30, "verified operations dataset job", clock_path=base_ds["clock"])
 
         # ---- Phase 5: AI offline explanation of the stored hallway decision ----
         event_id = db_scalar(base_ds["db"],
@@ -897,7 +902,7 @@ def main():
         advance(base_dc, UTC_BASE + 1000, motion=True, lux=10)
         wait_until(lambda: db_scalar(base_dc["db"],
                    "SELECT count(*) FROM events WHERE kind = 'rule_decision';") >= 1,
-                   20, "rule still operates with Hub disconnected")
+                   20, "rule still operates with Hub disconnected", clock_path=base_dc["clock"])
         # An explicit local IPC command still works.
         revision = db_scalar(base_dc["db"],
                              "SELECT revision FROM latest WHERE capability_id = ?;",

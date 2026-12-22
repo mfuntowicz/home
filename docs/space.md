@@ -35,12 +35,21 @@ Build from the repository root:
 docker build -f deploy/space/Dockerfile -t home-space .
 ```
 
-The image runs `home-http space` with `HOME_HTTP_MODE=space`. It requires TLS
-cert/key files and OIDC configuration; it fails closed when they are absent.
-Provide them as Space secrets (for example `HOME_HTTP_TLS_CERT_FILE` /
-`HOME_HTTP_TLS_KEY_FILE` pointing at mounted secret files). TLS is `rustls` with
-`aws-lc-rs`, TLS 1.3 only, no client certificate, no 0-RTT, no authenticated
-redirects.
+The image starts `home-http space` directly. In the private Space's settings,
+add **runtime secrets** named `HOME_HTTP_TLS_CERT_PEM` and
+`HOME_HTTP_TLS_KEY_PEM`. Paste the full PEM blocks, including the BEGIN/END
+lines and real line breaks (not literal `\n`, quoted strings or filenames).
+Use the leaf certificate followed by its intermediates and the matching
+unencrypted private key. The entrypoint inherits both variables; no shell
+expansion, temporary files, Docker build arguments or keys in the image are
+needed. Never put credentials in the repository or public Space variables.
+Restart the Space after replacing the pair.
+
+The listener requires TLS 1.3 (`rustls` with `aws-lc-rs`, no client certificate
+or 0-RTT). Verify that the deployment ingress supports an HTTPS backend on
+port 7860, including WSS upgrades and streaming SSE. Public HTTPS termination
+alone is insufficient if the ingress forwards plain HTTP to the container.
+Do not disable TLS or follow authenticated redirects to work around this.
 
 ## Environment (Space)
 
@@ -50,7 +59,7 @@ Required:
 |---|---|
 | `HOME_HTTP_SPACE_HOST` | Exact Space hostname (also the default origin `https://<host>`). |
 | `HOME_HTTP_DEVICE_CREDENTIAL` or `HOME_HTTP_DEVICE_CREDENTIAL_FILE` | Distinct random device credential (≥16 printable bytes), provisioned locally and as a Space secret. |
-| `HOME_HTTP_TLS_CERT_FILE`, `HOME_HTTP_TLS_KEY_FILE` | TLS cert/key for the Space listener. |
+| `HOME_HTTP_TLS_CERT_PEM`, `HOME_HTTP_TLS_KEY_PEM` | Multiline runtime secrets for the listener. Alternatively mount the certificate and key read-only and set **both** `HOME_HTTP_TLS_CERT_FILE` and `HOME_HTTP_TLS_KEY_FILE` to paths readable by `home`. Use one complete pair only; missing, partial and mixed configurations fail startup. |
 | `HOME_HTTP_OIDC_ISSUER`, `HOME_HTTP_OIDC_CLIENT_ID`, `HOME_HTTP_OIDC_REDIRECT_URI`, `HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT`, `HOME_HTTP_OIDC_TOKEN_ENDPOINT`, `HOME_HTTP_OIDC_JWKS_URI` | HF OIDC authorization code + PKCE S256 configuration with an exact redirect URI. |
 | `HOME_HTTP_OIDC_ALLOWED_IDENTITIES` | Comma-separated `issuer\|subject\|principal` entries. Use the verified OIDC `iss` and `sub`, never browser-supplied identity details. |
 | `HOME_HTTP_HF_SPACE_OWNER`, `HOME_HTTP_HF_SPACE_NAME` | Owner/Space name for private-Space verification. |
@@ -131,11 +140,13 @@ discarded; the Space never queues offline device commands.
    Confirm the private WSS upgrade, authentication, the forwarded identity
    header and the private-Space check. Test board sleep/restart and snapshot
    recovery (stale-epoch resync falls back to a full snapshot).
-3. **Enable scoped grants locally.** On the local UI, approve specific target
-   IDs and permitted values (lights and approved HVAC functions only), confirm
-   the remote credential fingerprint, and complete the board-issued challenge.
-   Then enable relayed commands. Test unauthorized commands (denied, zero
-   device writes), revoke a live grant, and exercise the kill switch.
+3. **Prepare scoped control.** Follow [remote credential provisioning](auth-and-recovery.md#provisioning-the-remote-credential)
+   on the board. Set `HOME_HTTP_REMOTE_CONTROL_ENABLED=true` and restart the
+   Space before authorizing a grant; a disconnect invalidates existing grants.
+   On the local UI approve specific target IDs and permitted values (lights and
+   approved HVAC only), confirm the remote credential fingerprint and complete
+   the board-issued challenge. Test unauthorized commands (denied, zero device
+   writes), revoke a live grant and exercise the kill switch.
 4. **Keep remote administration out.** Remote control permits only the approved
    writable kinds; safety overrides, locks, alarms, pairing, shell, firmware,
    raw packets, secret export and model installation are denied by the local

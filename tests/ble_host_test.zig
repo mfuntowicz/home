@@ -704,6 +704,8 @@ test "rotating addresses are never merged automatically and require local reconc
     try std.testing.expect(!after.rotation_pending);
     try std.testing.expectEqual(@as(usize, 1), host.trackedEnrollmentCount());
     try std.testing.expectEqual(before_count, fake.countCalls("Connect"));
+    try std.testing.expectError(error.Unauthorized, host.reconcileRotation("battery-a", fx.Fixtures.device_path_b, .owner_confirmed, clock.mono_ms + 3));
+    try std.testing.expectEqual(@as(u64, 1), host.statsSnapshot().rotation_reconciliations);
 }
 
 test "owner enrollment rejects implicit pairing and failed bonding, and never auto-trusts" {
@@ -777,6 +779,154 @@ test "owner enrollment rejects implicit pairing and failed bonding, and never au
     try host.connectEndpoint("battery-a", clock.mono_ms);
     try std.testing.expectEqual(@as(usize, 2), fake.countCalls("Pair"));
     try std.testing.expectEqual(@as(usize, 0), fake.countCalls("Properties.Set"));
+}
+
+test "owner bonding still pairs a random device with Paired but no Bonded evidence" {
+    const allocator = std.testing.allocator;
+    var fake = fx.FakeBlueZ.init(allocator);
+    defer fake.deinit();
+    const path = fx.Fixtures.device_path_a;
+    try fake.addAdapter(fx.Fixtures.adapter_path, true, false);
+    try fake.addBatteryPeripheral(path, fx.Fixtures.address_a, fx.Fixtures.service_path_a, fx.Fixtures.characteristic_path_a, true, false, false);
+    try std.testing.expect(try fake.putProperty(path, "org.bluez.Device1", "AddressType", .{ .string = "random" }));
+    try std.testing.expect(try fake.putProperty(path, "org.bluez.Device1", "Bonded", .{ .boolean = false }));
+    var ctx = TestContext.init(allocator);
+    defer ctx.deinit();
+    var clock = h.Clock{ .mono_ms = 100 };
+    var host = try ble.Host.init(allocator, .{ .selected_adapters = &.{"hci0"}, .clock = &clock }, &battery_matcher, fake.asBus(), ctx.hooks());
+    defer host.deinit();
+    startHost(&fake, &host, &clock);
+    const initial = host.deviceIdentity(path).?;
+    try std.testing.expect(initial.paired and !initial.stable());
+    try std.testing.expectEqual(@as(usize, 0), fake.countCalls("Pair"));
+    fake.pair_error = "org.bluez.Error.AuthenticationFailed";
+    try std.testing.expectError(error.Unauthorized, host.bondForIdentity(path, initial.generation, clock.mono_ms));
+    try std.testing.expect(!host.deviceIdentity(path).?.stable());
+    fake.pair_error = null;
+    const bonded = try host.bondForIdentity(path, initial.generation, clock.mono_ms + 1);
+    try std.testing.expect(bonded.stable() and bonded.bonded);
+    _ = try host.bondForIdentity(path, initial.generation, clock.mono_ms + 2);
+    try std.testing.expectEqual(@as(usize, 2), fake.countCalls("Pair"));
+}
+
+test "owner permission pairs only protected GATT services, pins security and drops stale notifications on revocation" {
+    const allocator = std.testing.allocator;
+    var fake = fx.FakeBlueZ.init(allocator);
+    defer fake.deinit();
+    try fake.addAdapter(fx.Fixtures.adapter_path, true, false);
+    try addBatteryDeviceWithValue(&fake, fx.Fixtures.device_path_a, fx.Fixtures.address_a, fx.Fixtures.service_path_a, fx.Fixtures.characteristic_path_a, false, false, false, 75);
+    try std.testing.expect(try fake.putProperty(fx.Fixtures.characteristic_path_a, "org.bluez.GattCharacteristic1", "Flags", .{
+        .string_array = &.{ "encrypt-authenticated-read", "secure-notify" },
+    }));
+    var ctx = TestContext.init(allocator);
+    defer ctx.deinit();
+    var clock = h.Clock{ .mono_ms = 100 };
+    var host = try ble.Host.init(allocator, .{ .selected_adapters = &.{"hci0"}, .clock = &clock }, &battery_matcher, fake.asBus(), ctx.hooks());
+    defer host.deinit();
+    startHost(&fake, &host, &clock);
+    const request = ble.EnrollmentRequest{
+        .integration_id = "battery_driver", .driver_index = 0,
+        .external_device = "battery-a", .endpoint = "battery-a", .device_path = fx.Fixtures.device_path_a,
+        .identity = .verified_device, .verification_token = "owner-ok", .pair_if_required = true,
+    };
+    try host.enroll(request, clock.mono_ms);
+    fake.pair_error = "org.bluez.Error.AuthenticationFailed";
+    try std.testing.expectError(error.Unauthorized, host.connectEndpoint("battery-a", clock.mono_ms));
+    try std.testing.expectEqual(ble.EndpointState.failed, host.enrollmentView("battery-a").?.state);
+    host.tick(clock.mono_ms + 100);
+    try std.testing.expectEqual(@as(usize, 1), fake.countCalls("Pair"));
+    try std.testing.expectEqual(@as(usize, 0), fake.countCalls("ReadValue"));
+    try std.testing.expectEqual(@as(usize, 0), fake.countCalls("StartNotify"));
+    host.revokeEnrollment("battery-a", clock.mono_ms + 101);
+    fake.pair_error = null;
+    try host.enroll(request, clock.mono_ms + 102);
+    try host.connectEndpoint("battery-a", clock.mono_ms + 102);
+    try std.testing.expectEqual(@as(usize, 2), fake.countCalls("Pair"));
+    try std.testing.expectEqual(@as(usize, 0), fake.countCalls("Properties.Set"));
+    const service = host.bleService();
+    var value: h.GattValue = undefined;
+    try service.read(.{ .locator = "battery-a" }, battery_uuid, battery_char_uuid, &value);
+    try std.testing.expectEqualSlices(u8, &.{75}, value.value);
+    try service.subscribe(.{ .locator = "battery-a" }, battery_uuid, battery_char_uuid);
+    try fake.emitGattNotification(fx.Fixtures.characteristic_path_a, &test_value_bytes[81]);
+    try fake.emitPropertiesChanged(fx.Fixtures.characteristic_path_a, "org.bluez.GattCharacteristic1", &.{}, &.{"Flags"});
+    host.tick(clock.mono_ms + 103);
+    _ = host.drainCallbacks();
+    try std.testing.expectEqual(@as(usize, 0), ctx.gatt.items.len);
+    try fake.emitDeviceProperties(fx.Fixtures.device_path_a, &.{.{ .key = "Paired", .value = .{ .boolean = false } }}, &.{});
+    host.tick(clock.mono_ms + 104);
+    try std.testing.expect(!host.canTriggerSecurityAction("battery-a"));
+    try std.testing.expectError(error.Unauthorized, host.connectEndpoint("battery-a", clock.mono_ms + 105));
+    try std.testing.expectEqual(@as(usize, 2), fake.countCalls("Pair"));
+    try std.testing.expectEqual(@as(usize, 1), fake.countCalls("ReadValue"));
+    try std.testing.expectEqual(@as(usize, 1), fake.countCalls("StartNotify"));
+    try std.testing.expect(host.enrollmentView("battery-a").?.rotation_pending);
+    // Neither a reconnect nor a new Flags signal grants permission to pair.
+    try fake.emitPropertiesChanged(fx.Fixtures.characteristic_path_a, "org.bluez.GattCharacteristic1", &.{
+        .{ .key = "Flags", .value = .{ .string_array = &.{ "secure-read", "secure-notify" } } },
+    }, &.{});
+    host.tick(clock.mono_ms + 106);
+    try std.testing.expectEqual(@as(usize, 2), fake.countCalls("Pair"));
+    try host.reconcileRotation("battery-a", fx.Fixtures.device_path_a, .owner_confirmed, clock.mono_ms + 107);
+    try host.connectEndpoint("battery-a", clock.mono_ms + 107);
+    try std.testing.expectEqual(@as(usize, 3), fake.countCalls("Pair"));
+    try std.testing.expectEqual(@as(usize, 2), fake.countCalls("StartNotify"));
+    try std.testing.expect(!host.enrollmentView("battery-a").?.rotation_pending);
+}
+
+test "a suspended bonded rotation cannot retry against an unpaired public locator without pairing" {
+    const allocator = std.testing.allocator;
+    var fake = fx.FakeBlueZ.init(allocator);
+    defer fake.deinit();
+    const devices = fx.Fixtures;
+    try fake.addAdapter(devices.adapter_path, true, false);
+    try fake.addBatteryPeripheral(devices.device_path_a, devices.address_a, devices.service_path_a, devices.characteristic_path_a, true, false, false);
+    try fake.addBatteryPeripheral(devices.device_path_b, devices.address_b, devices.service_path_b, devices.characteristic_path_b, false, false, false);
+    var ctx = TestContext.init(allocator);
+    defer ctx.deinit();
+    var clock = h.Clock{ .mono_ms = 100 };
+    var host = try ble.Host.init(allocator, .{ .selected_adapters = &.{"hci0"}, .clock = &clock }, &battery_matcher, fake.asBus(), ctx.hooks());
+    defer host.deinit();
+    startHost(&fake, &host, &clock);
+    try host.enroll(.{
+        .integration_id = "battery_driver", .driver_index = 0,
+        .external_device = "battery-a", .endpoint = "battery-a", .device_path = devices.device_path_a,
+        .identity = .bluez_bonded,
+    }, clock.mono_ms);
+    host.suspendForReconciliation("battery-a", clock.mono_ms + 1);
+    fake.pair_error = "org.bluez.Error.AuthenticationFailed";
+    try std.testing.expectError(error.Unauthorized, host.reconcileRotation("battery-a", devices.device_path_b, .owner_confirmed, clock.mono_ms + 2));
+    try std.testing.expect(host.enrollmentView("battery-a").?.rotation_pending);
+    try std.testing.expectEqual(@as(usize, 0), fake.countCalls("Connect"));
+    fake.pair_error = null;
+    try host.reconcileRotation("battery-a", devices.device_path_b, .owner_confirmed, clock.mono_ms + 3);
+    try std.testing.expectEqual(@as(usize, 2), fake.countCalls("Pair"));
+    try std.testing.expect(host.deviceIdentity(devices.device_path_b).?.paired);
+    try std.testing.expect(!host.enrollmentView("battery-a").?.rotation_pending);
+}
+
+test "a bonded rotation proof cannot substitute an unrelated paired device" {
+    const allocator = std.testing.allocator;
+    var fake = fx.FakeBlueZ.init(allocator);
+    defer fake.deinit();
+    try fake.addAdapter(fx.Fixtures.adapter_path, true, false);
+    try addBatteryDeviceWithValue(&fake, fx.Fixtures.device_path_a, fx.Fixtures.address_a, fx.Fixtures.service_path_a, fx.Fixtures.characteristic_path_a, true, false, false, 75);
+    try addBatteryDeviceWithValue(&fake, fx.Fixtures.device_path_b, fx.Fixtures.address_b, fx.Fixtures.service_path_b, fx.Fixtures.characteristic_path_b, true, false, false, 85);
+    var ctx = TestContext.init(allocator);
+    defer ctx.deinit();
+    var clock = h.Clock{ .mono_ms = 100 };
+    var host = try ble.Host.init(allocator, .{ .selected_adapters = &.{"hci0"}, .clock = &clock }, &battery_matcher, fake.asBus(), ctx.hooks());
+    defer host.deinit();
+    startHost(&fake, &host, &clock);
+    try host.enroll(.{
+        .integration_id = "battery_driver", .driver_index = 0,
+        .external_device = "battery-a", .endpoint = "battery-a", .device_path = fx.Fixtures.device_path_a,
+        .identity = .bluez_bonded,
+    }, clock.mono_ms);
+    try fake.emitInterfacesRemoved(fx.Fixtures.device_path_a, &.{"org.bluez.Device1"});
+    host.tick(clock.mono_ms + 1);
+    try std.testing.expectError(error.Unauthorized, host.reconcileRotation("battery-a", fx.Fixtures.device_path_b, .bluez_bonded, clock.mono_ms + 2));
+    try std.testing.expect(host.enrollmentView("battery-a").?.rotation_pending);
 }
 
 test "encryption downgrade is rejected before connect or GATT access" {

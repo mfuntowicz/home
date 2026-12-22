@@ -135,6 +135,30 @@ fn direction_rules_follow_schema_contract() {
 }
 
 #[test]
+fn board_grants_round_trip_the_complete_remote_target_budget() {
+    let mut grant = ReplicationFrame::new(
+        "grant",
+        ReplicationBody::Authorize(replication::AuthorizeBody::Grant {
+            grant_id: "a".repeat(32),
+            principal_id: "local-owner".into(),
+            policy_version: "1".into(),
+            scope: (0..256).map(|id| format!("bridge-{id:03}/living-room/main/brightness")).collect(),
+            expires_utc_ms: 900_000,
+            freshness_token: "b".repeat(32),
+            freshness_expires_utc_ms: 10_000,
+        }),
+    );
+    let bytes = encode_frame(&grant).unwrap();
+    assert!(bytes.len() > MAX_COMMAND_FRAME_BYTES && bytes.len() <= MAX_FRAME_BYTES);
+    assert_eq!(parse_frame_for_direction(&bytes, Direction::BoardToSpace).unwrap(), grant);
+    let ReplicationBody::Authorize(replication::AuthorizeBody::Grant { scope, .. }) = &mut grant.body
+    else { unreachable!() };
+    scope.push("extra/main/power".into());
+    assert!(encode_frame(&grant).is_err());
+    assert!(parse_frame(&serde_json::to_vec(&grant).unwrap()).is_err());
+}
+
+#[test]
 fn size_caps_separate_command_from_snapshot_budget() {
     let base_command = String::from_utf8(read_fixture("replication/valid/command.json")).unwrap();
     let padding = "x".repeat(MAX_COMMAND_FRAME_BYTES);

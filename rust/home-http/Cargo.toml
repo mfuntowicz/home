@@ -35,6 +35,10 @@ path = "src/main.rs"
 #   Alternative: hand-rolled base64 (avoided; maintained parser only).
 # - sha2: SHA-256 key fingerprint for the separate remote WebAuthn credential.
 #   Alternative: none; already in the RustCrypto dependency graph.
+# - httparse: HTTP/1 response and chunk framing on a single vetted destination;
+#   Hyper's client feature would add an otherwise unused dependency.
+# - x509-cert: strict DER parsing of LAN device identities, instead of an
+#   ad-hoc parser. Both crates are already in the locked dependency graph.
 # Dev-only: jsonschema validates the shared protocol fixtures against the
 # normative schemas offline. p256 builds the test-only software WebAuthn
 # authenticator and is already in the webauthn-rs RustCrypto dependency graph.
@@ -43,7 +47,9 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
-rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+httparse = "1.10.1"
+# TLS 1.2 is enabled exclusively for the device-bound LAN client.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2.2.0"
 openidconnect = { version = "4.1.0", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
@@ -63,6 +69,7 @@ webauthn-rs = { version = "0.6.3", default-features = false, features = ["danger
 # The state-serialisation feature only lets this server reconstruct its own
 # PasskeyAuthentication state with the board-issued challenge; the state is
 # never serialized to clients or persisted outside server memory.
+x509-cert = { version = "0.3.2", default-features = false }
 [dev-dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 jsonschema = { version = "0.67", default-features = false }

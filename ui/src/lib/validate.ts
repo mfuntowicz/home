@@ -143,13 +143,12 @@ const REMOTE_FORBIDDEN_TARGET_TOKENS = [
   "credentials",
 ];
 
-const MAX_REMOTE_TARGETS = 64;
+export const MAX_REMOTE_TARGETS = 256;
 const MAX_REMOTE_ALLOWED_VALUES = 128;
 const MAX_REMOTE_ID_LENGTH = 256;
 const MAX_REMOTE_CREDENTIAL_LENGTH = 2048;
 const MAX_REMOTE_ORIGIN_LENGTH = 512;
 const MAX_REMOTE_RP_ID_LENGTH = 253;
-const MAX_REMOTE_CHALLENGE_LENGTH = 1024;
 const MAX_REMOTE_ASSERTION_FIELD_LENGTH = 16_384;
 const MAX_REMOTE_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const REMOTE_CLIMATE_VALUES: readonly string[] = ["heat", "off"];
@@ -1476,6 +1475,14 @@ export function validateSseEvent(value: unknown, path = "$"): SseEvent {
       return validateCommandResultEvent(obj, path);
     case "availability":
       return validateAvailabilityEvent(obj, path);
+    case "resync":
+      checkKeys(obj, path, ["type", "event_id", "epoch", "revision"]);
+      return {
+        type,
+        event_id: asId(obj.event_id, `${path}.event_id`),
+        epoch: asId(obj.epoch, `${path}.epoch`),
+        revision: asRevision(obj.revision, `${path}.revision`),
+      };
     default:
       return fail(`unknown SSE event type '${type}'`, `${path}.type`);
   }
@@ -1490,6 +1497,14 @@ export function validateApiErrorBody(value: unknown, path = "$"): ApiErrorBody {
     message: asNonEmptyString(obj.message, `${path}.message`),
     retryable: asBoolean(obj.retryable, `${path}.retryable`),
   };
+}
+
+function asRemoteHex32(value: unknown, path: string): string {
+  const text = asNonEmptyString(value, path);
+  if (!/^[0-9a-f]{32}$/.test(text)) {
+    fail("expected 32 lowercase hexadecimal characters", path);
+  }
+  return text;
 }
 
 function asRemoteId(value: unknown, path: string): string {
@@ -1542,13 +1557,11 @@ function asRemoteRpId(value: unknown, path: string): string {
   return text;
 }
 
-function asRemoteBase64(value: unknown, path: string): string {
+export function validateRemoteChallengeBase64(value: unknown, path = "$"): string {
   const text = asNonEmptyString(value, path);
-  if (text.length > MAX_REMOTE_CHALLENGE_LENGTH) {
-    fail("remote challenge exceeds length limit", path);
-  }
-  if (!REMOTE_BASE64_PATTERN.test(text) && !REMOTE_BASE64URL_PATTERN.test(text)) {
-    fail("remote challenge must be base64 or base64url", path);
+  // The final sextet of 32 bytes has two zero padding bits.
+  if (!/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(text)) {
+    fail("expected a 32-byte challenge encoded as padded standard base64", path);
   }
   return text;
 }
@@ -1780,7 +1793,7 @@ export function validateRemoteStatusResponse(
       const grantObj = asObject(grant, grantPath);
       checkKeys(grantObj, grantPath, ["grant_id", "target", "expires_mono_ms"]);
       return {
-        grant_id: asRemoteId(grantObj.grant_id, `${grantPath}.grant_id`),
+        grant_id: asRemoteHex32(grantObj.grant_id, `${grantPath}.grant_id`),
         target: asRemoteTarget(grantObj.target, `${grantPath}.target`),
         expires_mono_ms: asRemoteInteger(
           grantObj.expires_mono_ms,
@@ -1862,8 +1875,8 @@ export function validateRemoteEnrollChallenge(
     "expires_utc_ms",
   ]);
   return {
-    challenge_id: asRemoteId(obj.challenge_id, `${path}.challenge_id`),
-    challenge_b64: asRemoteBase64(obj.challenge_b64, `${path}.challenge_b64`),
+    challenge_id: asRemoteHex32(obj.challenge_id, `${path}.challenge_id`),
+    challenge_b64: validateRemoteChallengeBase64(obj.challenge_b64, `${path}.challenge_b64`),
     origin: asRemoteOrigin(obj.origin, `${path}.origin`),
     rp_id: asRemoteRpId(obj.rp_id, `${path}.rp_id`),
     expires_utc_ms: asRemoteTimestamp(
@@ -1900,7 +1913,7 @@ export function validateRemoteEnrollFinishRequest(
   const obj = asObject(value, path);
   checkKeys(obj, path, ["challenge_id", "credential_id", "response"]);
   return {
-    challenge_id: asRemoteId(obj.challenge_id, `${path}.challenge_id`),
+    challenge_id: asRemoteHex32(obj.challenge_id, `${path}.challenge_id`),
     credential_id: asRemoteCredentialId(obj.credential_id, `${path}.credential_id`),
     response: validateRemoteWebAuthnAssertion(obj.response, `${path}.response`),
   };
@@ -1913,7 +1926,7 @@ export function validateRemoteGrantResponse(
   const obj = asObject(value, path);
   checkKeys(obj, path, ["grant_id", "expires_mono_ms"]);
   return {
-    grant_id: asRemoteId(obj.grant_id, `${path}.grant_id`),
+    grant_id: asRemoteHex32(obj.grant_id, `${path}.grant_id`),
     expires_mono_ms: asRemoteInteger(
       obj.expires_mono_ms,
       `${path}.expires_mono_ms`,
@@ -1927,7 +1940,7 @@ export function validateRemoteRevokeRequest(
 ): RemoteRevokeRequest {
   const obj = asObject(value, path);
   checkKeys(obj, path, ["grant_id"]);
-  return { grant_id: asRemoteId(obj.grant_id, `${path}.grant_id`) };
+  return { grant_id: asRemoteHex32(obj.grant_id, `${path}.grant_id`) };
 }
 
 export function validateRemoteKillSwitchRequest(

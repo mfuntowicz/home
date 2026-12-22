@@ -196,6 +196,7 @@ const FakeHub = struct {
     fail_put_503: u32 = 0,
     fail_commit_503: u32 = 0,
     interrupt_put: u32 = 0,
+    interrupt_count: u32 = 1,
     interrupt_bytes: u64 = 0,
     interrupt_mode: InterruptMode = .status_503,
     reject_token: ?[]const u8 = null,
@@ -370,7 +371,9 @@ const FakeHub = struct {
                 }
             }
 
-            if (self.interrupt_put != 0 and self.put_count == self.interrupt_put) {
+            if (self.interrupt_put != 0 and self.put_count >= self.interrupt_put and
+                self.put_count - self.interrupt_put < self.interrupt_count)
+            {
                 const body = req.body orelse return self.respond(400);
                 const partial = try self.readBody(body, 0, self.interrupt_bytes);
                 defer alloc.free(partial);
@@ -1192,6 +1195,7 @@ test "interrupted upload resumes idempotently and finishes byte-identical" {
         try testing.expect(fake.put_count >= 5);
         try testing.expectEqual(@as(?u64, 74), fake.first_retry_offset);
         try testing.expectEqual(@as(u64, 10), receipt.resumed_bytes);
+        try testing.expectEqual(@as(usize, 0), mc.sleep_count);
         _ = try client.commitPath(.{
             .bucket = fake.bucket,
             .path = "p.jsonl",
@@ -1251,6 +1255,61 @@ test "interrupted upload resumes idempotently and finishes byte-identical" {
             .sha256_hex = receipt.sha256_hex,
         });
         try testing.expectEqualStrings(data, fake.objectPath(fake.bucket, "p.jsonl").?);
+    }
+}
+
+test "single-attempt upload resumes the acknowledged suffix on the same session after token renewal" {
+    var fake = FakeHub.init();
+    defer fake.deinit();
+    fake.reject_token = "token-1";
+    fake.interrupt_put = 2;
+    fake.interrupt_bytes = 17;
+    var tokens = FakeTokens{};
+    var mc = archive.ManualClock{};
+    var client = makeClient(&fake, &tokens, &mc, 64, 1);
+    const data = try makePayload(64);
+    defer alloc.free(data);
+    var body = archive.BytesBody{ .data = data };
+    var receipt = try client.putFile(fake.bucket, "suffix.jsonl", body.body());
+    defer receipt.deinit(alloc);
+    try testing.expectEqual(@as(u32, 1), fake.upload_seq);
+    try testing.expectEqual(@as(u32, 3), fake.put_count);
+    try testing.expectEqual(@as(?u64, 17), fake.first_retry_offset);
+    try testing.expectEqual(@as(u64, 17), receipt.resumed_bytes);
+    try testing.expectEqual(@as(u32, 1), receipt.token_renewals);
+    try testing.expectEqual(@as(usize, 0), mc.sleep_count);
+    _ = try client.commitPath(.{
+        .bucket = fake.bucket,
+        .path = "suffix.jsonl",
+        .staging_id = receipt.staging_id,
+        .size = receipt.size,
+        .sha256_hex = receipt.sha256_hex,
+    });
+    try testing.expectEqualSlices(u8, data, fake.objectPath(fake.bucket, "suffix.jsonl").?);
+}
+
+test "single-attempt upload yields on stalled or excessive partial acknowledgements" {
+    const data = try makePayload(64);
+    defer alloc.free(data);
+    for ([_]u64{ 0, 1 }) |progress| {
+        var fake = FakeHub.init();
+        defer fake.deinit();
+        fake.interrupt_put = 1;
+        fake.interrupt_count = 64;
+        fake.interrupt_bytes = progress;
+        var tokens = FakeTokens{};
+        var mc = archive.ManualClock{};
+        var client = makeClient(&fake, &tokens, &mc, 64, 1);
+        var body = archive.BytesBody{ .data = data };
+        try testing.expectError(error.Retryable, client.putFile(fake.bucket, "stall.jsonl", body.body()));
+        try testing.expectEqual(@as(usize, 0), mc.sleep_count);
+        try testing.expectEqual(@as(u32, 1), fake.upload_seq);
+        if (progress == 0) {
+            try testing.expectEqual(@as(u32, 1), fake.put_count);
+        } else {
+            try testing.expect(fake.put_count > 1 and fake.put_count < data.len);
+            try testing.expectEqualSlices(u8, data[0..fake.put_count], fake.upload_list.items[0].data.items);
+        }
     }
 }
 

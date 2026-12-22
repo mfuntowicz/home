@@ -140,6 +140,12 @@ export class DashboardProjection {
 
   applyChange(change: DeltaChange): ProjectionChangeReport {
     if (change.type === "observation") {
+      const previous = this.observations.get(change.target);
+      // Replayed events can precede the snapshot. Only per-target revisions
+      // are comparable; the aggregate stream revision may legitimately drop.
+      if (previous !== undefined && BigInt(change.revision) < BigInt(previous.revision)) {
+        return { observations: [], devices: [] };
+      }
       const next: Observation = {
         target: change.target,
         device_id: change.device_id,
@@ -154,7 +160,6 @@ export class DashboardProjection {
       if (change.pending_command_id !== undefined) {
         next.pending_command_id = change.pending_command_id;
       }
-      const previous = this.observations.get(change.target);
       if (previous === undefined || !observationsEqual(previous, next)) {
         this.observations.set(change.target, next);
         return { observations: [change.target], devices: [] };

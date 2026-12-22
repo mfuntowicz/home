@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #[path = "../src/tls.rs"]
 mod tls;
+#[path = "../src/mode.rs"]
+mod mode;
 #[path = "../src/ipc_client.rs"]
 mod ipc_client;
 #[path = "../src/replication.rs"]
@@ -515,7 +517,7 @@ impl TestEnv {
     }
 }
 
-async fn next_delta(stream: &mut axum::body::BodyDataStream) -> serde_json::Value {
+async fn next_event(stream: &mut axum::body::BodyDataStream, kind: &str) -> serde_json::Value {
     let bytes = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .expect("timed out receiving SSE")
@@ -523,11 +525,15 @@ async fn next_delta(stream: &mut axum::body::BodyDataStream) -> serde_json::Valu
         .unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix)).unwrap().trim();
-    assert_eq!(field("event:"), "delta");
+    assert_eq!(field("event:"), kind);
     let data: serde_json::Value = serde_json::from_str(field("data:")).unwrap();
-    assert_eq!(data["type"], "delta");
+    assert_eq!(data["type"], kind);
     assert_eq!(data["event_id"], field("id:"));
     data
+}
+
+async fn next_delta(stream: &mut axum::body::BodyDataStream) -> serde_json::Value {
+    next_event(stream, "delta").await
 }
 
 async fn send_frame(ws: &mut WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, frame: &ReplicationFrame) {
@@ -848,13 +854,145 @@ async fn space_relays_snapshot_delta_resync_heartbeat_command_and_result() {
 }
 
 #[tokio::test]
+async fn live_and_resumed_streams_refetch_committed_inventory_across_reconnect() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let mut stream = env.events(&session, "").await.into_body().into_data_stream();
+    send_frame(&mut board, &delta("boot-1", "2", LAMP, TypedValue::Int(42))).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let first = next_delta(&mut stream).await;
+    let cursor = first["event_id"].as_str().unwrap();
+    let mut id = cursor.strip_prefix("evt-").unwrap().parse::<u64>().unwrap();
+    drop(board);
+    support::wait_until("board disconnect", || !env.state.board_connected()).await;
+    let mut board = env.connect_authorized_board().await;
+    send_frame(&mut board, &hello("boot-1", "7")).await;
+    for revision in ["7", "8"] {
+        let (mut devices, descriptors, observations) = test_devices_and_descriptors();
+        if revision == "8" {
+            devices.clear();
+        } else {
+            devices[0].name = "Replacement lamp".into();
+        }
+        send_frame(&mut board, &snapshot_part(
+            revision, 1, "boot-1", revision, devices, descriptors, observations,
+        )).await;
+        send_frame(&mut board, &snapshot_end(revision, "boot-1", revision, 1)).await;
+        assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+        let event = next_event(&mut stream, "resync").await;
+        id += 1;
+        assert_eq!(event, serde_json::json!({
+            "type":"resync", "event_id":format!("evt-{id}"), "epoch":"boot-1", "revision":revision
+        }));
+        support::validate_with_schema("api-responses.schema.json", &event).unwrap();
+        let snapshot = env.state.replica_snapshot().expect("committed replacement");
+        assert_eq!(snapshot.revision.as_str(), revision);
+        if revision == "7" {
+            assert!(snapshot.devices.iter().any(|device| device.name == "Replacement lamp"));
+        } else {
+            assert!(snapshot.devices.is_empty() && snapshot.observations.is_empty());
+        }
+    }
+    let mut resumed = env.events(&session, cursor).await.into_body().into_data_stream();
+    for revision in ["7", "8"] {
+        assert_eq!(next_event(&mut resumed, "resync").await["revision"], revision);
+    }
+}
+
+#[tokio::test]
+async fn board_disconnect_publishes_unknown_for_each_pending_target() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, vec![LAMP, CLIMATE], now + 900_000, now + 10_000)).await;
+    let mut stream = env.events(&session, "").await.into_body().into_data_stream();
+    let mut heat = lamp_command("heat");
+    heat["target"] = CLIMATE.into();
+    heat["value"] = "heat".into();
+    for request in [lamp_command("lamp"), heat] {
+        assert_eq!(env.post_command(&session, request, Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+        assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(_)));
+    }
+    drop(board);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let event = next_event(&mut stream, "command_result").await;
+        support::validate_with_schema("api-responses.schema.json", &event).unwrap();
+        assert_eq!(event["status"], "unknown");
+        assert_eq!(event["epoch"], "boot-1");
+        assert_eq!(event["revision"], "1");
+        let id = event["command_id"].as_str().unwrap();
+        assert_eq!(env.get_command(&session, id).await.1["status"], "unknown");
+        ids.push(id.to_owned());
+    }
+    ids.sort();
+    assert_eq!(ids, ["heat", "lamp"]);
+}
+
+#[tokio::test]
+async fn remote_color_temperature_checks_mired_descriptor_before_relay() {
+    const MIRED: &str = "dev-1/main/color_temperature";
+    const UNKNOWN: &str = "dev-1/main/unknown";
+    let env = TestEnv::with_config(|config| {
+        for target in [MIRED, UNKNOWN] {
+            config.remote_targets.insert(target.into(), RemoteTargetPolicy::bounds(100, 500));
+        }
+    }).await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    let (devices, mut descriptors, mut observations) = test_devices_and_descriptors();
+    for (target, unit) in [(MIRED, "mired"), (UNKNOWN, "unknown")] {
+        descriptors.push(descriptor("dev-1", target, "color_temperature", unit, Some(175), Some(420), None));
+        observations.push(Observation {
+            target: target.into(), value: TypedValue::Int(250), ..observations[0].clone()
+        });
+    }
+    send_frame(&mut board, &hello("boot-1", "1")).await;
+    send_frame(&mut board, &snapshot_part(
+        "mired", 1, "boot-1", "1", devices, descriptors, observations,
+    )).await;
+    send_frame(&mut board, &snapshot_end("mired", "boot-1", "1", 1)).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, vec![MIRED, UNKNOWN], now + 900_000, now + 10_000)).await;
+    for (id, target, value) in [
+        ("too-low", MIRED, serde_json::json!(174)),
+        ("too-high", MIRED, serde_json::json!(421)),
+        ("string", MIRED, serde_json::json!("250")),
+        ("unknown", UNKNOWN, serde_json::json!(250)),
+    ] {
+        let mut request = lamp_command(id);
+        request["target"] = target.into();
+        request["value"] = value;
+        let (status, response) = env.post_command(&session, request, Some(ORIGIN)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {response}");
+    }
+    let mut request = lamp_command("valid");
+    request["target"] = MIRED.into();
+    request["value"] = 175.into();
+    assert_eq!(env.post_command(&session, request, Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
+    assert_eq!(command.target, MIRED);
+    assert_eq!(command.value, TypedValue::Int(175));
+}
+
+#[tokio::test]
 async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live_deltas() {
     let env = TestEnv::new().await;
     let session = env.login().await;
     let mut board = env.connect_authorized_board().await;
     let snapshot = install_snapshot(&env, &mut board).await;
+    let mut initial = env.events(&session, "").await.into_body().into_data_stream();
     send_frame(&mut board, &delta("boot-1", "2", LAMP, TypedValue::Int(41))).await;
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let first = next_delta(&mut initial).await;
+    let cursor = first["event_id"].as_str().unwrap();
+    let first_id = cursor.strip_prefix("evt-").unwrap().parse::<u64>().unwrap();
+    drop(initial);
 
     // Both climate changes are lost from the ring before the browser reconnects.
     let mut climate = snapshot.observations.into_iter().find(|o| o.target == CLIMATE).unwrap();
@@ -879,12 +1017,13 @@ async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live
         assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
     }
 
-    let response = env.events(&session, "evt-1").await;
+    let response = env.events(&session, cursor).await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stale = response.into_body().into_data_stream();
     let checkpoint = next_delta(&mut stale).await;
     support::validate_with_schema("api-responses.schema.json", &checkpoint).unwrap();
-    assert_eq!(checkpoint["event_id"], "evt-258");
+    let checkpoint_id = format!("evt-{}", first_id + 257);
+    assert_eq!(checkpoint["event_id"], checkpoint_id);
     assert_eq!(checkpoint["epoch"], "boot-1");
     assert_eq!(checkpoint["revision"], "259");
     let changes = checkpoint["changes"].as_array().unwrap();
@@ -903,23 +1042,53 @@ async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live
 
     // The last evicted ID and a cursor unknown to this Space both need the
     // same private checkpoint, without advancing anyone else's event IDs.
-    for cursor in ["evt-2", "evt-999999"] {
+    let evicted = format!("evt-{}", first_id + 1);
+    for cursor in [evicted.as_str(), "evt-999999"] {
         let mut unknown = env.events(&session, cursor).await.into_body().into_data_stream();
         assert_eq!(next_delta(&mut unknown).await, checkpoint);
     }
     send_frame(&mut board, &delta("boot-1", "260", LAMP, TypedValue::Int(80))).await;
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
     let live = next_delta(&mut stale).await;
-    assert_eq!(live["event_id"], "evt-259");
+    assert_eq!(live["event_id"], format!("evt-{}", first_id + 258));
     assert_eq!(live["changes"][0]["value"], 80);
     assert_eq!(live["changes"].as_array().unwrap().len(), 1);
-    let mut resumed = env.events(&session, "evt-258").await.into_body().into_data_stream();
+    let mut resumed = env.events(&session, &checkpoint_id).await.into_body().into_data_stream();
     assert_eq!(next_delta(&mut resumed).await, live);
 
     // A resync in progress has no coherent checkpoint to bridge the gap.
     send_frame(&mut board, &delta("boot-1", "262", LAMP, TypedValue::Int(90))).await;
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Resync(_)));
-    assert_eq!(env.events(&session, "evt-1").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(env.events(&session, cursor).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Missing a replacement as well as many deltas requires the actual
+    // inventory, which an observation/availability checkpoint cannot convey.
+    install_snapshot(&env, &mut board).await;
+    let mut stale = env.events(&session, cursor).await.into_body().into_data_stream();
+    let invalidation = next_event(&mut stale, "resync").await;
+    assert_eq!(invalidation["epoch"], "boot-1");
+    assert_eq!(invalidation["revision"], "1");
+
+    // The same evicted cursor needs a refetch even when the replacement
+    // has no observations or devices from which to build a checkpoint.
+    let mut empty = snapshot_part("empty", 1, "boot-1", "2", vec![], vec![], vec![]);
+    let ReplicationBody::SnapshotPart(part) = &mut empty.body else { unreachable!() };
+    part.areas.clear();
+    send_frame(&mut board, &empty).await;
+    send_frame(&mut board, &snapshot_end("empty", "boot-1", "2", 1)).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let snapshot = env.state.replica_snapshot().expect("empty snapshot committed");
+    assert!(snapshot.devices.is_empty() && snapshot.observations.is_empty());
+    let response = env.events(&session, cursor).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut resumed = response.into_body().into_data_stream();
+    let event = next_event(&mut resumed, "resync").await;
+    assert_eq!(event, serde_json::json!({
+        "type": "resync",
+        "event_id": format!("evt-{}", first_id + 260),
+        "epoch": "boot-1",
+        "revision": "2"
+    }));
 }
 
 #[tokio::test]
@@ -1115,6 +1284,7 @@ async fn stale_epoch_stops_writes_and_new_scope_cannot_reuse_old_grants() {
     send_frame(&mut board, &grant(OWNER, vec![LAMP], now + 900_000, now + 10_000)).await;
     assert_eq!(env.post_command(&session, lamp_command("old"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(_)));
+    let mut stream = env.events(&session, "").await.into_body().into_data_stream();
     send_frame(&mut board, &delta("new-scope", "2", LAMP, TypedValue::Int(20))).await;
     let ReplicationBody::Resync(body) = recv_frame(&mut board).await.body else { panic!("resync") };
     assert_eq!(body.reason, ResyncReason::StaleEpoch);
@@ -1131,6 +1301,14 @@ async fn stale_epoch_stops_writes_and_new_scope_cannot_reuse_old_grants() {
     )).await;
     send_frame(&mut board, &snapshot_end("fresh", "new-scope", "0", 1)).await;
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let result = next_event(&mut stream, "command_result").await;
+    assert_eq!(result["command_id"], "old");
+    assert_eq!(result["status"], "unknown");
+    assert_eq!(result["epoch"], "boot-1");
+    assert_eq!(result["revision"], "1");
+    let resync = next_event(&mut stream, "resync").await;
+    assert_eq!(resync["epoch"], "new-scope");
+    assert_eq!(resync["revision"], "0");
     assert_eq!(env.post_command(&session, lamp_command("old"), Some(ORIGIN)).await.1["status"], "unknown");
     let mut fresh = lamp_command("after");
     fresh["expected_epoch"] = "new-scope".into();

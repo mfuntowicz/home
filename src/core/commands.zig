@@ -305,6 +305,7 @@ pub const Readback = struct {
 
 pub const PersistenceError = error{
     StorageFailed,
+    CommandConflict,
     Unavailable,
     OutOfMemory,
 };
@@ -315,10 +316,15 @@ pub const Ports = struct {
     readback: Readback = .{},
 };
 
+pub const IntentResult = struct {
+    inserted: bool,
+    status: CommandStatus,
+};
+
 pub const Persistence = struct {
     ptr: ?*anyopaque = null,
     load_fn: ?*const fn (*anyopaque, principal_id: [16]u8, command_id: [16]u8, out: *CommandRecord) PersistenceError!bool = null,
-    persist_intent_fn: ?*const fn (*anyopaque, record: *const CommandRecord) PersistenceError!void = null,
+    persist_intent_fn: ?*const fn (*anyopaque, record: *const CommandRecord) PersistenceError!IntentResult = null,
     persist_outcome_fn: ?*const fn (*anyopaque, record: *const CommandRecord) PersistenceError!void = null,
 
     pub fn load(self: Persistence, principal_id: [16]u8, command_id: [16]u8, out: *CommandRecord) PersistenceError!bool {
@@ -327,7 +333,7 @@ pub const Persistence = struct {
         return load_fn(ptr, principal_id, command_id, out);
     }
 
-    pub fn persistIntent(self: Persistence, record: *const CommandRecord) PersistenceError!void {
+    pub fn persistIntent(self: Persistence, record: *const CommandRecord) PersistenceError!IntentResult {
         const persist_intent_fn = self.persist_intent_fn orelse return error.Unavailable;
         const ptr = self.ptr orelse return error.Unavailable;
         return persist_intent_fn(ptr, record);
@@ -588,11 +594,8 @@ pub const CommandPipeline = struct {
         var loaded: CommandRecord = .{};
         const found = try persistence.load(principal.id, command_id, &loaded);
         if (!found) return null;
-        if (isTerminal(loaded.status) and now.utc_ms >= loaded.created_utc_ms and
-            now.utc_ms - loaded.created_utc_ms > self.config.dedup_retention_ms)
-        {
-            return null;
-        }
+        // The RAM retention window bounds the cache, not the durable ID's
+        // lifetime. Only the storage owner can retire a persisted command.
         const reconcile = !isTerminal(loaded.status);
         loaded.outcome_persisted = !reconcile;
         if (reconcile) {
@@ -840,11 +843,24 @@ pub const CommandPipeline = struct {
         try self.records.ensureUnusedCapacity(self.allocator, 1);
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
         const record_ptr = try self.allocRecord(record);
-        ports.persistence.persistIntent(record_ptr) catch {
+        const intent = ports.persistence.persistIntent(record_ptr) catch |err| {
             self.allocator.destroy(record_ptr);
+            if (err == error.CommandConflict) {
+                self.stats.conflicts += 1;
+                return localOutcome(request, &owned, .conflict, .duplicate_id, null);
+            }
             self.stats.rejected += 1;
             return localOutcome(request, &owned, .failed, .persistence_failed, null);
         };
+        if (!intent.inserted) {
+            // The unique-key insert is authoritative even when the preceding
+            // lookup missed. Never adopt another dispatcher's pending intent.
+            self.allocator.destroy(record_ptr);
+            self.stats.dedup_hits += 1;
+            var replay = localOutcome(request, &owned, intent.status, .none, null);
+            replay.deduplicated = true;
+            return replay;
+        }
         self.stats.persisted_intents += 1;
 
         const key = recordKey(request.actor.principal.id, request.command_id);
@@ -1552,6 +1568,7 @@ const TestPersistence = struct {
     fail_intent: bool = false,
     fail_outcome: bool = false,
     disable_load: bool = false,
+    existing_status: ?CommandStatus = null,
 
     fn init(allocator: std.mem.Allocator) TestPersistence {
         return .{ .allocator = allocator };
@@ -1599,10 +1616,12 @@ const TestPersistence = struct {
         return false;
     }
 
-    fn intentHook(ctx: *anyopaque, record: *const CommandRecord) PersistenceError!void {
+    fn intentHook(ctx: *anyopaque, record: *const CommandRecord) PersistenceError!IntentResult {
         const self: *TestPersistence = @ptrCast(@alignCast(ctx));
         if (self.fail_intent) return error.StorageFailed;
+        if (self.existing_status) |status| return .{ .inserted = false, .status = status };
         self.intents.append(self.allocator, record.*) catch return error.OutOfMemory;
+        return .{ .inserted = true, .status = record.status };
     }
 
     fn outcomeHook(ctx: *anyopaque, record: *const CommandRecord) PersistenceError!void {
@@ -1821,12 +1840,38 @@ test "dedup identical retry and conflict on reused id with retention" {
     try testing.expectEqual(Reason.duplicate_id, conflict.reason);
     try testing.expectEqual(@as(usize, 1), fixture.executor.calls);
 
-    // The dedup record is retained for 24 hours, then a reused ID is new.
+    // The RAM cache expires after 24 hours; a retained row still owns the ID.
     fixture.now.utc_ms += 24 * 60 * 60 * 1000 + 1;
+    const retained = try fixture.pipeline.submit(&fixture.store, &fixture.policy, fixture.ports(), request, fixture.now);
+    try testing.expect(retained.deduplicated);
+    try testing.expectEqual(CommandStatus.confirmed, retained.status);
+    const retained_conflict = try fixture.pipeline.submit(&fixture.store, &fixture.policy, fixture.ports(), conflicting, fixture.now);
+    try testing.expectEqual(Reason.duplicate_id, retained_conflict.reason);
+    try testing.expectEqual(@as(usize, 1), fixture.executor.calls);
+
+    // Only physical eviction of the durable record permits reuse.
+    fixture.persistence.intents.clearRetainingCapacity();
+    fixture.persistence.outcomes.clearRetainingCapacity();
     conflicting.expected_revision = 1;
     const reused = try fixture.pipeline.submit(&fixture.store, &fixture.policy, fixture.ports(), conflicting, fixture.now);
     try testing.expectEqual(CommandStatus.accepted, reused.status);
     try testing.expect(!reused.deduplicated);
+}
+
+test "a concurrent intent already in storage is not enqueued or overwritten" {
+    var fixture = TestFixture.init(testing.allocator);
+    defer fixture.deinit();
+    const cap = try fixture.addBrightness("light", "main");
+    const request = localCommand(3, cap, .{ .integer = 42 }, null, fixture.now.mono_ms + 5_000);
+    fixture.persistence.existing_status = .assumed;
+    const result = try fixture.pipeline.submit(&fixture.store, &fixture.policy, fixture.ports(), request, fixture.now);
+    try testing.expect(result.deduplicated);
+    try testing.expectEqual(CommandStatus.assumed, result.status);
+    try fixture.pipeline.pump(&fixture.store, &fixture.policy, fixture.now, fixture.ports());
+    try testing.expectEqual(@as(usize, 0), fixture.executor.calls);
+    try testing.expectEqual(@as(usize, 0), fixture.persistence.outcomes.items.len);
+    try testing.expect(fixture.store.capabilityById(cap).?.state.pending_command_id == null);
+    try testing.expect(fixture.store.capabilityById(cap).?.state.desired == null);
 }
 
 test "remote value limits leave local commands intact and survive local grant refresh" {

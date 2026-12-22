@@ -7,12 +7,15 @@ outbound-only connector to a private Hugging Face Space. One static Svelte 5
 build is used locally and remotely. The system stays fully operational without
 AI, the Space or the Internet.
 
-> **Status of evidence.** Every number and test result in this repository was
-> produced on the WSL2 x86_64 development host with deterministic simulators.
-> No VENTUNO Q board, BlueZ adapter, Hue bridge, Daikin unit, Somfy gateway,
-> Hugging Face account or Internet access was available at test time. See
-> [docs/hardware-matrix.md](docs/hardware-matrix.md) for the hardware validation
-> matrix and the exact unverified items.
+> **Status of evidence.** Earlier simulation evidence was produced on the WSL2
+> x86_64 development host with deterministic simulators. A validation pass on an
+> Arduino VENTUNO Q (Ubuntu AArch64) verified the AArch64 builds/tests, io_uring
+> probe, measurement/restore runs, real Hue mDNS discovery + TLS identity
+> transport, and real BlueZ discovery; physical Hue button pairing/control, a
+> physical BLE battery peripheral, Somfy/Daikin hardware, NPU/GenieX and real
+> HF Bucket export remain unverified. See
+> [docs/hardware-matrix.md](docs/hardware-matrix.md) for the board evidence and
+> exact unverified items.
 
 ## Architecture
 
@@ -22,6 +25,7 @@ AI, the Space or the Internet.
 | `home-http local` | Rust | Axum/Tokio HTTPS dashboard, WebAuthn owner authentication, static Svelte assets, owner API and SSE live events. Binds loopback only. |
 | `home-http connect` | Rust | Separate OS identity, same binary. Outbound WSS to exactly one private Space over port 443, filtered replica, constrained command relay. Never binds an inbound listener. |
 | `home-http space` | Rust | Private Docker Space. HF OIDC login, disposable in-memory replica, command relay at `/v1/connect`. Cannot read board credentials or reach the house network. |
+| `home-http transport` | Rust | Dedicated outbound HTTP/TLS transport service for `homed` device drivers over a peer-UID-checked Unix socket. Binds no TCP listener; enforces destination/TLS identity policy. |
 | UI | Svelte 5 / SvelteKit | One static build (`ui/build`) served by both Rust modes. |
 | Protocol | JSON v1 | `protocol/v1/` schemas and shared valid/invalid fixtures, normative for Zig, Rust and TypeScript. |
 | Storage | SQLite 3.55.0 | Vendored (`vendor/sqlite/`), WAL, `foreign_keys=ON`, `synchronous=FULL`, single writer thread. |

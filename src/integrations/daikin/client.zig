@@ -18,12 +18,16 @@ pub const supported_kinds = [_]h.Kind{
 const ReadbackMismatch = error{Mismatch};
 
 const DriverTransport = union(codec.Protocol) {
-    local_lan: h.Transport,
+    local_lan: struct { base: h.Transport, peer: h.TransportRequest.HttpPeer },
     onecta_cloud: h.Transport.Authenticated,
 
     fn send(self: *const DriverTransport, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
         return switch (self.*) {
-            .local_lan => |lan| lan.send(request, response),
+            .local_lan => |lan| {
+                var bound = request;
+                bound.http_peer = lan.peer;
+                return lan.base.send(bound, response);
+            },
             .onecta_cloud => |*cloud| cloud.send(request, response),
         };
     }
@@ -57,8 +61,14 @@ pub const Client = struct {
         var parsed = try setup_mod.parseConfig(ctx.allocator, config);
         errdefer parsed.deinit();
         var transport: DriverTransport = switch (parsed.protocol) {
-            .local_lan => .{ .local_lan = ctx.transport },
+            .local_lan => .{ .local_lan = .{
+                .base = ctx.transport,
+                .peer = .{ .endpoint = parsed.endpoint, .port = parsed.port orelse 80 },
+            } },
             .onecta_cloud => blk: {
+                // ONECTA config contains an account ID, not a verified host.
+                // Refuse the real driver before even looking up its token.
+                if (!ctx.transport.simulated) return error.Unsupported;
                 const token = try ctx.secret(config.secret orelse return error.InvalidConfig);
                 if (!codec.validCredential(token)) return error.Unauthorized;
                 break :blk .{ .onecta_cloud = .{

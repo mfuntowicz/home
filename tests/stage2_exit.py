@@ -22,7 +22,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import stat
 import struct
 import subprocess
@@ -30,6 +29,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from harness_db import open_readonly
 
 REPO = Path(__file__).resolve().parent.parent
 ZIG = Path.home() / ".zig" / "latest" / "zig"
@@ -375,12 +376,8 @@ def expect_error_frame(frame, code, label):
     )
 
 
-def db_connect(db_path):
-    return sqlite3.connect(str(db_path), timeout=5.0)
-
-
 def db_instance_row(db_path, external_id=BRIDGE_ID):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         row = conn.execute(
             "SELECT lower(hex(id)), integration, external_id, config_json, secret_ref FROM instances WHERE external_id = ?;",
@@ -392,7 +389,7 @@ def db_instance_row(db_path, external_id=BRIDGE_ID):
 
 
 def db_instance_count(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         return conn.execute("SELECT count(*) FROM instances WHERE tombstoned = 0;").fetchone()[0]
     finally:
@@ -400,7 +397,7 @@ def db_instance_count(db_path):
 
 
 def db_device_capability_map(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         rows = conn.execute(
             "SELECT d.external_device_id, lower(hex(d.id)), c.kind, c.endpoint, lower(hex(c.id)) "

@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::Router;
 use futures_util::stream::{self, StreamExt as _};
+use futures_util::{Sink, SinkExt as _};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -42,13 +43,14 @@ use tokio_rustls::server::TlsAcceptor;
 use tower_http::services::ServeDir;
 
 use crate::ipc_client::{self, Descriptor, Revision, StrictJson, TypedValue};
+use crate::mode::TlsListener;
 use crate::oidc::{
     AllowedIdentity, HttpsClient, OidcConfig, OidcError, OidcProvider, PendingLogin,
     VerifiedIdentity,
 };
 use crate::replica::{Replica, ReplicaApply, ReplicaSnapshot};
 use crate::replication::{
-    encode_frame, parse_frame_for_direction, AckBody, AuthorizeBody, Clock, CommandBody, DeltaChange,
+    encode_frame, parse_frame_for_direction, AuthorizeBody, Clock, CommandBody, DeltaChange,
     Direction, HeartbeatBody, ReplicationBody, ReplicationFrame, ResyncReason, ResultBody,
     DEVICE_CREDENTIAL_HEADER, FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, MAX_FRAME_BYTES,
     OFFLINE_AFTER_MS,
@@ -517,6 +519,15 @@ struct CommandRecord {
     expires_at_ms: u64,
 }
 
+impl CommandRecord {
+    fn mark_unknown(&mut self, command_id: &str, replica: &Replica, events: &EventHub) {
+        self.status.clear();
+        self.status.push_str("unknown");
+        let revision = replica.revision().expect("pending command has a replica cursor");
+        events.push_command_result(replica.epoch(), revision, command_id, &self.status);
+    }
+}
+
 #[derive(Default)]
 struct RateLimits {
     identity: HashMap<String, VecDeque<u64>>,
@@ -586,6 +597,7 @@ struct SseEvent {
 
 struct EventHubInner {
     next_id: u64,
+    last_resync_id: u64,
     ring: VecDeque<SseEvent>,
     tx: broadcast::Sender<SseEvent>,
 }
@@ -600,6 +612,7 @@ impl EventHub {
         Self {
             inner: Mutex::new(EventHubInner {
                 next_id: 0,
+                last_resync_id: 0,
                 ring: VecDeque::new(),
                 tx,
             }),
@@ -609,6 +622,9 @@ impl EventHub {
     fn push(&self, kind: &'static str, build: impl FnOnce(&str) -> Value) {
         let mut inner = self.inner.lock().expect("event hub lock");
         inner.next_id += 1;
+        if kind == "resync" {
+            inner.last_resync_id = inner.next_id;
+        }
         let event_id = format!("evt-{}", inner.next_id);
         let data = build(&event_id);
         let event = SseEvent {
@@ -642,6 +658,10 @@ impl EventHub {
         }
     }
 
+    fn push_resync(&self, epoch: &str, revision: &Revision) {
+        self.push("resync", |event_id| resync_data(event_id, epoch, revision));
+    }
+
     fn subscribe(
         &self,
         last_event_id: Option<&str>,
@@ -650,12 +670,13 @@ impl EventHub {
         // Publishers lock the replica before the hub. Take the same locks in
         // the same order so a checkpoint and its high-water ID are atomic.
         let replica = last_event_id.map(|_| replica.lock().expect("replica lock"));
-        let mut inner = self.inner.lock().expect("event hub lock");
+        let inner = self.inner.lock().expect("event hub lock");
         let rx = inner.tx.subscribe();
         let Some(raw) = last_event_id else {
             return Some((Vec::new(), rx));
         };
-        let count = parse_event_id(raw).and_then(|id| inner.next_id.checked_sub(id));
+        let cursor = parse_event_id(raw);
+        let count = cursor.and_then(|id| inner.next_id.checked_sub(id));
         if let Some(count) = count.filter(|&n| n == 0 || n < inner.ring.len() as u64) {
             let start = inner.ring.len() - count as usize;
             return Some((inner.ring.range(start..).cloned().collect(), rx));
@@ -663,15 +684,22 @@ impl EventHub {
 
         // No partial replay (including future live deltas) can bridge a gap
         // without a complete, filtered baseline.
-        let snapshot = replica?.snapshot()?;
-        if snapshot.observations.is_empty() && snapshot.devices.is_empty() {
+        let replica = replica?;
+        if !replica.is_ready() {
             return None;
         }
         // A private checkpoint must not consume an ID in other live streams.
-        // Before the first ordinary event, establish a nonzero baseline once.
-        inner.next_id = inner.next_id.max(1);
         let id_number = inner.next_id;
+        let missed_inventory = cursor.is_some_and(|id| id < inner.last_resync_id);
         drop(inner);
+        if missed_inventory {
+            let data = resync_data(&format!("evt-{id_number}"), replica.epoch(), replica.revision()?);
+            return Some((vec![SseEvent { id_number, kind: "resync", data }], rx));
+        }
+        let snapshot = replica.snapshot()?;
+        if snapshot.observations.is_empty() && snapshot.devices.is_empty() {
+            return None;
+        }
         let changes: Vec<_> = snapshot.observations.into_iter()
             .map(DeltaChange::Observation)
             .chain(snapshot.devices.into_iter().map(|device| DeltaChange::Availability {
@@ -682,6 +710,15 @@ impl EventHub {
         let data = delta_data(&format!("evt-{id_number}"), &snapshot.epoch, &snapshot.revision, &changes);
         Some((vec![SseEvent { id_number, kind: "delta", data }], rx))
     }
+}
+
+fn resync_data(event_id: &str, epoch: &str, revision: &Revision) -> Value {
+    json!({
+        "type": "resync",
+        "event_id": event_id,
+        "epoch": epoch,
+        "revision": revision.as_str(),
+    })
 }
 
 fn delta_data(event_id: &str, epoch: &str, revision: &Revision, changes: &[DeltaChange]) -> Value {
@@ -764,12 +801,12 @@ impl ControlState {
         Some((grant, freshness))
     }
 
-    fn reset_connection(&mut self) {
+    fn reset_connection(&mut self, replica: &Replica, events: &EventHub) {
         self.grants.clear();
         self.freshness = None;
         for (_, pending) in self.pending_targets.drain() {
             if let Some(record) = self.command_results.get_mut(&pending.command_id) {
-                record.status = "unknown".into();
+                record.mark_unknown(&pending.command_id, replica, events);
             }
         }
     }
@@ -780,10 +817,7 @@ impl ControlState {
                 return true;
             }
             if let Some(record) = self.command_results.get_mut(&pending.command_id) {
-                record.status = "unknown".into();
-                if let Some(revision) = replica.revision() {
-                    events.push_command_result(replica.epoch(), revision, &pending.command_id, "unknown");
-                }
+                record.mark_unknown(&pending.command_id, replica, events);
             }
             false
         });
@@ -1163,14 +1197,6 @@ impl SpaceState {
         if !board.as_ref().is_some_and(|link| link.id == connection_id) {
             return Err(());
         }
-        if let ReplicationBody::Hello(hello) = &frame.body {
-            let replica = self.inner.replica.lock().expect("replica lock");
-            if !replica.epoch().is_empty() && replica.epoch() != hello.epoch {
-                // A restart or export-scope change invalidates the old authority
-                // even if the connector's WSS transport survived it.
-                self.inner.control.lock().expect("control lock").reset_connection();
-            }
-        }
         match frame.body {
             ReplicationBody::Result(body) => {
                 self.handle_board_result(body);
@@ -1205,28 +1231,36 @@ impl SpaceState {
             }
             _ => {
                 let mut replica = self.inner.replica.lock().expect("replica lock");
+                if let ReplicationBody::Hello(hello) = &frame.body
+                    && !replica.epoch().is_empty() && replica.epoch() != hello.epoch
+                {
+                    // Report uncertainty against the last valid cursor before
+                    // the new epoch clears the replica and its authority.
+                    self.inner.control.lock().expect("control lock")
+                        .reset_connection(&replica, &self.inner.events);
+                }
                 let apply = replica
                     .apply_board_frame(&frame)
                     .map_err(|_| ())?;
-                if matches!(apply, ReplicaApply::Ack(_)) {
-                    if let ReplicationBody::Delta(ref delta) = frame.body {
-                        let delta_changes = delta
-                            .changes
-                            .iter()
-                            .filter_map(|change| replica.sanitize_delta_change(change))
-                            .collect::<Vec<_>>();
-                        if let Some(revision) = replica.revision() {
-                            self.inner
-                                .events
-                                .push_delta(replica.epoch(), revision, delta_changes);
-                        }
-                    }
-                }
                 match apply {
-                    ReplicaApply::Ack(AckBody { epoch, revision }) => {
+                    ReplicaApply::Ack(ack) => {
+                        match &frame.body {
+                            ReplicationBody::SnapshotEnd(_) => {
+                                // Hello and partial snapshots do not provide a
+                                // refetchable baseline. Publish only at commit.
+                                self.inner.events.push_resync(&ack.epoch, &ack.revision);
+                            }
+                            ReplicationBody::Delta(delta) => {
+                                let changes = delta.changes.iter()
+                                    .filter_map(|change| replica.sanitize_delta_change(change))
+                                    .collect();
+                                self.inner.events.push_delta(&ack.epoch, &ack.revision, changes);
+                            }
+                            _ => {}
+                        }
                         Ok(Some(ReplicationFrame::new(
                             self.next_frame_id("ack"),
-                            ReplicationBody::Ack(AckBody { epoch, revision }),
+                            ReplicationBody::Ack(ack),
                         )))
                     }
                     ReplicaApply::Resync(body) => Ok(Some(ReplicationFrame::new(
@@ -1380,8 +1414,9 @@ impl SpaceInner {
         if let Some(link) = board.take() {
             link.shutdown();
         }
-        self.replica.lock().expect("replica lock").mark_disconnected();
-        self.control.lock().expect("control lock").reset_connection();
+        let mut replica = self.replica.lock().expect("replica lock");
+        self.control.lock().expect("control lock").reset_connection(&replica, &self.events);
+        replica.mark_disconnected();
     }
 
     fn expire_commands(&self) -> Option<tokio::time::Instant> {
@@ -1448,12 +1483,10 @@ fn validate_descriptor_value(value: &TypedValue, descriptor: &Descriptor) -> boo
     if descriptor.access == "read" {
         return false;
     }
-    if descriptor.access == "action" && matches!(value, TypedValue::Null) {
-        return true;
-    }
     match descriptor.unit.as_str() {
+        "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "lux" | "Wh" => match value {
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" => match value {
             TypedValue::Int(number) => {
                 descriptor.min.map(|min| *number >= min).unwrap_or(true)
                     && descriptor.max.map(|max| *number <= max).unwrap_or(true)
@@ -1845,24 +1878,18 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
     };
     let (tx, rx) = mpsc::channel::<ReplicationFrame>(64);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    // Capture the last cursor before registering resets replica readiness.
-    let initial_resync = state.make_resync_frame(ResyncReason::Reconnect);
+    // Queue the cursor before registering the new link for commands.
     let connection_id = state.inner.next_connection.fetch_add(1, Ordering::SeqCst) + 1;
-    let old = {
+    {
         let mut board = state.inner.board.lock().expect("board lock");
-        let old = board.replace(BoardLink {
+        let _ = tx.try_send(state.make_resync_frame(ResyncReason::Reconnect));
+        state.inner.reset_board(&mut board);
+        *board = Some(BoardLink {
             id: connection_id,
-            tx: tx.clone(),
+            tx,
             shutdown: Some(shutdown_tx),
         });
-        state.inner.replica.lock().expect("replica lock").mark_disconnected();
-        state.inner.control.lock().expect("control lock").reset_connection();
-        old
-    };
-    if let Some(old) = old {
-        old.shutdown();
     }
-    let _ = tx.try_send(initial_resync);
     let ws = ws
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
@@ -1871,10 +1898,20 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
     ws.on_upgrade(move |socket| handle_board_ws(state, socket, connection_id, rx, shutdown_rx))
 }
 
-async fn send_board_ws(socket: &mut WebSocket, frame: &ReplicationFrame) -> Result<(), ()> {
+async fn send_board_ws(
+    socket: &mut (impl Sink<Message> + Unpin),
+    frame: &ReplicationFrame,
+    idle_deadline: tokio::time::Instant,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> Result<(), ()> {
     let bytes = encode_frame(frame).map_err(|_| ())?;
     let text = String::from_utf8(bytes).map_err(|_| ())?;
-    socket.send(Message::text(text)).await.map_err(|_| ())
+    tokio::select! {
+        biased;
+        _ = shutdown => Err(()),
+        _ = tokio::time::sleep_until(idle_deadline) => Err(()),
+        result = socket.send(Message::text(text)) => result.map_err(|_| ()),
+    }
 }
 
 async fn handle_board_ws(
@@ -1897,12 +1934,13 @@ async fn handle_board_ws(
         if !state.is_active_board(connection_id) {
             break;
         }
-        tokio::select! {
+        let frame = tokio::select! {
             _ = &mut shutdown_rx => break,
             _ = tokio::time::sleep_until(idle_deadline) => break,
             _ = tokio::time::sleep_until(command_deadline.unwrap_or(idle_deadline)),
                 if command_deadline.is_some() => {
                 command_deadline = state.inner.expire_commands();
+                continue;
             }
             outgoing = out_rx.recv() => {
                 let Some(frame) = outgoing else { break };
@@ -1932,9 +1970,7 @@ async fn handle_board_ws(
                         continue;
                     }
                 }
-                if send_board_ws(&mut socket, &frame).await.is_err() {
-                    break;
-                }
+                frame
             }
             message = socket.recv() => {
                 let Some(message) = message else { break };
@@ -1953,22 +1989,20 @@ async fn handle_board_ws(
                 };
                 idle_deadline = received_at + idle_after;
                 match state.handle_board_frame(connection_id, frame, received_at) {
-                    Ok(Some(response)) => {
-                        if send_board_ws(&mut socket, &response).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {}
+                    Ok(Some(response)) => response,
+                    Ok(None) => continue,
                     Err(()) => break,
                 }
             }
             _ = heartbeat.tick() => {
                 if !state.is_active_board(connection_id) { break; }
-                let frame = state.make_heartbeat_frame();
-                if send_board_ws(&mut socket, &frame).await.is_err() {
-                    break;
-                }
+                state.make_heartbeat_frame()
             }
+        };
+        // A cancelled or timed-out send is ambiguous. Drop this transport;
+        // never retry the frame or let it block replacement indefinitely.
+        if send_board_ws(&mut socket, &frame, idle_deadline, &mut shutdown_rx).await.is_err() {
+            break;
         }
     }
     state.disconnect_board(connection_id);
@@ -2472,64 +2506,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-struct TlsListener {
-    tcp: TcpListener,
-    acceptor: TlsAcceptor,
-    ready_tx: mpsc::Sender<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
-    ready_rx: mpsc::Receiver<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
-    handshakes: Arc<Semaphore>,
-}
-
-impl TlsListener {
-    fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
-        let (ready_tx, ready_rx) = mpsc::channel(64);
-        Self {
-            tcp,
-            acceptor,
-            ready_tx,
-            ready_rx,
-            handshakes: Arc::new(Semaphore::new(128)),
-        }
-    }
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = tokio_rustls::server::TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            tokio::select! {
-                ready = self.ready_rx.recv() => match ready {
-                    Some(connection) => return connection,
-                    None => tokio::time::sleep(Duration::from_millis(50)).await,
-                },
-                accepted = self.tcp.accept() => match accepted {
-                    Ok((stream, addr)) => {
-                        let Ok(permit) = self.handshakes.clone().acquire_owned().await else { continue; };
-                        let acceptor = self.acceptor.clone();
-                        let ready_tx = self.ready_tx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                                Ok(Ok(tls)) => { let _ = ready_tx.send((tls, addr)).await; }
-                                _ => {}
-                            }
-                        });
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                },
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.tcp.local_addr()
-    }
-}
-
-use tokio::net::TcpStream;
-
 fn env_required(name: &'static str) -> Result<String, SpaceError> {
     std::env::var(name).map_err(|_| SpaceError::MissingEnv(name))
 }
@@ -2556,6 +2532,32 @@ fn env_secret(value_name: &'static str, file_name: &'static str) -> Result<Strin
         return Ok(trimmed);
     }
     Err(SpaceError::MissingEnv(value_name))
+}
+
+fn space_tls_config(
+    get: impl Fn(&'static str) -> Result<Option<String>, SpaceError>,
+) -> Result<rustls::ServerConfig, SpaceError> {
+    let cert = get("HOME_HTTP_TLS_CERT_PEM")?;
+    let key = get("HOME_HTTP_TLS_KEY_PEM")?;
+    let cert_file = get("HOME_HTTP_TLS_CERT_FILE")?;
+    let key_file = get("HOME_HTTP_TLS_KEY_FILE")?;
+    let (cert, key) = if cert.is_some() || key.is_some() {
+        if cert_file.is_some() || key_file.is_some() {
+            return Err(SpaceError::Config("cannot mix inline TLS PEM and TLS files"));
+        }
+        (
+            cert.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_CERT_PEM"))?.into_bytes(),
+            key.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_KEY_PEM"))?.into_bytes(),
+        )
+    } else {
+        let cert_file = cert_file.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_CERT_FILE"))?;
+        let key_file = key_file.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_KEY_FILE"))?;
+        (
+            std::fs::read(cert_file).map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_CERT_FILE"))?,
+            std::fs::read(key_file).map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_KEY_FILE"))?,
+        )
+    };
+    Ok(tls::server_config(&cert, &key)?)
 }
 
 fn oidc_config_from_env() -> Result<OidcConfig, SpaceError> {
@@ -2665,11 +2667,7 @@ pub async fn run() -> Result<(), SpaceError> {
     let listen_addr: SocketAddr = listen
         .parse()
         .map_err(|_| SpaceError::InvalidListen(listen.clone()))?;
-    let cert_file = env_required("HOME_HTTP_TLS_CERT_FILE")?;
-    let key_file = env_required("HOME_HTTP_TLS_KEY_FILE")?;
-    let cert_pem = std::fs::read(&cert_file).map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_CERT_FILE"))?;
-    let key_pem = std::fs::read(&key_file).map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_KEY_FILE"))?;
-    let tls_config = tls::server_config(&cert_pem, &key_pem)?;
+    let tls_config = space_tls_config(env_optional)?;
     let acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let tcp = TcpListener::bind(listen_addr).await?;
 
@@ -2697,4 +2695,89 @@ pub async fn run() -> Result<(), SpaceError> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Instant, timeout};
+
+    #[tokio::test]
+    async fn stalled_board_write_respects_idle_deadline_and_link_shutdown() {
+        let frame = ReplicationFrame::new("ack", ReplicationBody::Ack(crate::replication::AckBody {
+            epoch: "boot-1".into(),
+            revision: Revision::parse("1").unwrap(),
+        }));
+        for shutdown in [false, true] {
+            let stalled = futures_util::sink::unfold((), |(), _: Message| {
+                std::future::pending::<Result<(), ()>>()
+            });
+            let mut socket = std::pin::pin!(stalled);
+            let (tx, mut rx) = oneshot::channel();
+            let deadline = Instant::now() + if shutdown {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(10)
+            };
+            let send = send_board_ws(&mut socket, &frame, deadline, &mut rx);
+            let interrupt = async {
+                if shutdown {
+                    tokio::task::yield_now().await;
+                    tx.send(()).unwrap();
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let result = timeout(Duration::from_secs(1), async {
+                tokio::pin!(send);
+                tokio::select! {
+                    result = &mut send => result,
+                    _ = interrupt => send.await,
+                }
+            }).await.expect("backpressure must not pin the board link");
+            assert!(result.is_err());
+            if !shutdown {
+                assert!(Instant::now() >= deadline);
+            }
+        }
+    }
+
+    const CERT: (&str, &str) = ("HOME_HTTP_TLS_CERT_PEM", include_str!("../tests/fixtures/localhost.pem"));
+    const KEY: (&str, &str) = ("HOME_HTTP_TLS_KEY_PEM", include_str!("../tests/fixtures/localhost-key.pem"));
+    const CERT_FILE: (&str, &str) = (
+        "HOME_HTTP_TLS_CERT_FILE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/localhost.pem"),
+    );
+    const KEY_FILE: (&str, &str) = (
+        "HOME_HTTP_TLS_KEY_FILE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/localhost-key.pem"),
+    );
+
+    fn tls_config(vars: &[(&str, &str)]) -> Result<rustls::ServerConfig, SpaceError> {
+        space_tls_config(|name| Ok(vars.iter().find(|(key, _)| *key == name).map(|(_, v)| (*v).to_owned())))
+    }
+
+    #[test]
+    fn space_tls_uses_the_same_server_policy_for_inline_pem_and_files() {
+        for pair in [[CERT, KEY], [CERT_FILE, KEY_FILE]] {
+            let config = tls_config(&pair).unwrap();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            assert!(std::ptr::eq(config.crypto_provider().key_provider, provider.key_provider));
+            assert_eq!(config.max_early_data_size, 0);
+            assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn space_tls_rejects_mixed_incomplete_and_malformed_sources() {
+        for pair in [[CERT, KEY_FILE], [CERT_FILE, KEY]] {
+            assert!(matches!(tls_config(&pair), Err(SpaceError::Config(_))));
+        }
+        for single in [CERT, KEY, CERT_FILE, KEY_FILE] {
+            assert!(tls_config(&[single]).is_err());
+        }
+        assert!(matches!(tls_config(&[CERT, KEY, CERT_FILE]), Err(SpaceError::Config(_))));
+        assert!(matches!(tls_config(&[CERT, KEY, KEY_FILE]), Err(SpaceError::Config(_))));
+        assert!(matches!(tls_config(&[CERT, KEY, CERT_FILE, KEY_FILE]), Err(SpaceError::Config(_))));
+        assert!(matches!(tls_config(&[CERT, (KEY.0, "invalid secret")]), Err(SpaceError::Tls(_))));
+        assert!(matches!(tls_config(&[(CERT.0, "not a certificate"), KEY]), Err(SpaceError::Tls(_))));
+    }
 }

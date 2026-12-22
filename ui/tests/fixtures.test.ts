@@ -105,6 +105,10 @@ const API_FIXTURE_BINDINGS: Record<
     get: () => protocolFixtures.events[0],
     validate: validateSseEvent,
   },
+  "events-resync.json": {
+    get: () => protocolFixtures.events[3],
+    validate: validateSseEvent,
+  },
   "history-query.json": {
     get: () => protocolFixtures.historyQuery,
     validate: validateHistoryQuery,
@@ -206,6 +210,13 @@ describe("shared protocol/v1 fixture sync", () => {
       expect(binding.validate(parsed), file).toEqual(parsed);
       expect(binding.get(), file).toEqual(parsed);
     }
+  });
+
+  test("resync is a control event with an epoch and a canonical revision, never inline state", () => {
+    const marker = protocolFixtures.events[3];
+    expect(() => validateSseEvent({ ...marker, changes: [] })).toThrow(/unknown field/);
+    expect(() => validateSseEvent({ ...marker, epoch: "" })).toThrow(/epoch/);
+    expect(() => validateSseEvent({ ...marker, revision: 1 })).toThrow(/revision/);
   });
 
   test("shares the rules valid fixture and request/error shapes", async () => {
@@ -354,7 +365,7 @@ describe("fixture client", () => {
           onEvent(event, eventId) {
             expect(event.event_id).toBe(eventId);
             received.push(eventId);
-            if (received.length === 2) {
+            if (event.type === "resync") {
               subscription.close();
               done.resolve();
             }
@@ -369,7 +380,7 @@ describe("fixture client", () => {
       await Promise.resolve();
       vi.runAllTimers();
       await done.promise;
-      expect(received).toEqual(["evt-36", "evt-37"]);
+      expect(received).toEqual(["evt-36", "evt-37", "evt-38"]);
     } finally {
       vi.useRealTimers();
     }

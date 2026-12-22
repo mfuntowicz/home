@@ -88,6 +88,84 @@ pub const Trace = trace.Trace;
 pub const TraceSpan = trace.Span;
 pub const TraceContext = trace.TraceContext;
 
+/// Host checks shared by LAN codecs and discovery. Keep provider metadata
+/// exclusions ahead of any allowance for private or scoped peers.
+pub const lan_address = struct {
+    const std = @import("std");
+
+    pub fn mappedIpv4(bytes: [16]u8) ?[4]u8 {
+        const prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (!std.mem.eql(u8, bytes[0..12], &prefix)) return null;
+        return bytes[12..16].*;
+    }
+
+    pub fn metadataIpv4(b: [4]u8) bool {
+        return (b[0] == 169 and b[1] == 254 and
+            ((b[2] == 169 and b[3] == 254) or (b[2] == 170 and (b[3] == 2 or b[3] == 23)))) or
+            std.mem.eql(u8, &b, &.{ 100, 100, 100, 200 });
+    }
+
+    pub fn metadataIpv6(b: [16]u8) bool {
+        if (mappedIpv4(b)) |ip| return metadataIpv4(ip);
+        const ec2 = [_]u8{ 0xfd, 0, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        if (std.mem.eql(u8, b[0..14], &ec2)) {
+            if ((b[14] == 0x02 and b[15] == 0x54) or (b[14] == 0 and b[15] == 0x23)) return true;
+        }
+        return b[0] == 0xfe and b[1] & 0xc0 == 0x80 and metadataIpv4(b[12..16].*);
+    }
+
+    pub fn localIpv4(b: [4]u8) bool {
+        if (metadataIpv4(b)) return false;
+        // RFC 1918, CGNAT and RFC 5737 offline fixtures. IPv4 link-local
+        // peers, including mapped variants, are never control endpoints.
+        return b[0] == 10 or
+            (b[0] == 172 and b[1] >= 16 and b[1] <= 31) or
+            (b[0] == 192 and b[1] == 168) or
+            (b[0] == 100 and b[1] >= 64 and b[1] <= 127) or
+            std.mem.eql(u8, b[0..3], &.{ 192, 0, 2 }) or
+            std.mem.eql(u8, b[0..3], &.{ 198, 51, 100 }) or
+            std.mem.eql(u8, b[0..3], &.{ 203, 0, 113 });
+    }
+
+    /// Validate a bare host, not a URL. Discovery must additionally check
+    /// the selected interface, port and actual address before connecting.
+    pub fn validEndpoint(raw: []const u8) bool {
+        if (raw.len == 0 or raw.len > 253) return false;
+        if (std.mem.findScalar(u8, raw, ':') != null) {
+            const end = std.mem.findScalar(u8, raw, '%') orelse raw.len;
+            const ip = std.Io.net.Ip6Address.parse(raw[0..end], 0) catch return false;
+            if (metadataIpv6(ip.bytes)) return false;
+            if (ip.isLinkLocal()) {
+                if (end + 1 >= raw.len) return false;
+                for (raw[end + 1 ..]) |c| {
+                    if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+                }
+                return true;
+            }
+            if (end != raw.len) return false;
+            if (mappedIpv4(ip.bytes)) |mapped| return localIpv4(mapped);
+            return (ip.bytes[0] & 0xfe) == 0xfc or std.mem.eql(u8, ip.bytes[0..4], &.{ 0x20, 1, 0x0d, 0xb8 });
+        }
+        if (std.Io.net.Ip4Address.parse(raw, 0)) |ip| return localIpv4(ip.bytes) else |_| {}
+        if (std.ascii.eqlIgnoreCase(raw, "localhost")) return false;
+        if (std.mem.findScalarLast(u8, raw, '.')) |dot| {
+            const suffix = raw[dot..];
+            if (!std.ascii.eqlIgnoreCase(suffix, ".local") and
+                !std.ascii.eqlIgnoreCase(suffix, ".lan") and
+                !std.ascii.eqlIgnoreCase(suffix, ".home")) return false;
+        } else {
+            // Some resolvers accept a whole IPv4 address as one integer.
+            if (std.fmt.parseInt(u32, raw, 0)) |_| return false else |_| {}
+        }
+        var labels = std.mem.splitScalar(u8, raw, '.');
+        while (labels.next()) |label| {
+            if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return false;
+            for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+        }
+        return true;
+    }
+};
+
 test {
     _ = @import("io.zig");
     _ = @import("trace.zig");

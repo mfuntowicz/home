@@ -341,40 +341,33 @@ fn stringifyValue(allocator: std.mem.Allocator, value: ?std.json.Value) Error![]
 // Device catalog for proposal/draft resolution.
 
 const DeviceCatalog = struct {
-    allocator: std.mem.Allocator,
-    devices: []const Device = &.{},
-
-    const Capability = ai.ResolvedCapability;
-    const Device = struct {
-        identifiers: [][]const u8,
-        name: []const u8,
-        capabilities: []const Capability,
-    };
+    devices: []const ai.ResolvedDevice,
+    rule_refs: []const rules.CapabilityRef,
 
     fn resolve(ctx: ?*anyopaque, device_id: []const u8, out: *ai.ResolvedDevice) ai.ports.ResolveError!void {
         const self: *DeviceCatalog = @ptrCast(@alignCast(ctx orelse return error.Unavailable));
         for (self.devices) |device| {
-            for (device.identifiers) |identifier| {
-                if (std.mem.eql(u8, identifier, device_id)) {
-                    out.* = .{
-                        .device_id = device_id,
-                        .name = device.name,
-                        .capabilities = device.capabilities,
-                    };
-                    return;
-                }
-            }
+            if (!std.mem.eql(u8, device.device_id, device_id)) continue;
+            out.* = device;
+            return;
         }
         return error.NotFound;
     }
 
     fn list(ctx: ?*anyopaque) ?[]const ai.ResolvedDevice {
         const self: *DeviceCatalog = @ptrCast(@alignCast(ctx orelse return null));
-        if (self.devices.len == 0) return null;
-        // The catalog owns its device list; project to ai.ResolvedDevice lazily
-        // is not possible without allocation, so expose an empty prompt list and
-        // rely on resolve() for validation.
-        return null;
+        return self.devices;
+    }
+
+    const Target = struct { device_id: []const u8, capability_id: []const u8 };
+
+    fn first(self: DeviceCatalog, kind: h.Kind) Error!Target {
+        for (self.devices) |device| {
+            for (device.capabilities) |cap| {
+                if (cap.kind == kind) return .{ .device_id = device.device_id, .capability_id = cap.capability_id };
+            }
+        }
+        return error.InvalidInput;
     }
 
     fn port(self: *DeviceCatalog) ai.DeviceResolver {
@@ -382,46 +375,33 @@ const DeviceCatalog = struct {
     }
 };
 
-fn buildDeviceCatalog(allocator: std.mem.Allocator, snapshot: *const st.StateSnapshot) Error!*DeviceCatalog {
-    const catalog = try allocator.create(DeviceCatalog);
-    errdefer allocator.destroy(catalog);
-    var devices = std.ArrayList(DeviceCatalog.Device).empty;
-    errdefer devices.deinit(allocator);
-
+/// Both model prompts and validation use the board's public IDs. A resource
+/// endpoint can have many capabilities, and is not unique across devices.
+fn buildDeviceCatalog(arena: std.mem.Allocator, snapshot: *const st.StateSnapshot, draft: bool) Error!DeviceCatalog {
+    var by_device = std.AutoHashMap([16]u8, std.ArrayList(ai.ResolvedCapability)).init(arena);
     for (snapshot.devices) |device| {
-        if (device.tombstoned or !device.enabled) continue;
-        var identifiers = std.ArrayList([]const u8).empty;
-        var cap_list = std.ArrayList(DeviceCatalog.Capability).empty;
-        var has_caps = false;
-        for (snapshot.capabilities) |capability| {
-            if (capability.tombstoned or !capability.enabled) continue;
-            if (!capability.device_id.eql(device.id)) continue;
-            has_caps = true;
-            const endpoint = try allocator.dupe(u8, capability.endpoint);
-            try identifiers.append(allocator, endpoint);
-            try cap_list.append(allocator, .{ .capability_id = endpoint, .kind = capability.kind });
-        }
-        if (!has_caps) {
-            identifiers.deinit(allocator);
-            cap_list.deinit(allocator);
-            continue;
-        }
-        const ext = try allocator.dupe(u8, device.external_device_id);
-        try identifiers.append(allocator, ext);
-        var hex_buf: [32]u8 = undefined;
-        const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{device.id.bytes}) catch return error.OutOfMemory;
-        const hex_id = try allocator.dupe(u8, hex);
-        try identifiers.append(allocator, hex_id);
-        const name = device.alias orelse device.external_device_id;
-        try devices.append(allocator, .{
-            .identifiers = try identifiers.toOwnedSlice(allocator),
-            .name = name,
-            .capabilities = try cap_list.toOwnedSlice(allocator),
+        if (!device.tombstoned and device.enabled) try by_device.put(device.id.bytes, .empty);
+    }
+    var refs = std.ArrayList(rules.CapabilityRef).empty;
+    for (snapshot.capabilities) |cap| {
+        if (cap.tombstoned or !cap.enabled) continue;
+        const caps = by_device.getPtr(cap.device_id.bytes) orelse continue;
+        const id = try arena.dupe(u8, &std.fmt.bytesToHex(cap.id.bytes, .lower));
+        try caps.append(arena, .{ .capability_id = id, .kind = cap.kind });
+        if (draft) try refs.append(arena, .{ .id = id, .capability = cap.id, .descriptor = h.descriptor(cap.kind) });
+    }
+    var devices = std.ArrayList(ai.ResolvedDevice).empty;
+    try devices.ensureTotalCapacity(arena, by_device.count());
+    for (snapshot.devices) |device| {
+        const caps = by_device.getPtr(device.id.bytes) orelse continue;
+        if (caps.items.len == 0) continue;
+        devices.appendAssumeCapacity(.{
+            .device_id = try arena.dupe(u8, &std.fmt.bytesToHex(device.id.bytes, .lower)),
+            .name = device.alias orelse device.external_device_id,
+            .capabilities = caps.items,
         });
     }
-
-    catalog.* = .{ .allocator = allocator, .devices = try devices.toOwnedSlice(allocator) };
-    return catalog;
+    return .{ .devices = devices.items, .rule_refs = refs.items };
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +409,6 @@ fn buildDeviceCatalog(allocator: std.mem.Allocator, snapshot: *const st.StateSna
 
 const RuleCheck = struct {
     references: rules.References,
-    arena: std.heap.ArenaAllocator,
 
     fn validate(ctx: ?*anyopaque, allocator: std.mem.Allocator, rule_json: []const u8) ai.ports.RuleValidationError!void {
         const self: *RuleCheck = @ptrCast(@alignCast(ctx orelse return error.OutOfMemory));
@@ -449,73 +428,6 @@ const RuleCheck = struct {
     }
 };
 
-fn buildRuleCheck(allocator: std.mem.Allocator, snapshot: *const st.StateSnapshot) Error!*RuleCheck {
-    const check = try allocator.create(RuleCheck);
-    errdefer allocator.destroy(check);
-    check.arena = std.heap.ArenaAllocator.init(allocator);
-    const arena = check.arena.allocator();
-
-    var endpoint_counts = std.StringHashMap(usize).init(arena);
-    for (snapshot.capabilities) |*capability| {
-        if (capability.tombstoned or !capability.enabled) continue;
-        const gop = try endpoint_counts.getOrPut(capability.endpoint);
-        if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
-    }
-
-    var refs = std.ArrayList(rules.CapabilityRef).empty;
-    var seen = std.StringHashMap(h.PublicId).init(arena);
-    for (snapshot.capabilities) |*capability| {
-        if (capability.tombstoned or !capability.enabled) continue;
-        const descriptor = h.descriptor(capability.kind);
-        var device_external: []const u8 = "";
-        for (snapshot.devices) |device| {
-            if (device.id.eql(capability.device_id)) {
-                device_external = device.external_device_id;
-                break;
-            }
-        }
-        try addRuleRef(arena, &refs, &seen, capability.endpoint, capability.id, descriptor);
-        const count = endpoint_counts.get(capability.endpoint) orelse 0;
-        if (count > 1) {
-            const qualified_kind = try std.fmt.allocPrint(arena, "{s}:{s}", .{ capability.endpoint, @tagName(capability.kind) });
-            try addRuleRef(arena, &refs, &seen, qualified_kind, capability.id, descriptor);
-        }
-        if (device_external.len != 0) {
-            const qualified = try std.fmt.allocPrint(arena, "{s}:{s}:{s}", .{
-                device_external, capability.endpoint, @tagName(capability.kind),
-            });
-            try addRuleRef(arena, &refs, &seen, qualified, capability.id, descriptor);
-        }
-    }
-
-    check.* = .{
-        .references = .{
-            .capabilities = try refs.toOwnedSlice(arena),
-            .scenes = &.{},
-            .rule_ids = &.{},
-        },
-        .arena = check.arena,
-    };
-    return check;
-}
-
-fn addRuleRef(
-    arena: std.mem.Allocator,
-    list: *std.ArrayList(rules.CapabilityRef),
-    seen: *std.StringHashMap(h.PublicId),
-    name: []const u8,
-    capability: h.PublicId,
-    descriptor: h.Descriptor,
-) Error!void {
-    const existing = seen.get(name) orelse blk: {
-        const owned = try arena.dupe(u8, name);
-        try seen.put(owned, capability);
-        try list.append(arena, .{ .id = owned, .capability = capability, .descriptor = descriptor });
-        break :blk capability;
-    };
-    _ = existing;
-}
-
 // ---------------------------------------------------------------------------
 // Inference construction.
 
@@ -523,9 +435,11 @@ pub const InferenceBundle = struct {
     inference: ai.Inference,
     fake: ?*ai.FakeAdapter = null,
     clock: ?*ai.clock.FakeClock = null,
+    endpoint_text: ?[]const u8 = null,
 
     pub fn deinit(self: *InferenceBundle, allocator: std.mem.Allocator) void {
         self.inference.deinit();
+        if (self.endpoint_text) |text| std.heap.page_allocator.free(text);
         if (self.fake) |f| {
             f.deinit(allocator);
             allocator.destroy(f);
@@ -544,11 +458,10 @@ fn buildInference(
     const bundle = try allocator.create(InferenceBundle);
     errdefer allocator.destroy(bundle);
 
+    const endpoint_text = if (opts.sim_fake) null else try loopbackEndpointText(opts.endpoint orelse return error.AiDisabled);
+    errdefer if (endpoint_text) |text| std.heap.page_allocator.free(text);
     const config = ai.AdapterConfig{
-        .endpoint = if (opts.sim_fake)
-            "http://127.0.0.1:1"
-        else
-            (try loopbackEndpointText(opts.endpoint orelse return error.AiDisabled)),
+        .endpoint = endpoint_text orelse "http://127.0.0.1:1",
         .model_id = opts.model_id,
         .request_timeout_ms = opts.request_timeout_ms,
         .max_queue = opts.max_queue,
@@ -574,6 +487,7 @@ fn buildInference(
         };
     } else {
         bundle.* = .{
+            .endpoint_text = endpoint_text,
             .inference = try ai.Inference.init(allocator, config, .{
                 .io = io,
                 .clock = ai.clock.ClockPort.system(),
@@ -581,7 +495,6 @@ fn buildInference(
             }),
         };
     }
-    errdefer bundle.deinit(allocator);
     return bundle;
 }
 
@@ -595,16 +508,19 @@ fn fakeExplainContent(allocator: std.mem.Allocator, event_id: u64, cause_id: u64
     ) catch return error.OutOfMemory;
 }
 
-fn fakeProposalContent() []const u8 {
-    return
-        \\{"proposals":[{"device_id":"lamp-1","capability_id":"power","action":"set","value":true}]}
-    ;
-}
-
-fn fakeDraftContent() []const u8 {
-    return
-        \\{"v":1,"id":"ai-draft","when":{"cap":"motion-1","becomes":true},"then":[{"cap":"lamp-1","set":true}]}
-    ;
+fn fakeActionContent(arena: std.mem.Allocator, catalog: DeviceCatalog, draft: bool) Error![]const u8 {
+    const power = try catalog.first(.power);
+    if (draft) {
+        const motion = try catalog.first(.motion);
+        return std.json.Stringify.valueAlloc(arena, .{
+            .v = 1, .id = "ai-draft",
+            .when = .{ .cap = motion.capability_id, .becomes = true },
+            .then = .{.{ .cap = power.capability_id, .set = true }},
+        }, .{});
+    }
+    return std.json.Stringify.valueAlloc(arena, .{ .proposals = .{.{
+        .device_id = power.device_id, .capability_id = power.capability_id, .action = "set", .value = true,
+    }} }, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -620,12 +536,7 @@ pub fn explainCli(
     if (!opts.sim_fake and opts.endpoint == null) return error.AiDisabled;
     if (!st.sqlite.pathExists(opts.db_path)) return error.FileNotFound;
 
-    const storage = st.Storage.open(allocator, .{
-        .path = opts.db_path,
-        .transition_batch_ms = 1,
-        .telemetry_batch_ms = 1,
-        .checkpoint_interval_ms = 0,
-    }) catch return error.StorageFailed;
+    const storage = st.Storage.openReadOnly(allocator, .{ .path = opts.db_path }) catch return error.StorageFailed;
     defer storage.deinit();
 
     // Resolve the target decision row.
@@ -748,26 +659,17 @@ fn proposalCliCommon(
     if (!opts.sim_fake and opts.endpoint == null) return error.AiDisabled;
     if (!st.sqlite.pathExists(opts.db_path)) return error.FileNotFound;
 
-    const storage = st.Storage.open(allocator, .{
-        .path = opts.db_path,
-        .transition_batch_ms = 1,
-        .telemetry_batch_ms = 1,
-        .checkpoint_interval_ms = 0,
-    }) catch return error.StorageFailed;
+    const storage = st.Storage.openReadOnly(allocator, .{ .path = opts.db_path }) catch return error.StorageFailed;
     defer storage.deinit();
 
     var snapshot = storage.loadState(allocator) catch return error.StorageFailed;
     defer snapshot.deinit(allocator);
 
-    const catalog = try buildDeviceCatalog(allocator, &snapshot);
-    const rule_check = try buildRuleCheck(allocator, &snapshot);
-
-    var fake_content_owned: ?[]u8 = null;
-    defer if (fake_content_owned) |text| allocator.free(text);
-    const fake_content = if (opts.sim_fake) blk: {
-        fake_content_owned = if (draft) @constCast(fakeDraftContent()) else @constCast(fakeProposalContent());
-        break :blk fake_content_owned.?;
-    } else "";
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var catalog = try buildDeviceCatalog(arena, &snapshot, draft);
+    const fake_content = if (opts.sim_fake) try fakeActionContent(arena, catalog, draft) else "";
 
     var bundle = try buildInference(allocator, io, opts, fake_content);
     defer bundle.deinit(allocator);
@@ -777,6 +679,7 @@ fn proposalCliCommon(
     errdefer out.deinit();
 
     if (draft) {
+        var rule_check = RuleCheck{ .references = .{ .capabilities = catalog.rule_refs, .scenes = &.{}, .rule_ids = &.{} } };
         var rule_draft = ai.draftRule(allocator, &bundle.inference, catalog.port(), rule_check.port(), .{
             .intent = intent,
         }) catch |err| return mapAiError(err);
@@ -833,7 +736,7 @@ pub fn statusCli(
     }
     defer if (bundle) |b| b.deinit(allocator);
     const service = &bundle.?.inference;
-    // A clean typed error path; the worker reports unavailable without blocking.
+    // The standalone CLI can wait for its own bounded health check.
     if (service.start()) |_| {} else |_| {}
 
     var out = std.Io.Writer.Allocating.init(allocator);
@@ -884,13 +787,10 @@ pub const WorkerOptions = struct {
 
 pub const AiWorker = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
+    health: ai.adapter.HealthWorker = undefined,
     bundle: *InferenceBundle,
-    next_health_mono_ms: u64 = 0,
-    health_interval_ms: u64,
     checks: u64 = 0,
     restarts: u64 = 0,
-    started: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -910,47 +810,31 @@ pub const AiWorker = struct {
         };
         worker.* = .{
             .allocator = allocator,
-            .io = io,
-            .bundle = try buildInference(allocator, io, cli_opts, "{}"),
-            .health_interval_ms = opts.health_interval_ms,
+            // Probe allocations must not race a caller-owned runtime arena.
+            .bundle = try buildInference(std.heap.smp_allocator, io, cli_opts, "{}"),
         };
+        errdefer worker.bundle.deinit(std.heap.smp_allocator);
+        try worker.health.init(io, &worker.bundle.inference, opts.health_interval_ms);
         return worker;
     }
 
     pub fn deinit(self: *AiWorker) void {
-        self.bundle.deinit(self.allocator);
+        self.health.deinit();
+        self.bundle.deinit(std.heap.smp_allocator);
         self.allocator.destroy(self);
     }
 
     pub fn start(self: *AiWorker) void {
-        if (self.started) return;
-        self.started = true;
-        self.bundle.inference.start() catch {};
+        self.health.start();
     }
 
-    /// Health/restart maintenance. Never blocks the control path; failures are
-    /// recorded and retried with the adapter's independent backoff.
+    /// Only poll completions and schedule work. A late tick never queues
+    /// another probe behind an outstanding one.
     pub fn tick(self: *AiWorker, now_mono_ms: u64) void {
-        const service = &self.bundle.inference;
-        if (now_mono_ms < self.next_health_mono_ms) return;
-        self.next_health_mono_ms = now_mono_ms +| self.health_interval_ms;
-        const status = service.workerStatus();
-        switch (status.state) {
-            .stalled => {
-                service.restartStalledWorker() catch {
-                    self.restarts += 1;
-                };
-            },
-            .backoff, .stopped => {
-                service.start() catch {
-                    self.restarts += 1;
-                };
-            },
-            .healthy, .starting => {
-                if (service.healthCheck()) |_| {} else |_| {}
-            },
-        }
+        const result = self.health.tick(now_mono_ms) orelse return;
+        if (result == .deferred) return;
         self.checks += 1;
+        if (result == .restart) self.restarts += 1;
     }
 
     pub fn measurementJson(self: *AiWorker, allocator: std.mem.Allocator) anyerror![]u8 {

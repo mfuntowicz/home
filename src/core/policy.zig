@@ -113,6 +113,8 @@ pub const Actor = struct {
     }
 };
 
+pub const max_rgb_values = 64;
+
 pub const ValueConstraint = union(enum) {
     any,
     boolean: bool,
@@ -121,7 +123,7 @@ pub const ValueConstraint = union(enum) {
         max: i64,
     },
     symbols: []const []const u8,
-    rgb: void,
+    rgb: []const [3]u8,
 };
 
 pub const ValueDomain = struct {
@@ -132,6 +134,8 @@ pub const ValueDomain = struct {
     symbol_count: u8 = 0,
     only_bool: ?bool = null,
     is_rgb: bool = false,
+    colors: [max_rgb_values][3]u8 = undefined,
+    color_count: u8 = 0,
     min: ?i64 = null,
     max: ?i64 = null,
     step: ?i64 = null,
@@ -150,7 +154,14 @@ pub const ValueDomain = struct {
             }
             return false;
         }
-        if (self.is_rgb) return value == .rgb;
+        if (self.is_rgb) {
+            if (value != .rgb) return false;
+            if (self.color_count == 0) return true; // Unconstrained local domain.
+            for (self.colors[0..self.color_count]) |color| {
+                if (std.mem.eql(u8, &color, &value.rgb)) return true;
+            }
+            return false;
+        }
         return switch (value) {
             .boolean => |boolean| self.only_bool == null or self.only_bool.? == boolean,
             .integer => |integer| blk: {
@@ -227,10 +238,16 @@ fn intersect(descriptor: home.Descriptor, constraint: ValueConstraint) ValueDoma
 
     if (descriptor.unit == .rgb) {
         domain.is_rgb = true;
-        domain.writable = switch (constraint) {
-            .any, .rgb => true,
-            else => false,
-        };
+        switch (constraint) {
+            .any => {},
+            .rgb => |colors| {
+                if (colors.len == 0 or colors.len > max_rgb_values) return domain;
+                @memcpy(domain.colors[0..colors.len], colors);
+                domain.color_count = @intCast(colors.len);
+            },
+            else => return domain,
+        }
+        domain.writable = true;
         return domain;
     }
 
@@ -485,6 +502,10 @@ pub const Policy = struct {
     targets: std.AutoHashMapUnmanaged(u128, TargetGrant) = .empty,
     remote_enabled: bool = false,
     remote_kill_switch: bool = false,
+    override_check: ?struct {
+        ptr: *anyopaque,
+        active: *const fn (*anyopaque, PublicId, home.Clock) bool,
+    } = null,
     remote_grants: std.ArrayListUnmanaged(RemoteGrant) = .empty,
     freshness_tokens: std.ArrayListUnmanaged(FreshnessToken) = .empty,
     climate_units: std.ArrayListUnmanaged(ClimateUnit) = .empty,
@@ -536,6 +557,7 @@ pub const Policy = struct {
         constraint: ValueConstraint,
         scopes: GrantScopes,
     ) PolicyError!void {
+        if (scopes.remote and self.remote_kill_switch) return error.RemoteDisabled;
         const grant = try self.targetForUpdate(target, descriptor);
         const domain = intersect(descriptor, constraint);
         if (!scopes.remote or scopes.local or scopes.rule or scopes.ai) {
@@ -549,6 +571,7 @@ pub const Policy = struct {
     }
 
     pub fn disableRemoteTarget(self: *Policy, target: PublicId) void {
+        if (self.remote_kill_switch) return;
         const grant = self.targets.getPtr(stateKey(target)) orelse return;
         if (!grant.remote) return;
         grant.remote = false;
@@ -566,8 +589,8 @@ pub const Policy = struct {
     }
 
     pub fn setRemoteEnabled(self: *Policy, enabled: bool) void {
+        if (self.remote_kill_switch) return;
         self.remote_enabled = enabled;
-        self.remote_kill_switch = false;
         if (!enabled) {
             self.remote_grants.clearRetainingCapacity();
             self.freshness_tokens.clearRetainingCapacity();
@@ -581,6 +604,12 @@ pub const Policy = struct {
         self.remote_grants.clearRetainingCapacity();
         self.freshness_tokens.clearRetainingCapacity();
         self.version +%= 1;
+    }
+
+    pub fn releaseRemoteKillSwitch(self: *Policy) void {
+        if (!self.remote_kill_switch) return;
+        self.remote_kill_switch = false;
+        self.policyChanged();
     }
 
     pub fn remoteGrants(self: *const Policy) []const RemoteGrant {
@@ -760,6 +789,11 @@ pub const Policy = struct {
         _ = self.revokeRemoteGrantsForConnection(connection_id);
     }
 
+    pub fn isOverridden(self: *const Policy, target: PublicId, now: home.Clock) bool {
+        const check = self.override_check orelse return false;
+        return check.active(check.ptr, target, now);
+    }
+
     pub fn authorize(self: *const Policy, request: AuthorizeRequest) AuthorizeDecision {
         if (request.descriptor.access == .read) return denied(.read_only);
         const grant = self.targets.getPtr(stateKey(request.target)) orelse return denied(.target_not_allowed);
@@ -811,6 +845,9 @@ pub const Policy = struct {
             },
         }
 
+        // Check the live rule store at admission AND dispatch: a hold can
+        // start while an already accepted command is waiting in the queue.
+        if (self.isOverridden(request.target, request.now)) return denied(.manual_override);
         return .{
             .allowed = true,
             .reason = .none,
@@ -1064,6 +1101,9 @@ pub const Policy = struct {
             const mode = parseClimateMode(mode_symbol) orelse return climateDeny(decision, .climate_unsupported_mode);
             if (mode != .heat and mode != .off) {
                 return climateDeny(decision, .climate_unsupported_mode);
+            }
+            if (mode == .heat and self.isOverridden(unit.temperature_capability, now)) {
+                return climateDeny(decision, .manual_override);
             }
             if (unit.protection) |protection| {
                 if (protection.blocked_mode) |blocked| {

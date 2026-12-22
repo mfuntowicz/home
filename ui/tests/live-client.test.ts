@@ -379,7 +379,7 @@ describe("live HTTP client", () => {
     });
     const client = createLiveClient({ fetch });
     await client.getSession();
-    await client.revokeRemoteGrant({ grant_id: "grant-1" });
+    await client.revokeRemoteGrant({ grant_id: "0123456789abcdef0123456789abcdef" });
     expect(requests.map((request) => request.url)).toEqual([
       "/v1/session",
       "/v1/auth/session",
@@ -392,9 +392,11 @@ describe("live SSE client", () => {
   test("parses chunked SSE events and resumes using Last-Event-ID", async () => {
     const delta = protocolFixtures.events[0]!;
     const availability = protocolFixtures.events[2]!;
+    const marker = protocolFixtures.events[3]!;
     const payload =
       `id: ${delta.event_id}\r\nevent: delta\r\ndata: ${JSON.stringify(delta)}\r\n\r\n` +
-      `id: ${availability.event_id}\ndata: ${JSON.stringify(availability)}\n\n`;
+      `id: ${availability.event_id}\ndata: ${JSON.stringify(availability)}\n\n` +
+      `id: ${marker.event_id}\nevent: resync\ndata: ${JSON.stringify(marker)}\n\n`;
     const { fetch, requests } = makeFetch(() =>
       sseResponse(splitChunks(payload, 9)),
     );
@@ -427,6 +429,7 @@ describe("live SSE client", () => {
     expect(events).toEqual([
       { event: delta, eventId: "evt-35" },
       { event: availability, eventId: "evt-37" },
+      { event: marker, eventId: "evt-38" },
     ]);
     expect(requests).toHaveLength(1);
     expect(requests[0]!.url).toBe("/v1/events");

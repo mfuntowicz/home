@@ -42,6 +42,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from harness_db import open_readonly
+
 REPO = Path(__file__).resolve().parent.parent
 ZIG = Path.home() / ".zig" / "latest" / "zig"
 HOMED = REPO / "zig-out" / "bin" / "homed"
@@ -370,12 +372,8 @@ def stop_homed(proc, log_handle, conn=None, kill=False):
         return proc.wait(timeout=5)
 
 
-def db_connect(db_path):
-    return sqlite3.connect(str(db_path), timeout=10.0)
-
-
 def db_scalar(db_path, sql, params=()):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path)
     try:
         row = conn.execute(sql, params).fetchone()
         return row[0] if row else None
@@ -384,7 +382,7 @@ def db_scalar(db_path, sql, params=()):
 
 
 def db_cap_map(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path)
     try:
         rows = conn.execute("SELECT endpoint, kind, lower(hex(id)) FROM capabilities WHERE tombstoned = 0;").fetchall()
     finally:
@@ -393,7 +391,7 @@ def db_cap_map(db_path):
 
 
 def decision_events(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path)
     try:
         rows = conn.execute(
             "SELECT id, utc_ms, actor, cause_event_id, correlation_id, payload_redacted_json "
@@ -419,7 +417,7 @@ def decision_events(db_path):
 
 
 def timer_rows(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path)
     try:
         return conn.execute(
             "SELECT id, owner, rule_id, due_utc_ms, restart_behavior, target_revision, definition_json "
@@ -494,7 +492,7 @@ def wait_latest_bool(paths, cap_id_hex, expected, utc_ms, timeout=15.0):
     cap_blob = bytes.fromhex(cap_id_hex)
 
     def observed():
-        conn_db = db_connect(paths["db"])
+        conn_db = open_readonly(paths["db"])
         try:
             row = conn_db.execute(
                 "SELECT reported_bool, observed_utc_ms FROM latest WHERE capability_id = ?;",
@@ -550,7 +548,7 @@ def run_explain(db_path, *args):
 
 
 def install_archive_rows(db_path):
-    conn = db_connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=10.0)
     try:
         sha = "0123456789abcdef" * 4
         conn.execute(
@@ -574,7 +572,7 @@ def install_archive_rows(db_path):
 
 
 def archive_counts(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path)
     try:
         jobs = conn.execute(
             "SELECT count(*) FROM archive_jobs WHERE id = 'stage3-archive' AND status = 'verified' AND receipt_json = '{\"ok\":true}';"
@@ -657,7 +655,7 @@ def main():
         check(bool(command_hex) and actions[0].get("command_status") == "confirmed",
               "stored action records command id and confirmed outcome", str(actions))
         command_row = None
-        conn_db = db_connect(paths["db"])
+        conn_db = open_readonly(paths["db"])
         try:
             command_row = conn_db.execute(
                 "SELECT status, outcome_redacted_json FROM commands WHERE lower(hex(command_id)) = ?;",

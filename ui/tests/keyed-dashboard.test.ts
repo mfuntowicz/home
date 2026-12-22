@@ -143,6 +143,17 @@ describe("dashboard projection", () => {
     expect(projection.revision).toBe("35");
   });
 
+  test("replaying a pre-snapshot observation cannot overwrite a newer target revision", () => {
+    const projection = new DashboardProjection();
+    const latest = sampleSnapshot("10", 75);
+    projection.applySnapshot(latest);
+    projection.applyEvent({
+      type: "delta", event_id: "evt-21", epoch: latest.epoch, revision: "90",
+      changes: [{ type: "observation", ...sampleSnapshot("9", 10).observations[0]! }],
+    });
+    expect(projection.observations.get(BRIGHTNESS)).toEqual(latest.observations[0]!);
+  });
+
   test("applies delta and availability events to the keyed maps", () => {
     const projection = new DashboardProjection();
     projection.applySnapshot(sampleSnapshot());

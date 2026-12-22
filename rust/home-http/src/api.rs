@@ -1427,55 +1427,59 @@ impl AppState {
     fn handle_snapshot_event(&self, snapshot: Arc<Snapshot>) {
         let now = self.clock.now_ms();
         self.commands_at(now).reconcile_snapshot(&snapshot, now);
-        let (changes, availability_events) = {
-            let mut guard = self.last_snapshot.lock().expect("snapshot projection lock");
-            if guard.as_deref() == Some(snapshot.as_ref()) {
-                return;
+        let mut guard = self.last_snapshot.lock().expect("snapshot projection lock");
+        if guard.as_deref() == Some(snapshot.as_ref()) {
+            return;
+        }
+        let previous = guard.as_deref().filter(|prev| prev.epoch == snapshot.epoch);
+        let mut changes = Vec::new();
+        let observations = previous.map_or(&[][..], |prev| prev.observations.as_slice());
+        if observations != snapshot.observations.as_slice() {
+            let mut by_target = HashMap::with_capacity(observations.len());
+            for item in observations {
+                by_target.entry(item.target.as_str()).or_insert(item);
             }
-            let previous = guard.as_ref();
-            let previous = previous.filter(|prev| prev.epoch == snapshot.epoch);
-            let mut changes = Vec::new();
-            let mut availability_events = Vec::new();
             for observation in &snapshot.observations {
-                let changed = previous
-                    .and_then(|prev| {
-                        prev.observations
-                            .iter()
-                            .find(|item| item.target == observation.target)
-                    })
-                    .map(|prev| prev != observation)
-                    .unwrap_or(true);
-                if changed {
+                if by_target.get(observation.target.as_str()).copied() != Some(observation) {
                     changes.push(observation_change_json(observation));
                 }
             }
-            for device in &snapshot.devices {
-                let changed = previous
-                    .and_then(|prev| prev.devices.iter().find(|item| item.id == device.id))
-                    .map(|prev| prev.available != device.available)
-                    .unwrap_or(true);
-                if changed {
-                    changes.push(availability_change_json(&device.id, device.available));
-                    availability_events.push((device.id.clone(), device.available));
-                }
+        }
+
+        let devices = previous.map_or(&[][..], |prev| prev.devices.as_slice());
+        let mut availability_events = Vec::new();
+        if devices != snapshot.devices.as_slice() {
+            let mut by_id = HashMap::with_capacity(devices.len());
+            for device in devices {
+                by_id.entry(device.id.as_str()).or_insert((device.available, false));
             }
-            if let Some(prev) = previous {
-                for device in &prev.devices {
-                    if !snapshot.devices.iter().any(|item| item.id == device.id) {
-                        changes.push(availability_change_json(&device.id, false));
-                        availability_events.push((device.id.clone(), false));
+            for device in &snapshot.devices {
+                if let Some((available, seen)) = by_id.get_mut(device.id.as_str()) {
+                    *seen = true;
+                    if *available == device.available {
+                        continue;
                     }
                 }
+                availability_events.push((device.id.as_str(), device.available));
             }
-            *guard = Some(snapshot.clone());
-            (changes, availability_events)
-        };
+            // Emit removals in the old inventory's order, not hash order.
+            for device in devices {
+                let (_, seen) = by_id[device.id.as_str()];
+                if !seen {
+                    availability_events.push((device.id.as_str(), false));
+                }
+            }
+            changes.extend(availability_events.iter().map(|&(id, available)| {
+                availability_change_json(id, available)
+            }));
+        }
         self.events
             .push_delta(&snapshot.epoch, &snapshot.revision, changes);
         for (device_id, available) in availability_events {
             self.events
-                .push_availability(&snapshot.epoch, &snapshot.revision, &device_id, available);
+                .push_availability(&snapshot.epoch, &snapshot.revision, device_id, available);
         }
+        *guard = Some(snapshot);
     }
 
     // Both the timer and synchronous HTTP reads/reservations observe the same
@@ -2133,13 +2137,11 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
             "The principal is not allowed to perform this operation.",
         ));
     }
-    if descriptor.access == "action" && matches!(value, TypedValue::Null) {
-        return Ok(());
-    }
     let unit = descriptor.unit.as_str();
     let valid = match unit {
+        "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "lux" | "Wh" => match value {
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" => match value {
             TypedValue::Int(number) => {
                 let min_ok = descriptor.min.map(|min| *number >= min).unwrap_or(true);
                 let max_ok = descriptor.max.map(|max| *number <= max).unwrap_or(true);
@@ -2156,7 +2158,7 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
                 .unwrap_or(!symbol.is_empty()),
             _ => false,
         },
-        _ => true,
+        _ => false,
     };
     if valid {
         Ok(())

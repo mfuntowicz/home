@@ -15,6 +15,7 @@ pub const Reachability = home.Reachability;
 
 pub const Error = sqlite.Error || history.Error || error{
     StorageClosed,
+    ReadOnly,
     QueueFull,
     ReadersExhausted,
     IntegrityCheckFailed,
@@ -467,10 +468,21 @@ pub const Storage = struct {
     integrity_ok: bool = true,
     is_closed: bool = false,
     checkpoint_next_mono_ms: u64 = 0,
+    read_only: bool,
 
     pub fn open(allocator: std.mem.Allocator, config: Config) Error!*Storage {
+        return openMode(allocator, config, false);
+    }
+
+    /// Diagnostics attach to the live WAL without bootstrapping a writer,
+    /// running migrations, reconciling intents, or checkpointing on exit.
+    pub fn openReadOnly(allocator: std.mem.Allocator, config: Config) Error!*Storage {
+        return openMode(allocator, config, true);
+    }
+
+    fn openMode(allocator: std.mem.Allocator, config: Config, read_only: bool) Error!*Storage {
         if (config.path.len == 0) return error.InvalidArgument;
-        if (config.max_queue == 0 or config.max_readers == 0) return error.InvalidArgument;
+        if ((!read_only and config.max_queue == 0) or config.max_readers == 0) return error.InvalidArgument;
 
         const self = allocator.create(Storage) catch return error.OutOfMemory;
         errdefer allocator.destroy(self);
@@ -486,9 +498,9 @@ pub const Storage = struct {
         } else null;
         errdefer if (spool_dir) |sd| allocator.free(sd);
 
-        const queue = allocator.alloc(*Request, config.max_queue) catch return error.OutOfMemory;
+        const queue = allocator.alloc(*Request, if (read_only) 0 else config.max_queue) catch return error.OutOfMemory;
         errdefer allocator.free(queue);
-        const batch_buf = allocator.alloc(*Request, @min(config.max_queue, 256)) catch return error.OutOfMemory;
+        const batch_buf = allocator.alloc(*Request, @min(queue.len, 256)) catch return error.OutOfMemory;
         errdefer allocator.free(batch_buf);
         const readers = allocator.alloc(ReaderSlot, config.max_readers) catch return error.OutOfMemory;
         errdefer allocator.free(readers);
@@ -504,10 +516,15 @@ pub const Storage = struct {
             .batch_buf = batch_buf,
             .writer_db = undefined,
             .readers = readers,
+            .read_only = read_only,
         };
         self.config.path = path;
         self.config.spool_dir = spool_dir;
         self.state.queue = queue;
+        if (read_only) {
+            try self.openReader(&readers[0]);
+            return self;
+        }
         self.failure_mode.store(@intFromEnum(config.injected_failure), .release);
 
         var db = try sqlite.Db.open(
@@ -626,6 +643,7 @@ pub const Storage = struct {
     }
 
     pub fn submit(self: *Storage, req: *Request) Error!void {
+        if (self.read_only) return error.ReadOnly;
         const io_ = sqlite.io;
         req.result = .ok;
         req.failure = null;
@@ -841,6 +859,16 @@ pub const Storage = struct {
         };
     }
 
+    fn openReader(self: *Storage, slot: *ReaderSlot) Error!void {
+        const mode = if (self.read_only) sqlite.SQLITE_OPEN_READONLY else sqlite.SQLITE_OPEN_READWRITE;
+        var db = try sqlite.Db.open(self.path_z, mode, self.config.busy_timeout_ms);
+        errdefer db.close();
+        try sqlite.configureForeignKeys(&db);
+        try db.exec("PRAGMA query_only = ON;");
+        slot.db = db;
+        sqlite.setProgressHandler(&slot.db.?, @ptrCast(&slot.deadline_ms), sqlite.progressDeadlineCallback);
+    }
+
     pub fn beginRead(self: *Storage) Error!ReadTx {
         const io_ = sqlite.io;
         if (self.closing_atomic.load(.acquire)) return error.StorageClosed;
@@ -866,28 +894,10 @@ pub const Storage = struct {
             return error.ReadersExhausted;
         };
         const slot = &self.readers[idx];
-        if (slot.db == null) {
-            var db = sqlite.Db.open(
-                self.path_z,
-                sqlite.SQLITE_OPEN_READWRITE,
-                self.config.busy_timeout_ms,
-            ) catch |err| {
-                releaseReaderSlot(self, idx);
-                return err;
-            };
-            sqlite.configureForeignKeys(&db) catch |err| {
-                db.close();
-                releaseReaderSlot(self, idx);
-                return err;
-            };
-            db.exec("PRAGMA query_only = ON;") catch |err| {
-                db.close();
-                releaseReaderSlot(self, idx);
-                return err;
-            };
-            slot.db = db;
-            sqlite.setProgressHandler(&slot.db.?, @ptrCast(&slot.deadline_ms), sqlite.progressDeadlineCallback);
-        }
+        if (slot.db == null) self.openReader(slot) catch |err| {
+            releaseReaderSlot(self, idx);
+            return err;
+        };
         const timeout = self.config.read_timeout_ms;
         slot.deadline_ms.store(if (timeout > 0) sqlite.nowMonoMs() + timeout else 0, .release);
         if (slot.db) |*db| {
@@ -929,9 +939,8 @@ pub const Storage = struct {
         return tx.queryHistory(allocator, query);
     }
 
-    /// Recomputes dirty (or explicitly ranged) summary buckets in a bounded
-    /// writer batch. Late/out-of-order samples are folded in by rebuilding the
-    /// complete bucket from raw samples; repeated builds are idempotent.
+    /// Extends dirty summaries from exact in-memory prefixes when possible.
+    /// Late changes, cold buckets and explicit ranges rebuild from raw samples.
     pub fn buildHistorySummaries(self: *Storage, options: history.BuildOptions) Error!history.BuildReport {
         const res = try self.runOp(.{ .history_build = options });
         return res.history_build;
@@ -2174,7 +2183,7 @@ fn freeValue(allocator: std.mem.Allocator, value: ?Value) void {
 fn execObservation(db: *sqlite.Db, obs: Observation) Error!ObservationResult {
     try validateValue(obs.value);
 
-    var sample = try db.prepare(
+    var sample = try db.prepareCached(
         \\INSERT INTO samples
         \\  (capability_id, observed_utc_ms, sequence, value_kind, bool_value, int_value,
         \\   symbol_value, rgb_value, quality, source)
@@ -2182,7 +2191,11 @@ fn execObservation(db: *sqlite.Db, obs: Observation) Error!ObservationResult {
         \\ON CONFLICT(capability_id, observed_utc_ms, sequence) DO UPDATE SET
         \\  value_kind = excluded.value_kind, bool_value = excluded.bool_value,
         \\  int_value = excluded.int_value, symbol_value = excluded.symbol_value,
-        \\  rgb_value = excluded.rgb_value, quality = excluded.quality, source = excluded.source;
+        \\  rgb_value = excluded.rgb_value, quality = excluded.quality, source = excluded.source
+        \\WHERE (samples.value_kind, samples.bool_value, samples.int_value, samples.symbol_value,
+        \\       samples.rgb_value, samples.quality, samples.source)
+        \\  IS NOT (excluded.value_kind, excluded.bool_value, excluded.int_value, excluded.symbol_value,
+        \\          excluded.rgb_value, excluded.quality, excluded.source);
     );
     defer sample.finalize();
     try bindId(&sample, 1, obs.capability_id);
@@ -2192,9 +2205,11 @@ fn execObservation(db: *sqlite.Db, obs: Observation) Error!ObservationResult {
     try sample.bindText(9, @tagName(obs.quality));
     try sample.bindText(10, @tagName(obs.source));
     _ = try sample.step();
-    try history.markDirtyOnDb(db, obs.capability_id, obs.observed_utc_ms);
+    if (db.changes() != 0) {
+        try history.markDirtyOnDb(db, obs.capability_id, obs.observed_utc_ms, obs.observation_seq);
+    }
 
-    var latest = try db.prepare(
+    var latest = try db.prepareCached(
         \\INSERT INTO latest
         \\  (capability_id, reported_kind, reported_bool, reported_int, reported_symbol, reported_rgb,
         \\   quality, source, observed_utc_ms, receipt_mono_ms, revision, observation_seq, updated_utc_ms)
@@ -2228,7 +2243,7 @@ fn execObservation(db: *sqlite.Db, obs: Observation) Error!ObservationResult {
 
 fn execEvent(db: *sqlite.Db, event: EventRecord) Error!i64 {
     try requireNonEmpty(event.kind);
-    var stmt = try db.prepare(
+    var stmt = try db.prepareCached(
         \\INSERT INTO events
         \\  (utc_ms, kind, capability_id, actor, cause_event_id, correlation_id, request_id, payload_redacted_json)
         \\VALUES (?, ?, ?, ?, ?, ?, ?, ?);
@@ -2400,7 +2415,7 @@ fn execCommandIntent(db: *sqlite.Db, intent: CommandIntent) Error!CommandIntentR
     try requireNonEmpty(intent.principal);
     if (intent.desired) |value| try validateValue(value);
 
-    var existing = try db.prepare(
+    var existing = try db.prepareCached(
         "SELECT fingerprint, status FROM commands WHERE principal = ? AND command_id = ?;",
     );
     defer existing.finalize();
@@ -2416,7 +2431,7 @@ fn execCommandIntent(db: *sqlite.Db, intent: CommandIntent) Error!CommandIntentR
         };
     }
 
-    var insert = try db.prepare(
+    var insert = try db.prepareCached(
         \\INSERT INTO commands
         \\  (principal, command_id, fingerprint, capability_id, status, request_redacted_json,
         \\   outcome_redacted_json, created_utc_ms, updated_utc_ms, accepted_utc_ms,
@@ -2436,7 +2451,7 @@ fn execCommandIntent(db: *sqlite.Db, intent: CommandIntent) Error!CommandIntentR
     _ = try insert.step();
 
     const pending_id = intent.pending_command_id orelse intent.command_id;
-    var desired_stmt = try db.prepare(
+    var desired_stmt = try db.prepareCached(
         \\INSERT INTO latest
         \\  (capability_id, desired_kind, desired_bool, desired_int, desired_symbol, desired_rgb,
         \\   pending_command_id, updated_utc_ms)
@@ -2473,7 +2488,7 @@ fn execCommandOutcome(db: *sqlite.Db, outcome: CommandOutcome) Error!void {
     if (outcome.status == .confirmed and outcome.confirmed == null) return error.InvalidArgument;
     if (outcome.confirmed) |obs| try validateValue(obs.value);
 
-    var select = try db.prepare(
+    var select = try db.prepareCached(
         "SELECT capability_id FROM commands WHERE principal = ? AND command_id = ?;",
     );
     defer select.finalize();
@@ -2485,7 +2500,7 @@ fn execCommandOutcome(db: *sqlite.Db, outcome: CommandOutcome) Error!void {
         if (!obs.capability_id.eql(target_id)) return error.InvalidArgument;
     }
 
-    var update = try db.prepare(
+    var update = try db.prepareCached(
         \\UPDATE commands SET
         \\  status = ?, updated_utc_ms = ?, completed_utc_ms = ?,
         \\  submitted_utc_ms = COALESCE(submitted_utc_ms, ?),
@@ -2506,7 +2521,7 @@ fn execCommandOutcome(db: *sqlite.Db, outcome: CommandOutcome) Error!void {
         _ = try execObservation(db, obs);
     }
     if (outcome.status.isTerminal()) {
-        var clear = try db.prepare(
+        var clear = try db.prepareCached(
             "UPDATE latest SET pending_command_id = NULL, updated_utc_ms = ? WHERE capability_id = ? AND pending_command_id = ?;",
         );
         defer clear.finalize();
@@ -2521,7 +2536,7 @@ fn execPutRule(db: *sqlite.Db, r: RuleRecord) Error!void {
     try requireNonEmpty(r.id);
     try requireNonEmpty(r.owner);
     try requireNonEmpty(r.definition_json);
-    var stmt = try db.prepare(
+    var stmt = try db.prepareCached(
         \\INSERT INTO rules (id, version, definition_json, owner, enabled, tombstoned, updated_utc_ms)
         \\VALUES (?, ?, ?, ?, ?, ?, ?)
         \\ON CONFLICT(id) DO UPDATE SET
@@ -2544,7 +2559,7 @@ fn execPutTimer(db: *sqlite.Db, r: TimerRecord) Error!void {
     try requireNonEmpty(r.id);
     try requireNonEmpty(r.owner);
     try requireNonEmpty(r.definition_json);
-    var stmt = try db.prepare(
+    var stmt = try db.prepareCached(
         \\INSERT INTO timers
         \\  (id, owner, rule_id, due_utc_ms, restart_behavior, target_revision, definition_json, updated_utc_ms)
         \\VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2567,7 +2582,7 @@ fn execPutTimer(db: *sqlite.Db, r: TimerRecord) Error!void {
 
 fn execRemoveTimer(db: *sqlite.Db, id: []const u8) Error!bool {
     try requireNonEmpty(id);
-    var stmt = try db.prepare("DELETE FROM timers WHERE id = ?;");
+    var stmt = try db.prepareCached("DELETE FROM timers WHERE id = ?;");
     defer stmt.finalize();
     try stmt.bindText(1, id);
     _ = try stmt.step();
@@ -2576,7 +2591,7 @@ fn execRemoveTimer(db: *sqlite.Db, id: []const u8) Error!bool {
 
 fn execRemoveOverride(db: *sqlite.Db, id: []const u8) Error!bool {
     try requireNonEmpty(id);
-    var stmt = try db.prepare("DELETE FROM overrides WHERE id = ?;");
+    var stmt = try db.prepareCached("DELETE FROM overrides WHERE id = ?;");
     defer stmt.finalize();
     try stmt.bindText(1, id);
     _ = try stmt.step();
@@ -2587,7 +2602,7 @@ fn execPutOverride(db: *sqlite.Db, r: OverrideRecord) Error!void {
     try requireNonEmpty(r.id);
     try requireNonEmpty(r.owner);
     try requireNonEmpty(r.definition_json);
-    var stmt = try db.prepare(
+    var stmt = try db.prepareCached(
         \\INSERT INTO overrides
         \\  (id, capability_id, owner, version, target_revision, definition_json, expires_utc_ms, updated_utc_ms)
         \\VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2697,7 +2712,7 @@ fn execAppendArchiveRecord(db: *sqlite.Db, r: ArchiveRecord) Error!i64 {
     try requireNonEmpty(r.stream);
     try requireNonEmpty(r.kind);
     try requireNonEmpty(r.payload_json);
-    var stmt = try db.prepare(
+    var stmt = try db.prepareCached(
         "INSERT INTO archive_records (stream, kind, utc_ms, payload_json) VALUES (?, ?, ?, ?);",
     );
     defer stmt.finalize();
@@ -2746,7 +2761,7 @@ fn execAdvanceCursor(db: *sqlite.Db, adv: AdvanceCursor) Error!u64 {
     return adv.commit_seq;
 }
 
-fn executeOp(storage: *Storage, req: *Request) Error!void {
+fn executeOp(storage: *Storage, req: *Request, summaries: *history.SummaryCache) Error!void {
     const db = &storage.writer_db;
     switch (req.op) {
         .put_area => |r| try execPutArea(db, r),
@@ -2770,10 +2785,12 @@ fn executeOp(storage: *Storage, req: *Request) Error!void {
         .append_archive_record => |r| req.result = .{ .archive_record = try execAppendArchiveRecord(db, r) },
         .advance_export_cursor => |a| req.result = .{ .export_cursor = try execAdvanceCursor(db, a) },
         .history_build => |options| req.result = .{
-            .history_build = try history.buildSummariesOnDb(db, storage.allocator, options),
+            .history_build = try history.buildSummariesOnDb(db, storage.allocator, options, summaries),
         },
-        .history_purge => |options| req.result = .{
-            .history_purge = try history.purgeOnDb(db, options),
+        .history_purge => |options| {
+            const report = try history.purgeOnDb(db, options);
+            if (report.raw_deleted != 0) summaries.clear();
+            req.result = .{ .history_purge = report };
         },
         .checkpoint, .backup, .migrate, .inspect => unreachable,
     }
@@ -2868,7 +2885,7 @@ fn executeBackup(storage: *Storage, req: BackupRequest) Error!void {
     try storage.writer_db.backupTo(dest_z);
 }
 
-fn executeImmediate(storage: *Storage, req: *Request) void {
+fn executeImmediate(storage: *Storage, req: *Request, summaries: *history.SummaryCache) void {
     switch (req.op) {
         .checkpoint => |mode| {
             const res = executeCheckpoint(storage, mode) catch |err| {
@@ -2898,6 +2915,7 @@ fn executeImmediate(storage: *Storage, req: *Request) void {
                 completeReq(storage, req);
                 return;
             }
+            summaries.clear();
             const report = migrations.applyAll(&storage.writer_db, storage.path, m.list, m.utc_ms) catch |err| {
                 req.failure = err;
                 if (err == error.DurabilityFailure) noteDurabilityFailures(storage, 1);
@@ -2928,20 +2946,22 @@ fn executeImmediate(storage: *Storage, req: *Request) void {
         completeReq(storage, req);
         return;
     }
-    storage.writer_db.exec("BEGIN IMMEDIATE;") catch |err| {
+    storage.writer_db.execCached("BEGIN IMMEDIATE;") catch |err| {
         req.failure = err;
         if (err == error.DurabilityFailure) noteDurabilityFailures(storage, 1);
         completeReq(storage, req);
         return;
     };
-    executeOp(storage, req) catch |err| {
+    executeOp(storage, req, summaries) catch |err| {
+        if (req.op == .history_build) summaries.clear();
         storage.writer_db.exec("ROLLBACK;") catch {};
         req.failure = err;
         if (err == error.DurabilityFailure) noteDurabilityFailures(storage, 1);
         completeReq(storage, req);
         return;
     };
-    storage.writer_db.exec("COMMIT;") catch |err| {
+    storage.writer_db.execCached("COMMIT;") catch |err| {
+        if (req.op == .history_build) summaries.clear();
         storage.writer_db.exec("ROLLBACK;") catch {};
         req.failure = err;
         if (err == error.DurabilityFailure) noteDurabilityFailures(storage, 1);
@@ -2952,7 +2972,7 @@ fn executeImmediate(storage: *Storage, req: *Request) void {
     completeReq(storage, req);
 }
 
-fn executeBatch(storage: *Storage, batch: []*Request) void {
+fn executeBatch(storage: *Storage, batch: []*Request, summaries: *history.SummaryCache) void {
     if (storage.failure_mode.load(.acquire) != 0) {
         var count: u64 = 0;
         for (batch) |req| {
@@ -2963,7 +2983,7 @@ fn executeBatch(storage: *Storage, batch: []*Request) void {
         completeBatch(storage, batch);
         return;
     }
-    storage.writer_db.exec("BEGIN IMMEDIATE;") catch |err| {
+    storage.writer_db.execCached("BEGIN IMMEDIATE;") catch |err| {
         var count: u64 = 0;
         for (batch) |req| {
             req.failure = err;
@@ -2974,14 +2994,14 @@ fn executeBatch(storage: *Storage, batch: []*Request) void {
         return;
     };
     for (batch) |req| {
-        storage.writer_db.exec("SAVEPOINT batch_op;") catch |err| {
+        storage.writer_db.execCached("SAVEPOINT batch_op;") catch |err| {
             req.failure = err;
             if (err == error.DurabilityFailure) noteDurabilityFailures(storage, 1);
             continue;
         };
-        const outcome = executeOp(storage, req);
+        const outcome = executeOp(storage, req, summaries);
         if (outcome) |_| {
-            storage.writer_db.exec("RELEASE SAVEPOINT batch_op;") catch |err| {
+            storage.writer_db.execCached("RELEASE SAVEPOINT batch_op;") catch |err| {
                 storage.writer_db.exec("ROLLBACK TO SAVEPOINT batch_op;") catch {};
                 storage.writer_db.exec("RELEASE SAVEPOINT batch_op;") catch {};
                 req.failure = err;
@@ -2998,7 +3018,7 @@ fn executeBatch(storage: *Storage, batch: []*Request) void {
     for (batch) |req| {
         if (req.failure == null) any_success = true;
     }
-    storage.writer_db.exec("COMMIT;") catch |err| {
+    storage.writer_db.execCached("COMMIT;") catch |err| {
         storage.writer_db.exec("ROLLBACK;") catch {};
         var count: u64 = 0;
         for (batch) |req| {
@@ -3032,6 +3052,7 @@ fn writerEntry(storage: *Storage) void {
 fn writerLoop(storage: *Storage) void {
     const io_ = sqlite.io;
     const state = &storage.state;
+    var summaries = history.SummaryCache{};
     while (true) {
         var first: ?*Request = null;
         state.mutex.lockUncancelable(io_);
@@ -3070,7 +3091,7 @@ fn writerLoop(storage: *Storage) void {
         const cls = batchClassOf(first_req.op);
         if (cls == null) {
             state.mutex.unlock(io_);
-            executeImmediate(storage, first_req);
+            executeImmediate(storage, first_req, &summaries);
             state.mutex.lockUncancelable(io_);
             state.active_enqueued_mono_ms = 0;
             state.mutex.unlock(io_);
@@ -3115,7 +3136,7 @@ fn writerLoop(storage: *Storage) void {
             }
             state.mutex.unlock(io_);
         }
-        executeBatch(storage, storage.batch_buf[0..batch_len]);
+        executeBatch(storage, storage.batch_buf[0..batch_len], &summaries);
         state.mutex.lockUncancelable(io_);
         state.active_enqueued_mono_ms = 0;
         state.mutex.unlock(io_);
@@ -3267,6 +3288,47 @@ fn producerMain(args: ProducerArgs) void {
             },
         }
     }
+}
+
+test "diagnostic connections cannot create, migrate, write or checkpoint a live database" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPathZ(allocator, &tmp, "diagnostics.db");
+    defer allocator.free(path);
+    const config = testConfig(path);
+    try std.testing.expectError(error.DurabilityFailure, Storage.openReadOnly(allocator, config));
+    try std.testing.expect(!sqlite.pathExists(path));
+    var db = try sqlite.Db.open(path, sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE, 100);
+    defer db.close();
+    try db.exec("PRAGMA journal_mode=WAL; CREATE TABLE diagnostic(value INTEGER); INSERT INTO diagnostic VALUES (41);");
+    const wal_path = try std.fmt.allocPrint(allocator, "{s}-wal", .{path});
+    defer allocator.free(wal_path);
+    const wal_size = sqlite.fileSize(wal_path).?;
+    try std.testing.expect(wal_size > 0);
+    {
+        const reader = try Storage.openReadOnly(allocator, config);
+        defer reader.deinit();
+        try std.testing.expectError(error.ReadOnly, reader.checkpoint(.truncate));
+        try std.testing.expectError(error.ReadOnly, reader.appendEvent(.{ .utc_ms = 1, .kind = "forbidden" }));
+        var tx = try reader.beginRead();
+        defer tx.deinit();
+        try std.testing.expectEqual(@as(i64, 1), try tx.queryScalarInt("PRAGMA query_only;"));
+        try std.testing.expectEqual(@as(i64, 1), try tx.queryScalarInt("PRAGMA foreign_keys;"));
+        try std.testing.expectEqual(@as(i64, 41), try tx.queryScalarInt("SELECT value FROM diagnostic;"));
+        const handle = try tx.database();
+        try handle.exec("PRAGMA query_only=OFF;");
+        try std.testing.expectError(error.DurabilityFailure, handle.exec("DELETE FROM diagnostic;"));
+        for (0..2) |_| {
+            var denied = try handle.prepareCached("DELETE FROM diagnostic;");
+            defer denied.finalize();
+            try std.testing.expectError(error.DurabilityFailure, denied.step());
+        }
+    }
+    try std.testing.expectEqual(wal_size, sqlite.fileSize(wal_path).?);
+    try std.testing.expectEqual(@as(i64, 1), try db.pragmaInt("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"));
+    try db.exec("UPDATE diagnostic SET value=value+1;");
+    try std.testing.expectEqual(@as(i64, 42), try db.pragmaInt("SELECT value FROM diagnostic;"));
 }
 
 test "open sets WAL foreign_keys synchronous FULL and exposes stats" {
@@ -4761,6 +4823,124 @@ test "history query raw pagination bounds and typed rows" {
     }));
 }
 
+test "history replay is clean, ordered appends read just the suffix and corrections rebuild" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPathZ(allocator, &tmp, "history-incremental.db");
+    defer allocator.free(path);
+    const storage = try Storage.open(allocator, testConfig(path));
+    defer storage.deinit();
+    const ids = try seedBase(storage, 0x70);
+    const gauge = try addCapability(storage, ids.device_id, 0x74, "gauge", .temperature);
+    const meter = try addCapability(storage, ids.device_id, 0x75, "meter", .energy);
+
+    for ([_]PublicId{ ids.capability_id, gauge, meter }) |cap| {
+        var sample = Observation{
+            .capability_id = cap,
+            .value = if (cap.eql(ids.capability_id)) .{ .boolean = true } else .{ .integer = 17 },
+            .observed_utc_ms = 11,
+            .observation_seq = 1,
+        };
+        _ = try storage.observe(sample);
+        const first = try storage.buildHistorySummaries(.{ .now_ms = 30 });
+        try std.testing.expectEqual(@as(u64, 2), first.summaries_written);
+        const before = try storage.historyStats();
+
+        sample.revision += 1;
+        try std.testing.expect((try storage.observe(sample)).latest_updated);
+        try std.testing.expectEqual(@as(u64, 0), (try storage.historyStats()).dirty_buckets);
+        try std.testing.expectEqual(@as(u32, 0), (try storage.buildHistorySummaries(.{ .now_ms = 31 })).buckets_processed);
+
+        // The last segment was projected to 30. A subsequently received
+        // reading at 23 must replace that projection, not double-count it.
+        sample.observed_utc_ms = 23;
+        sample.observation_seq = 2;
+        sample.value = if (cap.eql(ids.capability_id)) .{ .boolean = false } else .{ .integer = 5 };
+        _ = try storage.observe(sample);
+        const append = try storage.buildHistorySummaries(.{ .now_ms = 50 });
+        try std.testing.expectEqual(@as(u64, 2), append.samples_read);
+        try std.testing.expectEqual(@as(u64, 2), append.summaries_written);
+        try std.testing.expectEqual(before.summary_rebuilds, (try storage.historyStats()).summary_rebuilds);
+        for ([_]HistoryResolution{ .hourly, .daily }) |resolution| {
+            const query = HistoryQuery{ .capability_id = cap, .start_utc_ms = 0, .end_utc_ms = 50, .resolution = resolution };
+            var incremental = try storage.queryHistory(allocator, query);
+            defer incremental.deinit(allocator);
+            try std.testing.expectEqual(@as(?u64, 2), incremental.rows[0].sample_count);
+            _ = try storage.buildHistorySummaries(.{
+                .capability_id = cap,
+                .resolution = resolution,
+                .range_start_utc_ms = 0,
+                .range_end_utc_ms = 50,
+                .now_ms = 50,
+            });
+            var full = try storage.queryHistory(allocator, query);
+            defer full.deinit(allocator);
+            try std.testing.expectEqualDeep(full.rows, incremental.rows);
+        }
+
+        // A later append in the same writer window cannot hide a correction
+        // to an already aggregated row, including its quality and source.
+        sample.quality = .estimated;
+        sample.source = .external;
+        _ = try storage.observe(sample);
+        sample.observed_utc_ms = 40;
+        sample.observation_seq = 3;
+        _ = try storage.observe(sample);
+        const corrected = try storage.buildHistorySummaries(.{ .now_ms = 60 });
+        try std.testing.expectEqual(@as(u64, 6), corrected.samples_read);
+        try std.testing.expectEqual(@as(u64, 2), corrected.dirty_cleared);
+        var rows = try storage.queryHistory(allocator, .{
+            .capability_id = cap,
+            .start_utc_ms = 0,
+            .end_utc_ms = 60,
+            .resolution = .hourly,
+        });
+        defer rows.deinit(allocator);
+        try std.testing.expectEqual(@as(?u64, 3), rows.rows[0].sample_count);
+        try std.testing.expectEqual(Quality.estimated, rows.rows[0].quality);
+        try std.testing.expectEqual(Source.external, rows.rows[0].source);
+    }
+}
+
+test "late prior and future observations keep dependent history correct after restart" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPathZ(allocator, &tmp, "history-prior.db");
+    defer allocator.free(path);
+    const hour = history.hour_ms;
+    const restored_id = blk: {
+        const storage = try Storage.open(allocator, testConfig(path));
+        defer storage.deinit();
+        const ids = try seedBase(storage, 0x80);
+        const cap = ids.capability_id;
+        _ = try storage.observe(.{ .capability_id = cap, .observed_utc_ms = 1, .value = .{ .boolean = false } });
+        _ = try storage.observe(.{ .capability_id = cap, .observed_utc_ms = hour + 50, .value = .{ .boolean = false } });
+        _ = try storage.observe(.{ .capability_id = cap, .observed_utc_ms = hour + 90, .value = .{ .boolean = true } });
+        _ = try storage.buildHistorySummaries(.{ .now_ms = hour + 60 });
+        try std.testing.expectEqual(@as(u32, 0), (try storage.buildHistorySummaries(.{ .now_ms = hour + 70 })).buckets_processed);
+        _ = try storage.observe(.{ .capability_id = cap, .observed_utc_ms = 20, .value = .{ .boolean = true } });
+        _ = try storage.buildHistorySummaries(.{ .now_ms = hour + 80 });
+        var open = try storage.queryHistory(allocator, .{
+            .capability_id = cap, .start_utc_ms = hour, .end_utc_ms = hour + 80, .resolution = .hourly,
+        });
+        defer open.deinit(allocator);
+        try std.testing.expectEqual(@as(?u64, 50), open.rows[0].duration_true_ms);
+        break :blk cap;
+    };
+    const storage = try Storage.open(allocator, testConfig(path));
+    defer storage.deinit();
+    _ = try storage.buildHistorySummaries(.{ .now_ms = hour + 100 });
+    var closed = try storage.queryHistory(allocator, .{
+        .capability_id = restored_id, .start_utc_ms = hour, .end_utc_ms = hour + 100, .resolution = .hourly,
+    });
+    defer closed.deinit(allocator);
+    try std.testing.expectEqual(@as(?u64, 60), closed.rows[0].duration_true_ms);
+    try std.testing.expectEqual(@as(?u64, 40), closed.rows[0].duration_false_ms);
+    try std.testing.expectEqual(@as(u64, 0), (try storage.historyStats()).dirty_buckets);
+}
+
 test "history summaries aggregate metrics and handle late samples idempotently" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5011,6 +5191,7 @@ test "history summaries aggregate metrics and handle late samples idempotently" 
     try std.testing.expectEqual(@as(?u64, 4), gauge_final.rows[0].sample_count);
 
     // Dirty work is bounded per writer op and reports whether more remains.
+    const before_append = try storage.historyStats();
     _ = try storage.observe(.{
         .capability_id = cap_gauge,
         .value = .{ .integer = 15 },
@@ -5029,7 +5210,8 @@ test "history summaries aggregate metrics and handle late samples idempotently" 
     const stats = try storage.historyStats();
     try std.testing.expectEqual(@as(u64, 0), stats.dirty_buckets);
     try std.testing.expectEqual(@as(u64, 4 * base), stats.last_build_utc_ms);
-    try std.testing.expectEqual(@as(u64, 14), stats.summary_rebuilds);
+    // The hour is new; the existing day's exact prefix can be extended.
+    try std.testing.expectEqual(before_append.summary_rebuilds + 1, stats.summary_rebuilds);
     try std.testing.expect(stats.hourly_summaries >= 4);
     try std.testing.expect(stats.daily_summaries >= 1);
 }

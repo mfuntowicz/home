@@ -370,6 +370,10 @@ pub const HubClient = struct {
         var offset: u64 = 0;
         var chunks: u32 = 0;
         var resumed_bytes: u64 = 0;
+        // A continuation sends new bytes, not a retry of the same offset.
+        // Bound extra PUTs across the upload even if a peer accepts one byte
+        // at a time; stalled transfers still use the caller's retry policy.
+        var continuations_left: u8 = 8;
 
         while (offset < body.length) {
             const n = try body.readAt(offset, chunk_buf[0..@min(body.length - offset, chunk_buf.len)]);
@@ -424,11 +428,17 @@ pub const HubClient = struct {
                     if (http.headerFrom(resp, "x-received-offset")) |hdr| {
                         const received = std.fmt.parseInt(u64, hdr, 10) catch return error.InvalidResponse;
                         if (received < offset or received > chunk_end) return error.InvalidResponse;
-                        resumed_bytes += received - offset;
-                        offset = received;
-                        if (offset == chunk_end) {
-                            chunks += 1;
-                            break;
+                        if (received > offset) {
+                            resumed_bytes += received - offset;
+                            offset = received;
+                            if (offset == chunk_end) {
+                                chunks += 1;
+                                break;
+                            }
+                            if (continuations_left == 0) return error.Retryable;
+                            continuations_left -= 1;
+                            chunk_attempt = 0;
+                            continue;
                         }
                     }
                     if (chunk_attempt < self.retry.max_attempts) {

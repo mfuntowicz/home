@@ -54,8 +54,8 @@ fn validateCandidate(candidate: h.Candidate) bool {
     if (!codec.portAllowed(ad.port)) return false;
     if (ad.addresses.len == 0) return false;
     for (ad.addresses) |address| {
-        if (!codec.validEndpoint(address)) return false;
-    }
+        if (codec.validEndpoint(address)) break;
+    } else return false;
     const gateway_id = candidateGatewayId(candidate) orelse return false;
     if (!codec.validGatewayId(gateway_id)) return false;
     const model = codec.extractModel(ad.attributes) orelse return false;
@@ -93,6 +93,38 @@ fn failure(flow: *h.Flow, message: []const u8, recoverable: bool) h.Step {
     } };
 }
 
+fn selectGateway(flow: *h.Flow) h.DriverError!?[]const u8 {
+    const ad = flow.candidate.advertisement;
+    const gateway_id = candidateGatewayId(flow.candidate).?;
+    for (ad.addresses) |address| {
+        if (!codec.validEndpoint(address)) continue;
+        // Never present a token while selecting a gateway. A login challenge
+        // is sufficient only after vendor TLS and gateway ID verification.
+        var response: h.TransportResponse = .{ .status = 0, .body = "" };
+        flow.transport.send(.{
+            .key = "GET /api/gateway",
+            .tls_peer = .{ .endpoint = address, .port = ad.port orelse 8443, .external_id = gateway_id },
+        }, &response) catch |err| switch (err) {
+            error.Offline, error.Timeout, error.Transport, error.InvalidConfig, error.InvalidResponse, error.Unauthorized => continue,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, response.verified_peer_id orelse continue, gateway_id)) continue;
+        switch (response.status) {
+            401, 403 => return address,
+            200 => {
+                if (response.body.len > codec.max_body_bytes) continue;
+                const gateway = codec.parseGatewayInfo(flow.allocator, response.body) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidResponse => continue,
+                };
+                if (std.mem.eql(u8, gateway.gateway_id, gateway_id) and gateway.developer_mode and codec.modelSupports(gateway.model)) return address;
+            },
+            else => continue,
+        }
+    }
+    return null;
+}
+
 /// Static setup flow. The host owns flow tokens, secret persistence and the
 /// post-completion driver initialization that verifies the gateway and token.
 pub fn setup(flow: *h.Flow, input: h.Input) h.DriverError!h.Step {
@@ -117,14 +149,58 @@ pub fn setup(flow: *h.Flow, input: h.Input) h.DriverError!h.Step {
         .fields => |fields| blk: {
             if (!candidate_valid) break :blk failure(flow, invalid_candidate_message, true);
             if (!validateFields(fields.values)) break :blk failure(flow, invalid_token_message, true);
-            break :blk .{ .completion = .{ .token = flow.nextToken() } };
+            const endpoint = try selectGateway(flow) orelse break :blk failure(flow, invalid_candidate_message, true);
+            break :blk .{ .completion = .{
+                .token = flow.nextToken(),
+                .endpoint = endpoint,
+                .port = flow.candidate.advertisement.port orelse 8443,
+            } };
         },
     };
 }
 
+const GatewayProbe = struct {
+    verified_id: ?[]const u8 = fx.gateway_id,
+    sent_credentials: bool = false,
+    malformed_probes: usize = 0,
+
+    fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (request.headers.len != 0 or request.body.len != 0) self.sent_credentials = true;
+        const peer = request.tls_peer orelse return error.Unauthorized;
+        if (peer.port != fx.port or !std.mem.eql(u8, peer.external_id, fx.gateway_id) or
+            !std.mem.eql(u8, request.key, "GET /api/gateway")) return error.Unauthorized;
+        if (std.mem.eql(u8, peer.endpoint, fx.endpoint_moved)) {
+            self.malformed_probes += 1;
+            return error.InvalidResponse;
+        }
+        if (!std.mem.eql(u8, peer.endpoint, fx.gateway_endpoint)) return error.Offline;
+        response.* = .{ .status = 401, .body = "", .verified_peer_id = self.verified_id };
+    }
+};
+
+test "Somfy skips an invalid first probe without presenting the developer token" {
+    const root = @import("root.zig");
+    var flow = fx.FakeFlow{};
+    flow.init("somfy", .{ .advertisement = .{
+        .transport = .mdns, .service_type = fx.service_type, .instance_name = "TaHoma Switch",
+        .addresses = &.{ fx.endpoint_moved, fx.gateway_endpoint }, .port = fx.port, .attributes = fx.discovery_txt,
+    } });
+    var probe = GatewayProbe{};
+    flow.flow.transport = .{ .ptr = &probe, .send_fn = GatewayProbe.send };
+    _ = try flow.dispatchSetup(root, .start);
+    const result = try flow.dispatchSetup(root, .{ .fields = .{
+        .token = flow.current_token.?,
+        .values = &.{.{ .id = token_field_id, .value = .{ .secret = fx.developer_token } }},
+    } });
+    try std.testing.expectEqual(@as(usize, 1), probe.malformed_probes);
+    try std.testing.expectEqualStrings(fx.gateway_endpoint, result.completion.endpoint.?);
+    try std.testing.expect(!probe.sent_credentials);
+}
+
 test "setup presents a typed secret form and completes with a valid token" {
     const root = @import("root.zig");
-    const addresses = [_][]const u8{fx.gateway_endpoint};
+    const addresses = [_][]const u8{ "169.254.10.59", fx.endpoint_moved, fx.gateway_endpoint };
     const candidate = h.Candidate{ .advertisement = .{
         .transport = .mdns,
         .service_type = fx.service_type,
@@ -136,6 +212,8 @@ test "setup presents a typed secret form and completes with a valid token" {
 
     var flow = fx.FakeFlow{};
     flow.init("somfy", candidate);
+    var probe = GatewayProbe{};
+    flow.flow.transport = .{ .ptr = &probe, .send_fn = GatewayProbe.send };
     const start = try flow.dispatchSetup(root, .start);
     try std.testing.expect(start == .form);
     try std.testing.expectEqual(@as(usize, 1), start.form.fields.len);
@@ -149,11 +227,22 @@ test "setup presents a typed secret form and completes with a valid token" {
     const values = [_]h.FieldValue{
         .{ .id = token_field_id, .value = .{ .secret = fx.developer_token } },
     };
+    for ([_]?[]const u8{ null, fx.other_gateway_id }) |wrong_peer| {
+        probe.verified_id = wrong_peer;
+        const denied = try flow.dispatchSetup(root, .{ .fields = .{ .token = flow.current_token.?, .values = &values } });
+        try std.testing.expect(denied == .failure and denied.failure.recoverable);
+        try std.testing.expect(!probe.sent_credentials);
+        _ = try flow.dispatchSetup(root, .{ .retry = .{ .token = flow.current_token.? } });
+    }
+    probe.verified_id = fx.gateway_id;
     const done = try flow.dispatchSetup(root, .{ .fields = .{
         .token = flow.current_token.?,
         .values = &values,
     } });
     try std.testing.expect(done == .completion);
+    try std.testing.expectEqualStrings(fx.gateway_endpoint, done.completion.endpoint.?);
+    try std.testing.expectEqual(fx.port, done.completion.port.?);
+    try std.testing.expect(!probe.sent_credentials);
 
     const confirmed = try flow.dispatchSetup(root, .{ .confirmation = .{ .token = flow.current_token.? } });
     _ = confirmed; // unreachable after completion in the host; driver stays safe

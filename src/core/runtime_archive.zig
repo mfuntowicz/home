@@ -573,25 +573,6 @@ fn loadJob(storage: *st.Storage, allocator: std.mem.Allocator, id: []const u8) a
 // ---------------------------------------------------------------------------
 // Clocks.
 
-const RetryClock = struct {
-    base_utc_ms: u64,
-    offset_ms: u64 = 0,
-
-    fn now(ptr: *anyopaque) u64 {
-        const self: *RetryClock = @ptrCast(@alignCast(ptr));
-        return self.base_utc_ms + self.offset_ms;
-    }
-
-    fn sleep(ptr: *anyopaque, delay_ms: u64) void {
-        const self: *RetryClock = @ptrCast(@alignCast(ptr));
-        self.offset_ms += delay_ms;
-    }
-
-    fn iface(self: *RetryClock) archive.Clock {
-        return .{ .ptr = self, .now_fn = now, .sleep_fn = sleep };
-    }
-};
-
 const SpoolClock = struct {
     clock: *const h.Clock,
 
@@ -713,7 +694,7 @@ pub const ArchiveRuntime = struct {
     outbox: StorageOutbox,
     spool: archive.Spool,
     spool_clock: SpoolClock,
-    retry_clock: RetryClock,
+    retry_attempt: u32 = 0,
     trace_sink: TraceSinkBridge,
     tokens: ?TokenSource = null,
     loopback: ?LoopbackTransport = null,
@@ -747,7 +728,6 @@ pub const ArchiveRuntime = struct {
             .outbox = .{ .storage = storage, .allocator = allocator },
             .spool = undefined,
             .spool_clock = .{ .clock = clock },
-            .retry_clock = .{ .base_utc_ms = clock.utc_ms },
             .trace_sink = .{},
         };
 
@@ -821,8 +801,6 @@ pub const ArchiveRuntime = struct {
         seal_interval_ms: u64,
         upload_interval_ms: u64,
     ) !void {
-        self.retry_clock.base_utc_ms = now_utc_ms;
-
         if (seal_interval_ms != 0 and now_mono_ms >= self.next_seal_ms) {
             self.next_seal_ms = now_mono_ms +| seal_interval_ms;
             // A paused spool must still run uploads, and must notice when a
@@ -836,7 +814,17 @@ pub const ArchiveRuntime = struct {
         if (upload_interval_ms != 0 and now_mono_ms >= self.next_upload_ms) {
             self.next_upload_ms = now_mono_ms +| upload_interval_ms;
             if (self.options.bucket != null) {
-                try self.uploadSealedJobs();
+                // Both the HTTP client and the publisher are single-attempt.
+                // Yield to IPC and wait for a real monotonic deadline rather
+                // than sleeping in the daemon or advancing receipt UTC.
+                self.uploadSealedJobs() catch |err| {
+                    if (err != error.Retryable) return err;
+                    self.retry_attempt +|= 1;
+                    const delay = (archive.RetryPolicy{}).delayFor(self.retry_attempt);
+                    self.next_upload_ms = now_mono_ms +| delay;
+                    return;
+                };
+                self.retry_attempt = 0;
             }
         }
     }
@@ -1395,9 +1383,9 @@ pub const ArchiveRuntime = struct {
             .base_url = base_url,
             .bucket = bucket,
             .tokens = self.tokens.?.iface(),
-            .clock = self.retry_clock.iface(),
+            .clock = self.spool_clock.iface(),
             .chunk_size = 64 * 1024,
-            .retry = .{ .max_attempts = 4 },
+            .retry = .{ .max_attempts = 1 },
         };
 
         var last_group: ?*Group = null;
@@ -1429,7 +1417,8 @@ pub const ArchiveRuntime = struct {
             .destinations = &.{.{ .name = "cold", .bucket = bucket }},
             .adapter = client.adapter(),
             .outbox = self.outbox.iface(),
-            .clock = self.retry_clock.iface(),
+            .clock = self.spool_clock.iface(),
+            .retry = .{ .max_attempts = 1 },
             .verify = .checksum_or_readback,
         }, group.seals.items) catch |err| {
             self.options.logger.warn("archive publication failed: {s}", .{@errorName(err)});
@@ -1456,12 +1445,13 @@ pub const ArchiveRuntime = struct {
                     .spool_path = job.spool_path,
                     .receipt_json = outcome.manifest_path,
                     .created_utc_ms = job.created_utc_ms,
-                    .updated_utc_ms = st.sqlite.nowUtcMs(),
+                    .updated_utc_ms = self.spool_clock.clock.utc_ms,
                 }) catch |err| self.options.logger.warn("archive job update failed: {s}", .{@errorName(err)});
             }
         } else {
             self.stats.uploads_failed += 1;
             self.options.logger.warn("archive publication incomplete: {s}", .{outcome.error_name orelse "unknown"});
+            if (std.mem.eql(u8, outcome.error_name orelse "", @errorName(error.Retryable))) return error.Retryable;
             const permanent = outcome.error_name != null and
                 (std.mem.eql(u8, outcome.error_name.?, "DigestConflict") or
                 std.mem.eql(u8, outcome.error_name.?, "QuotaExceeded") or
@@ -1484,7 +1474,7 @@ pub const ArchiveRuntime = struct {
                         .spool_path = job.spool_path,
                         .receipt_json = null,
                         .created_utc_ms = job.created_utc_ms,
-                        .updated_utc_ms = st.sqlite.nowUtcMs(),
+                        .updated_utc_ms = self.spool_clock.clock.utc_ms,
                     }) catch |err| self.options.logger.warn("archive job update failed: {s}", .{@errorName(err)});
                 }
             }

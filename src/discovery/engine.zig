@@ -861,7 +861,7 @@ pub const Engine = struct {
                 return error.OutOfMemory;
             };
         }
-        std.mem.sort([]const u8, address_list.items, {}, stringSliceLess);
+        rankAddresses(address_list.items);
         const addresses = address_list.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
         errdefer {
             for (addresses) |address| self.allocator.free(address);
@@ -980,7 +980,6 @@ pub const Engine = struct {
         if (a.transport != b.transport) return false;
         if (!std.mem.eql(u8, a.interface, b.interface)) return false;
         if (!std.mem.eql(u8, a.service_type, b.service_type)) return false;
-        if (!std.mem.eql(u8, a.instance_name, b.instance_name)) return false;
         if (a.addresses.len != b.addresses.len) return false;
         for (a.addresses, b.addresses) |left, right| {
             if (!std.mem.eql(u8, left, right)) return false;
@@ -988,11 +987,6 @@ pub const Engine = struct {
         if (a.port == null and b.port == null) return true;
         if (a.port == null or b.port == null) return false;
         return a.port.? == b.port.?;
-    }
-
-    fn advertisementContentEql(a: h.Advertisement, b: h.Advertisement) bool {
-        if (!endpointEql(a, b)) return false;
-        return std.mem.eql(u8, a.attributes, b.attributes);
     }
 
     fn hintEql(record: *const Record, hint_external: ?[]const u8, hint_model: ?[]const u8) bool {
@@ -1189,12 +1183,23 @@ pub const Engine = struct {
     fn updateRecord(
         self: *Engine,
         record: *Record,
-        ad: h.Advertisement,
+        incoming: h.Advertisement,
         hint_external: ?[]const u8,
         hint_model: ?[]const u8,
         effective_id: ?[]const u8,
         now: u64,
     ) !IngestResult {
+        var ad = incoming;
+        // A peer can publish additional A/AAAA records. Keep only the address
+        // actually authenticated; do not extend its authority to its neighbours.
+        if (record.identity_verified and record.advertisement.addresses.len == 1) {
+            const verified = record.advertisement.addresses[0];
+            for (incoming.addresses, 0..) |address, index| {
+                if (!std.mem.eql(u8, verified, address)) continue;
+                ad.addresses = incoming.addresses[index..][0..1];
+                break;
+            }
+        }
         const stored_id = effective_id orelse if (record.advertised_id) |id| id else null;
         const hint_view: ?h.Hint = if (hint_external != null or hint_model != null)
             .{ .external_id = hint_external, .model = hint_model }
@@ -1206,8 +1211,13 @@ pub const Engine = struct {
             return .{ .status = .rejected_metadata, .key = self.recordKey(record) };
         }
 
-        const same_endpoint = endpointEql(record.advertisement, ad);
-        const same_content = advertisementContentEql(record.advertisement, ad) and
+        // Different service names claiming one ID need duplicate review
+        // until verified. A pinned DNS-SD peer may have been restored with
+        // its external ID as the label; only the authenticated IP may match.
+        const same_name = std.mem.eql(u8, record.advertisement.instance_name, ad.instance_name);
+        const pinned_mdns = record.identity_verified and ad.transport == .mdns and record.advertisement.addresses.len == 1;
+        const same_endpoint = (same_name or pinned_mdns) and endpointEql(record.advertisement, ad);
+        const same_content = same_endpoint and same_name and std.mem.eql(u8, record.advertisement.attributes, ad.attributes) and
             hintEql(record, hint_external, hint_model) and
             (stored_id == null or record.advertised_id == null or std.mem.eql(u8, record.advertised_id.?, stored_id.?));
 
@@ -1293,7 +1303,7 @@ pub const Engine = struct {
         }
 
         if (record.pending_advertisement) |*pending| {
-            if (endpointEql(pending.*, ad)) {
+            if (std.mem.eql(u8, pending.instance_name, ad.instance_name) and endpointEql(pending.*, ad)) {
                 const replacement = normalize.cloneAdvertisement(self.allocator, ad) catch return error.OutOfMemory;
                 normalize.freeAdvertisement(self.allocator, pending.*);
                 pending.* = replacement;
@@ -2059,8 +2069,28 @@ pub const Engine = struct {
     }
 };
 
-fn stringSliceLess(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
+fn addressRank(address: []const u8) u2 {
+    if (!h.lan_address.validEndpoint(address)) return 2;
+    return if (std.mem.findScalar(u8, address, '%') != null) 1 else 0;
+}
+
+fn rankAddresses(addresses: [][]const u8) void {
+    if (addresses.len < 2) return;
+    // Parse each literal once. These lists are bounded by max_addresses.
+    // Retain a deterministic ordering within a rank for deduplication.
+    var ranks: [normalize.max_addresses]u2 = undefined;
+    for (addresses, 0..) |address, index| {
+        const rank = addressRank(address);
+        var at = index;
+        while (at != 0 and (ranks[at - 1] > rank or
+            (ranks[at - 1] == rank and std.mem.order(u8, addresses[at - 1], address) == .gt))) : (at -= 1)
+        {
+            ranks[at] = ranks[at - 1];
+            addresses[at] = addresses[at - 1];
+        }
+        ranks[at] = rank;
+        addresses[at] = address;
+    }
 }
 
 fn viewLess(_: void, a: CandidateView, b: CandidateView) bool {

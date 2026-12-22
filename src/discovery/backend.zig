@@ -8,6 +8,7 @@ const h = @import("home");
 const normalize = @import("normalize.zig");
 const mdns = @import("mdns.zig");
 const ssdp = @import("ssdp.zig");
+pub const SocketBackend = @import("socket_backend.zig").SocketBackend;
 
 pub const BackendKind = enum {
     /// System DNS-SD browser (preferred when the availability probe passes).

@@ -346,7 +346,7 @@ pub const FakeTransport = struct {
     }
 
     pub fn asTransport(self: *FakeTransport) h.Transport {
-        return .{ .ptr = self, .send_fn = send };
+        return .{ .ptr = self, .send_fn = send, .simulated = true };
     }
 
     fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
@@ -355,7 +355,11 @@ pub const FakeTransport = struct {
             if (request.headers.len != 1 or
                 !std.mem.eql(u8, request.headers[0].name, "Authorization") or
                 !std.mem.eql(u8, request.headers[0].value, self.expected_authorization)) return error.Unauthorized;
-        } else if (request.headers.len != 0) return error.Unauthorized;
+        } else {
+            const peer = request.http_peer orelse return error.InvalidConfig;
+            if (request.tls_peer != null or peer.port != local_port or !std.mem.eql(u8, peer.endpoint, local_endpoint)) return error.InvalidConfig;
+            if (request.headers.len != 0) return error.Unauthorized;
+        }
         try self.requests.append(self.allocator, .{
             .key = try self.allocator.dupe(u8, request.key),
             .body = try self.allocator.dupe(u8, request.body),
@@ -744,6 +748,7 @@ pub const FakeFlow = struct {
             .candidate = candidate,
             .token_fn = nextToken,
             .allocator = self.scratch.allocator(),
+            .transport = .{ .simulated = true },
         };
     }
 

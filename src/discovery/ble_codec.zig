@@ -361,7 +361,6 @@ pub fn validateUtf8String(text: []const u8) Error!void {
 pub const ArrayStart = struct {
     len_pos: usize,
     content_start: usize,
-    pad_start: usize,
 };
 
 pub const BufWriter = struct {
@@ -505,17 +504,14 @@ pub const BufWriter = struct {
         try self.alignTo(4);
         const len_pos = self.buf.items.len;
         try self.writeU32Raw(0);
-        const pad_start = self.buf.items.len;
         try self.alignTo(elem_align);
-        return .{ .len_pos = len_pos, .content_start = self.buf.items.len, .pad_start = pad_start };
+        return .{ .len_pos = len_pos, .content_start = self.buf.items.len };
     }
 
     pub fn endArray(self: *BufWriter, start: ArrayStart) Error!void {
-        const length = self.buf.items.len - start.content_start;
-        if (length == 0 and self.buf.items.len != start.pad_start) {
-            self.buf.shrinkRetainingCapacity(start.pad_start);
-        }
-        const effective_len: u32 = @intCast(if (length == 0) 0 else length);
+        // D-Bus excludes the leading alignment from the byte count but
+        // requires the alignment itself even for an empty array.
+        const effective_len: u32 = @intCast(self.buf.items.len - start.content_start);
         self.buf.items[start.len_pos] = @intCast(effective_len & 0xff);
         self.buf.items[start.len_pos + 1] = @intCast((effective_len >> 8) & 0xff);
         self.buf.items[start.len_pos + 2] = @intCast((effective_len >> 16) & 0xff);
@@ -699,10 +695,6 @@ pub const Reader = struct {
     pub fn readArray(self: *Reader, elem_align: usize) Error!ArrayReader {
         try self.alignTo(4);
         const length = try self.readRawU32();
-        if (length == 0) {
-            const empty = Reader{ .data = self.data, .pos = self.pos, .end = self.pos };
-            return .{ .reader = empty, .parent_after = self.pos, .parent = self };
-        }
         try self.alignTo(elem_align);
         if (length > self.remaining()) return error.Truncated;
         const start = self.pos;
@@ -1177,6 +1169,43 @@ test "uuid parsing and canonical formatting" {
     try std.testing.expect(parseUuid("not-a-uuid") == null);
     var buffer: [36]u8 = undefined;
     try std.testing.expectEqualStrings("0000180f-0000-1000-8000-00805f9b34fb", formatUuid(parsed, &buffer));
+}
+
+test "BlueZ GetManagedObjects includes element alignment for a final empty property dictionary" {
+    // Minimized wire body from BlueZ, independent of our array encoder.
+    // The properties length is zero, but its four alignment bytes belong
+    // to the containing interfaces array, not to another dictionary entry.
+    const body = "\x40\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x0a\x00\x00\x00/org/bluez\x00\x00" ++
+        "\x28\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x18\x00\x00\x00org.bluez.HealthManager1\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00";
+    const frame = try buildMessage(std.testing.allocator, .method_return, 7, .{
+        .reply_serial = 1, .signature = "a{oa{sa{sv}}}",
+    }, body, 256);
+    defer std.testing.allocator.free(frame);
+    const message = try parseMessage(frame, 256);
+    var reader = Reader.init(message.body);
+    var objects = try reader.readArray(8);
+    try std.testing.expectEqualStrings("/org/bluez", try objects.reader.readObjectPath(64));
+    var interfaces = try objects.reader.readArray(8);
+    try std.testing.expectEqualStrings("org.bluez.HealthManager1", try interfaces.reader.readString(64));
+    var properties = try interfaces.reader.readArray(8);
+    try std.testing.expectEqual(@as(usize, 0), properties.reader.remaining());
+    try properties.finish();
+    try interfaces.finish();
+    try objects.finish();
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+
+    frame[frame.len - 1] = 1;
+    try std.testing.expectError(error.InvalidMessage, parseMessage(frame, 256));
+    var truncated = Reader.init(body[body.len - 8 .. body.len - 4]);
+    try std.testing.expectError(error.Truncated, truncated.readArray(8));
+
+    var writer = BufWriter.init(std.testing.allocator, 8);
+    defer writer.deinit();
+    try writer.writeEmptyDict(8);
+    try std.testing.expectEqualSlices(u8, body[body.len - 8 ..], writer.items());
 }
 
 test "message round trip and strict validation" {

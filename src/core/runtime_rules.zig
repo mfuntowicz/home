@@ -767,12 +767,7 @@ pub fn explainDatabase(
 ) ![]u8 {
     if (db_path.len == 0) return error.InvalidArgument;
     if (!st.sqlite.pathExists(db_path)) return error.FileNotFound;
-    const storage = try st.Storage.open(allocator, .{
-        .path = db_path,
-        .transition_batch_ms = 1,
-        .telemetry_batch_ms = 1,
-        .checkpoint_interval_ms = 0,
-    });
+    const storage = try st.Storage.openReadOnly(allocator, .{ .path = db_path });
     defer storage.deinit();
     var tx = try storage.beginRead();
     defer tx.deinit();

@@ -5,8 +5,8 @@
 #   docker build -f deploy/space/Dockerfile -t home-space .
 #
 # The image serves the same static Svelte build as the local UI and runs the
-# same home-http binary in `space` mode. It requires TLS cert/key files and
-# OIDC configuration supplied as Space secrets; it fails closed when absent.
+# same home-http binary in `space` mode. TLS and OIDC secrets are required at
+# runtime. Do not copy secret files or declare secret build arguments.
 # NOTE: real HF ingress/TLS termination and forwarded-identity header behavior
 # are unverified in this environment (see docs/hardware-matrix.md). Verify the
 # private Space upgrade and header forwarding before enabling remote control.
@@ -26,7 +26,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY rust ./rust
+COPY rust/home-http/Cargo.toml ./rust/home-http/
+COPY rust/home-http/src ./rust/home-http/src
 RUN cargo build --release --locked -p home-http
 
 FROM debian:bookworm-slim
@@ -42,4 +43,6 @@ EXPOSE 7860
 ENV HOME_HTTP_MODE=space \
     HOME_HTTP_STATIC_DIR=/opt/home/ui/build \
     HOME_HTTP_SPACE_ADDR=0.0.0.0:7860
+# Exec directly: home-http reads the multiline HOME_HTTP_TLS_CERT_PEM and
+# HOME_HTTP_TLS_KEY_PEM Space secrets from its environment, not image layers.
 ENTRYPOINT ["/opt/home/bin/home-http", "space"]

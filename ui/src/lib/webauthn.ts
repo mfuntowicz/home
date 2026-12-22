@@ -2,6 +2,7 @@ import { parseStrictJson, ProtocolError } from "./json";
 import type { RemoteCredentialDisplay } from "./remoteAdmin";
 import type { RemoteEnrollChallenge, RemoteWebAuthnAssertion } from "./types";
 import {
+  validateRemoteChallengeBase64,
   validateRemoteEnrollChallenge,
   validateRemoteEnrollStartRequest,
   validateRemoteWebAuthnAssertion,
@@ -127,10 +128,7 @@ export async function getRemoteAssertion(
   if (hostname !== rp_id && !hostname.endsWith(`.${rp_id}`)) {
     throw new Error("The RP ID does not match this Space.");
   }
-  // The board uses standard padded base64 for 32 random bytes, not base64url.
-  if (!/^[A-Za-z0-9+/]{43}=$/.test(challenge_b64)) {
-    throw new ProtocolError("Invalid board challenge.");
-  }
+  validateRemoteChallengeBase64(challenge_b64);
   const assertion = await assertPasskey(store, {
     challenge: challenge_b64.replace(/\+/g, "-").replace(/\//g, "_"),
     rpId: rp_id,

@@ -34,6 +34,7 @@ runs offline with the deterministic simulators.
 | `--history-purge-ms N` | `HOME_HISTORY_PURGE_MS` | `86400000` | History purge interval (0 disables). |
 | `--remote-origin URL` | `HOME_REMOTE_ORIGIN` | none | Expected remote WebAuthn origin for local enrollment. |
 | `--remote-rp-id HOST` | `HOME_REMOTE_RP_ID` | none | Expected remote WebAuthn RP ID for local enrollment. |
+| `--transport-socket PATH` | `HOME_TRANSPORT_SOCKET` | `/run/home-http-transport/transport.sock` | Unix socket of `home-http transport` for device HTTP/TLS. Ignored when simulator transport is active. |
 | `--archive-*` | `HOME_ARCHIVE_*` | see below | Cold archive spool/export/dataset/ops options. |
 | `--ai-*` | `HOME_AI_*` | see below | Local inference options. |
 
@@ -183,6 +184,18 @@ The Rust service is configured entirely by environment (see
   `HOME_HTTP_REMOTE_RP_ID`, `HOME_HTTP_REMOTE_ORIGIN`,
   `HOME_HTTP_REMOTE_CREDENTIAL_FILE`, `HOME_HTTP_MACHINE_TOKEN`,
   `HOME_HTTP_ENROLLMENT_CODE`.
+- transport mode: `HOME_HTTP_TRANSPORT_SOCKET` (default
+  `/run/home-http-transport/transport.sock`), `HOME_HTTP_TRANSPORT_PEER_UID`
+  (required `homed` UID; checked with `SO_PEERCRED`). One request/response per
+  Unix connection with 4-byte big-endian length-prefixed JSON; bounds are 128
+  KiB request, 32 headers, 4 MiB body, 24 MiB+1 KiB response frame, 8 active
+  connections. Allowed ports are 80 (HTTP) and 443/8443 (HTTPS); redirects are
+  not followed; cloud metadata destinations are rejected. Public credentials use
+  WebPKI trust; LAN device certificates use exact CN/SAN binding to
+  `tls_external_id` and return `verified_peer_id` from the certificate. LAN TLS
+  permits 1.2/1.3; Space/connector/WebPKI modes remain TLS 1.3-only. See
+  [systemd.md](systemd.md) for the dedicated service and
+  [hardware-matrix.md](hardware-matrix.md) for the vendor-leaf trust limitation.
 - connect mode: `HOME_HTTP_SPACE_WSS_URL` (must be `wss://…/v1/connect` on port
   443), `HOME_HTTP_REMOTE_SOCKET`, `HOME_HTTP_INSTANCE_ID`,
   `HOME_HTTP_HF_TOKEN`/`HOME_HTTP_HF_TOKEN_FILE`,

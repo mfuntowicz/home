@@ -158,7 +158,8 @@ export function createFixtureClient(
   let remote = initialRemoteStatus();
   let remotePolicyVersion = 1;
   let pendingChallenge: FixtureChallenge | null = null;
-  let remoteGrantSequence = 1;
+  let nextRemoteId = 1;
+  const remoteId = () => (nextRemoteId++).toString(16).padStart(32, "0");
   const remoteGrantExpiryMonoMs = 900_000;
 
   return {
@@ -396,7 +397,7 @@ export function createFixtureClient(
       requestBody: RemotePolicyRequest,
     ): Promise<RemoteOkResponse> {
       const request = validateRemotePolicyRequest(requestBody);
-      if (remote.kill_switch && request.enabled) {
+      if (remote.kill_switch) {
         throw fixtureError(403);
       }
       remote.targets = request.targets.map((target) => ({
@@ -404,7 +405,7 @@ export function createFixtureClient(
         kind: remoteTargetKindForFixtureValues(target.allowed_values),
         allowed_values: structuredClone(target.allowed_values),
       }));
-      remote.enabled = request.enabled && !remote.kill_switch;
+      remote.enabled = request.enabled;
       remote.policy_version = ++remotePolicyVersion;
       remote.grants = [];
       pendingChallenge = null;
@@ -419,7 +420,7 @@ export function createFixtureClient(
       }
       const now = 1_766_352_000_000;
       pendingChallenge = {
-        challenge_id: `challenge-${remote.policy_version}`,
+        challenge_id: remoteId(),
         challenge_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         origin: request.origin,
         rp_id: request.rp_id,
@@ -451,7 +452,7 @@ export function createFixtureClient(
         pendingChallenge = null;
         throw fixtureError(400);
       }
-      const grantId = `${"0".repeat(30)}${remoteGrantSequence}`;
+      const grantId = remoteId();
       remote.grants = remote.targets.map(
         (target): RemoteGrantStatus => ({
           grant_id: grantId,
@@ -459,7 +460,6 @@ export function createFixtureClient(
           expires_mono_ms: remoteGrantExpiryMonoMs,
         }),
       );
-      remoteGrantSequence += 1;
       pendingChallenge = null;
       return validateRemoteGrantResponse({
         grant_id: grantId,
@@ -484,12 +484,12 @@ export function createFixtureClient(
         remote.kill_switch = true;
         remote.connector_connected = false;
         remote.grants = [];
-        remote.targets = [];
         pendingChallenge = null;
       } else {
         remote.kill_switch = false;
         remote.connector_connected = true;
       }
+      remote.policy_version = ++remotePolicyVersion;
       return validateRemoteOkResponse({ ok: true });
     },
     openEvents(

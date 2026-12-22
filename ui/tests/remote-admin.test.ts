@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createFixtureClient } from "../src/lib/fixtureClient";
 import { ProtocolError } from "../src/lib/json";
+import challengeFixture from "../../protocol/v1/ipc/valid/remote-challenge-response.json";
+import grantFixture from "../../protocol/v1/replication/valid/authorize-grant.json";
+import assertionFixture from "../../protocol/v1/replication/valid/authorize.json";
+import commandFixture from "../../protocol/v1/replication/valid/command.json";
 import {
   formatRemoteAllowedValues,
   formatRemoteGrantExpiry,
@@ -11,15 +15,18 @@ import {
   remoteCredentialDisplay,
   remoteGrantDisplay,
   remoteKillSwitchLabel,
+  remotePolicyEditable,
   remoteTargetOptions,
   validateRemoteEnrollmentFinish,
   validateRemotePolicyDraft,
 } from "../src/lib/remoteAdmin";
 import {
+  validateRemoteEnrollChallenge,
   validateRemoteEnrollStartRequest,
   validateRemoteGrantResponse,
   validateRemoteOkResponse,
   validateRemotePolicyRequest,
+  validateRemoteRevokeRequest,
   validateRemoteStatusResponse,
   validateRemoteWebAuthnAssertion,
 } from "../src/lib/validate";
@@ -76,6 +83,43 @@ describe("remote admin validation", () => {
     expect(validateRemoteStatusResponse(structuredClone(remoteStatusFixture))).toEqual(
       remoteStatusFixture,
     );
+  });
+
+  test("requires board hex IDs everywhere and a padded standard 32-byte challenge", () => {
+    const challenge = validateRemoteEnrollChallenge(challengeFixture.body);
+    expect(challenge.challenge_id).toBe(assertionFixture.body.challenge_id);
+    const grant = validateRemoteRevokeRequest({ grant_id: grantFixture.body.grant_id });
+    expect(commandFixture.body.grant_id).toBe(grant.grant_id);
+    expect(commandFixture.body.freshness_token).toBe(grantFixture.body.freshness_token);
+    expect(commandFixture.body.freshness_token).toMatch(/^[a-f0-9]{32}$/);
+    for (const id of ["grant-1", "a".repeat(31), "a".repeat(33), "F".repeat(32), "g".repeat(32)]) {
+      expect(() => validateRemoteEnrollChallenge({ ...challenge, challenge_id: id })).toThrow(/challenge_id/);
+      expect(() => validateRemoteGrantResponse({ grant_id: id, expires_mono_ms: 10 })).toThrow(/grant_id/);
+      expect(() => validateRemoteRevokeRequest({ grant_id: id })).toThrow(/grant_id/);
+      expect(() => validateRemoteStatusResponse({
+        ...remoteStatusFixture,
+        grants: [{ ...remoteStatusFixture.grants[0]!, grant_id: id }],
+      })).toThrow(/grant_id/);
+    }
+    for (const value of [
+      "AQI=", "A".repeat(44), "A".repeat(42) + "==", "_".repeat(43) + "=", "A".repeat(42) + "B=",
+    ]) {
+      expect(() => validateRemoteEnrollChallenge({ ...challenge, challenge_b64: value })).toThrow(/challenge_b64/);
+    }
+  });
+
+  test("the owner can edit and read the complete board-size grant scope, not a truncated prefix", () => {
+    const targets = Array.from({ length: 256 }, (_, i) => ({
+      target: `lamp-${i}/main/power`, kind: "power" as const, allowed_values: [true],
+    }));
+    const options = remoteTargetOptions(targets.map(({ target }) => descriptor(target, "power")));
+    const selected = Object.fromEntries(targets.map(({ target }) => [target, [true]]));
+    const policy = validateRemotePolicyDraft(true, selected, {}, options);
+    expect(policy.targets).toEqual(targets.map(({ target, allowed_values }) => ({ target, allowed_values })));
+    expect(validateRemoteStatusResponse({ ...remoteStatusFixture, targets }).targets).toEqual(targets);
+    expect(() => validateRemotePolicyRequest({
+      enabled: true, targets: [...policy.targets, { target: "extra", allowed_values: [true] }],
+    })).toThrow(/too many/);
   });
 
   test("rejects unknown fields, unsafe targets and malformed status", () => {
@@ -234,13 +278,13 @@ describe("remote admin validation", () => {
     ).toThrow(/unknown field/);
     expect(
       validateRemoteGrantResponse({
-        grant_id: "grant-1",
+        grant_id: grantFixture.body.grant_id,
         expires_mono_ms: 10,
       }),
-    ).toEqual({ grant_id: "grant-1", expires_mono_ms: 10 });
+    ).toEqual({ grant_id: grantFixture.body.grant_id, expires_mono_ms: 10 });
     expect(() =>
       validateRemoteGrantResponse({
-        grant_id: "grant-1",
+        grant_id: grantFixture.body.grant_id,
         expires_mono_ms: 10,
         fingerprint: "credential_1",
       }),
@@ -486,14 +530,15 @@ describe("fixture remote admin flow", () => {
       origin: "https://home.example",
       rp_id: "home.example",
     });
+    const challengeId = challenge.challenge_id;
+    expect(challengeId).toMatch(/^[0-9a-f]{32}$/);
     expect(challenge).toMatchObject({
-      challenge_id: "challenge-2",
       origin: "https://home.example",
       rp_id: "home.example",
       expires_utc_ms: 1_766_352_060_000,
     });
     const grant = await client.finishRemoteEnrollment({
-      challenge_id: challenge.challenge_id,
+      challenge_id: challengeId,
       credential_id: credential.credentialId,
       response: {
         id: "credential_1",
@@ -507,7 +552,7 @@ describe("fixture remote admin flow", () => {
       },
     });
     expect(grant).toEqual({
-      grant_id: "0".repeat(30) + "1",
+      grant_id: expect.stringMatching(/^[0-9a-f]{32}$/),
       expires_mono_ms: 900_000,
     });
 
@@ -535,6 +580,24 @@ describe("fixture remote admin flow", () => {
       connector_connected: false,
       enabled: false,
     });
+    const locked = await client.getRemoteStatus();
+    expect(locked.targets).toEqual(enabled.targets);
+    expect(remotePolicyEditable(locked, false, false)).toBe(false);
+    for (const enabled of [false, true]) {
+      await expect(client.putRemotePolicy({ enabled, targets: [] })).rejects.toMatchObject({ status: 403 });
+      expect(await client.getRemoteStatus()).toEqual(locked);
+    }
+    await client.setRemoteKillSwitch({ engage: false });
+    expect(await client.getRemoteStatus()).toMatchObject({
+      kill_switch: false, enabled: false, targets: enabled.targets, grants: [],
+    });
+    const released = await client.getRemoteStatus();
+    expect(remotePolicyEditable(released, false, false)).toBe(true);
+    expect(remotePolicyEditable(released, true, false)).toBe(false);
+    expect(remotePolicyEditable(released, false, true)).toBe(false);
+    expect(remotePolicyEditable(null, false, false)).toBe(false);
+    await client.putRemotePolicy({ enabled: true, targets: [{ target: "lamp", allowed_values: [true] }] });
+    expect((await client.getRemoteStatus()).enabled).toBe(true);
     expect(remoteKillSwitchLabel(true)).toBe("Release kill switch");
     expect(killSwitchRequest(true)).toEqual({ engage: false });
     expect(remoteKillSwitchLabel(false)).toBe("Engage kill switch");
@@ -602,9 +665,10 @@ describe("remote admin display helpers", () => {
       type: "public-key" as const,
       response: { clientDataJSON: "client-data", authenticatorData: "auth-data", signature: "signature" },
     };
-    const input = { credential_id: assertion.id, challenge_id: "challenge", assertion };
+    const input = { credential_id: assertion.id, challenge_id: challengeFixture.body.challenge_id, assertion };
+    expect(() => validateRemoteEnrollmentFinish({ ...input, challenge_id: "challenge" })).toThrow(/challenge_id/);
     expect(validateRemoteEnrollmentFinish(input)).toEqual({
-      challenge_id: "challenge", credential_id: assertion.id, response: assertion,
+      challenge_id: input.challenge_id, credential_id: assertion.id, response: assertion,
     });
     for (const change of [{ id: "another" }, { rawId: "another" }]) {
       expect(() => validateRemoteEnrollmentFinish({ ...input, assertion: { ...assertion, ...change } }))

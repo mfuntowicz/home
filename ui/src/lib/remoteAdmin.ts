@@ -1,5 +1,6 @@
 import { parseStrictJson } from "./json";
 import {
+  MAX_REMOTE_TARGETS,
   validateRemoteEnrollFinishRequest,
   validateRemoteEnrollStartRequest,
   validateRemotePolicyRequest,
@@ -15,6 +16,7 @@ import type {
   RemoteKillSwitchRequest,
   RemotePolicyRequest,
   RemotePolicyTarget,
+  RemoteStatusResponse,
   RemoteTargetKind,
   RemoteWebAuthnAssertion,
 } from "./types";
@@ -53,7 +55,6 @@ export interface RemoteGrantDisplay extends RemoteCredentialDisplay {
   expiryLabel: string;
 }
 
-const MAX_REMOTE_TARGET_OPTIONS = 64;
 const NUMERIC_RANGE_LABELS = {
   brightness: "Allowed brightness range (min, max)",
   color_temperature: "Allowed color-temperature range (min, max)",
@@ -181,7 +182,7 @@ export function remoteTargetOptions(
       label: deviceLabel(descriptor, devices),
       input,
     });
-    if (options.length >= MAX_REMOTE_TARGET_OPTIONS) {
+    if (options.length >= MAX_REMOTE_TARGETS) {
       break;
     }
   }
@@ -293,6 +294,16 @@ function validateSelectedValuesAgainstInput(
   parseRemoteRgbValues(triple.map((value) => String(value)).join(","));
 }
 
+export function remotePolicyEditable(
+  status: RemoteStatusResponse | null,
+  stale: boolean,
+  busy: boolean,
+): boolean {
+  // The enabled flag controls grants. Only a separate, explicit release
+  // clears the kill switch, even when the draft disables remote control.
+  return status?.kill_switch === false && !stale && !busy;
+}
+
 export function validateRemotePolicyDraft(
   enabled: boolean,
   selected: Readonly<Record<string, ApiValue[]>>,
@@ -330,9 +341,6 @@ export function validateRemotePolicyDraft(
       target,
       allowed_values: values,
     });
-    if (targets.length > 64) {
-      throw new Error("Remote allowlists cannot exceed 64 targets.");
-    }
   }
   const request: RemotePolicyRequest = { enabled, targets };
   return validateRemotePolicyRequest(request);

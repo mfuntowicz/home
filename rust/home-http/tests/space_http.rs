@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #[path = "../src/tls.rs"]
 mod tls;
+#[path = "../src/mode.rs"]
+mod mode;
 #[path = "../src/ipc_client.rs"]
 mod ipc_client;
 #[path = "../src/replication.rs"]

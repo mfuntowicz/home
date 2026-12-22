@@ -1096,6 +1096,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "getrandom 0.4.4",
+ "httparse",
  "jsonschema",
  "openidconnect",
  "p256",
@@ -1116,6 +1117,7 @@ dependencies = [
  "uuid",
  "webauthn-rs",
  "webpki-roots",
+ "x509-cert",
 ]
 
 [[package]]

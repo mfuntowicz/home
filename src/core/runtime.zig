@@ -19,6 +19,7 @@ pub const archive_runtime = @import("runtime_archive.zig");
 const archive = @import("archive");
 pub const runtime_ai = @import("runtime_ai.zig");
 const runtime_measure = @import("runtime_measure.zig");
+pub const TransportClient = @import("transport_client.zig").TransportClient;
 const linux = std.os.linux;
 
 pub const ParseOutcome = enum { run, help, explain, ai, archive_delete };
@@ -63,6 +64,7 @@ pub fn setupSessionExpired(last_activity_mono_ms: u64, now_mono_ms: u64) bool {
 
 pub const Options = struct {
     socket_dir: []const u8 = ipc.default_socket_dir,
+    transport_socket: ?[]const u8 = null,
     db_path: []const u8 = "homed.db",
     config_path: ?[]const u8 = null,
     simulator_enabled: bool = false,
@@ -772,7 +774,7 @@ pub const Simulator = struct {
     }
 
     pub fn transport(self: *Simulator) h.Transport {
-        return .{ .ptr = self, .send_fn = send };
+        return .{ .ptr = self, .send_fn = send, .simulated = true };
     }
 
     pub fn writeCount(self: *const Simulator) u64 {
@@ -884,6 +886,13 @@ pub const Simulator = struct {
         self.releaseResponseText();
         if (self.state.somfy) |*somfy| {
             if (somfy_sim.isRequest(request.key)) {
+                if (request.tls_peer) |peer| {
+                    if (peer.port != 8443 or !std.mem.eql(u8, peer.external_id, somfy.gateway.gateway_id)) return error.Unauthorized;
+                    if (request.headers.len == 0 and std.mem.eql(u8, request.key, "GET /api/gateway")) {
+                        response.* = .{ .status = 401, .body = "", .verified_peer_id = somfy.gateway.gateway_id };
+                        return;
+                    }
+                }
                 // Setup may supply a temporary secret. After setup the driver
                 // authenticates each request, including listener renewal.
                 const presented: []const u8 = for (request.headers) |header| {
@@ -902,6 +911,7 @@ pub const Simulator = struct {
                 self.response_text = outcome.body;
                 response.status = outcome.status;
                 response.body = self.response_text;
+                response.verified_peer_id = if (request.tls_peer != null) somfy.gateway.gateway_id else null;
                 if (outcome.applied_write) self.state.writes += 1;
                 if (outcome.changed) self.persist() catch return error.Transport;
                 if (outcome.err) |err| return err;
@@ -983,13 +993,18 @@ pub const Simulator = struct {
             response.body = self.response_buf[0..self.response_len];
             return;
         }
-        if (std.mem.eql(u8, request.key, "POST /api")) {
+        if (std.mem.eql(u8, request.key, "POST /api") or std.mem.eql(u8, request.key, "GET /api/config")) {
             // The simulator models one bridge; its identity is independent
             // of any untrusted TXT record announcing a candidate.
             const bridge_id = "001788fffe123456";
             if (self.state.hue == null) return error.Offline;
             const peer = request.tls_peer orelse return error.Unauthorized;
             if (peer.port != 443 or !std.ascii.eqlIgnoreCase(peer.external_id, bridge_id)) return error.Unauthorized;
+            if (std.mem.eql(u8, request.key, "GET /api/config")) {
+                if (request.headers.len != 0 or request.body.len != 0) return error.InvalidConfig;
+                response.* = .{ .status = 200, .body = "{}", .verified_peer_id = bridge_id };
+                return;
+            }
             if (request.headers.len != 0 or !std.mem.eql(u8, request.body, "{\"devicetype\":\"home#homed\"}")) return error.InvalidConfig;
             response.* = .{
                 .status = 200,
@@ -1159,10 +1174,6 @@ fn readSimClock(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !h.C
     };
 }
 
-fn unsupportedTransport(_: *anyopaque, _: h.TransportRequest, _: *h.TransportResponse) h.DriverError!void {
-    return error.Transport;
-}
-
 // ---------------------------------------------------------------------------
 // Scoped secret store. Values come from environment only and are redacted.
 
@@ -1326,6 +1337,31 @@ const SetupField = struct {
     kind: h.FieldKind,
 };
 
+const BleSetupAttempt = struct {
+    mode: enum { enroll, restore, rotate },
+    endpoint: []const u8,
+    generation: u64,
+
+    fn rollback(self: BleSetupAttempt, host: *ble_host.Host, now: u64) void {
+        if (self.mode == .rotate) {
+            host.suspendForReconciliation(self.endpoint, now);
+        } else {
+            host.revokeEnrollment(self.endpoint, now);
+        }
+    }
+};
+
+const PendingBleSetup = struct {
+    attempt: BleSetupAttempt,
+    deadline_mono_ms: u64,
+    reply: ipc.DeferredReply,
+
+    fn deinit(self: PendingBleSetup, allocator: std.mem.Allocator) void {
+        if (self.attempt.mode != .enroll) allocator.free(self.attempt.endpoint);
+        self.reply.deinit();
+    }
+};
+
 const SetupSession = struct {
     id: []u8,
     driver_index: usize,
@@ -1333,6 +1369,11 @@ const SetupSession = struct {
     candidate_id: []u8,
     advertisement: h.Advertisement = .{},
     ble_device_key: ?[]u8 = null,
+    ble_wait: ?PendingBleSetup = null,
+    reconcile_instance: ?h.PublicId = null,
+    reconcile_choices: [max_ble_enrollments]h.PublicId = undefined,
+    reconcile_count: usize = 0,
+    reconcile_allow_new: bool = false,
     identity: []u8,
     token_raw: h.StepToken = @splat(0),
     token_text: [32]u8 = undefined,
@@ -1385,6 +1426,17 @@ const SetupSession = struct {
     }
 };
 
+fn advertises(ad: h.Advertisement, address: []const u8) bool {
+    for (ad.addresses) |candidate| {
+        if (std.mem.eql(u8, address, candidate)) return true;
+    }
+    return false;
+}
+
+fn setupPort(session: *const SetupSession) u16 {
+    return session.advertisement.port orelse if (std.mem.eql(u8, session.integration, "somfy")) @as(u16, 8443) else 443;
+}
+
 const SetupFlowHost = struct {
     runtime: *Runtime,
     session: *SetupSession,
@@ -1395,8 +1447,12 @@ const SetupFlowHost = struct {
         const ad = session.advertisement;
         const peer = request.tls_peer orelse return error.Unauthorized;
         if (ad.addresses.len == 0 or ad.expires_mono_ms <= host.runtime.clock_view.mono_ms) return error.Offline;
-        if (!std.mem.eql(u8, peer.endpoint, ad.addresses[0]) or peer.port != (ad.port orelse 443) or
-            !std.mem.eql(u8, peer.external_id, session.identity)) return error.Unauthorized;
+        const same_identity = if (std.mem.eql(u8, session.integration, "hue"))
+            std.ascii.eqlIgnoreCase(peer.external_id, session.identity)
+        else
+            std.mem.eql(u8, peer.external_id, session.identity);
+        if (request.http_peer != null or !advertises(ad, peer.endpoint) or peer.port != setupPort(session) or
+            !same_identity) return error.Unauthorized;
         host.runtime.validateSetupDestination(session, peer.endpoint, peer.port) catch return error.InvalidConfig;
         return host.runtime.transport.send(request, response);
     }
@@ -1420,6 +1476,7 @@ const BleCandidate = struct {
     device_key: []u8,
     identity: []u8,
     stable_identity: bool,
+    generation: u64,
     advertisement: h.Advertisement,
     matches: std.ArrayList(usize) = .empty,
     last_seen_mono_ms: u64 = 0,
@@ -1452,12 +1509,58 @@ const BleEnrollmentRef = struct {
     }
 };
 
+const BleBinding = struct {
+    fingerprint: ?[16]u8 = null,
+    paired: bool = false,
+
+    fn peer(device: ble_host.DeviceIdentity) [16]u8 {
+        return hashesId(if (device.address_type == .public) "home.ble.public.v2" else "home.ble.bond.v2", &device.address);
+    }
+
+    fn fromSettings(allocator: std.mem.Allocator, settings: []const u8) !BleBinding {
+        const Pin = struct { ble_peer: ?[]const u8 = null, ble_paired: bool = false };
+        const parsed = std.json.parseFromSlice(Pin, allocator, settings, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidConfig,
+        };
+        defer parsed.deinit();
+        var binding = BleBinding{ .paired = parsed.value.ble_paired };
+        if (parsed.value.ble_peer) |text| {
+            if (text.len != 32) return error.InvalidConfig;
+            var bytes: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&bytes, text) catch return error.InvalidConfig;
+            binding.fingerprint = bytes;
+        }
+        return binding;
+    }
+
+    fn matches(self: BleBinding, device: ble_host.DeviceIdentity) bool {
+        if (!device.stable() or (self.paired and !device.paired)) return false;
+        if (self.fingerprint) |pin| return std.mem.eql(u8, &pin, &peer(device));
+        // Legacy, explicitly configured public locators remain usable, but
+        // a rotating path alone never constitutes evidence of a bond.
+        return device.address_type == .public;
+    }
+};
+
+const BleRotationTarget = struct {
+    instance_id: h.PublicId,
+    endpoint: []const u8,
+    external_id: []const u8,
+    pending: bool,
+    require_paired: bool = false,
+};
+
 const PendingBleEnrollment = struct {
     instance_id: h.PublicId,
     driver_index: usize,
     integration: []u8,
     external_id: []u8,
     endpoint: []u8,
+    binding: BleBinding,
+    config_version: u16,
+    settings: []u8,
+    secret: ?h.SecretRef,
     next_retry_ms: u64 = 0,
     attempts: u32 = 0,
 
@@ -1465,6 +1568,11 @@ const PendingBleEnrollment = struct {
         allocator.free(self.integration);
         allocator.free(self.external_id);
         allocator.free(self.endpoint);
+        allocator.free(self.settings);
+        if (self.secret) |ref| {
+            allocator.free(ref.scope);
+            allocator.free(ref.key);
+        }
         allocator.destroy(self);
     }
 };
@@ -1485,6 +1593,7 @@ pub const Runtime = struct {
     secret_store: SecretStore,
     redact_values: [][]const u8 = &.{},
     simulator: ?Simulator = null,
+    transport_client: ?TransportClient = null,
     transport: h.Transport = .{},
     ble: h.BleService = .{},
     ble_host: ?*ble_host.Host = null,
@@ -1521,8 +1630,9 @@ pub const Runtime = struct {
     discovery_index: lan.OwnedIndex = undefined,
     discovery_index_initialized: bool = false,
     discovery_interfaces: []h.Interface = &.{},
-    discovery_mdns: lan.CodecBackend = undefined,
-    discovery_ssdp: lan.CodecBackend = undefined,
+    discovery_mdns: lan.backend.SocketBackend = undefined,
+    discovery_ssdp: lan.backend.SocketBackend = undefined,
+    discovery_errors_reported: u64 = 0,
     discovery_announcements: ?discovery_helpers.SimulatedAnnouncementBackend = null,
     discovery_backends: []lan.Backend = &.{},
     ignored_identities: std.StringHashMapUnmanaged(void) = .empty,
@@ -1593,18 +1703,28 @@ pub const Runtime = struct {
             .min_level = .info,
             .redact_values = &.{},
         };
+        // Only a missing file denotes a new store. Never seed the database
+        // or allow pairing over credentials we could not read or parse.
+        {
+            const loaded = try secrets_file.loadFile(allocator, io, self.secrets_path);
+            defer secrets_file.freeSecrets(allocator, loaded);
+            for (loaded) |entry| try self.secret_store.put(entry.scope, entry.key, entry.value);
+        }
         if (options.measure_path) |measure_path| {
             self.measure = runtime_measure.Measurement.init(allocator, io, measure_path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidConfig,
             };
         }
-        if (options.simulator_enabled) {
+        if (options.simulator_enabled or options.simulator_state_path != null) {
             const path = options.simulator_state_path orelse return error.InvalidConfig;
             self.simulator = try Simulator.open(allocator, io, path);
+            self.options.simulator_enabled = true;
             self.transport = self.simulator.?.transport();
         } else {
-            self.transport = .{ .ptr = self, .send_fn = unsupportedTransport };
+            const socket = options.transport_socket orelse environ_map.get("HOME_TRANSPORT_SOCKET") orelse TransportClient.default_socket;
+            self.transport_client = try TransportClient.init(allocator, socket);
+            self.transport = self.transport_client.?.transport();
         }
         self.io_service = try h.IoService.init(allocator, .{
             .max_inflight = 64,
@@ -1758,6 +1878,7 @@ pub const Runtime = struct {
         for (config_specs.instances) |spec| {
             const driver_index = registry.driverIndex(spec.integration) orelse return error.InvalidConfig;
             const manifest = self.manifestAt(driver_index) orelse return error.InvalidConfig;
+            try self.validateBootDestination(boot_alloc, driver_index, spec);
             const instance_id = core.state.instanceId(spec.integration, spec.external_id);
             _ = self.engine.state.ensureInstance(spec.integration, spec.external_id, spec.external_id) catch return error.CorruptState;
             const config_json = serializeInstanceSpec(boot_alloc, spec) catch return error.OutOfMemory;
@@ -1831,6 +1952,9 @@ pub const Runtime = struct {
                 self.logger.warn("skipping instance with invalid persisted configuration", .{});
                 continue;
             };
+            if (!std.mem.eql(u8, spec.integration, loaded.integration) or
+                !std.mem.eql(u8, spec.external_id, loaded.external_id)) return error.InvalidConfig;
+            try self.validateBootDestination(boot_alloc, driver_index, spec);
             try active_specs.append(boot_alloc, .{
                 .instance_id = loaded.id,
                 .driver_index = driver_index,
@@ -1844,18 +1968,6 @@ pub const Runtime = struct {
                     .settings = spec.settings_json,
                 },
             });
-        }
-
-        // Load persisted scoped secrets first; environment values fill any
-        // remaining references (for example config-provided instances).
-        if (secrets_file.loadFile(allocator, io, self.secrets_path)) |loaded| {
-            defer secrets_file.freeSecrets(allocator, loaded);
-            for (loaded) |entry| {
-                self.secret_store.put(entry.scope, entry.key, entry.value) catch return error.OutOfMemory;
-            }
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => self.logger.warn("secret store could not be loaded: {s}", .{@errorName(err)}),
         }
 
         // Scoped secrets are resolved from the environment once at boot.
@@ -1956,6 +2068,15 @@ pub const Runtime = struct {
             entry.next_refresh_ms = self.clock_view.mono_ms + options.refresh_interval_ms;
             entry.next_reconcile_ms = self.clock_view.mono_ms + options.reconcile_interval_ms;
         }
+        // The first real exchanges also check socket availability. Do not
+        // issue a dummy connection or mistake a single offline device for a
+        // failed IPC service. BLE-only and unconfigured boots need no socket.
+        if (self.transport_client) |*client| {
+            if (client.socket_unavailable) {
+                self.logger.warn("device transport unavailable; check home-http-transport and HOME_TRANSPORT_SOCKET", .{});
+                return error.TransportUnavailable;
+            }
+        }
         self.engine.pump() catch return error.Internal;
         self.syncClimateSetpoints();
         try self.reconcileInFlightCommands();
@@ -2020,8 +2141,9 @@ pub const Runtime = struct {
         return isBleDriver(meta) and manifestHasBleMatch(meta.manifest);
     }
 
-    pub fn bleIdentityForDevicePath(allocator: std.mem.Allocator, device_path: []const u8) ![]u8 {
-        const id = hashesId("home.ble.identity.v1", device_path);
+    fn bleCandidateIdentity(allocator: std.mem.Allocator, device: ble_host.DeviceIdentity) ![]u8 {
+        if (!device.stable()) return generatePrefixedId(allocator, "unbound");
+        const id = BleBinding.peer(device);
         var buf: [32]u8 = undefined;
         const text = encodeHex16(id, &buf);
         return std.fmt.allocPrint(allocator, "ble-{s}", .{text});
@@ -2032,12 +2154,6 @@ pub const Runtime = struct {
         var buf: [32]u8 = undefined;
         const text = encodeHex16(id, &buf);
         return std.fmt.allocPrint(allocator, "owner-{s}", .{text});
-    }
-
-    fn bleCandidateId(allocator: std.mem.Allocator, device_key: []const u8) ![]u8 {
-        const joined = std.fmt.allocPrint(allocator, "ble\x1f{s}", .{device_key}) catch return error.OutOfMemory;
-        defer allocator.free(joined);
-        return discovery_helpers.candidateId(allocator, joined);
     }
 
     fn bleAdapterFromDeviceKey(device_key: []const u8) []const u8 {
@@ -2136,71 +2252,64 @@ pub const Runtime = struct {
         matches: []const ble_host.MatchedDriver,
         now_mono_ms: u64,
     ) !void {
-        if (matches.len == 0) return;
-        const record = self.findBleCandidateByKey(device_key);
+        const host = self.ble_host orelse return;
+        const device = host.deviceIdentity(device_key) orelse return;
+        if (matches.len == 0 or device.address_type == .unknown or !std.mem.eql(u8, report.address, &device.address) or
+            report.address_type != device.address_type) return;
+        const allocator = self.allocator;
+        const existing = self.findBleCandidateByKey(device_key);
+        if (existing == null and self.ble_candidates.items.len >= max_ble_candidates) {
+            for (self.ble_candidates.items, 0..) |candidate, index| {
+                if (candidate.expires_mono_ms > now_mono_ms and host.deviceIdentity(candidate.device_key) != null) continue;
+                _ = self.ble_candidates.swapRemove(index);
+                candidate.deinit(allocator);
+                break;
+            } else return;
+        }
         const advertisement = try self.buildBleCandidateAdvertisement(device_key, report, matches, now_mono_ms);
-        if (record) |existing| {
-            lan.normalize.freeAdvertisement(self.allocator, existing.advertisement);
-            existing.advertisement = advertisement;
-            existing.stable_identity = report.address_type == .public;
-            existing.matches.clearRetainingCapacity();
-            for (matches) |matched| {
-                if (matched.driver_index >= registry.drivers.len) continue;
-                var duplicate = false;
-                for (existing.matches.items) |present| {
-                    if (present == matched.driver_index) duplicate = true;
-                }
-                if (!duplicate) existing.matches.append(self.allocator, matched.driver_index) catch |err| return err;
+        errdefer lan.normalize.freeAdvertisement(allocator, advertisement);
+        const candidate = if (existing) |record| blk: {
+            try record.matches.ensureTotalCapacity(allocator, matches.len);
+            if (record.generation != device.generation or record.stable_identity != device.stable()) {
+                const id = try generatePrefixedId(allocator, "cand");
+                errdefer allocator.free(id);
+                const identity = try bleCandidateIdentity(allocator, device);
+                allocator.free(record.candidate_id);
+                allocator.free(record.identity);
+                record.candidate_id = id;
+                record.identity = identity;
             }
-            existing.last_seen_mono_ms = @max(existing.last_seen_mono_ms, report.last_seen_mono_ms);
-            existing.expires_mono_ms = now_mono_ms +| ble_candidate_ttl_ms;
-            return;
-        }
-        if (self.ble_candidates.items.len >= max_ble_candidates) {
-            lan.normalize.freeAdvertisement(self.allocator, advertisement);
-            return;
-        }
-        const candidate = self.allocator.create(BleCandidate) catch {
-            lan.normalize.freeAdvertisement(self.allocator, advertisement);
-            return error.OutOfMemory;
+            lan.normalize.freeAdvertisement(allocator, record.advertisement);
+            record.matches.clearRetainingCapacity();
+            break :blk record;
+        } else blk: {
+            try self.ble_candidates.ensureUnusedCapacity(allocator, 1);
+            const record = try allocator.create(BleCandidate);
+            errdefer allocator.destroy(record);
+            const key = try allocator.dupe(u8, device_key);
+            errdefer allocator.free(key);
+            const id = try generatePrefixedId(allocator, "cand");
+            errdefer allocator.free(id);
+            const identity = try bleCandidateIdentity(allocator, device);
+            errdefer allocator.free(identity);
+            record.* = .{
+                .candidate_id = id, .device_key = key, .identity = identity,
+                .generation = device.generation, .stable_identity = device.stable(), .advertisement = advertisement,
+            };
+            try record.matches.ensureTotalCapacity(allocator, matches.len);
+            self.ble_candidates.appendAssumeCapacity(record);
+            break :blk record;
         };
-        errdefer self.allocator.destroy(candidate);
-        const device_copy = self.allocator.dupe(u8, device_key) catch {
-            lan.normalize.freeAdvertisement(self.allocator, advertisement);
-            return error.OutOfMemory;
-        };
-        errdefer self.allocator.free(device_copy);
-        const candidate_id = bleCandidateId(self.allocator, device_key) catch |err| {
-            lan.normalize.freeAdvertisement(self.allocator, advertisement);
-            return err;
-        };
-        errdefer self.allocator.free(candidate_id);
-        const identity = bleIdentityForDevicePath(self.allocator, device_key) catch |err| {
-            lan.normalize.freeAdvertisement(self.allocator, advertisement);
-            return err;
-        };
-        errdefer self.allocator.free(identity);
-        candidate.* = .{
-            .candidate_id = candidate_id,
-            .device_key = device_copy,
-            .identity = identity,
-            .stable_identity = report.address_type == .public,
-            .advertisement = advertisement,
-            .last_seen_mono_ms = report.last_seen_mono_ms,
-            .expires_mono_ms = now_mono_ms +| ble_candidate_ttl_ms,
-        };
+        candidate.generation = device.generation;
+        candidate.stable_identity = device.stable();
+        candidate.advertisement = advertisement;
+        candidate.last_seen_mono_ms = report.last_seen_mono_ms;
+        candidate.expires_mono_ms = advertisement.expires_mono_ms;
         for (matches) |matched| {
             if (matched.driver_index >= registry.drivers.len) continue;
-            var duplicate = false;
-            for (candidate.matches.items) |present| {
-                if (present == matched.driver_index) duplicate = true;
-            }
-            if (!duplicate) try candidate.matches.append(self.allocator, matched.driver_index);
+            if (std.mem.findScalar(usize, candidate.matches.items, matched.driver_index) == null)
+                candidate.matches.appendAssumeCapacity(matched.driver_index);
         }
-        self.ble_candidates.append(self.allocator, candidate) catch |err| {
-            candidate.deinit(self.allocator);
-            return err;
-        };
     }
 
     fn findBleEnrollmentRef(self: *Runtime, endpoint: []const u8) ?*BleEnrollmentRef {
@@ -2257,34 +2366,37 @@ pub const Runtime = struct {
         external_id: []const u8,
         endpoint: []const u8,
         instance_id: h.PublicId,
+        binding: BleBinding,
         now_mono_ms: u64,
     ) !void {
         const host = self.ble_host orelse return error.Offline;
-        if (host.enrollmentView(endpoint) != null) {
+        if (host.enrollmentView(endpoint)) |view| {
+            if (view.driver_index != driver_index or !std.mem.eql(u8, view.external_device, external_id)) return error.DuplicateInstance;
             _ = try self.addBleEnrollmentRef(endpoint, integration, external_id, instance_id, driver_index);
             return;
         }
+        const device = host.deviceIdentity(endpoint) orelse return error.Offline;
+        if (!binding.matches(device) or host.hasBinding(endpoint)) return error.IdentityMismatch;
         const token = try bleVerificationToken(self.allocator, external_id);
         defer self.allocator.free(token);
-        const device_path: ?[]const u8 = if (std.mem.startsWith(u8, endpoint, "/org/bluez/")) endpoint else null;
         host.enroll(.{
             .integration_id = integration,
             .driver_index = driver_index,
             .external_device = external_id,
             .endpoint = endpoint,
-            .device_path = device_path,
-            .identity = .{ .verified_device = {} },
+            .device_path = endpoint,
+            .identity = if (device.address_type == .random) .bluez_bonded else .verified_device,
             .verification_token = token,
-            .pair = false,
-            .trust = false,
+            .security = .{ .require_paired = binding.paired, .require_encryption = binding.paired },
             .writes_enabled = false,
             .auto_reconnect = true,
             .connect_on_enroll = true,
         }, now_mono_ms) catch |err| return err;
+        errdefer host.revokeEnrollment(endpoint, now_mono_ms);
         _ = try self.addBleEnrollmentRef(endpoint, integration, external_id, instance_id, driver_index);
     }
 
-    fn queuePendingBle(self: *Runtime, spec: ActiveSpec) !void {
+    fn queuePendingBle(self: *Runtime, spec: ActiveSpec, binding: BleBinding) !void {
         for (self.ble_pending.items) |pending| {
             if (pending.instance_id.eql(spec.instance_id)) return;
         }
@@ -2297,12 +2409,27 @@ pub const Runtime = struct {
         errdefer self.allocator.free(external_id);
         const endpoint = self.allocator.dupe(u8, spec.config.endpoint) catch return error.OutOfMemory;
         errdefer self.allocator.free(endpoint);
+        const settings = try self.allocator.dupe(u8, spec.config.settings);
+        errdefer self.allocator.free(settings);
+        const secret: ?h.SecretRef = if (spec.config.secret) |ref| blk: {
+            const scope = try self.allocator.dupe(u8, ref.scope);
+            errdefer self.allocator.free(scope);
+            break :blk .{ .scope = scope, .key = try self.allocator.dupe(u8, ref.key) };
+        } else null;
+        errdefer if (secret) |ref| {
+            self.allocator.free(ref.scope);
+            self.allocator.free(ref.key);
+        };
         pending.* = .{
             .instance_id = spec.instance_id,
             .driver_index = spec.driver_index,
             .integration = integration,
             .external_id = external_id,
             .endpoint = endpoint,
+            .binding = binding,
+            .settings = settings,
+            .secret = secret,
+            .config_version = spec.config.config_version,
             .next_retry_ms = self.clock_view.mono_ms +| ble_retry_interval_ms,
         };
         self.ble_pending.append(self.allocator, pending) catch return error.OutOfMemory;
@@ -2317,23 +2444,73 @@ pub const Runtime = struct {
             const meta = self.metaAt(spec.driver_index) orelse continue;
             if (!isBleDriver(meta)) continue;
             if (spec.config.endpoint.len == 0) continue;
+            const binding = BleBinding.fromSettings(self.allocator, spec.config.settings) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    self.logger.warn("BLE enrollment skipped for {s}: invalid identity settings", .{spec.config.integration_id});
+                    continue;
+                },
+            };
             self.tryEnrollConfigured(
                 spec.config.integration_id,
                 spec.driver_index,
                 spec.config.external_id,
                 spec.config.endpoint,
                 spec.instance_id,
+                binding,
                 now,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     self.logger.warn("BLE enrollment deferred for {s}: {s}", .{ spec.config.integration_id, @errorName(err) });
-                    try self.queuePendingBle(spec);
+                    try self.queuePendingBle(spec, binding);
                 },
             };
         }
         var pump: usize = 0;
         while (pump < 3) : (pump += 1) self.blePump();
+    }
+
+    // The battery driver refuses initialization without an authorized
+    // subscription. If BlueZ was missing at boot, restore the driver as well
+    // as the host enrollment as soon as its original identity is available.
+    fn prepareBleDriver(self: *Runtime, id: h.PublicId, index: usize, settings: []u8, config: h.InstanceConfig) !*DriverEntry {
+        try self.drivers.ensureUnusedCapacity(self.allocator, 1);
+        const entry = try self.allocator.create(DriverEntry);
+        errdefer self.allocator.destroy(entry);
+        entry.* = .{ .instance_id = id, .driver_index = index, .settings_json = settings };
+        var context = self.makeContext();
+        self.scratch.reset();
+        self.cancellation.reset();
+        try registry.initDriver(index, &context, config, &entry.any);
+        entry.initialized = true;
+        return entry;
+    }
+
+    fn activateBleDriver(self: *Runtime, entry: *DriverEntry) void {
+        self.drivers.appendAssumeCapacity(entry);
+        self.enumerateDriver(entry) catch |err| self.logger.warn("BLE inventory persistence failed: {s}", .{@errorName(err)});
+        self.configureDriverPolicy(entry);
+        self.configureLocalGrants();
+        entry.next_refresh_ms = self.clock_view.mono_ms +| self.options.refresh_interval_ms;
+        entry.next_reconcile_ms = self.clock_view.mono_ms +| self.options.reconcile_interval_ms;
+    }
+
+    fn resumeBleEnrollment(self: *Runtime, pending: *PendingBleEnrollment, now: u64) !void {
+        try self.tryEnrollConfigured(pending.integration, pending.driver_index, pending.external_id, pending.endpoint, pending.instance_id, pending.binding, now);
+        if (self.findDriverByInstance(pending.instance_id) != null) return;
+        errdefer {
+            self.ble_host.?.revokeEnrollment(pending.endpoint, now);
+            self.removeBleEnrollmentRef(pending.endpoint);
+        }
+        self.blePump();
+        const entry = try self.prepareBleDriver(pending.instance_id, pending.driver_index, pending.settings, .{
+            .integration_id = pending.integration, .external_id = pending.external_id, .endpoint = pending.endpoint,
+            .config_version = pending.config_version, .settings = pending.settings, .secret = pending.secret,
+        });
+        pending.settings = &.{};
+        self.activateBleDriver(entry);
+        _ = self.refreshDriver(entry);
     }
 
     fn retryPendingBleEnrollments(self: *Runtime) !void {
@@ -2344,7 +2521,7 @@ pub const Runtime = struct {
         var index: usize = 0;
         while (index < self.ble_pending.items.len and processed < 8) {
             const pending = self.ble_pending.items[index];
-            if (now < pending.next_retry_ms) {
+            if (now < pending.next_retry_ms or self.bleRestoreInProgress(pending.instance_id)) {
                 index += 1;
                 continue;
             }
@@ -2352,23 +2529,7 @@ pub const Runtime = struct {
             var retry = self.trace.start(null, .transport_retry);
             var retry_outcome: h.trace.Outcome = .failed;
             defer retry.finish(retry_outcome);
-            const host = self.ble_host.?;
-            if (host.enrollmentView(pending.endpoint) != null) {
-                _ = try self.addBleEnrollmentRef(pending.endpoint, pending.integration, pending.external_id, pending.instance_id, pending.driver_index);
-                const removed = self.ble_pending.orderedRemove(index);
-                removed.deinit(self.allocator);
-                changed = true;
-                retry_outcome = .ok;
-                continue;
-            }
-            self.tryEnrollConfigured(
-                pending.integration,
-                pending.driver_index,
-                pending.external_id,
-                pending.endpoint,
-                pending.instance_id,
-                now,
-            ) catch |err| {
+            self.resumeBleEnrollment(pending, now) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 pending.next_retry_ms = now +| ble_retry_interval_ms;
                 pending.attempts +|= 1;
@@ -2590,6 +2751,9 @@ pub const Runtime = struct {
 
     fn blePump(self: *Runtime) void {
         self.updateClock();
+        // A cancelled or timed-out approval must not start pairing when a
+        // delayed ServicesResolved signal arrives during this pump.
+        self.expireSetupSessions();
         if (self.ble_sim) |sim| sim.sync();
         if (self.ble_host) |host| {
             host.tick(self.clock_view.mono_ms);
@@ -2948,6 +3112,28 @@ pub const Runtime = struct {
     }
 
 
+    fn validateBootDestination(self: *Runtime, arena: std.mem.Allocator, driver_index: usize, spec: InstanceSpec) !void {
+        const manifest = self.manifestAt(driver_index) orelse return error.InvalidConfig;
+        if (self.isBleIntegration(driver_index) or manifest.link == .cloud) return;
+        const daikin = std.mem.eql(u8, spec.integration, "daikin");
+        if (daikin and spec.port == null and spec.settings_json.len != 0) {
+            // ONECTA uses an opaque account identifier, not a network peer.
+            const settings = std.json.parseFromSliceLeaky(struct { protocol: []const u8 }, arena, spec.settings_json, .{
+                .ignore_unknown_fields = true,
+            }) catch return error.InvalidConfig;
+            if (std.mem.eql(u8, settings.protocol, "onecta_cloud")) return;
+        }
+        const port: u16 = spec.port orelse if (daikin) @as(u16, 80) else if (std.mem.eql(u8, spec.integration, "somfy")) @as(u16, 8443) else 443;
+        if (!h.lan_address.validEndpoint(spec.endpoint)) return error.InvalidConfig;
+        lan.validateManualHost(
+            spec.endpoint,
+            port,
+            self.discovery_interfaces[0].name,
+            if (port == 80 or port == 8080) .http else .https,
+            self.discovery_engine.policyForIntegration(spec.integration),
+        ) catch return error.InvalidConfig;
+    }
+
     const discovery_allowed_ports = [_]lan.PortRange{
         .{ .first = 443, .last = 443 },
         .{ .first = 8443, .last = 8443 },
@@ -2988,9 +3174,9 @@ pub const Runtime = struct {
             self.discovery_index_initialized = false;
         }
 
-        self.discovery_mdns = lan.CodecBackend.init(self.allocator, .builtin_mdns);
+        self.discovery_mdns = lan.backend.SocketBackend.init(self.allocator, .builtin_mdns);
         errdefer self.discovery_mdns.deinit();
-        self.discovery_ssdp = lan.CodecBackend.init(self.allocator, .ssdp);
+        self.discovery_ssdp = lan.backend.SocketBackend.init(self.allocator, .ssdp);
         errdefer self.discovery_ssdp.deinit();
 
         if (self.options.discovery_announcements_path) |path| {
@@ -3000,11 +3186,11 @@ pub const Runtime = struct {
                 path,
                 &self.clock_view,
             );
-            self.discovery_backends = self.allocator.alloc(lan.Backend, 3) catch return error.OutOfMemory;
-            self.discovery_backends[0] = self.discovery_mdns.asBackend();
-            self.discovery_backends[1] = self.discovery_ssdp.asBackend();
-            self.discovery_backends[2] = self.discovery_announcements.?.asBackend();
-        } else {
+            self.discovery_backends = self.allocator.alloc(lan.Backend, 1) catch return error.OutOfMemory;
+            self.discovery_backends[0] = self.discovery_announcements.?.asBackend();
+        } else if (!self.options.simulator_enabled and self.options.simulate_bluez_path == null and
+            (self.options.ble_bus == null or self.options.interfaces.len != 0))
+        {
             self.discovery_backends = self.allocator.alloc(lan.Backend, 2) catch return error.OutOfMemory;
             self.discovery_backends[0] = self.discovery_mdns.asBackend();
             self.discovery_backends[1] = self.discovery_ssdp.asBackend();
@@ -3214,7 +3400,7 @@ pub const Runtime = struct {
         return self.rule_engine.setOverride(record, now);
     }
 
-    pub fn clearOverride(self: *Runtime, capability_id: h.PublicId) bool {
+    pub fn clearOverride(self: *Runtime, capability_id: h.PublicId) rules.PersistenceError!bool {
         if (!self.rule_engine_initialized) return false;
         return self.rule_engine.clearOverride(capability_id);
     }
@@ -3322,12 +3508,12 @@ pub const Runtime = struct {
         const storage = self.storage orelse return error.StorageFailed;
         for (snapshot.overrides) |loaded| {
             if (self.engine.state.capabilityById(loaded.capability_id) == null) {
-                _ = storage.removeOverride(loaded.id) catch {};
+                _ = storage.removeOverride(loaded.id) catch return error.StorageFailed;
                 continue;
             }
             if (loaded.expires_utc_ms) |expires| {
                 if (self.clock_view.utc_ms >= expires) {
-                    _ = storage.removeOverride(loaded.id) catch {};
+                    _ = storage.removeOverride(loaded.id) catch return error.StorageFailed;
                     continue;
                 }
             }
@@ -3372,11 +3558,11 @@ pub const Runtime = struct {
         defer timer_records.deinit(self.allocator);
         for (snapshot.timers) |loaded| {
             const rule_id = loaded.rule_id orelse {
-                _ = storage.removeTimer(loaded.id) catch {};
+                _ = storage.removeTimer(loaded.id) catch return error.StorageFailed;
                 continue;
             };
             if (!self.rule_engine.hasRule(rule_id) or std.mem.eql(u8, loaded.definition_json, "{}")) {
-                _ = storage.removeTimer(loaded.id) catch {};
+                _ = storage.removeTimer(loaded.id) catch return error.StorageFailed;
                 continue;
             }
             const restart: rules.RestartBehavior = switch (loaded.restart_behavior) {
@@ -3395,7 +3581,7 @@ pub const Runtime = struct {
                 .updated_utc_ms = loaded.updated_utc_ms,
             }) catch return error.OutOfMemory;
         }
-        self.rule_engine.restoreTimers(&self.engine, self.clock_view, timer_records.items);
+        self.rule_engine.restoreTimers(&self.engine, self.clock_view, timer_records.items) catch return error.StorageFailed;
         self.rule_engine.refreshCommandOutcomes(&self.engine);
         self.flushRuleDecisions();
         if (self.rule_file) |*file| {
@@ -3760,7 +3946,7 @@ pub const Runtime = struct {
         // Removal can always reuse the old buffer, even after allocation failure.
         self.publishRedaction();
         removed.deinit(self.allocator);
-        if (persisted) self.persistSecrets() catch {
+        if (persisted) self.persistSecrets(null) catch {
             self.logger.warn("failed to roll back staged credential", .{});
         };
     }
@@ -3845,6 +4031,7 @@ pub const Runtime = struct {
     fn mapPersistence(err: anyerror) core.commands.PersistenceError {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
+            error.CommandConflict => error.CommandConflict,
             error.StorageClosed => error.Unavailable,
             else => error.StorageFailed,
         };
@@ -3902,7 +4089,7 @@ pub const Runtime = struct {
         return true;
     }
 
-    fn persistenceIntent(ptr: *anyopaque, record: *const core.CommandRecord) core.commands.PersistenceError!void {
+    fn persistenceIntent(ptr: *anyopaque, record: *const core.CommandRecord) core.commands.PersistenceError!core.commands.IntentResult {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         var span = self.trace.start(self.engine.trace_context, .command_accept);
         var outcome: h.trace.Outcome = .failed;
@@ -3941,7 +4128,7 @@ pub const Runtime = struct {
         }
         var transaction = self.trace.start(span.context(), .storage_transaction);
         defer transaction.finishWithError(outcome, .storage_error);
-        _ = storage.commitCommandIntent(.{
+        const committed = storage.commitCommandIntent(.{
             .principal = principal_text,
             .command_id = record.command_id,
             .fingerprint = record.fingerprint,
@@ -3961,6 +4148,12 @@ pub const Runtime = struct {
             },
         }) catch |err| return mapPersistence(err);
         outcome = .ok;
+        if (self.measure) |m| m.onIntentDone(record.command_id, runtime_measure.nowNs());
+        const result = core.commands.IntentResult{
+            .inserted = committed.inserted,
+            .status = coreStatusFromStorage(committed.status),
+        };
+        if (!committed.inserted) return result;
         // One outstanding mutation per target. Copy only IDs into the pending
         // work, so a later pump never inherits an unrelated IPC request.
         if (span.context()) |context| {
@@ -3968,7 +4161,7 @@ pub const Runtime = struct {
                 .command_id = record.command_id, .context = context,
             }) catch self.trace.count(.trace_discarded, 1);
         }
-        if (self.measure) |m| m.onIntentDone(record.command_id, runtime_measure.nowNs());
+        return result;
     }
 
     fn observationSequence(self: *Runtime, capability_id: h.PublicId, revision: u64) u64 {
@@ -4053,6 +4246,7 @@ pub const Runtime = struct {
         var span = self.trace.start(self.commandTrace(request.target, request.command_id), .command_dispatch);
         var outcome: h.trace.Outcome = .unavailable;
         defer span.finish(outcome);
+        if (self.engine.policy.isOverridden(request.capability, self.clock_view)) return error.Unauthorized;
         const entry = self.findDriverForCapability(request.target) orelse return error.Offline;
         const instance = self.engine.state.instanceById(entry.instance_id) orelse return error.Offline;
         if (!instance.enabled) return error.Unauthorized;
@@ -4097,6 +4291,7 @@ pub const Runtime = struct {
         var span = self.trace.start(self.commandTrace(request.target, request.command_id), .command_readback);
         var outcome: h.trace.Outcome = .unavailable;
         defer span.finish(outcome);
+        if (self.engine.policy.isOverridden(request.capability, self.clock_view)) return error.Unauthorized;
         const entry = self.findDriverForCapability(request.capability) orelse return error.Offline;
         var capture = ReadbackCapture{ .key = request.key, .runtime = self };
         var sink = capture.sink();
@@ -4652,15 +4847,19 @@ pub const Runtime = struct {
     }
 
     fn expireSetupSessions(self: *Runtime) void {
-        var index: usize = 0;
-        while (index < self.setup_sessions.items.len) {
+        var index = self.setup_sessions.items.len;
+        while (index != 0) {
+            index -= 1;
             const session = self.setup_sessions.items[index];
-            if (setupSessionExpired(session.last_activity_mono_ms, self.clock_view.mono_ms)) {
-                _ = self.setup_sessions.orderedRemove(index);
-                self.freeSetupSession(session);
-                continue;
+            if (session.ble_wait) |pending| {
+                if (!pending.reply.connected()) {
+                    self.freeSetupSession(self.setup_sessions.orderedRemove(index));
+                } else if (self.clock_view.mono_ms >= pending.deadline_mono_ms) {
+                    self.finishBleWait(session, error.Offline);
+                }
+            } else if (setupSessionExpired(session.last_activity_mono_ms, self.clock_view.mono_ms)) {
+                self.freeSetupSession(self.setup_sessions.orderedRemove(index));
             }
-            index += 1;
         }
     }
 
@@ -4689,7 +4888,7 @@ pub const Runtime = struct {
         if (pending.expires_mono_ms <= self.clock_view.mono_ms or !view.endpoint_verification_required) return error.InvalidCandidate;
         const owner = actor.channel == .local and actor.principal.kind == .local_owner and
             actor.connection_id == null and actor.grant_id == null;
-        const matches = pending.addresses.len == 1 and std.mem.eql(u8, pending.addresses[0], address) and
+        const matches = advertises(pending, address) and
             std.mem.eql(u8, pending.interface, interface) and pending.port == port and
             pending.transport == view.advertisement.transport and
             std.mem.eql(u8, pending.service_type, view.advertisement.service_type);
@@ -4698,8 +4897,10 @@ pub const Runtime = struct {
         const identity = view.advertised_id orelse return error.InvalidCandidate;
         const id = core.state.instanceId(view.integration_id, identity);
         const entry = self.findDriverByInstance(id) orelse return error.InvalidCandidate;
-        try self.applyVerifiedEndpoint(entry, view.integration_id, identity, pending);
-        if (!self.discovery_engine.confirmEndpointChange(key)) return error.InvalidCandidate;
+        var selected = pending;
+        selected.addresses = &.{address};
+        try self.applyVerifiedEndpoint(entry, view.integration_id, identity, selected);
+        try self.discovery_engine.seedVerified(view.integration_id, identity, selected);
     }
 
     fn applyVerifiedEndpoint(
@@ -4801,16 +5002,26 @@ pub const Runtime = struct {
         self.syncReplication();
     }
 
+    fn pollDiscovery(self: *Runtime) void {
+        self.discovery_engine.tick();
+        const errors = self.discovery_engine.stats.backend_errors;
+        if (errors == self.discovery_errors_reported) return;
+        self.discovery_errors_reported = errors;
+        self.logger.warn("LAN discovery socket error; check selected interfaces and multicast access (mDNS: {d}, SSDP: {d} active sockets)", .{
+            self.discovery_mdns.count, self.discovery_ssdp.count,
+        });
+    }
+
     fn tickWork(self: *Runtime) !void {
         self.updateClock();
         self.blePump();
+        self.pollBleSetups();
         try self.retryPendingBleEnrollments();
         if (self.discovery_engine_initialized) {
             var discovery_span = self.trace.start(null, .discovery_cycle);
             defer discovery_span.finish(.ok);
-            self.discovery_engine.tick();
+            self.pollDiscovery();
         }
-        self.expireSetupSessions();
 
         // Scheduled refresh, bounded to one driver per tick.
         if (self.options.refresh_interval_ms != 0) {
@@ -5479,7 +5690,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn remoteAllowedValues(alloc: std.mem.Allocator, domain: core.policy.ValueDomain) ![]const h.Value {
+    fn remoteAllowedValues(alloc: std.mem.Allocator, domain: *const core.policy.ValueDomain) ![]const h.Value {
         var values = std.ArrayList(h.Value).empty;
         if (domain.has_enum) {
             for (domain.symbols[0..domain.symbol_count]) |symbol| {
@@ -5489,8 +5700,10 @@ pub const Runtime = struct {
             return values.items;
         }
         if (domain.is_rgb) {
-            try values.append(alloc, .{ .rgb = .{ 0, 0, 0 } });
-            return values.items;
+            if (domain.color_count == 0) return error.InvalidValue;
+            const colors = try alloc.alloc(h.Value, domain.color_count);
+            for (colors, domain.colors[0..domain.color_count]) |*value, color| value.* = .{ .rgb = color };
+            return colors;
         }
         if (domain.min != null or domain.max != null) {
             const low = domain.min orelse 0;
@@ -5519,7 +5732,7 @@ pub const Runtime = struct {
             if (!grant.remote) continue;
             var buf: [32]u8 = undefined;
             const target_text = encodeHex16(capability.id.bytes, &buf);
-            const allowed = remoteAllowedValues(alloc, grant.remote_domain) catch |err| switch (err) {
+            const allowed = remoteAllowedValues(alloc, &grant.remote_domain) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidRequest,
             };
@@ -5578,10 +5791,13 @@ pub const Runtime = struct {
             return .{ .symbols = symbols.items };
         }
         if (descriptor.unit == .rgb) {
-            for (allowed) |value| {
+            if (allowed.len == 0 or allowed.len > core.policy.max_rgb_values) return error.InvalidValue;
+            const colors = try alloc.alloc([3]u8, allowed.len);
+            for (allowed, colors) |value, *color| {
                 if (value != .rgb) return error.InvalidValue;
+                color.* = value.rgb;
             }
-            return .rgb;
+            return .{ .rgb = colors };
         }
         if (descriptor.unit == .none) {
             var saw_true = false;
@@ -5618,6 +5834,7 @@ pub const Runtime = struct {
     }
 
     fn remoteSetTargets(self: *Runtime, call: *ipc.Call, board: *replication.BoardReplication, enabled: bool, targets_in: []const ipc.RemoteTargetRequest) ipc.HandlerError!void {
+        if (self.engine.policy.remote_kill_switch) return error.Denied;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const alloc = arena_state.allocator();
@@ -5796,8 +6013,9 @@ pub const Runtime = struct {
                 if (self.server) |server| server.closeConnection(idx);
             }
         } else {
-            board.setRemoteEnabled(false) catch {};
-            board.restartConnector() catch {};
+            self.engine.policy.releaseRemoteKillSwitch();
+            board.setRemoteEnabled(false) catch return error.Internal;
+            board.restartConnector() catch return error.Internal;
         }
         self.clearReplicationChallenges();
         self.drainReplicationOutbox();
@@ -6230,9 +6448,7 @@ pub const Runtime = struct {
                     .started => |id| id,
                     .reused => |id| id,
                 };
-                // Poll injected announcements promptly so results are visible
-                // incrementally right after the scan acknowledgement.
-                self.discovery_engine.tick();
+                self.pollDiscovery();
                 var out = std.Io.Writer.Allocating.init(self.allocator);
                 defer out.deinit();
                 const writer = &out.writer;
@@ -6290,22 +6506,31 @@ pub const Runtime = struct {
         for (snapshot.items) |view| {
             if (!view.identity_verified or !view.endpoint_verification_required) continue;
             const pending = view.pending_advertisement orelse continue;
-            if (pending.addresses.len != 1 or pending.expires_mono_ms <= self.clock_view.mono_ms) continue;
+            if (pending.expires_mono_ms <= self.clock_view.mono_ms) continue;
             if (view.key.len > ipc.max_locator_key_bytes) return error.InvalidValue;
             const identity = view.advertised_id orelse continue;
             const id = core.state.instanceId(view.integration_id, identity);
             if (self.findDriverByInstance(id) == null) continue;
-            try locators.append(arena, .{
-                .key = try std.fmt.allocPrint(arena, "{x}", .{view.key}),
-                .integration = view.integration_id,
-                .identity = identity,
-                .instance_id = try idString(arena, id),
-                .interface = pending.interface,
-                .address = pending.addresses[0],
-                .port = pending.port orelse continue,
-                .service_type = pending.service_type,
-                .expires_mono_ms = pending.expires_mono_ms,
-            });
+            const port = pending.port orelse continue;
+            const key = try std.fmt.allocPrint(arena, "{x}", .{view.key});
+            const instance_id = try idString(arena, id);
+            for (pending.addresses) |address| {
+                self.discovery_engine.validateDestinationForIntegration(view.integration_id, .{
+                    .protocol = if (port == 80) .http else .https,
+                    .interface = pending.interface, .address = address, .port = port,
+                }) catch continue;
+                try locators.append(arena, .{
+                    .key = key,
+                    .integration = view.integration_id,
+                    .identity = identity,
+                    .instance_id = instance_id,
+                    .interface = pending.interface,
+                    .address = address,
+                    .port = port,
+                    .service_type = pending.service_type,
+                    .expires_mono_ms = pending.expires_mono_ms,
+                });
+            }
         }
         try call.sendOwnerReply(.{ .action = "pending_locators", .locators = locators.items });
     }
@@ -6397,7 +6622,7 @@ pub const Runtime = struct {
             writer.print(",\"expires_mono_ms\":{d}}}", .{view.expires_mono_ms}) catch return error.OutOfMemory;
         }
         for (self.ble_candidates.items) |candidate| {
-            if (candidate.expires_mono_ms <= self.clock_view.mono_ms) continue;
+            if (!self.currentBleCandidate(candidate)) continue;
             var available_indices: [8]usize = undefined;
             var available_count: usize = 0;
             for (candidate.matches.items) |driver_index| {
@@ -6405,7 +6630,7 @@ pub const Runtime = struct {
                 if (available_count >= available_indices.len) break;
                 const integration = self.driverIdAt(driver_index);
                 if (self.isIgnored(integration, candidate.identity) != ignored) continue;
-                if (self.instanceExistsFor(integration, candidate.identity)) continue;
+                if (self.instanceExistsFor(integration, candidate.identity) and !self.hasBleRotation(candidate, driver_index)) continue;
                 available_indices[available_count] = driver_index;
                 available_count += 1;
             }
@@ -6499,6 +6724,53 @@ pub const Runtime = struct {
         }
     }
 
+    fn currentBleCandidate(self: *Runtime, candidate: *const BleCandidate) bool {
+        if (candidate.expires_mono_ms <= self.clock_view.mono_ms) return false;
+        const host = self.ble_host orelse return false;
+        const device = host.deviceIdentity(candidate.device_key) orelse return false;
+        return device.generation == candidate.generation and device.address_type != .unknown and
+            device.stable() == candidate.stable_identity and !host.hasBinding(candidate.device_key);
+    }
+
+    fn bleRestoreInProgress(self: *Runtime, id: h.PublicId) bool {
+        for (self.setup_sessions.items) |session| {
+            const wait = session.ble_wait orelse continue;
+            if (wait.attempt.mode == .restore and session.reconcile_instance.?.eql(id)) return true;
+        }
+        return false;
+    }
+
+    fn bleRotationTargets(self: *Runtime, candidate: *const BleCandidate, driver_index: usize, out: []BleRotationTarget) []BleRotationTarget {
+        const host = self.ble_host orelse return out[0..0];
+        var n: usize = 0;
+        for (self.ble_enrollments.items) |ref| {
+            if (n == out.len) break;
+            if (ref.driver_index != driver_index or !std.mem.eql(u8, bleAdapterFromDeviceKey(ref.endpoint), candidate.advertisement.interface)) continue;
+            const view = host.enrollmentView(ref.endpoint) orelse continue;
+            if (!view.rotation_pending) continue;
+            out[n] = .{ .instance_id = ref.instance_id, .endpoint = ref.endpoint, .external_id = ref.external_device, .pending = false };
+            n += 1;
+        }
+        // The old locator can already be missing at startup. It is not safe to
+        // auto-merge by service, display name, RSSI or BlueZ path.
+        for (self.ble_pending.items) |pending| {
+            if (n == out.len) break;
+            if (pending.driver_index != driver_index or !std.mem.eql(u8, bleAdapterFromDeviceKey(pending.endpoint), candidate.advertisement.interface)) continue;
+            if (self.bleRestoreInProgress(pending.instance_id)) continue;
+            out[n] = .{
+                .instance_id = pending.instance_id, .endpoint = pending.endpoint, .external_id = pending.external_id,
+                .pending = true, .require_paired = pending.binding.paired,
+            };
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn hasBleRotation(self: *Runtime, candidate: *const BleCandidate, driver_index: usize) bool {
+        var targets: [1]BleRotationTarget = undefined;
+        return self.bleRotationTargets(candidate, driver_index, &targets).len != 0;
+    }
+
     const SetupCandidateInfo = struct {
         advertisement: h.Advertisement,
         identity: []u8,
@@ -6536,10 +6808,9 @@ pub const Runtime = struct {
             for (candidate.matches.items) |entry_index| {
                 if (entry_index == driver_index) matched = true;
             }
-            if (!matched) return error.InvalidRequest;
-            var ad = lan.normalize.cloneAdvertisement(self.allocator, candidate.advertisement) catch return error.OutOfMemory;
+            if (!matched or !self.currentBleCandidate(candidate)) return error.InvalidRequest;
+            const ad = lan.normalize.cloneAdvertisement(self.allocator, candidate.advertisement) catch return error.OutOfMemory;
             errdefer lan.normalize.freeAdvertisement(self.allocator, ad);
-            ad.expires_mono_ms = self.clock_view.mono_ms +| 5 * 60 * 1000;
             const identity_copy = self.allocator.dupe(u8, candidate.identity) catch return error.OutOfMemory;
             errdefer self.allocator.free(identity_copy);
             const key_copy = self.allocator.dupe(u8, candidate.device_key) catch return error.OutOfMemory;
@@ -6572,7 +6843,7 @@ pub const Runtime = struct {
                 };
                 if (candidate.identity.len != 0) {
                     if (self.isIgnored(start.integration, candidate.identity)) return error.InvalidRequest;
-                    if (self.instanceExistsFor(start.integration, candidate.identity)) return error.InvalidRequest;
+                    if (candidate.ble_device_key == null and self.instanceExistsFor(start.integration, candidate.identity)) return error.InvalidRequest;
                 }
                 for (self.setup_sessions.items) |existing| {
                     if (std.mem.eql(u8, existing.integration, start.integration) and
@@ -6615,10 +6886,11 @@ pub const Runtime = struct {
                     self.freeSetupSession(session);
                     return error.OutOfMemory;
                 };
-                const step = self.invokeSetup(session, .start) catch |err| {
+                const step = self.invokeSetup(call, session, .start) catch |err| {
                     self.removeSetupSession(session.id);
                     return err;
                 };
+                if (session.ble_wait != null) return;
                 var remove_after = session.completion != null;
                 switch (step) {
                     .failure => |failure| if (!failure.recoverable) {
@@ -6631,6 +6903,7 @@ pub const Runtime = struct {
             },
             .advance => |advance| {
                 const session = self.findSetupSession(advance.setup_id) orelse return error.InvalidRequest;
+                if (session.ble_wait != null) return error.Unavailable;
                 self.updateClock();
                 if (setupSessionExpired(session.last_activity_mono_ms, self.clock_view.mono_ms)) {
                     self.removeSetupSession(session.id);
@@ -6655,32 +6928,38 @@ pub const Runtime = struct {
                         return error.InvalidRequest;
                     },
                 };
-                const step = self.invokeSetup(session, input) catch |err| {
+                const step = self.invokeSetup(call, session, input) catch |err| {
                     session.failures += 1;
                     if (session.failures >= max_setup_failed_submissions) self.removeSetupSession(session.id);
                     return err;
                 };
                 session.last_activity_mono_ms = self.clock_view.mono_ms;
-                var remove_after = false;
-                switch (step) {
-                    .failure => |failure| {
-                        session.failures += 1;
-                        if (!failure.recoverable or session.failures >= max_setup_failed_submissions) remove_after = true;
-                    },
-                    .completion => remove_after = true,
-                    else => {},
-                }
-                defer if (remove_after) self.removeSetupSession(session.id);
-                try self.respondSetupStep(call, session, step);
+                if (session.ble_wait != null) return;
+                try self.finishSetupAdvance(call, session, step);
             },
             .cancel => |cancel| {
                 const session = self.findSetupSession(cancel.setup_id) orelse return error.InvalidRequest;
                 defer self.removeSetupSession(session.id);
-                const step = self.invokeSetup(session, .cancel) catch return error.Internal;
+                const step = self.invokeSetup(call, session, .cancel) catch return error.Internal;
+                if (session.ble_wait) |*pending| {
+                    self.respondSetupStep(&pending.reply, session, step) catch |err| {
+                        if (err != error.Disconnected) return err;
+                    };
+                }
                 try self.respondSetupStep(call, session, step);
             },
             .step => return error.InvalidRequest,
         }
+    }
+
+    fn finishSetupAdvance(self: *Runtime, call: anytype, session: *SetupSession, step: h.Step) ipc.HandlerError!void {
+        var remove_after = step == .completion;
+        if (step == .failure) {
+            session.failures += 1;
+            remove_after = !step.failure.recoverable or session.failures >= max_setup_failed_submissions;
+        }
+        defer if (remove_after) self.removeSetupSession(session.id);
+        try self.respondSetupStep(call, session, step);
     }
 
     fn generatePrefixedId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
@@ -6720,7 +6999,102 @@ pub const Runtime = struct {
         }
     }
 
-    fn invokeSetup(self: *Runtime, session: *SetupSession, input: h.Input) !h.Step {
+    fn pinBondedCandidate(self: *Runtime, session: *SetupSession, candidate: *BleCandidate, device: ble_host.DeviceIdentity) !void {
+        if (candidate.stable_identity) return;
+        if (!device.stable() or device.generation != candidate.generation) return error.IdentityMismatch;
+        const identity = try bleCandidateIdentity(self.allocator, device);
+        errdefer self.allocator.free(identity);
+        const session_identity = try self.allocator.dupe(u8, identity);
+        self.allocator.free(candidate.identity);
+        candidate.identity = identity;
+        candidate.stable_identity = true;
+        self.allocator.free(session.identity);
+        session.identity = session_identity;
+    }
+
+    fn invokeBleSetup(self: *Runtime, session: *SetupSession, flow: *h.Flow, input: h.Input) !h.Step {
+        if (input == .cancel) return registry.setup(session.driver_index, flow, input);
+        const candidate = self.findBleCandidateById(session.candidate_id) orelse return error.InvalidCandidate;
+        if (!self.currentBleCandidate(candidate) or !std.mem.eql(u8, candidate.identity, session.identity) or
+            std.mem.findScalar(usize, candidate.matches.items, session.driver_index) == null) return error.InvalidCandidate;
+        var targets_buf: [max_ble_enrollments]BleRotationTarget = undefined;
+        const targets = self.bleRotationTargets(candidate, session.driver_index, &targets_buf);
+        if (input == .start or input == .retry) {
+            session.reconcile_count = 0;
+            session.reconcile_instance = null;
+            session.reconcile_allow_new = false;
+            var step = try registry.setup(session.driver_index, flow, input);
+            if (step != .information) return step;
+            if (targets.len == 0) {
+                if (!candidate.stable_identity) {
+                    const fields = try flow.allocator.alloc(h.FormField, 1);
+                    fields[0] = .{
+                        .id = "pair_for_identity", .kind = .boolean,
+                        .label = "I verified this sensor. Pair it to establish a stable identity.",
+                    };
+                    return .{ .form = .{ .token = flow.nextToken(), .title = "Pair BLE sensor", .fields = fields } };
+                }
+                if (self.instanceExistsFor(session.integration, session.identity)) return error.DuplicateInstance;
+                step.information.title = try std.fmt.allocPrint(flow.allocator, "{s}. Allow pairing if required for protected readings.", .{step.information.title});
+                return step;
+            }
+            session.reconcile_allow_new = targets.len < max_ble_enrollments and candidate.stable_identity and !self.instanceExistsFor(session.integration, session.identity);
+            const options = try flow.allocator.alloc(h.EnumOption, targets.len + @as(usize, @intFromBool(session.reconcile_allow_new)));
+            for (targets, options[0..targets.len]) |target, *option| {
+                const id = try idString(flow.allocator, target.instance_id);
+                const instance = self.engine.state.instanceById(target.instance_id) orelse return error.InvalidCandidate;
+                option.* = .{ .value = id, .label = try std.fmt.allocPrint(flow.allocator, "{s} ({s})", .{ instance.name, id }) };
+                session.reconcile_choices[session.reconcile_count] = target.instance_id;
+                session.reconcile_count += 1;
+            }
+            if (session.reconcile_allow_new) options[targets.len] = .{ .value = "new", .label = "This is a different sensor. Add a new device." };
+            const fields = try flow.allocator.alloc(h.FormField, 1);
+            fields[0] = .{
+                .id = "reconcile_instance",
+                .label = "Select the device you verified. Allow pairing if needed.",
+                .kind = .@"enum",
+                .options = options,
+            };
+            return .{ .form = .{ .token = flow.nextToken(), .title = "Confirm BLE sensor identity", .fields = fields } };
+        }
+        if (session.reconcile_count == 0) {
+            if (targets.len != 0) return error.InvalidCandidate;
+            if (candidate.stable_identity) return registry.setup(session.driver_index, flow, input);
+            if (input != .fields or input.fields.values.len != 1) return error.InvalidCandidate;
+            const field = input.fields.values[0];
+            if (!std.mem.eql(u8, field.id, "pair_for_identity") or field.value != .boolean or !field.value.boolean) return error.Unauthorized;
+            const host = self.ble_host orelse return error.Offline;
+            const device = try host.bondForIdentity(session.ble_device_key.?, candidate.generation, self.clock_view.mono_ms);
+            try self.pinBondedCandidate(session, candidate, device);
+            if (self.instanceExistsFor(session.integration, session.identity)) return error.DuplicateInstance;
+            flow.candidate.hint = .{ .external_id = session.identity };
+            return registry.setup(session.driver_index, flow, .{ .confirmation = .{ .token = input.fields.token } });
+        }
+        if (input != .fields or input.fields.values.len != 1) return error.InvalidCandidate;
+        const field = input.fields.values[0];
+        if (!std.mem.eql(u8, field.id, "reconcile_instance") or field.value != .@"enum") return error.InvalidCandidate;
+        if (session.reconcile_allow_new and std.mem.eql(u8, field.value.@"enum", "new")) {
+            if (!candidate.stable_identity or self.instanceExistsFor(session.integration, session.identity)) return error.DuplicateInstance;
+            return registry.setup(session.driver_index, flow, .{ .confirmation = .{ .token = input.fields.token } });
+        }
+        const selected = decodePublicId(field.value.@"enum") orelse return error.InvalidCandidate;
+        for (session.reconcile_choices[0..session.reconcile_count]) |choice| {
+            if (choice.eql(selected)) break;
+        } else return error.InvalidCandidate;
+        for (targets) |target| {
+            if (!target.instance_id.eql(selected)) continue;
+            if (self.instanceExistsFor(session.integration, session.identity) and !std.mem.eql(u8, session.identity, target.external_id)) return error.DuplicateInstance;
+            var step = try registry.setup(session.driver_index, flow, .{ .confirmation = .{ .token = input.fields.token } });
+            if (step == .completion) {
+                step.completion.external_id = target.external_id;
+                session.reconcile_instance = selected;
+            }
+            return step;
+        }
+        return error.InvalidCandidate;
+    }
+
+    fn invokeSetup(self: *Runtime, call: *ipc.Call, session: *SetupSession, input: h.Input) !h.Step {
         var span = self.trace.start(self.requestTrace(), .pairing_outcome);
         var outcome: h.trace.Outcome = .failed;
         defer span.finish(outcome);
@@ -6734,14 +7108,17 @@ pub const Runtime = struct {
             },
             .token_fn = SetupFlowHost.token,
             .allocator = self.scratch.allocator(),
-            .transport = .{ .ptr = &host, .send_fn = SetupFlowHost.send },
+            .transport = .{ .ptr = &host, .send_fn = SetupFlowHost.send, .simulated = self.transport.simulated },
         };
         self.updateClock();
         self.scratch.reset();
-        var step = registry.setup(session.driver_index, &flow, input) catch |err| {
-            self.logger.warn("setup call failed for {s}: {s}", .{ session.integration, @errorName(err) });
-            return error.Internal;
-        };
+        var step = if (session.ble_device_key != null)
+            self.invokeBleSetup(session, &flow, input) catch |err| self.makeSetupFailure(session, setupFailureMessage(err))
+        else
+            registry.setup(session.driver_index, &flow, input) catch |err| {
+                self.logger.warn("setup call failed for {s}: {s}", .{ session.integration, @errorName(err) });
+                return error.Internal;
+            };
         if (step == .completion) {
             // Driver init and enumeration may reset scratch and reuse the
             // transport response. Copy all borrowed data before either call.
@@ -6750,7 +7127,7 @@ pub const Runtime = struct {
             };
             if (session.completion != null) {
                 step.completion = .{ .token = step.completion.token };
-                self.finalizeSetup(session) catch |err| {
+                self.finalizeSetup(call, session) catch |err| {
                     session.clearCompletion(self.allocator);
                     step = self.makeSetupFailure(session, setupFailureMessage(err));
                 };
@@ -6830,35 +7207,204 @@ pub const Runtime = struct {
         return char == ';' or char == '\n' or char == '\r' or char == '&' or char == ' ' or char == '\t' or char == 0;
     }
 
-    fn persistSecrets(self: *Runtime) !void {
+    fn persistSecrets(self: *Runtime, published: ?*bool) !void {
         const entries = self.secret_store.entries.items;
         const pairs = self.allocator.alloc(secrets_file.StoredSecret, entries.len) catch return error.OutOfMemory;
         defer self.allocator.free(pairs);
         for (entries, 0..) |entry, index| {
             pairs[index] = .{ .scope = entry.scope, .key = entry.key, .value = entry.value };
         }
-        try secrets_file.saveFile(self.allocator, self.io, self.secrets_path, pairs);
+        try secrets_file.saveFile(self.allocator, self.io, self.secrets_path, pairs, published);
     }
 
-    fn buildBleSettingsJson(allocator: std.mem.Allocator, ad: h.Advertisement, identity: []const u8) ![]u8 {
-        var out = std.Io.Writer.Allocating.init(allocator);
-        errdefer out.deinit();
-        const writer = &out.writer;
-        writer.writeAll("{\"transport\":\"ble\",\"service_type\":") catch return error.OutOfMemory;
-        try writeJsonString(writer, ad.service_type);
-        writer.writeAll(",\"identity\":") catch return error.OutOfMemory;
-        try writeJsonString(writer, identity);
-        writer.writeByte('}') catch return error.OutOfMemory;
-        return out.toOwnedSlice() catch return error.OutOfMemory;
+    fn buildBleSettingsJson(allocator: std.mem.Allocator, ad: h.Advertisement, identity: []const u8, device: ble_host.DeviceIdentity) ![]u8 {
+        const fingerprint = std.fmt.bytesToHex(BleBinding.peer(device), .lower);
+        return std.json.Stringify.valueAlloc(allocator, .{
+            .transport = "ble", .service_type = ad.service_type, .identity = identity,
+            .ble_peer = @as([]const u8, &fingerprint), .ble_paired = device.paired,
+        }, .{});
     }
 
-    fn finalizeBleSetup(
-        self: *Runtime,
-        session: *SetupSession,
-        manifest: h.Manifest,
-        ad: h.Advertisement,
-        identity: []const u8,
-    ) !void {
+    fn startBleSetup(self: *Runtime, call: *ipc.Call, session: *SetupSession) !void {
+        var attempt = if (session.reconcile_instance) |selected|
+            try self.beginBleRotation(session, selected)
+        else
+            try self.beginBleEnrollment(session);
+        errdefer attempt.rollback(self.ble_host.?, self.clock_view.mono_ms);
+        const deadline = try self.advanceBleConnection(session, attempt) orelse return;
+
+        // The driver, secret store and durable settings stay untouched until
+        // BlueZ confirms service resolution and all security checks pass.
+        const reply = try call.deferReply();
+        errdefer reply.deinit();
+        // A new enrollment uses session.ble_device_key, which already
+        // outlives the wait. Rotation borrows its logical endpoint elsewhere.
+        if (attempt.mode != .enroll) attempt.endpoint = try self.allocator.dupe(u8, attempt.endpoint);
+        session.ble_wait = .{ .attempt = attempt, .deadline_mono_ms = deadline, .reply = reply };
+    }
+
+    // Return the host's deadline only while the original Connect is pending.
+    // Both synchronous and delayed resolution follow the same commit path.
+    fn advanceBleConnection(self: *Runtime, session: *SetupSession, attempt: BleSetupAttempt) !?u64 {
+        const host = self.ble_host orelse return error.Offline;
+        const view = host.enrollmentView(attempt.endpoint) orelse return error.Offline;
+        if (view.state == .failed or view.rotation_pending or !view.verified) return error.Unauthorized;
+        const identity = session.externalId();
+        if (view.driver_index != session.driver_index or !std.mem.eql(u8, view.external_device, identity) or
+            self.isIgnored(session.integration, identity)) return error.IdentityMismatch;
+        const device = host.deviceIdentity(session.ble_device_key.?) orelse return error.Offline;
+        if (!device.stable() or device.generation != attempt.generation) return error.IdentityMismatch;
+        if (view.state == .connecting) {
+            if (view.connect_deadline_mono_ms <= self.clock_view.mono_ms) return error.Offline;
+            return view.connect_deadline_mono_ms;
+        }
+        if (view.state != .connected) return error.Offline;
+        if (session.reconcile_instance) |selected| {
+            try self.commitBleRotation(session, .{
+                .instance_id = selected, .external_id = identity,
+                .endpoint = attempt.endpoint, .pending = attempt.mode == .restore,
+            }, device);
+        } else {
+            if (self.instanceExistsFor(session.integration, identity)) return error.DuplicateInstance;
+            try self.commitBleEnrollment(session, device);
+        }
+        return null;
+    }
+
+    fn pollBleSetups(self: *Runtime) void {
+        var index = self.setup_sessions.items.len;
+        while (index != 0) {
+            index -= 1;
+            const session = self.setup_sessions.items[index];
+            const pending = session.ble_wait orelse continue;
+            const deadline = self.advanceBleConnection(session, pending.attempt) catch |err| {
+                self.finishBleWait(session, err);
+                continue;
+            };
+            if (deadline == null) self.finishBleWait(session, null);
+        }
+    }
+
+    fn finishBleWait(self: *Runtime, session: *SetupSession, failure: ?anyerror) void {
+        const pending = session.ble_wait.?;
+        session.ble_wait = null;
+        defer pending.deinit(self.allocator);
+        session.last_activity_mono_ms = self.clock_view.mono_ms;
+        var step = h.Step{ .completion = .{ .token = session.completion.?.token } };
+        if (failure) |err| {
+            pending.attempt.rollback(self.ble_host.?, self.clock_view.mono_ms);
+            session.clearCompletion(self.allocator);
+            step = self.makeSetupFailure(session, setupFailureMessage(err));
+            self.recordSetupStep(session, &step) catch {
+                self.removeSetupSession(session.id);
+                return;
+            };
+        }
+        self.finishSetupAdvance(&pending.reply, session, step) catch |err| {
+            if (err != error.Disconnected) self.logger.warn("BLE setup response failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn beginBleRotation(self: *Runtime, session: *SetupSession, selected: h.PublicId) !BleSetupAttempt {
+        const host = self.ble_host orelse return error.Offline;
+        const candidate = self.findBleCandidateById(session.candidate_id) orelse return error.InvalidCandidate;
+        if (!self.currentBleCandidate(candidate)) return error.InvalidCandidate;
+        const generation = candidate.generation;
+        var targets_buf: [max_ble_enrollments]BleRotationTarget = undefined;
+        const target = for (self.bleRotationTargets(candidate, session.driver_index, &targets_buf)) |item| {
+            if (selected.eql(item.instance_id)) break item;
+        } else return error.InvalidCandidate;
+        if (!std.mem.eql(u8, target.external_id, session.externalId())) return error.IdentityMismatch;
+        const path = session.ble_device_key.?;
+        const now = self.clock_view.mono_ms;
+        // The driver retains its logical locator until restart. Only the host
+        // maps it to the new Device1 path; persist that path for the next boot.
+        if (target.pending) {
+            const device = host.deviceIdentity(path) orelse return error.Offline;
+            const require_pair = target.require_paired or device.address_type == .random;
+            const token = try bleVerificationToken(self.allocator, target.external_id);
+            defer self.allocator.free(token);
+            try host.enroll(.{
+                .integration_id = session.integration, .driver_index = session.driver_index, .external_device = target.external_id,
+                .endpoint = target.endpoint, .device_path = path,
+                .identity = if (device.address_type == .random) .bluez_bonded else .verified_device,
+                .verification_token = token,
+                .pair = require_pair, .pair_if_required = true,
+                .security = .{ .require_paired = require_pair, .require_encryption = require_pair },
+            }, now);
+        } else {
+            try host.reconcileRotation(target.endpoint, path, .owner_confirmed, now);
+        }
+        errdefer if (target.pending) host.revokeEnrollment(target.endpoint, now) else host.suspendForReconciliation(target.endpoint, now);
+        const bound = host.deviceIdentity(path) orelse return error.Offline;
+        try self.pinBondedCandidate(session, candidate, bound);
+        try host.connectEndpoint(target.endpoint, now);
+        return .{ .endpoint = target.endpoint, .generation = generation, .mode = if (target.pending) .restore else .rotate };
+    }
+
+    fn commitBleRotation(self: *Runtime, session: *SetupSession, target: BleRotationTarget, device: ble_host.DeviceIdentity) !void {
+        const selected = target.instance_id;
+        const path = session.ble_device_key.?;
+        const allocator = self.allocator;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const temp = arena.allocator();
+        const snapshot = self.storage.?.loadState(temp) catch return error.StorageFailed;
+        const loaded = for (snapshot.instances) |record| {
+            if (record.id.eql(selected) and !record.tombstoned and record.enabled) break record;
+        } else return error.InvalidCandidate;
+        var spec = try parseSingleInstance(temp, loaded.config_json);
+        var settings = try std.json.parseFromSliceLeaky(std.json.Value, temp, spec.settings_json, .{});
+        if (settings != .object) return error.InvalidConfig;
+        const fingerprint = std.fmt.bytesToHex(BleBinding.peer(device), .lower);
+        try settings.object.put(temp, "ble_peer", .{ .string = &fingerprint });
+        try settings.object.put(temp, "ble_paired", .{ .bool = device.paired });
+        spec.settings_json = try std.json.Stringify.valueAlloc(temp, settings, .{});
+        spec.endpoint = path;
+        const config_json = try serializeInstanceSpec(temp, spec);
+        const owned_settings = try allocator.dupe(u8, spec.settings_json);
+        errdefer allocator.free(owned_settings);
+        const active = self.findDriverByInstance(selected);
+        const entry = active orelse try self.prepareBleDriver(selected, session.driver_index, owned_settings, .{
+            .integration_id = session.integration, .external_id = target.external_id,
+            .endpoint = target.endpoint, .config_version = loaded.config_version, .settings = owned_settings,
+            .secret = if (spec.secret_scope) |scope| .{ .scope = scope, .key = spec.secret_key.? } else null,
+        });
+        errdefer if (active == null) {
+            registry.deinitDriver(&entry.any);
+            allocator.destroy(entry);
+        };
+        if (target.pending) _ = try self.addBleEnrollmentRef(target.endpoint, session.integration, target.external_id, selected, session.driver_index);
+        errdefer if (target.pending) self.removeBleEnrollmentRef(target.endpoint);
+        self.storage.?.putInstance(.{
+            .id = selected, .integration = session.integration, .external_id = target.external_id,
+            .config_version = loaded.config_version, .config_json = config_json,
+            .secret_ref = loaded.secret_ref, .alias = loaded.alias,
+            .revision = loaded.revision + 1, .enabled = true, .tombstoned = false,
+            .updated_utc_ms = self.clock_view.utc_ms,
+        }) catch return error.StorageFailed;
+        if (target.pending) {
+            for (self.ble_pending.items, 0..) |pending, index| {
+                if (!pending.instance_id.eql(selected)) continue;
+                _ = self.ble_pending.orderedRemove(index);
+                pending.deinit(allocator);
+                break;
+            }
+        }
+        if (active != null) {
+            allocator.free(entry.settings_json);
+            entry.settings_json = owned_settings;
+        } else {
+            self.activateBleDriver(entry);
+        }
+        _ = self.refreshDriver(entry);
+        self.engine.pump() catch {};
+        self.flushObservations();
+        self.syncReplication();
+    }
+
+    fn beginBleEnrollment(self: *Runtime, session: *SetupSession) !BleSetupAttempt {
+        const identity = session.externalId();
         const allocator = self.allocator;
         const host = self.ble_host orelse return error.Offline;
         const device_path = session.ble_device_key orelse return error.InvalidCandidate;
@@ -6867,9 +7413,39 @@ pub const Runtime = struct {
             if (!isBleDriver(meta) or !manifestHasBleMatch(meta.manifest)) return error.InvalidConfig;
         } else return error.InvalidConfig;
 
-        const settings_json = buildBleSettingsJson(allocator, ad, identity) catch return error.OutOfMemory;
-        defer allocator.free(settings_json);
+        const candidate = self.findBleCandidateById(session.candidate_id) orelse return error.InvalidCandidate;
+        if (!candidate.stable_identity or !self.currentBleCandidate(candidate)) return error.InvalidCandidate;
+        const device = host.deviceIdentity(device_path) orelse return error.Offline;
 
+        const token = bleVerificationToken(allocator, identity) catch return error.OutOfMemory;
+        defer allocator.free(token);
+        self.updateClock();
+        host.enroll(.{
+            .integration_id = session.integration,
+            .driver_index = session.driver_index,
+            .external_device = identity,
+            .endpoint = device_path,
+            .device_path = device_path,
+            .identity = if (device.address_type == .random) .bluez_bonded else .verified_device,
+            .verification_token = token,
+            .pair_if_required = true,
+            .security = .{ .require_paired = device.paired, .require_encryption = device.paired },
+            .writes_enabled = false,
+            .auto_reconnect = true,
+            .connect_on_enroll = true,
+        }, self.clock_view.mono_ms) catch |err| {
+            self.logger.warn("BLE enrollment failed for {s}: {s}", .{ session.integration, @errorName(err) });
+            return err;
+        };
+        return .{ .mode = .enroll, .endpoint = device_path, .generation = device.generation };
+    }
+
+    fn commitBleEnrollment(self: *Runtime, session: *SetupSession, connected: ble_host.DeviceIdentity) !void {
+        const allocator = self.allocator;
+        const identity = session.externalId();
+        const ad = session.advertisement;
+        const device_path = session.ble_device_key.?;
+        const manifest = self.manifestAt(session.driver_index) orelse return error.InvalidConfig;
         const instance_id = core.state.instanceId(session.integration, identity);
         var id_buf: [32]u8 = undefined;
         const instance_text = encodePublicId(instance_id, &id_buf);
@@ -6896,37 +7472,8 @@ pub const Runtime = struct {
         var committed = false;
         errdefer if (!committed) self.rollbackSecret(secret_scope, secret_key, persisted);
 
-        const token = bleVerificationToken(allocator, identity) catch return error.OutOfMemory;
-        defer allocator.free(token);
-        self.updateClock();
-        var enrolled = false;
-        errdefer if (enrolled) host.revokeEnrollment(device_path, self.clock_view.mono_ms);
-        host.enroll(.{
-            .integration_id = session.integration,
-            .driver_index = session.driver_index,
-            .external_device = identity,
-            .endpoint = device_path,
-            .device_path = device_path,
-            .identity = .{ .verified_device = {} },
-            .verification_token = token,
-            .pair = false,
-            .trust = false,
-            .writes_enabled = false,
-            .auto_reconnect = true,
-            .connect_on_enroll = true,
-        }, self.clock_view.mono_ms) catch |err| {
-            self.logger.warn("BLE enrollment failed for {s}: {s}", .{ session.integration, @errorName(err) });
-            return err;
-        };
-        enrolled = true;
-
-        var pump: usize = 0;
-        while (pump < 4) : (pump += 1) {
-            self.blePump();
-            if (host.enrollmentView(device_path)) |view| {
-                if (view.state == .connected or view.state == .failed) break;
-            }
-        }
+        const settings_json = try buildBleSettingsJson(allocator, ad, identity, connected);
+        defer allocator.free(settings_json);
 
         const config = h.InstanceConfig{
             .integration_id = session.integration,
@@ -6953,8 +7500,7 @@ pub const Runtime = struct {
         var temp_owned = true;
         errdefer if (temp_owned) registry.deinitDriver(&temp_any);
 
-        self.persistSecrets() catch return error.SecretStoreFailed;
-        persisted = true;
+        self.persistSecrets(&persisted) catch return error.SecretStoreFailed;
 
         const spec = InstanceSpec{
             .integration = @constCast(session.integration),
@@ -7022,6 +7568,7 @@ pub const Runtime = struct {
 
     fn validateSetupDestination(self: *Runtime, session: *const SetupSession, endpoint: []const u8, port: u16) !void {
         const ad = session.advertisement;
+        if (ad.transport != .manual and (!advertises(ad, endpoint) or setupPort(session) != port)) return error.DestinationRejected;
         const interface = if (ad.transport == .manual) self.discovery_interfaces[0].name else ad.interface;
         self.discovery_engine.validateDestinationForIntegration(session.integration, .{
             .protocol = if (port == 80) .http else .https,
@@ -7032,13 +7579,20 @@ pub const Runtime = struct {
         }) catch return error.DestinationRejected;
     }
 
-    fn finalizeSetup(self: *Runtime, session: *SetupSession) !void {
+    fn finalizeSetup(self: *Runtime, call: *ipc.Call, session: *SetupSession) !void {
         const allocator = self.allocator;
         const manifest = self.manifestAt(session.driver_index) orelse return error.InvalidConfig;
         const ad = session.advertisement;
         const completion = &session.completion.?;
         const identity = session.externalId();
         if (identity.len == 0 or self.isIgnored(session.integration, identity)) return error.IdentityMismatch;
+        if (ad.transport == .ble) {
+            // A rotation retains the original instance's external identity,
+            // not the identity advertised by its replacement locator.
+            if (session.reconcile_instance != null) return self.startBleSetup(call, session);
+        } else if (ad.transport != .manual and ad.expires_mono_ms <= self.clock_view.mono_ms) {
+            return error.InvalidCandidate;
+        }
         if (ad.transport != .manual) {
             if (!std.mem.eql(u8, session.identity, identity)) return error.IdentityMismatch;
             const meta = self.metaAt(session.driver_index) orelse return error.InvalidConfig;
@@ -7049,9 +7603,9 @@ pub const Runtime = struct {
             }
         }
         if (self.instanceExistsFor(session.integration, identity)) return error.DuplicateInstance;
-        if (ad.transport == .ble) return self.finalizeBleSetup(session, manifest, ad, identity);
+        if (ad.transport == .ble) return self.startBleSetup(call, session);
         const endpoint = completion.endpoint orelse if (ad.addresses.len != 0) ad.addresses[0] else return error.InvalidCandidate;
-        const port: ?u16 = if (completion.endpoint_is_account) null else completion.port orelse ad.port orelse 443;
+        const port: ?u16 = if (completion.endpoint_is_account) null else completion.port orelse setupPort(session);
         if (port) |number| {
             try self.validateSetupDestination(session, endpoint, number);
         } else {
@@ -7105,8 +7659,7 @@ pub const Runtime = struct {
         errdefer if (temp_owned) registry.deinitDriver(&temp_any);
 
         if (secret_key != null) {
-            self.persistSecrets() catch return error.SecretStoreFailed;
-            persisted = true;
+            self.persistSecrets(&persisted) catch return error.SecretStoreFailed;
         }
 
         const spec = InstanceSpec{
@@ -7158,7 +7711,12 @@ pub const Runtime = struct {
             return error.OutOfMemory;
         };
 
-        if (ad.transport != .manual) self.discovery_engine.seedVerified(session.integration, identity, ad) catch {};
+        if (ad.transport != .manual) {
+            var verified = ad;
+            verified.addresses = &.{endpoint};
+            verified.port = port;
+            self.discovery_engine.seedVerified(session.integration, identity, verified) catch {};
+        }
 
         self.enumerateDriver(entry) catch {};
         self.configureDriverPolicy(entry);
@@ -7221,7 +7779,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn respondSetupStep(self: *Runtime, call: *ipc.Call, session: *SetupSession, step: h.Step) ipc.HandlerError!void {
+    fn respondSetupStep(self: *Runtime, call: anytype, session: *SetupSession, step: h.Step) ipc.HandlerError!void {
         var out = std.Io.Writer.Allocating.init(self.allocator);
         defer out.deinit();
         const writer = &out.writer;
@@ -7319,6 +7877,10 @@ pub const Runtime = struct {
     }
 
     fn freeSetupSession(self: *Runtime, session: *SetupSession) void {
+        if (session.ble_wait) |pending| {
+            pending.attempt.rollback(self.ble_host.?, self.clock_view.mono_ms);
+            pending.deinit(self.allocator);
+        }
         self.allocator.free(session.id);
         self.allocator.free(session.integration);
         self.allocator.free(session.candidate_id);
@@ -7485,6 +8047,8 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         if (self.deinitialized) return;
         self.deinitialized = true;
+        for (self.setup_sessions.items) |session| self.freeSetupSession(session);
+        self.setup_sessions.deinit(self.allocator);
         if (self.server) |server| {
             server.deinit();
             self.allocator.destroy(server);
@@ -7545,8 +8109,6 @@ pub const Runtime = struct {
         }
         self.drivers.deinit(self.allocator);
         self.deinitBle();
-        for (self.setup_sessions.items) |session| self.freeSetupSession(session);
-        self.setup_sessions.deinit(self.allocator);
         if (self.rule_engine_initialized) {
             self.rule_engine.deinit();
             self.rule_engine_initialized = false;
@@ -7586,6 +8148,7 @@ pub const Runtime = struct {
         }
         if (self.simulator) |*sim| sim.deinit(self.allocator);
         self.simulator = null;
+        if (self.transport_client) |*client| client.deinit();
         self.logger.redact_values = &.{};
         self.secret_store.deinit();
         if (self.redact_values.len != 0) {
@@ -7625,6 +8188,8 @@ fn printHelp(io: std.Io) !void {
         \\
         \\Home controller daemon. Options (CLI overrides environment):
         \\  --socket-dir PATH             Unix socket directory (default /run/homed, env HOME_SOCKET_DIR)
+        \\  --transport-socket PATH       Device HTTP Unix socket (env HOME_TRANSPORT_SOCKET,
+        \\                                default /run/home-http-transport/transport.sock; ignored by simulator)
         \\  --db PATH                     SQLite database path (default homed.db, env HOME_DB)
         \\  --config PATH                 JSON array of integration instances (env HOME_CONFIG)
         \\  --secrets PATH                Scoped secret file, mode 0600 (env HOME_SECRETS, default <db>.secrets)
@@ -7751,6 +8316,7 @@ fn validateArchiveEndpoint(io: std.Io, endpoint: ?[]const u8) !void {
 
 pub fn parseCli(allocator: std.mem.Allocator, init: std.process.Init, options: *Options) !ParseOutcome {
     var socket_dir: []const u8 = init.environ_map.get("HOME_SOCKET_DIR") orelse ipc.default_socket_dir;
+    var transport_socket: ?[]const u8 = null;
     var db_path: []const u8 = init.environ_map.get("HOME_DB") orelse "homed.db";
     var config_path: ?[]const u8 = init.environ_map.get("HOME_CONFIG");
     var discovery_announcements_path: ?[]const u8 = init.environ_map.get("HOME_DISCOVERY_ANNOUNCEMENTS");
@@ -8083,6 +8649,10 @@ pub fn parseCli(allocator: std.mem.Allocator, init: std.process.Init, options: *
             if (index >= arg_list.items.len) return error.InvalidConfig;
             socket_dir = arg_list.items[index];
             index += 1;
+        } else if (std.mem.eql(u8, arg, "--transport-socket")) {
+            if (index >= arg_list.items.len or arg_list.items[index].len == 0) return error.InvalidConfig;
+            transport_socket = arg_list.items[index];
+            index += 1;
         } else if (std.mem.eql(u8, arg, "--db")) {
             if (index >= arg_list.items.len) return error.InvalidConfig;
             db_path = arg_list.items[index];
@@ -8310,6 +8880,7 @@ pub fn parseCli(allocator: std.mem.Allocator, init: std.process.Init, options: *
     try validateArchiveEndpoint(init.io, archive_hub_endpoint);
     options.* = .{
         .socket_dir = try allocator.dupe(u8, socket_dir),
+        .transport_socket = if (transport_socket) |path| try allocator.dupe(u8, path) else null,
         .db_path = try allocator.dupe(u8, db_path),
         .config_path = if (config_path) |path| try allocator.dupe(u8, path) else null,
         .simulator_enabled = simulator_enabled,

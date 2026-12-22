@@ -992,6 +992,7 @@ test "runtime wires hallway rule through pipeline, timers, overrides, restart sk
     defer alloc.free(command_status);
     try std.testing.expectEqualStrings("confirmed", command_status);
 
+    const wal_before_explain = rt.storage.?.stats().wal_size_bytes;
     const explained = try runtime_release.explainDatabase(alloc, db_path, .{ .rule_id = "hallway" });
     defer alloc.free(explained);
     try std.testing.expect(std.mem.find(u8, explained, "rule=hallway") != null);
@@ -1000,6 +1001,15 @@ test "runtime wires hallway rule through pipeline, timers, overrides, restart sk
     try std.testing.expect(std.mem.find(u8, explained, "command_status=confirmed") != null);
     try std.testing.expect(std.mem.find(u8, explained, "correlation=") != null);
     try std.testing.expect(std.mem.find(u8, explained, "cause_chain=") != null);
+    const ai_explained = try runtime.runtime_ai.explainCli(alloc, std.testing.io, .{
+        .db_path = db_path, .sim_fake = true,
+    }, .{ .rule_id = "hallway" });
+    defer alloc.free(ai_explained);
+    const evidence = try std.json.parseFromSlice(std.json.Value, alloc, ai_explained, .{});
+    defer evidence.deinit();
+    const claim = evidence.value.object.get("claims").?.array.items[0].object;
+    try std.testing.expectEqual(edge.cause_id, @as(u64, @intCast(claim.get("cause_id").?.integer)));
+    try std.testing.expectEqual(wal_before_explain, rt.storage.?.stats().wal_size_bytes);
 
     // Motion false arms the persisted release timer in UTC with skip_missed.
     try writeStage3SimState(alloc, state_path, true, false, true, 10);
@@ -1027,7 +1037,7 @@ test "runtime wires hallway rule through pipeline, timers, overrides, restart sk
     }, rt.engine.clock);
     try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM overrides WHERE id = 'manual-override';"));
     try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM overrides WHERE capability_id = (SELECT id FROM capabilities WHERE endpoint = 'lamp-1' AND kind = 'power');"));
-    try std.testing.expect(rt.clearOverride(lamp_id));
+    try std.testing.expect(try rt.clearOverride(lamp_id));
     try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM overrides;"));
 
     // Re-own and arm release, then confirm fresh absence fires it at the UTC
@@ -2572,6 +2582,634 @@ const TestHome = struct {
     }
 };
 
+// An independent peer: read and check the actual wire bytes, not a decoded
+// TransportRequest passed back through the client under test.
+const DeviceTransportServer = struct {
+    const linux = std.os.linux;
+    const Exchange = struct {
+        request: ?[]const u8 = null,
+        reply: []const u8 = "",
+        frame_len: ?u32 = null,
+        expected_error: ?h.DriverError = null,
+    };
+
+    listener: std.Io.net.Server,
+    script: []const Exchange,
+    thread: ?std.Thread = null,
+    failure: ?anyerror = null,
+
+    fn path(home: *TestHome) ![]const u8 {
+        const alloc = home.arena.allocator();
+        return std.fs.path.join(alloc, &.{ try tmpAbsolutePath(&home.tmp, alloc), "transport.sock" });
+    }
+
+    fn start(self: *DeviceTransportServer, socket: []const u8, script: []const Exchange) !void {
+        const address = try std.Io.net.UnixAddress.init(socket);
+        self.* = .{ .listener = try address.listen(std.testing.io, .{}), .script = script };
+        errdefer self.listener.deinit(std.testing.io);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn finish(self: *DeviceTransportServer) !void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        if (self.failure) |err| return err;
+    }
+
+    fn deinit(self: *DeviceTransportServer) void {
+        if (self.thread) |thread| thread.join();
+        self.listener.deinit(std.testing.io);
+    }
+
+    fn run(self: *DeviceTransportServer) void {
+        for (self.script) |exchange| {
+            self.serve(exchange) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    }
+
+    fn serve(self: *DeviceTransportServer, exchange: Exchange) !void {
+        const listener = self.listener.socket.handle;
+        var fds = [_]linux.pollfd{.{ .fd = listener, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&fds, 1, 2000) != 1) return error.MissingTransportRequest;
+        const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return error.AcceptFailed;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+
+        var prefix: [4]u8 = undefined;
+        try readAll(fd, &prefix);
+        const len = std.mem.readInt(u32, &prefix, .big);
+        var frame: [128 * 1024]u8 = undefined;
+        if (len == 0 or len > frame.len) return error.BadRequestLength;
+        try readAll(fd, frame[0..len]);
+        if (exchange.request) |expected| {
+            if (!std.mem.eql(u8, expected, frame[0..len])) return error.UnexpectedTransportRequest;
+        }
+        std.mem.writeInt(u32, &prefix, exchange.frame_len orelse @intCast(exchange.reply.len), .big);
+        try writeAll(fd, prefix[0..1]);
+        try writeAll(fd, prefix[1..]);
+        try writeAll(fd, exchange.reply);
+    }
+
+    fn readAll(fd: linux.fd_t, buf: []u8) !void {
+        var n: usize = 0;
+        while (n < buf.len) {
+            const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+            if (linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return error.ReadFailed;
+            n += rc;
+        }
+    }
+
+    fn writeAll(fd: linux.fd_t, buf: []const u8) !void {
+        var n: usize = 0;
+        while (n < buf.len) {
+            const rc = linux.sendto(fd, buf[n..].ptr, buf.len - n, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return error.WriteFailed;
+            n += rc;
+        }
+    }
+};
+
+test "device transport v1 frames a bound request, owns the decoded response and correlates the next connection" {
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    var server: DeviceTransportServer = undefined;
+    try server.start(socket, &.{
+        .{
+            .request =
+            \\{"version":1,"request_id":1,"method":"PUT","path":"/clip/v2/resource/light/11?x=1","endpoint":"fe80::a%eth0","port":443,"headers":[{"name":"hue-application-key","value":"fixture"},{"name":"Accept","value":"application/json"}],"body":"{\"on\":true}","timeout_ms":1234,"tls":true,"tls_external_id":"001788fffe123456"}
+            ,
+            .reply =
+            \\{"version":1,"request_id":1,"ok":true,"status":202,"body":"{\"accepted\":true}","verified_peer_id":"001788fffe123456"}
+            ,
+        },
+        .{
+            .request =
+            \\{"version":1,"request_id":2,"method":"POST","path":"/state","endpoint":"192.168.1.20","port":80,"headers":[],"body":"{\"accepted\":true}","timeout_ms":3000,"tls":false}
+            ,
+            .reply =
+            \\{"version":1,"request_id":2,"ok":true,"status":404,"body":"not found"}
+            ,
+        },
+    });
+    defer server.deinit();
+    var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+    defer client.deinit();
+    const transport = client.transport();
+    var reply: h.TransportResponse = undefined;
+    var bridge = "001788fffe123456".*;
+    try transport.send(.{
+        .key = "PUT /clip/v2/resource/light/11?x=1",
+        .body = "{\"on\":true}",
+        .timeout_ms = 1234,
+        .headers = &.{ .{ .name = "hue-application-key", .value = "fixture" }, .{ .name = "Accept", .value = "application/json" } },
+        .tls_peer = .{ .endpoint = "fe80::a%eth0", .port = 443, .external_id = &bridge },
+    }, &reply);
+    @memset(&bridge, '0');
+    try std.testing.expectEqual(@as(u16, 202), reply.status);
+    try std.testing.expectEqualStrings("001788fffe123456", reply.verified_peer_id.?);
+    try std.testing.expectEqualStrings("{\"accepted\":true}", reply.body);
+    // The borrowed body must remain readable while serializing the next send.
+    try transport.send(.{
+        .key = "POST /state", .body = reply.body,
+        .http_peer = .{ .endpoint = "192.168.1.20", .port = 80 },
+    }, &reply);
+    try server.finish();
+    try std.testing.expectEqual(@as(u16, 404), reply.status);
+    try std.testing.expectEqualStrings("not found", reply.body);
+    try std.testing.expect(reply.verified_peer_id == null);
+}
+
+test "device transport rejects malformed, mismatched and oversized replies and maps service errors" {
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    const prefix = "{\"version\":1,\"request_id\":1,\"ok\":true,\"status\":200,\"body\":\"";
+    const oversized = try home.arena.allocator().alloc(u8, prefix.len + 4 * 1024 * 1024 + 1 + 2);
+    @memcpy(oversized[0..prefix.len], prefix);
+    @memset(oversized[prefix.len .. oversized.len - 2], 'x');
+    @memcpy(oversized[oversized.len - 2 ..], "\"}");
+    const failure = "{\"version\":1,\"request_id\":1,\"ok\":false,\"status\":0,\"body\":\"\",\"error\":";
+    const script = [_]DeviceTransportServer.Exchange{
+        .{ .reply = failure ++ "\"unauthorized\"}", .expected_error = error.Unauthorized },
+        .{ .reply = failure ++ "\"timeout\"}", .expected_error = error.Timeout },
+        .{ .reply = failure ++ "\"transport\"}", .expected_error = error.Transport },
+        .{ .reply = failure ++ "\"invalid_config\"}", .expected_error = error.InvalidConfig },
+        .{ .reply = failure ++ "\"invalid_response\"}", .expected_error = error.InvalidResponse },
+        .{ .reply = failure ++ "\"other\"}", .expected_error = error.Transport },
+        .{ .frame_len = 0 },
+        .{ .frame_len = 24 * 1024 * 1024 + 1025 },
+        .{ .frame_len = 10, .reply = "{}" },
+        .{ .reply = "not json" },
+        .{ .reply = "{\"version\":2,\"request_id\":1,\"ok\":true,\"status\":200,\"body\":\"\"}" },
+        .{ .reply = "{\"version\":1,\"request_id\":2,\"ok\":true,\"status\":200,\"body\":\"\"}" },
+        .{ .reply = "{\"version\":1,\"request_id\":\"1\",\"ok\":true,\"status\":200,\"body\":\"\"}" },
+        .{ .reply = "{\"version\":1,\"request_id\":1,\"ok\":true,\"status\":199,\"body\":\"\"}" },
+        .{ .reply = "{\"version\":1,\"request_id\":1,\"ok\":true,\"status\":600,\"body\":\"\"}" },
+        .{ .reply = "{\"version\":1,\"request_id\":1,\"ok\":false,\"status\":0,\"body\":\"\"}" },
+        .{ .reply = prefix ++ "\",\"status\":200}" },
+        .{ .reply = prefix ++ "\",\"error\":\"timeout\"}" },
+        .{ .reply = prefix ++ "\"}", .expected_error = error.Unauthorized },
+        .{ .reply = prefix ++ "\",\"verified_peer_id\":\"other\"}", .expected_error = error.Unauthorized },
+        .{ .reply = oversized },
+    };
+    var server: DeviceTransportServer = undefined;
+    try server.start(socket, &script);
+    defer server.deinit();
+    for (script) |exchange| {
+        var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+        defer client.deinit();
+        var reply: h.TransportResponse = undefined;
+        try std.testing.expectError(exchange.expected_error orelse error.InvalidResponse, client.transport().send(.{
+            .key = "GET /api/gateway",
+            .tls_peer = .{ .endpoint = "gateway.local", .port = 8443, .external_id = "gateway" },
+        }, &reply));
+    }
+    try server.finish();
+}
+
+test "device transport fails before connecting on unbound, injected and over-budget requests and times out on a silent peer" {
+    const linux = std.os.linux;
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    const addr = try std.Io.net.UnixAddress.init(socket);
+    var listener = try addr.listen(std.testing.io, .{});
+    defer listener.deinit(std.testing.io);
+    for ([_][]const u8{ "", "relative", "/tmp/bad\x00path" }) |bad| {
+        try std.testing.expectError(error.InvalidConfig, runtime.TransportClient.init(std.testing.allocator, bad));
+    }
+    var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+    defer client.deinit();
+    const transport = client.transport();
+    var reply: h.TransportResponse = undefined;
+    const peer = h.TransportRequest.HttpPeer{ .endpoint = "192.168.1.20", .port = 80 };
+    const too_many: [33]h.TransportRequest.Header = @splat(.{ .name = "Accept", .value = "*" });
+    const expanded = try home.arena.allocator().alloc(u8, 64 * 1024);
+    @memset(expanded, '"');
+    for ([_]h.TransportRequest{
+        .{ .key = "GET /onecta/v1/model_info" },
+        .{ .key = "GET /", .http_peer = peer, .tls_peer = .{ .endpoint = "other", .port = 443, .external_id = "id" } },
+        .{ .key = "GET /", .http_peer = .{ .endpoint = "host\r\nextra", .port = 80 } },
+        .{ .key = "GET /", .http_peer = .{ .endpoint = "host", .port = 443 } },
+        .{ .key = "GET /", .tls_peer = .{ .endpoint = "host", .port = 443, .external_id = "a\nb" } },
+        .{ .key = "GET http://host/", .http_peer = peer },
+        .{ .key = "GET //host", .http_peer = peer },
+        .{ .key = "GET /\r\nextra", .http_peer = peer },
+        .{ .key = "PATCH /a b", .http_peer = peer },
+        .{ .key = "CONNECT /", .http_peer = peer },
+        .{ .key = "GET /", .http_peer = peer, .timeout_ms = 0 },
+        .{ .key = "GET /", .http_peer = peer, .timeout_ms = 60_001 },
+        .{ .key = "GET /", .http_peer = peer, .headers = &too_many },
+        .{ .key = "GET /", .http_peer = peer, .headers = &.{.{ .name = "Accept", .value = "*\r\nExtra: x" }} },
+        .{ .key = "POST /", .http_peer = peer, .body = "a\x00b" },
+        .{ .key = "POST /", .http_peer = peer, .body = expanded },
+    }) |request| try std.testing.expectError(error.InvalidConfig, transport.send(request, &reply));
+    var fds = [_]linux.pollfd{.{ .fd = listener.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), linux.poll(&fds, 1, 0));
+    try std.testing.expectError(error.Timeout, transport.send(.{ .key = "GET /", .http_peer = peer, .timeout_ms = 10 }, &reply));
+}
+
+test "simulator takes precedence and an unavailable production socket fails startup with configured network drivers" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.transport_socket = try DeviceTransportServer.path(&home);
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(power.state.quality == .confirmed and !power.state.reported.?.boolean);
+    }
+    home.options.simulator_enabled = false;
+    home.options.simulator_state_path = null;
+    try std.testing.expectError(error.TransportUnavailable, home.start());
+}
+
+test "production runtime uses HOME_TRANSPORT_SOCKET for bound plain Daikin requests and rejects cloud account routing" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.simulator_enabled = false;
+    home.options.simulator_state_path = null;
+    const socket = try DeviceTransportServer.path(&home);
+    try home.env.put("HOME_TRANSPORT_SOCKET", socket);
+    const config = try stage4DaikinConfig("unit-living", "[]");
+    defer std.testing.allocator.free(config);
+    try writeTestText(home.options.config_path.?, config);
+    var server: DeviceTransportServer = undefined;
+    try server.start(socket, &.{
+        .{
+            .request =
+            \\{"version":1,"request_id":1,"method":"GET","path":"/aircon/get_model_info","endpoint":"192.0.2.20","port":80,"headers":[],"body":"","timeout_ms":3000,"tls":false}
+            ,
+            .reply =
+            \\{"version":1,"request_id":1,"ok":true,"status":200,"body":"ret=OK,model=FTXM25R,sw=1.2.3,controller=BRP069B41,outdoor_group=OUT-1"}
+            ,
+        },
+        .{ .reply =
+            \\{"version":1,"request_id":2,"ok":true,"status":200,"body":"ret=OK,model=FTXM25R,sw=1.2.3,controller=BRP069B41,outdoor_group=OUT-1"}
+        },
+        .{ .reply =
+            \\{"version":1,"request_id":3,"ok":true,"status":200,"body":"ret=OK,pow=0,mode=heat,stemp=25.0,fan=low,active=0"}
+        },
+        .{ .reply =
+            \\{"version":1,"request_id":4,"ok":true,"status":200,"body":"ret=OK,htemp=21.5,otemp=12.0"}
+        },
+    });
+    defer server.deinit();
+    const rt = try home.start();
+    defer rt.deinit();
+    try server.finish();
+    try expectDaikinReadback(rt);
+    try rt.startServer();
+    const form = try startManualDaikin(&home, rt);
+    const denied = try submitDaikinForm(&home, rt, form, .{
+        .device_id = "unit-cloud", .protocol = "onecta_cloud", .cloud_account = "onecta-account-1",
+        .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
+        .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240",
+        .onecta_token = "fixture-onecta-token", .cloud_consent = true,
+    });
+    try std.testing.expectEqualStrings("ONECTA cloud transport is unavailable.", denied.recoverable_failure.message);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances WHERE external_id='unit-cloud';"));
+    try std.testing.expect(std.mem.find(u8, try readTestText(home.arena.allocator(), home.options.secret_store_path.?), "fixture-onecta-token") == null);
+}
+
+test "production setup binds a lowercase Hue certificate identity and verifies Somfy before disclosing its token" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.simulator_enabled = false;
+    home.options.simulator_state_path = null;
+    home.options.transport_socket = try DeviceTransportServer.path(&home);
+    try home.env.put("HOME_TRANSPORT_SOCKET", "/invalid/ignored");
+    try writeTestText(home.options.config_path.?, "[]");
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    var server: DeviceTransportServer = undefined;
+    try server.start(home.options.transport_socket.?, &.{
+        .{
+            .request =
+            \\{"version":1,"request_id":1,"method":"POST","path":"/api","endpoint":"192.168.1.10","port":443,"headers":[],"body":"{\"devicetype\":\"home#homed\"}","timeout_ms":3000,"tls":true,"tls_external_id":"001788fffe123456"}
+            ,
+            .reply =
+            \\{"version":1,"request_id":1,"ok":true,"status":200,"body":"[{\"success\":{\"username\":\"new-fixture-key\"}}]","verified_peer_id":"001788fffe123456"}
+            ,
+        },
+        .{
+            .request =
+            \\{"version":1,"request_id":2,"method":"GET","path":"/clip/v2/resource","endpoint":"192.168.1.10","port":443,"headers":[{"name":"hue-application-key","value":"new-fixture-key"}],"body":"","timeout_ms":3000,"tls":true,"tls_external_id":"001788fffe123456"}
+            ,
+            .reply =
+            \\{"version":1,"request_id":2,"ok":true,"status":200,"body":"{\"data\":[],\"errors\":[]}","verified_peer_id":"001788fffe123456"}
+            ,
+        },
+        .{ .reply =
+            \\{"version":1,"request_id":3,"ok":true,"status":200,"body":"{\"data\":[],\"errors\":[]}","verified_peer_id":"001788fffe123456"}
+        },
+        .{
+            .request =
+            \\{"version":1,"request_id":4,"method":"GET","path":"/api/gateway","endpoint":"192.168.1.20","port":8443,"headers":[],"body":"","timeout_ms":3000,"tls":true,"tls_external_id":"tahoma-fixture-001"}
+            ,
+            .reply =
+            \\{"version":1,"request_id":4,"ok":true,"status":401,"body":"","verified_peer_id":"tahoma-fixture-999"}
+            ,
+        },
+    });
+    defer server.deinit();
+    _ = try rt.discovery_engine.onAdvertisement(.{
+        .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
+        .instance_name = "Hue bridge", .addresses = &.{"192.168.1.10"}, .port = 443,
+        .attributes = "bridgeid=001788FFFE123456", .expires_mono_ms = 60_000,
+    });
+    const list = .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) };
+    const hue = (try home.admin(rt, .discovery, list)).discovery.candidates.candidates[0];
+    const button = (try home.admin(rt, .setup, .{ .action = "start", .integration = "hue", .candidate_id = hue.id })).setup.step;
+    const paired = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = button.setup_id, .step_token = button.step.physical_button.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step.step;
+    try std.testing.expect(paired == .completion);
+    _ = try rt.discovery_engine.onAdvertisement(.{
+        .transport = .mdns, .interface = "eth0", .service_type = "_kizboxdev._tcp.local.",
+        .instance_name = "TaHoma", .addresses = &.{"192.168.1.20"}, .port = 8443,
+        .attributes = "gatewayid=tahoma-fixture-001;model=TaHomaSwitch;dm=1", .expires_mono_ms = 60_000,
+    });
+    const somfy = (try home.admin(rt, .discovery, list)).discovery.candidates.candidates[0];
+    const form = (try home.admin(rt, .setup, .{ .action = "start", .integration = "somfy", .candidate_id = somfy.id })).setup.step;
+    const rejected = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = form.setup_id, .step_token = form.step.typed_form.step_token,
+        .input = .{ .type = "fields", .values = .{ .developer_token = "tahoma-dev-token-fixture-01" } },
+    })).setup.step.step;
+    try server.finish();
+    try std.testing.expect(rejected == .recoverable_failure);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances WHERE integration='somfy';"));
+}
+
+test "retained SQLite intent survives RAM dedup expiry without a second write" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?.id;
+    var request = core.CommandRequest.absolute(core.Actor.localOwner(), @splat(21), power, .{ .boolean = true }, null, 31_000);
+    try std.testing.expectEqual(core.CommandStatus.accepted, (try rt.engine.submitCommand(request)).status);
+    try home.tick(rt, 1);
+    const completed = try dbCount(rt, "SELECT completed_utc_ms FROM commands WHERE status='confirmed';");
+    try home.tick(rt, 86_400_001);
+    request.deadline_mono_ms = rt.engine.clock.mono_ms + 30_000;
+    const replay = try rt.engine.submitCommand(request);
+    try std.testing.expect(replay.deduplicated);
+    try std.testing.expectEqual(core.CommandStatus.confirmed, replay.status);
+    // Even when the initial lookup misses, SQLite's insert result is final.
+    rt.engine.ports.persistence.load_fn = null;
+    const raced = try rt.engine.submitCommand(request);
+    try std.testing.expect(raced.deduplicated);
+    try std.testing.expectEqual(core.CommandStatus.confirmed, raced.status);
+    request.kind = .{ .absolute = .{ .boolean = false } };
+    try std.testing.expectEqual(core.Reason.duplicate_id, (try rt.engine.submitCommand(request)).reason);
+    try home.tick(rt, 86_400_002);
+    try std.testing.expectEqual(@as(u64, 1), rt.simulator.?.writeCount());
+    try std.testing.expectEqual(completed, try dbCount(rt, "SELECT completed_utc_ms FROM commands WHERE status='confirmed';"));
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM latest WHERE pending_command_id IS NOT NULL;"));
+}
+
+test "manual overrides gate admission and pending dispatch through durable expiry" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+    var request = core.CommandRequest.absolute(core.Actor.localOwner(), @splat(1), power.id, .{ .boolean = true }, null, 31_000);
+    try std.testing.expectEqual(core.CommandStatus.accepted, (try rt.engine.submitCommand(request)).status);
+    try rt.setOverride(.{
+        .id = "hold", .owner = "owner", .capability_id = power.id,
+        .expires_utc_ms = stage3_utc_base + 1_000,
+    }, rt.engine.clock);
+    try home.tick(rt, 1);
+    try std.testing.expectEqual(core.Reason.manual_override, rt.engine.getCommandOutcome(request.actor.principal, request.command_id).?.reason);
+    request.command_id = @splat(2);
+    try std.testing.expectEqual(core.Reason.manual_override, (try rt.engine.submitCommand(request)).reason);
+    const write = h.Write{
+        .command_id = request.command_id, .key = power.key(), .value = .{ .boolean = true },
+        .deadline_mono_ms = request.deadline_mono_ms,
+    };
+    try std.testing.expectError(error.Unauthorized, rt.engine.ports.executor.execute(.{
+        .command_id = write.command_id, .target = power.id, .capability = power.id,
+        .key = write.key, .value = write.value, .write = write,
+        .deadline_mono_ms = write.deadline_mono_ms, .now_mono_ms = rt.engine.clock.mono_ms,
+    }));
+    try std.testing.expectError(error.Unauthorized, rt.engine.ports.readback.read(.{
+        .command_id = write.command_id, .target = power.id, .capability = power.id,
+        .key = write.key, .desired = write.value,
+        .deadline_mono_ms = write.deadline_mono_ms, .now_mono_ms = rt.engine.clock.mono_ms,
+    }));
+    rt.storage.?.setInjectedFailure(.disk_full);
+    try std.testing.expectError(error.StorageFailed, rt.clearOverride(power.id));
+    try home.tick(rt, 1_000);
+    request.command_id = @splat(3);
+    try std.testing.expectEqual(core.Reason.manual_override, (try rt.engine.submitCommand(request)).reason);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM overrides;"));
+    try std.testing.expectEqual(@as(u64, 0), rt.simulator.?.writeCount());
+    rt.storage.?.setInjectedFailure(.none);
+    const allowed = try stage4Command(rt, "after-expiry", power, .{ .boolean = true });
+    try std.testing.expectEqual(core.CommandStatus.confirmed, allowed.status);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM overrides;"));
+    try std.testing.expectEqual(@as(u64, 1), rt.simulator.?.writeCount());
+}
+
+test "remote RGB policy round trips exact colors and cannot release the kill switch" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const rgb = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .rgb).?;
+    const target = std.fmt.bytesToHex(rgb.id.bytes, .lower);
+    const palette = [_][3]u8{ .{ 7, 81, 255 }, .{ 88, 55, 14 } };
+    const set = .{
+        .action = "set_targets", .enabled = true,
+        .targets = .{.{ .target = target[0..], .allowed_values = .{ .{ 7, 81, 255 }, .{ 88, 55, 14 } } }},
+    };
+    try std.testing.expect((try home.admin(rt, .remote, set)).remote == .ok);
+    const status = (try home.admin(rt, .remote, .{ .action = "status" })).remote.status;
+    try std.testing.expectEqual(@as(usize, 1), status.targets.len);
+    try std.testing.expectEqual(palette.len, status.targets[0].allowed_values.len);
+    const grant = rt.engine.policy.targetGrant(rgb.id).?;
+    for (palette, status.targets[0].allowed_values) |color, value| {
+        try std.testing.expectEqual(color, value.rgb);
+        try std.testing.expect(grant.remote_domain.accepts(.{ .rgb = color }));
+    }
+    const black = h.Value{ .rgb = .{ 0, 0, 0 } };
+    try std.testing.expect(!grant.remote_domain.accepts(black));
+    try std.testing.expect(grant.domain.accepts(black));
+    _ = try home.admin(rt, .remote, .{ .action = "kill_switch", .engage = true });
+    const version = rt.engine.policy.version;
+    rt.engine.policy.setRemoteEnabled(true);
+    try std.testing.expectError(error.RemoteDisabled, rt.engine.policy.configureTarget(rgb.id, rgb.descriptor, .any, .{ .remote = true }));
+    const rejected = try home.admin(rt, .remote, set);
+    try std.testing.expectEqualStrings("forbidden", rejected.@"error".code);
+    try std.testing.expect(rt.engine.policy.remote_kill_switch and !rt.engine.policy.remote_enabled);
+    try std.testing.expectEqual(version, rt.engine.policy.version);
+    try std.testing.expect(rt.engine.policy.targetGrant(rgb.id).?.remote);
+    _ = try home.admin(rt, .remote, .{ .action = "kill_switch", .engage = false });
+    try std.testing.expect(!rt.engine.policy.remote_kill_switch and !rt.engine.policy.remote_enabled);
+    try std.testing.expect((try home.admin(rt, .remote, set)).remote == .ok);
+    try std.testing.expect(rt.engine.policy.remote_enabled);
+}
+
+test "diagnostic AI proposals and drafts distinguish Hue capabilities sharing an endpoint without checkpointing" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    const alloc = std.testing.allocator;
+    const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+    const motion = findRuntimeCapabilityByEndpoint(rt, "motion-1", .motion).?;
+    const opts = runtime.runtime_ai.CliOptions{ .db_path = home.options.db_path, .sim_fake = true };
+    const before = rt.storage.?.stats().wal_size_bytes;
+    try std.testing.expect(before > 0);
+    const text = try runtime.runtime_ai.proposeCli(alloc, std.testing.io, opts, "Turn on the light");
+    defer alloc.free(text);
+    const result = try std.json.parseFromSliceLeaky(std.json.Value, home.arena.allocator(), text, .{});
+    const proposal = result.object.get("proposals").?.array.items[0].object;
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(power.id.bytes, .lower), proposal.get("capability_id").?.string);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(power.device_id.bytes, .lower), proposal.get("device_id").?.string);
+    const draft = try runtime.runtime_ai.draftRuleCli(alloc, std.testing.io, opts, "Light on when motion is detected");
+    defer alloc.free(draft);
+    const rule_doc = try std.json.parseFromSliceLeaky(std.json.Value, home.arena.allocator(), draft, .{});
+    const rule = rule_doc.object.get("rule").?.object;
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(motion.id.bytes, .lower), rule.get("when").?.object.get("cap").?.string);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(power.id.bytes, .lower), rule.get("then").?.array.items[0].object.get("cap").?.string);
+    try std.testing.expectEqual(before, rt.storage.?.stats().wal_size_bytes);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM commands;"));
+    try std.testing.expectEqual(@as(u64, 0), rt.simulator.?.writeCount());
+}
+
+test "archive transport retries wait for monotonic deadlines while IPC remains responsive" {
+    const archive = @import("archive");
+    const FailingHub = struct {
+        calls: usize = 0,
+        fn send(ctx: *anyopaque, _: *const archive.Request, sink: *archive.ByteSink) anyerror!archive.Response {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            sink.beginResponse(503);
+            return .{ .status = 503 };
+        }
+    };
+    var hub = FailingHub{};
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.config_path = null;
+    home.options.archive_seal_interval_ms = 1_000;
+    home.options.archive_upload_interval_ms = 1;
+    home.options.archive_bucket = "home-fixture";
+    home.options.archive_hub_endpoint = "hub.invalid";
+    home.options.archive_tls_ca_path = "/test/ca.pem";
+    home.options.archive_injected_transport = .{ .ptr = &hub, .send_fn = FailingHub.send };
+    try home.env.put("HOME_ARCHIVE_TOKEN", "test-token");
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    _ = try rt.storage.?.appendEvent(.{ .utc_ms = stage3_utc_base, .kind = "test_event" });
+    const day = 86_400_000;
+    try home.tick(rt, day);
+    try std.testing.expectEqual(@as(usize, 1), hub.calls);
+    try home.tick(rt, day + 249);
+    try std.testing.expectEqual(@as(usize, 1), hub.calls);
+    try std.testing.expectEqualStrings(rt.epoch, (try home.snapshot(rt)).epoch);
+    try home.tick(rt, day + 250);
+    try std.testing.expectEqual(@as(usize, 2), hub.calls);
+    try home.tick(rt, day + 749);
+    try std.testing.expectEqual(@as(usize, 2), hub.calls);
+    try home.tick(rt, day + 750);
+    try std.testing.expectEqual(@as(usize, 3), hub.calls);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM archive_jobs WHERE status='sealed';"));
+}
+
+test "boot rejects corrupt or unreadable credentials and never overwrites the original" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const path = home.options.secret_store_path.?;
+    const broken = "{\"hue:clip_v2\":\"partial";
+    try writeTestText(path, broken);
+    try std.testing.expectError(error.InvalidConfig, home.start());
+    try std.testing.expectEqualStrings(broken, try readTestText(home.arena.allocator(), path));
+    home.options.secret_store_path = home.options.socket_dir;
+    try std.testing.expectError(error.InvalidConfig, home.start());
+}
+
+test "failed credential fsync keeps the previous file and rolls back pairing" {
+    const Fault = struct {
+        fn failSync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+            return error.NoSpaceLeft;
+        }
+    };
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.config_path = null;
+    try writeTestText(home.options.simulator_state_path.?, stage4_daikin_runtime_state);
+    const path = home.options.secret_store_path.?;
+    const original = try readTestText(home.arena.allocator(), path);
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const form = try startManualDaikin(&home, rt);
+    const original_io = rt.io;
+    var fault_io = rt.io.vtable.*;
+    fault_io.fileSync = Fault.failSync;
+    rt.io.vtable = &fault_io;
+    defer rt.io = original_io;
+    const result = try submitDaikinForm(&home, rt, form, .{
+        .device_id = "unit-living", .protocol = "onecta_cloud", .cloud_account = "onecta-account-1",
+        .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
+        .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240",
+        .onecta_token = "fixture-onecta-token", .cloud_consent = true,
+    });
+    try std.testing.expectEqualStrings("Device credential could not be stored.", result.recoverable_failure.message);
+    try std.testing.expectEqualStrings(original, try readTestText(home.arena.allocator(), path));
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+    var iter = home.tmp.dir.iterate();
+    while (try iter.next(std.testing.io)) |entry| {
+        try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".tmp"));
+    }
+}
+
+test "boot applies LAN destination policy to both owner config and persisted instances" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const config =
+        \\{"integration":"hue","external_id":"001788fffe123456","endpoint":"::ffff:6464:64c8","port":443}
+    ;
+    try writeTestText(home.options.config_path.?, "[" ++ config ++ "]");
+    try std.testing.expectError(error.InvalidConfig, home.start());
+    home.options.config_path = null;
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.storage.?.putInstance(.{
+            .id = core.state.instanceId("hue", "001788fffe123456"), .integration = "hue",
+            .external_id = "001788fffe123456", .config_json = config,
+        });
+    }
+    try std.testing.expectError(error.InvalidConfig, home.start());
+}
+
 test "owner IPC rules validate, hot reload, survive restart and retain optimistic revisions" {
     var home = TestHome.init();
     defer home.deinit();
@@ -3099,7 +3737,7 @@ test "manual Daikin LAN validates the destination, persists the typed form witho
         const duplicate = try home.admin(rt, .setup, .{ .action = "start", .integration = "daikin", .candidate_id = "manual" });
         try std.testing.expectEqualStrings("invalid_request", duplicate.@"error".code);
         const denied = try submitDaikinForm(&home, rt, start, .{
-            .device_id = "bad-id", .protocol = "local_lan", .host = "169.254.1.1", .port = "80",
+            .device_id = "bad-id", .protocol = "local_lan", .host = "fe80::1%eth0", .port = "80",
             .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
             .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240", .local_opt_in = true,
         });
@@ -3186,6 +3824,7 @@ test "Hue pairing requires the selected bridge identity and persists the issued 
     try rt.startServer();
     const alloc = home.arena.allocator();
     const bridge_id = "001788fffe123456";
+    const original_file = try home.tmp.dir.statFile(std.testing.io, "credentials", .{});
     for ([_][]const u8{ "001788fffe654321", bridge_id }, 0..) |identity, i| {
         _ = try rt.discovery_engine.onAdvertisement(.{
             .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
@@ -3213,8 +3852,293 @@ test "Hue pairing requires the selected bridge identity and persists the issued 
         const secrets = try std.json.parseFromSliceLeaky(std.json.Value, alloc, try readTestText(alloc, home.options.secret_store_path.?), .{});
         try std.testing.expectEqualStrings("retained-fixture-secret", secrets.object.get("hue:clip_v2").?.string);
         try std.testing.expectEqualStrings("simulated-hue-application-key-001788fffe123456", secrets.object.get(expected_ref).?.string);
+        const replacement = try home.tmp.dir.statFile(std.testing.io, "credentials", .{});
+        try std.testing.expect(original_file.inode != replacement.inode);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), replacement.permissions.toMode() & 0o777);
         const light = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power) orelse return error.TestUnexpectedResult;
         try std.testing.expect(light.state.quality == .confirmed and !light.state.reported.?.boolean);
+    }
+}
+
+test "production runtime can start a multicast scan on an explicitly selected loopback interface" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    home.options.simulator_enabled = false;
+    home.options.simulator_state_path = null;
+    home.options.interfaces = &.{"lo"};
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const scan = try home.admin(rt, .discovery, .{ .action = "scan" });
+    try std.testing.expect(scan.discovery == .scan_started);
+    try std.testing.expectEqual(@as(usize, 1), rt.discovery_mdns.count);
+    try std.testing.expectEqual(@as(u64, 0), rt.discovery_engine.stats.backend_errors);
+}
+
+test "Hue setup skips a blocked link-local address and persists only the reachable attested address" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const Peer = struct {
+        const ula = "fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f";
+        base: h.Transport,
+        probes: usize = 0,
+        posts: usize = 0,
+
+        fn send(ptr: *anyopaque, req: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const peer = req.tls_peer orelse return error.Unauthorized;
+            if (std.mem.eql(u8, req.key, "GET /api/config")) {
+                self.probes += 1;
+                if (std.mem.eql(u8, peer.endpoint, "192.0.2.10")) return error.Timeout;
+            }
+            if (!std.mem.eql(u8, peer.endpoint, ula)) return error.InvalidConfig;
+            if (std.mem.eql(u8, req.key, "POST /api")) self.posts += 1;
+            try self.base.send(req, response);
+        }
+    };
+    var peer = Peer{ .base = rt.transport };
+    rt.transport = .{ .ptr = &peer, .send_fn = Peer.send };
+    const ad = h.Advertisement{
+        .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
+        .instance_name = "Hue bridge", .addresses = &.{ "169.254.10.59", Peer.ula, "192.0.2.10" }, .port = 443,
+        .attributes = "bridgeid=001788fffe123456;modelid=BSB002", .expires_mono_ms = 60_000,
+    };
+    _ = try rt.discovery_engine.onAdvertisement(ad);
+    const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
+    const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "hue", .candidate_id = candidates[0].id })).setup.step;
+    const result = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.physical_button.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step.step;
+    try std.testing.expect(result == .completion);
+    try std.testing.expectEqual(@as(usize, 2), peer.probes);
+    try std.testing.expectEqual(@as(usize, 1), peer.posts);
+    try std.testing.expectEqualStrings(Peer.ula, try home.endpoint(rt));
+    _ = try rt.discovery_engine.onAdvertisement(ad);
+    var snapshot = try rt.discovery_engine.snapshot(std.testing.allocator);
+    defer snapshot.deinit();
+    try std.testing.expect(snapshot.items[0].identity_verified and !snapshot.items[0].endpoint_verification_required);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.items[0].advertisement.addresses.len);
+    try std.testing.expectEqualStrings(Peer.ula, snapshot.items[0].advertisement.addresses[0]);
+}
+
+test "Somfy setup does not disclose or persist a developer token for a mismatching gateway" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    try writeTestText(home.options.simulator_state_path.?, stage4_somfy_runtime_state);
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const Watch = struct {
+        base: h.Transport,
+        disclosed: bool = false,
+        fn send(ptr: *anyopaque, req: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (req.headers.len != 0) self.disclosed = true;
+            return self.base.send(req, response);
+        }
+    };
+    var watch = Watch{ .base = rt.transport };
+    rt.transport = .{ .ptr = &watch, .send_fn = Watch.send };
+    _ = try rt.discovery_engine.onAdvertisement(.{
+        .transport = .mdns, .interface = "eth0", .service_type = "_kizboxdev._tcp.local.",
+        .instance_name = "Wrong gateway", .addresses = &.{"192.0.2.20"}, .port = 8443,
+        .attributes = "gatewayid=tahoma-fixture-999;model=TaHomaSwitch;dm=1", .expires_mono_ms = 60_000,
+    });
+    const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
+    const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "somfy", .candidate_id = candidates[0].id })).setup.step;
+    const token = "tahoma-dev-token-fixture-01";
+    const failed = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.typed_form.step_token,
+        .input = .{ .type = "fields", .values = .{ .developer_token = token } },
+    })).setup.step.step;
+    try std.testing.expect(failed.recoverable_failure.retryable);
+    try std.testing.expect(!watch.disclosed);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+    try std.testing.expect(std.mem.find(u8, try readTestText(home.arena.allocator(), home.options.secret_store_path.?), token) == null);
+}
+
+// Keep this owner socket open across simulated time and real IPC polls,
+// unlike TestHome.admin which exchanges exactly one synchronous frame.
+const SetupClient = struct {
+    const linux = std.os.linux;
+    stream: std.Io.net.Stream,
+
+    fn open(home: *TestHome) !SetupClient {
+        const path = try std.fs.path.join(home.arena.allocator(), &.{ home.options.socket_dir, "local.sock" });
+        const address = try std.Io.net.UnixAddress.init(path);
+        return .{ .stream = try address.connect(std.testing.io) };
+    }
+
+    fn close(self: SetupClient) void {
+        self.stream.close(std.testing.io);
+    }
+
+    fn submit(self: SetupClient, home: *TestHome, rt: *runtime.Runtime, body: anytype) !void {
+        const json = try std.json.Stringify.valueAlloc(home.arena.allocator(), .{
+            .v = 1, .kind = "setup", .request_id = "async-approval", .body = body,
+            .traceparent = "00-55555555555555555555555555555555-1234567890abcdef-01",
+        }, .{});
+        var prefix: [4]u8 = undefined;
+        std.mem.writeInt(u32, &prefix, @intCast(json.len), .big);
+        try DeviceTransportServer.writeAll(self.stream.socket.handle, &prefix);
+        try DeviceTransportServer.writeAll(self.stream.socket.handle, json);
+        _ = try rt.server.?.poll(50);
+    }
+
+    fn readable(self: SetupClient) bool {
+        var fds = [_]linux.pollfd{.{ .fd = self.stream.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+        return linux.poll(&fds, 1, 0) != 0;
+    }
+
+    fn receive(self: SetupClient, home: *TestHome) !ipc.SetupStep {
+        try std.testing.expect(self.readable());
+        var prefix: [4]u8 = undefined;
+        try DeviceTransportServer.readAll(self.stream.socket.handle, &prefix);
+        const len = std.mem.readInt(u32, &prefix, .big);
+        if (len == 0 or len > ipc.max_frame_bytes) return error.InvalidFrame;
+        const alloc = home.arena.allocator();
+        const bytes = try alloc.alloc(u8, len);
+        try DeviceTransportServer.readAll(self.stream.socket.handle, bytes);
+        const reply = try ipc.parseEnvelope(alloc, bytes);
+        try std.testing.expectEqualStrings("async-approval", reply.request_id);
+        try std.testing.expectEqual(@as([16]u8, @splat(0x55)), reply.trace_context.?.trace_id);
+        return reply.body.setup.step.step;
+    }
+};
+
+test "BLE approval waits across ticks for ServicesResolved and rolls back on timeout or IPC slot reuse" {
+    const Scenario = enum { resolved, timeout, disconnected, cancelled };
+    for ([_]Scenario{ .resolved, .timeout, .disconnected, .cancelled }) |scenario| {
+        var home = TestHome.init();
+        defer home.deinit();
+        try home.prepare();
+        try writeTestText(home.options.config_path.?, "[]");
+        const fx = ble_fx.Fixtures;
+        try home.bluez.addAdapter(fx.adapter_path, true, false);
+        try home.bluez.addBatteryPeripheral(fx.device_path_a, fx.address_a, fx.service_path_a, fx.characteristic_path_a, false, false, false);
+        try std.testing.expect(try home.bluez.putProperty(fx.characteristic_path_a, "org.bluez.GattCharacteristic1", "Flags", .{
+            .string_array = &.{ "secure-read", "encrypt-authenticated-notify" },
+        }));
+        home.bluez.connect_services_resolved = false;
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        const candidate = rt.ble_candidates.items[0];
+        const step = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = candidate.candidate_id })).setup.step;
+        _ = try rt.server.?.poll(0);
+        var client = try SetupClient.open(&home);
+        var open = true;
+        defer if (open) client.close();
+        try client.submit(&home, rt, .{
+            .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+            .input = .{ .type = "confirmation", .confirmed = true },
+        });
+        const host = rt.ble_host.?;
+        const initial = host.enrollmentView(fx.device_path_a).?;
+        try std.testing.expectEqual(ble_host.EndpointState.connecting, initial.state);
+        const timeout = initial.connect_deadline_mono_ms - rt.clock_view.mono_ms;
+        try home.tick(rt, 10);
+        try home.tick(rt, 100);
+        try std.testing.expect(!client.readable());
+        try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
+        try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("StartNotify"));
+        try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+        switch (scenario) {
+            .resolved => {
+                // Another owner's request can complete before this one.
+                const other = try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) });
+                try std.testing.expect(other == .discovery);
+                try home.bluez.emitServicesResolved(fx.device_path_a, true);
+                try home.tick(rt, 500);
+                const result = try client.receive(&home);
+                try std.testing.expect(result == .completion);
+                try std.testing.expectEqual(@as(usize, 1), home.bluez.countCalls("Pair"));
+                try std.testing.expectEqual(@as(usize, 1), home.bluez.countCalls("StartNotify"));
+                try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM instances;"));
+                continue;
+            },
+            .timeout => {
+                try home.tick(rt, timeout + 1);
+                const result = try client.receive(&home);
+                try std.testing.expect(result.recoverable_failure.retryable);
+                try std.testing.expect(!std.mem.eql(u8, step.step.information.step_token, result.recoverable_failure.step_token));
+            },
+            .disconnected => {
+                const slot = rt.setup_sessions.items[0].ble_wait.?.reply.conn_index;
+                client.close();
+                open = false;
+                _ = try rt.server.?.poll(50);
+                try std.testing.expect(!rt.server.?.connectionOpen(slot));
+                client = try SetupClient.open(&home);
+                open = true;
+                _ = try rt.server.?.poll(50);
+                try std.testing.expect(rt.server.?.connectionOpen(slot));
+                const stale = &rt.setup_sessions.items[0].ble_wait.?.reply;
+                try std.testing.expectError(error.Disconnected, stale.sendJsonBody(.setup, "{}"));
+                try home.bluez.emitServicesResolved(fx.device_path_a, true);
+                try home.tick(rt, 500);
+                try std.testing.expect(!client.readable());
+            },
+            .cancelled => {
+                _ = try home.admin(rt, .setup, .{ .action = "cancel", .setup_id = step.setup_id });
+                try std.testing.expect(!(try client.receive(&home)).recoverable_failure.retryable);
+            },
+        }
+        try home.bluez.emitServicesResolved(fx.device_path_a, true);
+        try home.tick(rt, timeout + 2);
+        try std.testing.expectEqual(@as(usize, 0), host.trackedEnrollmentCount());
+        try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
+        try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("StartNotify"));
+        try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+        const secrets = try readTestText(home.arena.allocator(), home.options.secret_store_path.?);
+        try std.testing.expect(std.mem.find(u8, secrets, "battery:") == null);
+    }
+}
+
+test "BLE approval after the original advertisement expires requires a live refresh" {
+    for ([_]bool{ false, true }) |refresh| {
+        var home = TestHome.init();
+        defer home.deinit();
+        try home.prepare();
+        try writeTestText(home.options.config_path.?, "[]");
+        const fx = ble_fx.Fixtures;
+        try home.bluez.addAdapter(fx.adapter_path, true, false);
+        try home.bluez.addBatteryPeripheral(fx.device_path_a, fx.address_a, fx.service_path_a, fx.characteristic_path_a, false, false, false);
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        // Start near the end of the original TTL so the owner's session
+        // stays valid while the original advertisement expires.
+        try home.tick(rt, runtime.ble_candidate_ttl_ms - 1_000);
+        const candidate = rt.ble_candidates.items[0];
+        const instance = core.state.instanceId("battery", candidate.identity);
+        const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = candidate.candidate_id })).setup.step;
+        if (refresh) {
+            try home.bluez.emitDeviceProperties(fx.device_path_a, &.{.{ .key = "RSSI", .value = .{ .int16 = -55 } }}, &.{});
+        }
+        try home.tick(rt, runtime.ble_candidate_ttl_ms - 500);
+        try home.tick(rt, runtime.ble_candidate_ttl_ms + 1);
+        const outcome = (try home.admin(rt, .setup, .{
+            .action = "advance", .setup_id = start.setup_id, .step_token = start.step.information.step_token,
+            .input = .{ .type = "confirmation", .confirmed = true },
+        })).setup.step.step;
+        if (refresh) {
+            try std.testing.expect(runtime.decodePublicId(outcome.completion.instance_id).?.eql(instance));
+        } else {
+            try std.testing.expect(outcome == .recoverable_failure);
+            try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Connect"));
+            try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+        }
     }
 }
 
@@ -3246,6 +4170,216 @@ test "a completed BLE setup publishes the device and descriptors without a resta
     for (board.state.descriptors.items) |descriptor| {
         if (descriptor.kind == .battery and std.mem.eql(u8, descriptor.device_id, device_id)) break;
     } else return error.TestUnexpectedResult;
+}
+
+test "a public device identity follows the BlueZ address property, not the path, and stale approval cannot transfer" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const fx = ble_fx.Fixtures;
+    try home.bluez.addAdapter(fx.adapter_path, true, false);
+    try home.bluez.addBatteryPeripheral(fx.device_path_a, fx.address_a, fx.service_path_a, fx.characteristic_path_a, false, false, false);
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const original = rt.ble_candidates.items[0];
+    const identity = try home.arena.allocator().dupe(u8, original.identity);
+    const step = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = original.candidate_id })).setup.step;
+    try home.bluez.emitDeviceProperties(fx.device_path_a, &.{
+        .{ .key = "Address", .value = .{ .string = fx.address_b } },
+        .{ .key = "AddressType", .value = .{ .string = "public" } },
+    }, &.{});
+    const moved = ble_fx.makeDeviceFixture(fx.address_a, "public", false, false, false, &fx.battery_uuid_list, &.{}, &.{}, -55, "Moved sensor");
+    try home.bluez.emitInterfacesAdded(fx.device_path_b, "org.bluez.Device1", moved.slice());
+    try home.tick(rt, 1);
+    for (rt.ble_candidates.items) |candidate| {
+        if (!std.mem.eql(u8, candidate.device_key, fx.device_path_b)) continue;
+        try std.testing.expectEqualStrings(identity, candidate.identity);
+        break;
+    } else return error.TestUnexpectedResult;
+    const result = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step.step;
+    try std.testing.expect(result == .recoverable_failure);
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Connect"));
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+}
+
+test "a random BLE suggestion requires explicit bonding and resumes by pinned identity without pairing again" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const fx = ble_fx.Fixtures;
+    try home.bluez.addAdapter(fx.adapter_path, true, false);
+    try home.bluez.addBatteryPeripheral(fx.device_path_a, fx.address_a, fx.service_path_a, fx.characteristic_path_a, false, false, false);
+    try std.testing.expect(try home.bluez.putProperty(fx.device_path_a, "org.bluez.Device1", "AddressType", .{ .string = "random" }));
+    var instance_id: h.PublicId = undefined;
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        const candidate = rt.ble_candidates.items[0];
+        const ephemeral = try home.arena.allocator().dupe(u8, candidate.identity);
+        const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = candidate.candidate_id })).setup.step;
+        try std.testing.expectEqualStrings("pair_for_identity", start.step.typed_form.fields[0].name);
+        try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
+        const result = (try home.admin(rt, .setup, .{
+            .action = "advance", .setup_id = start.setup_id, .step_token = start.step.typed_form.step_token,
+            .input = .{ .type = "fields", .values = .{ .pair_for_identity = true } },
+        })).setup.step.step;
+        instance_id = runtime.decodePublicId(result.completion.instance_id).?;
+        try std.testing.expect(!instance_id.eql(core.state.instanceId("battery", ephemeral)));
+        try std.testing.expect(candidate.stable_identity);
+        try std.testing.expectEqual(@as(usize, 1), home.bluez.countCalls("Pair"));
+    }
+    // At boot a cached BlueZ path alone, without evidence of this bond,
+    // must not start a connection or a driver.
+    const calls_before = home.bluez.countCalls("Connect");
+    try std.testing.expect(try home.bluez.putProperty(fx.device_path_a, "org.bluez.Device1", "Bonded", .{ .boolean = false }));
+    const restored = try home.start();
+    defer restored.deinit();
+    try home.tick(restored, 1_001);
+    try std.testing.expectEqual(@as(usize, 0), restored.drivers.items.len);
+    try std.testing.expectEqual(calls_before, home.bluez.countCalls("Connect"));
+    try home.bluez.emitDeviceProperties(fx.device_path_a, &.{.{ .key = "Bonded", .value = .{ .boolean = true } }}, &.{});
+    try home.tick(restored, 2_002);
+    try home.tick(restored, 2_003);
+    try std.testing.expectEqual(@as(usize, 1), restored.drivers.items.len);
+    try std.testing.expect(restored.drivers.items[0].instance_id.eql(instance_id));
+    try std.testing.expectEqual(@as(usize, 1), home.bluez.countCalls("Pair"));
+}
+
+test "runtime pairs protected BLE only after owner confirmation and rolls back an authentication failure" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const fx = ble_fx.Fixtures;
+    try home.bluez.addAdapter(fx.adapter_path, true, false);
+    try home.bluez.addBatteryPeripheral(fx.device_path_a, fx.address_a, fx.service_path_a, fx.characteristic_path_a, false, false, false);
+    try std.testing.expect(try home.bluez.putProperty(fx.characteristic_path_a, "org.bluez.GattCharacteristic1", "Flags", .{
+        .string_array = &.{ "secure-read", "encrypt-authenticated-notify" },
+    }));
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const candidate = rt.ble_candidates.items[0];
+    var step = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = candidate.candidate_id })).setup.step;
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
+    home.bluez.pair_error = "org.bluez.Error.AuthenticationFailed";
+    const failed = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step;
+    try std.testing.expect(failed.step.recoverable_failure.retryable);
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("ReadValue"));
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("StartNotify"));
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+    try std.testing.expectEqual(@as(usize, 0), rt.ble_host.?.trackedEnrollmentCount());
+    home.bluez.pair_error = null;
+    step = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = failed.setup_id, .step_token = failed.step.recoverable_failure.step_token,
+        .input = .{ .type = "retry" },
+    })).setup.step;
+    const done = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step;
+    try std.testing.expect(done.step == .completion);
+    try std.testing.expectEqual(@as(usize, 2), home.bluez.countCalls("Pair"));
+    try std.testing.expectEqual(@as(usize, 1), home.bluez.countCalls("StartNotify"));
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Properties.Set"));
+}
+
+test "owner reconciles a rotating BLE locator without a second instance, credential or driver" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const fx = ble_fx.Fixtures;
+    try home.bluez.addAdapter(fx.adapter_path, true, false);
+    try home.bluez.addBatteryPeripheral(fx.device_path_a, fx.address_a, fx.service_path_a, fx.characteristic_path_a, false, false, false);
+    try home.bluez.addBatteryPeripheral(fx.device_path_b, fx.address_b, fx.service_path_b, fx.characteristic_path_b, false, false, false);
+    try std.testing.expect(try home.bluez.putProperty(fx.device_path_b, "org.bluez.Device1", "AddressType", .{ .string = "random" }));
+    const alloc = home.arena.allocator();
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const stable = for (rt.ble_candidates.items) |candidate| {
+        if (candidate.stable_identity) break candidate;
+    } else return error.TestUnexpectedResult;
+    const rotating = for (rt.ble_candidates.items) |candidate| {
+        if (!candidate.stable_identity) break candidate;
+    } else return error.TestUnexpectedResult;
+    const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = stable.candidate_id })).setup.step;
+    const first = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.information.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step.step.completion;
+    const credentials = try readTestText(alloc, home.options.secret_store_path.?);
+    const choose = .{ .action = "start", .integration = "battery", .candidate_id = rotating.candidate_id };
+    const unstabilized = (try home.admin(rt, .setup, choose)).setup.step;
+    const denied = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = unstabilized.setup_id, .step_token = unstabilized.step.typed_form.step_token,
+        .input = .{ .type = "confirmation", .confirmed = true },
+    })).setup.step.step;
+    try std.testing.expect(denied == .recoverable_failure);
+    _ = try home.admin(rt, .setup, .{ .action = "cancel", .setup_id = unstabilized.setup_id });
+    try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
+    try home.bluez.emitInterfacesRemoved(fx.device_path_a, &.{"org.bluez.Device1"});
+    home.bluez.removePath(fx.device_path_a);
+    try home.tick(rt, 1);
+    const host = rt.ble_host.?;
+    try std.testing.expect(host.enrollmentView(fx.device_path_a).?.rotation_pending);
+    const form = (try home.admin(rt, .setup, choose)).setup.step;
+    const field = form.step.typed_form.fields[0];
+    try std.testing.expectEqualStrings("reconcile_instance", field.name);
+    try std.testing.expectEqualStrings(first.instance_id, field.options.?[0].value);
+    home.bluez.connect_services_resolved = false;
+    const client = try SetupClient.open(&home);
+    defer client.close();
+    try client.submit(&home, rt, .{
+        .action = "advance", .setup_id = form.setup_id, .step_token = form.step.typed_form.step_token,
+        .input = .{ .type = "fields", .values = .{ .reconcile_instance = first.instance_id } },
+    });
+    try home.tick(rt, 20);
+    try std.testing.expect(!client.readable());
+    const unresolved = (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='battery';")).?;
+    try std.testing.expect(std.mem.find(u8, unresolved, fx.device_path_a) != null);
+    const remaining = host.enrollmentView(fx.device_path_a).?.connect_deadline_mono_ms - rt.clock_view.mono_ms;
+    try home.tick(rt, 20 + remaining);
+    const timeout = (try client.receive(&home)).recoverable_failure;
+    try std.testing.expect(timeout.retryable);
+    try std.testing.expect(host.enrollmentView(fx.device_path_a).?.rotation_pending);
+    try std.testing.expectEqualStrings(unresolved, (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='battery';")).?);
+    const retry = (try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = form.setup_id, .step_token = timeout.step_token,
+        .input = .{ .type = "retry" },
+    })).setup.step;
+    try client.submit(&home, rt, .{
+        .action = "advance", .setup_id = retry.setup_id, .step_token = retry.step.typed_form.step_token,
+        .input = .{ .type = "fields", .values = .{ .reconcile_instance = first.instance_id } },
+    });
+    try std.testing.expect(!client.readable());
+    try home.bluez.emitServicesResolved(fx.device_path_b, true);
+    try home.tick(rt, 100 + remaining);
+    const bound = (try client.receive(&home)).completion;
+    try std.testing.expectEqualStrings(first.instance_id, bound.instance_id);
+    try std.testing.expectEqual(@as(usize, 1), host.trackedEnrollmentCount());
+    try std.testing.expect(!host.enrollmentView(fx.device_path_a).?.rotation_pending);
+    try std.testing.expectEqual(@as(usize, 1), rt.drivers.items.len);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM instances;"));
+    const spec = (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='battery';")).?;
+    try std.testing.expect(std.mem.find(u8, spec, fx.device_path_b) != null);
+    try std.testing.expect(std.mem.find(u8, spec, rotating.identity) == null);
+    try std.testing.expectEqualStrings(credentials, try readTestText(alloc, home.options.secret_store_path.?));
+    try home.tick(rt, 101 + remaining);
+    try std.testing.expectEqualStrings(fx.device_path_b, home.bluez.lastCall("Connect").?.path);
+    try std.testing.expectEqual(@as(usize, 1), home.bluez.countCalls("Pair"));
 }
 
 test "failed BLE setup rolls back the credential and keeps the remaining redaction list usable" {
@@ -3382,7 +4516,7 @@ test "spoofed Hue TXT never migrates credentials and confirmation is bound to th
     defer rt.deinit();
     const claim = try rt.discovery_engine.onAdvertisement(.{
         .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-        .instance_name = "claimed bridge", .addresses = &.{"192.168.1.99"}, .port = 443,
+        .instance_name = "claimed bridge", .addresses = &.{ "169.254.10.59", "192.168.1.99", "fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f" }, .port = 443,
         .attributes = "bridgeid=001788fffe123456;name=untrusted", .expires_mono_ms = 60_000,
     });
     try std.testing.expect(claim.status == .verification_required);
@@ -3394,8 +4528,10 @@ test "spoofed Hue TXT never migrates credentials and confirmation is bound to th
     try std.testing.expectEqualStrings("192.0.2.10", try home.endpoint(rt));
     try rt.startServer();
     const pending = (try home.admin(rt, .discovery, .{ .action = "pending_locators" })).discovery.pending_locators_result.locators;
-    try std.testing.expectEqual(@as(usize, 1), pending.len);
-    const locator = pending[0];
+    try std.testing.expectEqual(@as(usize, 2), pending.len);
+    try std.testing.expectEqualStrings("192.168.1.99", pending[0].address);
+    const locator = pending[1];
+    try std.testing.expectEqualStrings("fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f", locator.address);
     var key_buf: [ipc.max_locator_key_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(key, try std.fmt.hexToBytes(&key_buf, locator.key));
     try std.testing.expect(std.mem.indexOfScalar(u8, locator.key, 0x1f) == null);
@@ -3411,7 +4547,7 @@ test "spoofed Hue TXT never migrates credentials and confirmation is bound to th
     };
     try std.testing.expect((try home.admin(rt, .discovery, confirm)).discovery == .locator_confirmed);
     try std.testing.expectEqualStrings("conflict", (try home.admin(rt, .discovery, confirm)).@"error".code);
-    try std.testing.expectEqualStrings("192.168.1.99", try home.endpoint(rt));
+    try std.testing.expectEqualStrings(locator.address, try home.endpoint(rt));
     try std.testing.expect(rt.discovery_engine.credentialReuseAllowed(key));
     try std.testing.expect(std.mem.find(u8, rt.drivers.items[0].settings_json, "untrusted") == null);
 }

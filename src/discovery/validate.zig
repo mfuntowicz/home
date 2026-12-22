@@ -147,40 +147,9 @@ fn scopeMatchesInterface(iface: h.Interface, scope: []const u8) bool {
     return false;
 }
 
-fn isMetadataIpv4(bytes: [4]u8) bool {
-    // Cloud instance metadata services (all link-local or provider reserved).
-    if (bytes[0] == 169 and bytes[1] == 254 and bytes[2] == 169 and bytes[3] == 254) return true;
-    if (bytes[0] == 169 and bytes[1] == 254 and bytes[2] == 170 and bytes[3] == 2) return true;
-    if (bytes[0] == 100 and bytes[1] == 100 and bytes[2] == 100 and bytes[3] == 200) return true;
-    return false;
-}
-
-fn isMetadataIpv6(bytes: [16]u8) bool {
-    const aws_imds = [_]u8{ 0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 };
-    if (std.mem.eql(u8, &bytes, &aws_imds)) return true;
-    const aws_link_local = [_]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe };
-    if (std.mem.eql(u8, &bytes, &aws_link_local)) return true;
-    return false;
-}
-
-fn isMappedIpv4(bytes: [16]u8) ?[4]u8 {
-    const prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-    if (!std.mem.eql(u8, bytes[0..12], &prefix)) return null;
-    return bytes[12..16].*;
-}
-
 fn ipv4IsNonPublic(bytes: [4]u8) bool {
-    if (bytes[0] == 10) return true;
-    if (bytes[0] == 172 and bytes[1] >= 16 and bytes[1] <= 31) return true;
-    if (bytes[0] == 192 and bytes[1] == 168) return true;
-    if (bytes[0] == 100 and bytes[1] >= 64 and bytes[1] <= 127) return true; // CGNAT
-    if (bytes[0] == 169 and bytes[1] == 254) return true; // link-local, handled separately
-    if (bytes[0] == 198 and (bytes[1] == 18 or bytes[1] == 19)) return true; // benchmark
-    // RFC 5737 documentation ranges keep deterministic fixtures offline.
-    if (bytes[0] == 192 and bytes[1] == 0 and bytes[2] == 2) return true;
-    if (bytes[0] == 198 and bytes[1] == 51 and bytes[2] == 100) return true;
-    if (bytes[0] == 203 and bytes[1] == 0 and bytes[2] == 113) return true;
-    return false;
+    return h.lan_address.localIpv4(bytes) or
+        (bytes[0] == 198 and (bytes[1] == 18 or bytes[1] == 19)); // benchmark
 }
 
 fn ipv6IsNonPublic(bytes: [16]u8) bool {
@@ -209,12 +178,12 @@ fn validateUnicast(parsed: normalize.ParsedAddress, destination: Destination, if
         return;
     }
     const bytes = parsed.ipv6Bytes();
-    if (isMappedIpv4(bytes)) |mapped| {
+    if (h.lan_address.mappedIpv4(bytes)) |mapped| {
         if (parsed.scope != null) return error.ScopeMismatch;
         try validateIpv4(mapped, destination, iface, policy);
         return;
     }
-    if (isMetadataIpv6(bytes)) return error.MetadataEndpointBlocked;
+    if (h.lan_address.metadataIpv6(bytes)) return error.MetadataEndpointBlocked;
     if (parsed.loopback) return error.LoopbackBlocked;
     if (parsed.unspecified) return error.UnspecifiedBlocked;
     if (parsed.multicast) return error.MulticastControlBlocked;
@@ -232,7 +201,7 @@ fn validateUnicast(parsed: normalize.ParsedAddress, destination: Destination, if
 fn validateIpv4(bytes: [4]u8, destination: Destination, iface: h.Interface, policy: Policy) Error!void {
     _ = destination;
     _ = iface;
-    if (isMetadataIpv4(bytes)) return error.MetadataEndpointBlocked;
+    if (h.lan_address.metadataIpv4(bytes)) return error.MetadataEndpointBlocked;
     if (bytes[0] == 127) return error.LoopbackBlocked;
     if (bytes[0] == 0 and bytes[1] == 0 and bytes[2] == 0 and bytes[3] == 0) return error.UnspecifiedBlocked;
     if (bytes[0] == 255 and bytes[1] == 255 and bytes[2] == 255 and bytes[3] == 255) return error.BroadcastBlocked;
@@ -543,6 +512,19 @@ test "destination validation blocks unsafe targets" {
     try validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "192.168.1.10", .port = 443 }, policy);
     try std.testing.expectError(error.LoopbackBlocked, validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "127.0.0.1", .port = 443 }, policy));
     try std.testing.expectError(error.MetadataEndpointBlocked, validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "169.254.169.254", .port = 443 }, policy));
+    const scoped = Policy{
+        .allowed_interfaces = &interfaces, .allowed_ports = &ports, .allowed_protocols = &protocols,
+        .allow_ipv6_link_local_peer = true,
+    };
+    for ([_][]const u8{
+        "169.254.170.2", "100.100.100.200", "::ffff:a9fe:aa02", "::ffff:6464:64c8",
+        "fe80::a9fe:aa02%eth0", "fd00:ec2::254", "fd00:ec2::23",
+    }) |address| {
+        try std.testing.expectError(error.MetadataEndpointBlocked, validateDestination(.{
+            .protocol = .https, .interface = "eth0", .address = address, .port = 443,
+        }, scoped));
+    }
+    try validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "fe80::1%eth0", .port = 443 }, scoped);
     try std.testing.expectError(error.PublicDestinationBlocked, validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "8.8.8.8", .port = 443 }, policy));
     try std.testing.expectError(error.MulticastControlBlocked, validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "224.0.0.251", .port = 443 }, policy));
     try std.testing.expectError(error.InterfaceNotAllowed, validateDestination(.{ .protocol = .https, .interface = "wlan0", .address = "192.168.1.10", .port = 443 }, policy));

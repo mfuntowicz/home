@@ -4,21 +4,24 @@ This matrix separates **simulated/offline-verified** evidence (produced on the
 WSL2 x86_64 development host with deterministic simulators) from **board
 hardware** evidence (Arduino VENTUNO Q, Ubuntu on AArch64).
 
-> **No board hardware was verified in this environment.** There was no VENTUNO Q,
-> BlueZ adapter, Hue bridge, Somfy gateway, Daikin unit, HF account, NPU/GenieX
-> or Internet access at test time. Every row below is simulation/offline evidence
-> unless explicitly marked board-verified, and none is board-verified. Hardware
-> results must be recorded separately from simulator results (tasks/v1.md §12).
+> **Board hardware was available for the validation recorded below.** The board
+> was an Arduino VENTUNO Q (`ventuno-01`, Ubuntu 24.04.5, kernel
+> `6.8.0-1089-qcom` aarch64). Real-network probing observed a Hue bridge and a
+> BlueZ adapter; no Somfy gateway, Daikin unit, NPU/GenieX runtime, HF
+> account/Bucket or physical BLE battery peripheral was available. Items not
+> explicitly marked **Board verified** remain simulation/offline evidence or
+> unverified. Hardware results are kept separate from simulator results
+> (tasks/v1.md §12).
 
 ## Per-integration matrix
 
 | Integration | Simulated/offline evidence (this repo) | Simulated model / firmware | Board hardware gate (§5.5) | Unverified |
 |---|---|---|---|---|
-| **Hue** | `tests/stage2_exit.py`: duplicate/multiple announcements + scan cooldown, single pairing via physical button, CLIP v2 resource enumeration, event stream, confirmed control with readback, runtime second bulb, same-ID locator spoof rejection, ID retention across an owner-configured IP change and restart. Unit/codec tests in `src/integrations/hue/`. | Deterministic CLIP v2 bridge with lights and motion/light-level/temperature/device-power/button sensors; `*_valid` flags for staleness. | Verify bridge identity, credentials and actual light/sensor capabilities; map service IDs to physical devices. | Real bridge identity/credentials, physical capability mapping, mDNS on the board LAN, CLIP v2 HTTPS trust roots. |
-| **BLE battery** | `tests/stage2b_exit.py`: partial advertisements, single candidate, owner-confirmed enrollment, GATT battery read (87), duplicate notifications, malformed GATT/manufacturer payloads, BlueZ restart with resubscribe and fresh data, blocked/absent adapter recovery, revoked permissions fail closed, zero unauthorized writes. Unit tests in `src/integrations/battery/`. | File-driven simulated BlueZ adapter (`--simulate-bluez`) with Battery Service `0x180F` / characteristic `0x2A19` and manufacturer records. | Verify adapter, permissions, actual service, characteristic flags and reconnect on the VENTUNO Q. | Real adapter presence/permissions, actual service/characteristic flags, bonding, reconnect on hardware, RSSI/address rotation behavior. |
-| **Somfy** | `tests/stage4_exit.py`: developer-mode gateway discovery, token form, listener registration/renewal/expiry, fetch rate limit (≤1/s), feedback-cover confirmed position, RTS cover never implies confirmed position, timeout-after-write uncertain (no replay), denied write rejected with zero writes. Unit tests in `src/integrations/somfy/`. | Deterministic TaHoma developer-mode gateway with feedback-capable and RTS-no-feedback covers, queued events, write/rate counters, injectable faults. | Check gateway model and developer mode; use feedback when available; RTS commands never imply confirmed position. | Real gateway model/developer mode, TaHoma token handling, event listener lifetime on hardware. |
-| **Daikin** | `tests/stage4_exit.py`: Heat/Off/target-temperature separation, tenths-of-°C units, setpoint bound enforcement, one-click Heat with last approved setpoint, combined write preserving unrelated fields, Cool rejection, lockout respected, conflicting multi-split group mode rejected with room identified, timeout-after-write uncertain, cloud-only model requires local consent and is reported Internet-dependent, unverified group mapping leaves mode unverified (zero writes). Unit tests in `src/integrations/daikin/`. | Deterministic reversible unit with model/firmware/controller/outdoor-group metadata, target bounds, measured temperature, active heating, lockout/protective state, separate ONECTA cloud endpoints. | Record model, firmware, controller and outdoor-unit grouping; validate heat, off, setpoint and readback; mark cloud-only models Internet-dependent. | Real model/firmware/controller, outdoor grouping, manufacturer protections, ONECTA cloud dependency on hardware. |
-| **Apple Home preservation** | Design-level constraint only: no code imports, resets, re-pairs or exposes the same physical device twice; existing pairings are preserved. There is **no Apple Home integration code or test** in this repository (only `node_modules` noise references the term). | None. | Do not import an existing Apple Home automatically, reset accessories or expose the same physical device twice. | All of it: no Apple Home/HomeKit interaction is implemented or verified here. |
+| **Hue** | `tests/stage2_exit.py`: duplicate/multiple announcements + scan cooldown, single pairing via physical button, CLIP v2 resource enumeration, event stream, confirmed control with readback, runtime second bulb, same-ID locator spoof rejection, ID retention across an owner-configured IP change and restart. Unit/codec tests in `src/integrations/hue/`. | Deterministic CLIP v2 bridge with lights and motion/light-level/temperature/device-power/button sensors; `*_valid` flags for staleness. | **Board verified (partial):** production mDNS/SSDP socket backend discovered the real bridge (`modelid=BSB002`, bridge ID `ecb5fafffea3102f`) and produced a Hue candidate with private IPv4, ULA IPv6 and scoped link-local addresses (private IPv4/ULA ranked before link-local). Rust transport service (`home-http transport`) completed TLS to the bridge over both private IPv4 and ULA, verified the leaf certificate identity (`CN=ecb5fafffea3102f`) and returned `verified_peer_id=ecb5fafffea3102f`; unauthenticated `GET /clip/v2/resource` returned the expected HTTP 403, a wrong external ID was rejected `unauthorized`, and cloud metadata destinations were rejected. | Link-button pairing/app key storage, physical light/sensor capability mapping, real event-stream consumption/readback and physical control were **not** performed (owner button/UI interaction required). |
+| **BLE battery** | `tests/stage2b_exit.py`: partial advertisements, single candidate, owner-confirmed enrollment, GATT battery read (87), duplicate notifications, malformed GATT/manufacturer payloads, BlueZ restart with resubscribe and fresh data, blocked/absent adapter recovery, revoked permissions fail closed, zero unauthorized writes. Unit tests in `src/integrations/battery/`. | File-driven simulated BlueZ adapter (`--simulate-bluez`) with Battery Service `0x180F` / characteristic `0x2A19` and manufacturer records. | **Board verified (partial):** real BlueZ system D-Bus authentication, Hello, AddMatch rules, GetManagedObjects parsing (fixed against a real BlueZ reply), adapter `hci0` discovery and advertisement tracking worked (`bus_connects=1`, `bus_disconnects=0`, `scanning=true`, 22 tracked devices, 24 unmatched manufacturer reports observed). | No matching Battery Service peripheral was identified; physical enrollment, GATT read/notify, bonding, reconnect/address rotation and characteristic flags remain unverified on hardware. |
+| **Somfy** | `tests/stage4_exit.py`: developer-mode gateway discovery, token form, listener registration/renewal/expiry, fetch rate limit (≤1/s), feedback-cover confirmed position, RTS cover never implies confirmed position, timeout-after-write uncertain (no replay), denied write rejected with zero writes. Unit tests in `src/integrations/somfy/`. | Deterministic TaHoma developer-mode gateway with feedback-capable and RTS-no-feedback covers, queued events, write/rate counters, injectable faults. | No Somfy gateway was observed on the board LAN. Production mDNS/SSDP discovery and Rust TLS transport are wired; Somfy client now binds the gateway TLS peer identity before sending the bearer token, and setup probes skip malformed candidates. | Real gateway model/developer mode, TaHoma token handling, TLS peer certificate behavior, event listener lifetime on hardware. |
+| **Daikin** | `tests/stage4_exit.py`: Heat/Off/target-temperature separation, tenths-of-°C units, setpoint bound enforcement, one-click Heat with last approved setpoint, combined write preserving unrelated fields, Cool rejection, lockout respected, conflicting multi-split group mode rejected with room identified, timeout-after-write uncertain, cloud-only model requires local consent and is reported Internet-dependent, unverified group mapping leaves mode unverified (zero writes). Unit tests in `src/integrations/daikin/`. | Deterministic reversible unit with model/firmware/controller/outdoor-group metadata, target bounds, measured temperature, active heating, lockout/protective state, separate ONECTA cloud endpoints. | No Daikin unit was observed on the board LAN. Local-LAN requests are peer-bound to the configured endpoint/port and routed through the Rust transport service; ONECTA remains simulator-only until a host-managed cloud endpoint contract is verified. | Real model/firmware/controller, outdoor grouping, local-LAN protocol, manufacturer protections, ONECTA cloud dependency on hardware. |
+| **Apple Home preservation** | Design-level constraint only: no code imports, resets, re-pairs or exposes the same physical device twice; existing pairings are preserved. There is **no Apple Home integration code or test** in this repository. | None. | No Apple Home pairing was touched during board probing. | All of it: no Apple Home/HomeKit interaction is implemented or verified here. |
 
 ## Hardware gates (tasks/v1.md §5.5)
 
@@ -40,27 +43,29 @@ NPU accelerator with a GenieX/Hexagon backend; **CPU execution or the simulated
 fake backend can never satisfy the native NPU acceptance test** (the adapter
 classifies `cpu_fallback`/fake as `cpu_execution`/`unavailable`).
 
-**Unverified:** no NPU, GenieX runtime or `llama.cpp` Hexagon backend was
-available. The offline fake (`--ai-sim-fake`) exercises explanation/propose/draft
-flow and queue bounds only. The real HF Bucket/Xet and NPU acceptance gates remain
-open.
+**Unverified:** the board exposes Qualcomm FastRPC devices, but no GenieX
+runtime, model or `llama.cpp` Hexagon backend was installed. The offline fake
+(`--ai-sim-fake`) exercises explanation/propose/draft flow and queue bounds
+only. The real HF Bucket/Xet and NPU acceptance gates remain open.
 
 ## Real HF Bucket / Xet deployment gap (§10)
 
 **Production archive uploads are not implemented in this build.** The Zig
-archive uploader has no verified production TLS transport. `homed` rejects
-`--archive-hub-endpoint` at startup, including with a configured CA. Local
-sealing and the loopback test transport do not establish HTTPS compatibility
-with the Hub. This gap is separate from Rust HTTPS and WSS.
+archive uploader has no verified production TLS transport for the Hub.
+`homed` rejects `--archive-hub-endpoint` at startup, including with a configured
+CA. Local sealing and the loopback test transport do not establish HTTPS
+compatibility with the Hub. This gap is separate from the Rust LAN/device
+transport and Rust HTTPS/WSS.
 
 `tests/stage6_exit.py` uses a **loopback fake Hub**, not the HF client or a
 real Bucket. It checks token renewal after a 401, a partial chunk PUT returning
-503 with `x-received-offset`, and a retry of the remaining bytes at that offset.
-With stat checksums omitted, it requires successful object GETs and compares
-every committed data part with the local spool bytes and SHA-256 digest.
-It checks that a manifest is committed last. Advancing the simulated clock ten
-years must purge an old local rule decision while retaining the original archive
-jobs, records and published objects, with zero DELETE requests to the live fake.
+503 with `x-received-offset`, and resumption of the remaining bytes at that
+offset using the same upload ID. With stat checksums omitted, it requires
+successful object GETs and compares every committed data part with the local
+spool bytes and SHA-256 digest. It checks that a manifest is committed last.
+Advancing the simulated clock ten years must purge an old local rule decision
+while retaining the original archive jobs, records and published objects, with
+zero DELETE requests to the live fake.
 
 The dataset checks cover a local JSONL projection (schema and row count) under
 simulated private-account eligibility and a verified opt-in operations job.
@@ -71,22 +76,81 @@ upload alone does not publish an object; a real round trip with the official HF
 client as an independent reader, Bucket path registration, quota/cost reporting
 and Data Studio query validation remain open. The default remote export is off.
 
-## AArch64 production build gap (§2)
+## AArch64 production evidence (§2)
 
-All builds and tests in this repository ran on x86_64. The production target is
-Arduino VENTUNO Q (Ubuntu on AArch64).
+Board: Arduino VENTUNO Q, Ubuntu 24.04.5, kernel `6.8.0-1089-qcom` aarch64,
+Cortex-A78C/A55, 14 GiB RAM. Toolchains on board: Zig 0.17.1 (>= 0.17.0),
+Rust 1.100.1 (>= 1.100.0), Bun 1.5.0, Python 3.12.3 with system SQLite 3.45.1
+(`homed` links vendored SQLite 3.55.0).
 
-**Unverified:** the AArch64 production build (`zig build` and
-`cargo build --release` for aarch64), io_uring behavior under production service
-restrictions on the target kernel, BlueZ D-Bus behavior on the board, and any
-latency/hardware-compatibility claim. Both toolchain floors (Zig 0.17.0, Rust
-1.100.0) and the pinned production toolchains must be tested on the target,
-including an AArch64 Linux build, before hardware-dependent features are enabled.
+**Board verified (final gate run):**
 
-## §12 delivery checklist (confirmed on the development host)
+- `zig build test` passed (including discovery, BLE codec/host/D-Bus, storage,
+  AI, archive, rules, replication and runtime suites).
+- `zig build -Doptimize=ReleaseSafe` built `zig-out/bin/homed` for AArch64.
+- `cargo test --workspace --locked` and
+  `cargo build --release --workspace --locked` passed for AArch64.
+- UI `bun run check`, `bun test` (134 tests) and `bun run build` passed with
+  Bun 1.5.0.
+- `python3 tests/measurements.py --cycles 10 --workload-only` passed all six
+  workloads on the board. The automatic I/O backend selected
+  `linux_io_uring` (fallback reason `none`); the forced fallback workload also
+  passed with identical effects and event sequence.
+- `python3 tests/restore_drill.py` passed on the board.
+- Measurement SQLite helpers were changed to open read-only URI connections
+  while `homed` runs after a board failure where Python SQLite 3.45.1 closed a
+  read-write connection and removed the running daemon's SQLite 3.55 WAL/SHM
+  files.
+
+**Board hardware probes:**
+
+- Production mDNS discovery returned the real Hue bridge candidate and ranked
+  reachable private IPv4/ULA addresses ahead of scoped link-local IPv6.
+- The Rust `home-http transport` service completed real TLS to the Hue bridge,
+  verified the leaf certificate identity and rejected a wrong identity and a
+  metadata destination (see Hue row above).
+- Production BlueZ D-Bus discovery connected to the real system bus and scanned
+  with adapter `hci0`; real GetManagedObjects parsing was fixed and verified.
+- Real Hue button pairing and physical device actuation were **not** performed.
+
+**Board measurements (10-cycle workload, simulated device state):** all six
+workloads passed; empty-baseline peak RSS was about 11.6 MiB, prefilled-baseline
+peak RSS about 12.7 MiB, and startup-to-ready about 0.24–0.36 s across the final
+run. Direct-command micro-benchmark on the board (8 s loop) improved from 163
+commands (avg 46.46 ms, p50 46.27 ms; 3.75 s task-clock) before the Wave 2
+storage/AI optimizations to 226 commands in the final-tree run (avg 32.93 ms,
+p50 32.59 ms; 3.00 s task-clock; an earlier Wave 2 run measured 246 commands at
+avg 29.81 ms) — roughly +39–51% throughput and −29–36% average latency. The
+storage/WAL durability settings (`synchronous=FULL`, WAL) were unchanged.
+Perf showed the dominant cost moved from repeated SQLite prepare/constraint
+compilation to `sqlite3VdbeExec`. Board filesystem `fsync` measured ~5.4 ms p50.
+`home-http local` `/healthz` baseline measured 1379 keep-alive requests in 6 s
+(~4.34 ms avg) on the board. These are simulated-device, single-board runs, not
+a production latency guarantee.
+
+**Still unverified:**
+
+- systemd unit installation/hardening on the board (requires privileged install;
+  units and socket/group model are supplied but were not installed here);
+- physical power-loss/durability and storage-exhaustion behavior on eMMC;
+- production service sandbox behavior for io_uring (the ring worked in a normal
+  user process; the systemd unit was not installed);
+- full physical hardware gates for Hue, BLE battery, Somfy and Daikin listed
+  above.
+
+**Rust LAN transport trust limitation:** for vendor LAN certificates whose leaf
+is sent without its issuer (for example the Hue bridge self-signed vendor leaf),
+the transport verifies certificate validity, exact CN/SAN identity matching and
+TLS key possession, but not an independent vendor CA chain. Certificate
+fingerprint pinning/rotation is a future hardening step; public/WebPKI clients
+keep normal chain verification and existing Space/connector modes remain
+TLS 1.3-only.
+
+## §12 delivery checklist (confirmed on the development host and board probes)
 
 - No Internet-facing listener (board IPC is Unix sockets only; local HTTP binds
-  loopback; connector is outbound-only).
+  loopback; connector is outbound-only; device transport binds only a Unix
+  socket and makes outbound connections).
 - No remote setup endpoint (discovery/pairing/setup/instance administration are
   local-owner routes; the Space router omits them).
 - No committed credentials (examples use `REPLACE` placeholders; tests assert

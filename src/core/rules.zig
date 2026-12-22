@@ -794,10 +794,10 @@ pub const Persistence = struct {
         return function(ptr, record);
     }
 
-    pub fn removeTimer(self: Persistence, id: []const u8) void {
-        const function = self.remove_timer_fn orelse return;
-        const ptr = self.ptr orelse return;
-        function(ptr, id) catch {};
+    pub fn removeTimer(self: Persistence, id: []const u8) PersistenceError!void {
+        const function = self.remove_timer_fn orelse return error.Unavailable;
+        const ptr = self.ptr orelse return error.Unavailable;
+        return function(ptr, id);
     }
 
     pub fn putOverride(self: Persistence, record: *const OverrideRecord) PersistenceError!void {
@@ -806,10 +806,10 @@ pub const Persistence = struct {
         return function(ptr, record);
     }
 
-    pub fn removeOverride(self: Persistence, id: []const u8) void {
-        const function = self.remove_override_fn orelse return;
-        const ptr = self.ptr orelse return;
-        function(ptr, id) catch {};
+    pub fn removeOverride(self: Persistence, id: []const u8) PersistenceError!void {
+        const function = self.remove_override_fn orelse return error.Unavailable;
+        const ptr = self.ptr orelse return error.Unavailable;
+        return function(ptr, id);
     }
 };
 
@@ -887,6 +887,7 @@ pub const DecisionOutcome = enum {
     loop_rejected,
     skipped_not_owned,
     skipped_missed,
+    persistence_failed,
 };
 
 pub const DecisionRecord = struct {
@@ -1266,7 +1267,7 @@ const TimerSlot = struct {
     }
 };
 
-const CheckResult = enum { ok, condition_false, stale_input, not_owned };
+const CheckResult = enum { ok, condition_false, stale_input, not_owned, persistence_failed };
 
 fn isFreshQuality(quality: home.Quality) bool {
     return quality == .confirmed or quality == .estimated;
@@ -1367,6 +1368,7 @@ pub const RuleEngine = struct {
 
     pub fn deinit(self: *RuleEngine) void {
         if (self.attached) |engine| {
+            engine.policy.override_check = null;
             for (self.rules.items) |rule| {
                 _ = engine.timers.cancelByRule(rule.numeric_id);
             }
@@ -1447,11 +1449,17 @@ pub const RuleEngine = struct {
     // -----------------------------------------------------------------------
     // Attach and hooks.
 
+    fn overrideActive(ptr: *anyopaque, capability_id: home.PublicId, now: home.Clock) bool {
+        const self: *RuleEngine = @ptrCast(@alignCast(ptr));
+        return self.isOverridden(capability_id, now);
+    }
+
     pub fn attach(self: *RuleEngine, engine: *core.Engine) !void {
         // The rule principal survives restart, as do the previous boot's dedup
         // records. Start the engine-wide counter at a fresh random offset.
         if (self.attached == null) self.command_sequence = try self.ports.command_nonce_fn();
         self.attached = engine;
+        engine.policy.override_check = .{ .ptr = self, .active = overrideActive };
         for (self.rules.items) |rule| {
             try self.registerRuleHooks(engine, rule);
             self.primeBaselines(engine, rule);
@@ -1644,15 +1652,12 @@ pub const RuleEngine = struct {
         }
     }
 
-    fn cancelRuleTimers(self: *RuleEngine, engine: *core.Engine, rule: *RuleSlot) void {
-        _ = engine.timers.cancelByRule(rule.numeric_id);
+    fn cancelRuleTimers(self: *RuleEngine, engine: *core.Engine, rule: *RuleSlot) PersistenceError!void {
         var index: usize = 0;
         while (index < self.timer_slots.items.len) {
             const slot = self.timer_slots.items[index];
             if (slot.rule == rule) {
-                self.persistTimerRemoval(slot, rule, slot.kind, slot.nameText());
-                _ = self.timer_slots.orderedRemove(index);
-                self.allocator.destroy(slot);
+                try self.cancelTimerSlot(engine, slot);
                 continue;
             }
             index += 1;
@@ -1757,13 +1762,16 @@ pub const RuleEngine = struct {
             .tombstoned = false,
             .updated_utc_ms = now.utc_ms,
         };
+        if (existing) |old| self.cancelRuleTimers(engine, old) catch {
+            diagnostic.setMessage("timers for rule '{s}' could not be retired", .{slot.bound.id});
+            return error.PersistenceFailed;
+        };
         self.ports.persistence.putRule(&record) catch {
             diagnostic.setMessage("rule '{s}' could not be persisted", .{slot.bound.id});
             return error.PersistenceFailed;
         };
 
         if (existing) |old| {
-            self.cancelRuleTimers(engine, old);
             self.clearRuleOwnership(engine, old);
             var replaced = false;
             for (self.rules.items) |*item| {
@@ -1875,11 +1883,14 @@ pub const RuleEngine = struct {
             .tombstoned = true,
             .updated_utc_ms = now.utc_ms,
         };
+        self.cancelRuleTimers(engine, rule) catch {
+            diagnostic.setMessage("timers for rule '{s}' could not be retired", .{rule_id});
+            return error.PersistenceFailed;
+        };
         self.ports.persistence.putRule(&record) catch {
             diagnostic.setMessage("rule '{s}' tombstone could not be persisted", .{rule_id});
             return error.PersistenceFailed;
         };
-        self.cancelRuleTimers(engine, rule);
         self.clearRuleOwnership(engine, rule);
         for (self.rules.items, 0..) |item, index| {
             if (item == rule) {
@@ -1908,6 +1919,7 @@ pub const RuleEngine = struct {
 
     pub fn setOverride(self: *RuleEngine, record: OverrideRecord, now: home.Clock) OverrideError!void {
         _ = now;
+        try self.overrides.ensureUnusedCapacity(self.allocator, 1);
         self.ports.persistence.putOverride(&record) catch return error.PersistenceFailed;
         try self.installOverride(record);
     }
@@ -1917,17 +1929,20 @@ pub const RuleEngine = struct {
         try self.installOverride(record);
     }
 
-    pub fn clearOverride(self: *RuleEngine, capability_id: home.PublicId) bool {
-        const removed = self.overrides.fetchRemove(idKey(capability_id)) orelse return false;
-        self.ports.persistence.removeOverride(removed.value.idText());
-        return true;
+    pub fn clearOverride(self: *RuleEngine, capability_id: home.PublicId) PersistenceError!bool {
+        const key = idKey(capability_id);
+        const entry = self.overrides.getPtr(key) orelse return false;
+        try self.ports.persistence.removeOverride(entry.idText());
+        return self.overrides.remove(key);
     }
 
     pub fn isOverridden(self: *RuleEngine, capability_id: home.PublicId, now: home.Clock) bool {
         const entry = self.overrides.getPtr(idKey(capability_id)) orelse return false;
         if (entry.expires_utc_ms) |expires| {
             if (now.utc_ms >= expires) {
-                _ = self.clearOverride(capability_id);
+                // Failed expiration must not briefly authorize a write that
+                // would be blocked again after a restart.
+                _ = self.clearOverride(capability_id) catch return true;
                 return false;
             }
         }
@@ -1963,7 +1978,7 @@ pub const RuleEngine = struct {
         }
     }
 
-    pub fn cancelTimer(self: *RuleEngine, rule_id: []const u8, name: []const u8) bool {
+    pub fn cancelTimer(self: *RuleEngine, rule_id: []const u8, name: []const u8) PersistenceError!bool {
         const engine = self.attached orelse return false;
         const rule = self.findRule(rule_id) orelse return false;
         var cancelled = false;
@@ -1971,9 +1986,7 @@ pub const RuleEngine = struct {
         while (index < self.timer_slots.items.len) {
             const slot = self.timer_slots.items[index];
             if (slot.rule == rule and slot.kind == .action_timer and std.mem.eql(u8, slot.nameText(), name)) {
-                if (slot.service_id != 0) _ = engine.timers.cancel(slot.service_id);
-                self.persistTimerRemoval(slot, rule, .action_timer, name);
-                self.removeTimerSlot(slot);
+                try self.cancelTimerSlot(engine, slot);
                 cancelled = true;
                 continue;
             }
@@ -2590,15 +2603,14 @@ pub const RuleEngine = struct {
         while (index < self.timer_slots.items.len) {
             const existing = self.timer_slots.items[index];
             if (existing.rule == rule and existing.kind == .action_timer and std.mem.eql(u8, existing.nameText(), timer_def.name)) {
-                if (existing.service_id != 0) _ = engine.timers.cancel(existing.service_id);
-                self.persistTimerRemoval(existing, rule, .action_timer, timer_def.name);
-                self.removeTimerSlot(existing);
+                self.cancelTimerSlot(engine, existing) catch return error.PersistenceFailed;
                 continue;
             }
             index += 1;
         }
         const cause_id = self.nextCauseId();
         const cause_chain = appendCoreCause(context.cause_chain, cause_id, self.config.max_cause_depth) orelse return error.LoopDetected;
+        try self.timer_slots.ensureUnusedCapacity(self.allocator, 1);
         const slot = try self.allocator.create(TimerSlot);
         slot.* = .{
             .rules = self,
@@ -2623,7 +2635,7 @@ pub const RuleEngine = struct {
             return mapTimerError(err);
         };
         slot.service_id = timer_id;
-        try self.timer_slots.append(self.allocator, slot);
+        self.timer_slots.appendAssumeCapacity(slot);
         const persist_ok = self.persistTimer(engine, slot, rule, deadline_utc_ms, .action_timer, timer_def.name);
         if (!persist_ok) {
             _ = engine.timers.cancel(timer_id);
@@ -2807,10 +2819,10 @@ pub const RuleEngine = struct {
         while (index < self.timer_slots.items.len) {
             const slot = self.timer_slots.items[index];
             if (slot.rule == rule and slot.kind == .elapsed and slot.target.eql(capability_id)) {
-                if (slot.service_id != 0) _ = engine.timers.cancel(slot.service_id);
-                const name = slot.triggerNameText();
-                self.persistTimerRemoval(slot, rule, .elapsed, name);
-                self.removeTimerSlot(slot);
+                self.cancelTimerSlot(engine, slot) catch {
+                    index += 1;
+                    continue;
+                };
                 continue;
             }
             index += 1;
@@ -2830,10 +2842,10 @@ pub const RuleEngine = struct {
         while (index < self.timer_slots.items.len) {
             const slot = self.timer_slots.items[index];
             if (slot.rule == rule and slot.kind == .release) {
-                if (slot.service_id != 0) _ = engine.timers.cancel(slot.service_id);
-                const name = slot.triggerNameText();
-                self.persistTimerRemoval(slot, rule, .release, name);
-                self.removeTimerSlot(slot);
+                self.cancelTimerSlot(engine, slot) catch {
+                    index += 1;
+                    continue;
+                };
                 continue;
             }
             index += 1;
@@ -2854,9 +2866,10 @@ pub const RuleEngine = struct {
                 continue;
             }
             if (slot.kind == .release and (slot.target.eql(capability_id) or self.releaseActionTargetsCapability(slot.rule, capability_id))) {
-                if (slot.service_id != 0) _ = engine.timers.cancel(slot.service_id);
-                self.persistTimerRemoval(slot, slot.rule, slot.kind, slot.nameText());
-                self.removeTimerSlot(slot);
+                self.cancelTimerSlot(engine, slot) catch {
+                    index += 1;
+                    continue;
+                };
                 cancelled = true;
                 continue;
             }
@@ -2892,6 +2905,13 @@ pub const RuleEngine = struct {
         const engine = slot.engine;
         const now = engine.clock;
         self.syncManualCommands(engine, slot);
+        // Consume the durable timer before permitting a physical effect.
+        // A failed DELETE leaves a non-firing slot for syncTimerSlots to retry.
+        self.persistTimerRemoval(slot) catch {
+            slot.service_id = 0;
+            self.recordTimerFailure(slot, .persistence_failed);
+            return false;
+        };
         var result: CheckResult = .ok;
         switch (slot.kind) {
             .elapsed => {
@@ -2921,7 +2941,6 @@ pub const RuleEngine = struct {
             slot.rule.release_elapsed_fired = false;
         }
         self.recordTimerFailure(slot, result);
-        self.persistTimerRemoval(slot, slot.rule, slot.kind, slot.nameText());
         self.finishTimerSlot(slot);
         return false;
     }
@@ -2937,6 +2956,7 @@ pub const RuleEngine = struct {
             .condition_false => .condition_false,
             .stale_input => .stale_input,
             .not_owned => .skipped_not_owned,
+            .persistence_failed => .persistence_failed,
         };
         self.recordDecision(slot.engine, .{
             .rule_id = slot.rule,
@@ -2991,7 +3011,6 @@ pub const RuleEngine = struct {
                 self.executeActions(engine, rule, slot.then_actions, context, &results) catch {};
             },
         }
-        self.persistTimerRemoval(slot, rule, slot.kind, slot.nameText());
         self.recordDecision(engine, .{
             .rule_id = rule,
             .kind = kind,
@@ -3037,6 +3056,10 @@ pub const RuleEngine = struct {
                 }
             }
             if (!found) {
+                self.persistTimerRemoval(slot) catch {
+                    index += 1;
+                    continue;
+                };
                 self.removeTimerSlot(slot);
                 continue;
             }
@@ -3158,18 +3181,25 @@ pub const RuleEngine = struct {
         return capability.state.revision;
     }
 
-    fn persistTimerRemoval(self: *RuleEngine, slot: *TimerSlot, rule: *RuleSlot, kind: TimerKind, name: []const u8) void {
-        _ = kind;
-        _ = name;
+    fn persistTimerRemoval(self: *RuleEngine, slot: *TimerSlot) PersistenceError!void {
         var id_buf: [192]u8 = undefined;
-        const id = self.timerRecordId(&id_buf, rule, slot);
-        self.ports.persistence.removeTimer(id);
+        const id = self.timerRecordId(&id_buf, slot.rule, slot);
+        try self.ports.persistence.removeTimer(id);
+    }
+
+    fn cancelTimerSlot(self: *RuleEngine, engine: *core.Engine, slot: *TimerSlot) PersistenceError!void {
+        if (slot.service_id != 0) _ = engine.timers.cancel(slot.service_id);
+        // Keep the slot (including its rule and durable key) as a tombstone
+        // until DELETE succeeds. Never re-arm or fire a cancelled timer.
+        slot.service_id = 0;
+        try self.persistTimerRemoval(slot);
+        self.removeTimerSlot(slot);
     }
 
     // -----------------------------------------------------------------------
     // Restore persisted timers (restart path; missed physical actions skip).
 
-    pub fn restoreTimers(self: *RuleEngine, engine: *core.Engine, now: home.Clock, records: []const TimerRecord) void {
+    pub fn restoreTimers(self: *RuleEngine, engine: *core.Engine, now: home.Clock, records: []const TimerRecord) PersistenceError!void {
         for (records) |record| {
             const parsed = parseTimerDefinition(self.allocator, record.definition_json) orelse continue;
             defer self.allocator.free(parsed.rule);
@@ -3266,7 +3296,10 @@ pub const RuleEngine = struct {
             };
             switch (outcome) {
                 .skipped => {
-                    self.ports.persistence.removeTimer(record.id);
+                    self.ports.persistence.removeTimer(record.id) catch |err| {
+                        self.allocator.destroy(slot);
+                        return err;
+                    };
                     self.recordRestoreSkip(engine, slot);
                     self.allocator.destroy(slot);
                 },

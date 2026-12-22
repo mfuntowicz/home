@@ -17,7 +17,6 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -25,6 +24,8 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+
+from harness_db import open_readonly
 
 REPO = Path(__file__).resolve().parent.parent
 HOMED = REPO / "zig-out" / "bin" / "homed"
@@ -244,6 +245,10 @@ class Connector:
             raise ExitTestFailure("no hello frame received")
         if not self.snapshot_parts or frames[-1].get("kind") != "snapshot_end":
             raise ExitTestFailure("incomplete snapshot")
+        end = frames[-1]["body"]
+        if end["epoch"] != self.epoch or end["revision"] != self.revision:
+            raise ExitTestFailure("snapshot_end cursor does not match hello")
+        self.send("ack", {"epoch": self.epoch, "revision": self.revision})
         return frames
 
     def send(self, kind, body, request_id=None):
@@ -265,8 +270,10 @@ class Connector:
                 return frame
         return None
 
-    def wait_result(self, command_id, timeout=10.0):
-        return self.wait_for(lambda f: f.get("kind") == "result" and f["body"].get("command_id") == command_id, timeout)
+    def wait_result(self, command_id, timeout=10.0, *, terminal=False):
+        return self.wait_for(lambda f: f.get("kind") == "result"
+                             and f["body"].get("command_id") == command_id
+                             and (not terminal or f["body"]["status"] not in ("accepted", "submitted")), timeout)
 
     def wait_grant(self, timeout=10.0):
         return self.wait_for(lambda f: f.get("kind") == "authorize" and f["body"].get("phase") == "grant", timeout)
@@ -372,7 +379,7 @@ def check_filtered_snapshot(frames, config):
 
 
 def db_capabilities(db_path):
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         rows = conn.execute(
             "SELECT lower(hex(c.id)), c.kind, i.integration, d.external_device_id, c.endpoint "
@@ -387,6 +394,15 @@ def db_capabilities(db_path):
 def sim_writes(state_path):
     state = json.loads(state_path.read_text(encoding="utf-8"))
     return state.get("writes", 0)
+
+
+def fresh_readback(observation, expected, prior_revision, issued_utc_ms):
+    return (type(observation["value"]) is type(expected)
+            and observation["value"] == expected
+            and observation["quality"] == "confirmed"
+            and int(observation["revision"]) > int(prior_revision)
+            and observation["observed_utc_ms"] >= issued_utc_ms
+            and observation.get("pending_command_id") is None)
 
 
 def start_homed(tmpdir, config_path, state_path, clock_path, secrets_path, phase):
@@ -509,10 +525,12 @@ def main():
 
         chal_kind, chal = local.challenge([light_power, daikin_mode, daikin_temp])
         check(chal_kind == "ok", "challenge issued", str(chal))
+        check(chal["origin"] == ORIGIN and chal["rp_id"] == RP_ID, "board challenge is bound to the Space")
         challenge_id = chal["challenge_id"]
         challenge_b64 = chal["challenge_b64"]
-        raw_challenge = base64.b64decode(challenge_b64)
-        check(len(raw_challenge) == 32, "challenge_b64 decodes to 32 bytes", str(len(raw_challenge)))
+        raw_challenge = base64.b64decode(challenge_b64, validate=True)
+        check(len(raw_challenge) == 32 and base64.b64encode(raw_challenge).decode() == challenge_b64,
+              "challenge_b64 is the standard padded encoding of 32 bytes")
 
         ver_kind, ver = local.verify_result(challenge_id)
         check(ver_kind == "ok", "verify_result created a grant", str(ver))
@@ -524,16 +542,29 @@ def main():
         freshness_token = grant_body["freshness_token"]
         check(grant_body["grant_id"] == grant_id, "grant id matches local result", str(grant_body))
         check(grant_body["principal_id"] == PRINCIPAL, "grant is bound to the verified local owner")
+        for field, value in (("challenge_id", challenge_id), ("grant_id", grant_id), ("freshness_token", freshness_token)):
+            check(len(value) == 32 and all(c in "0123456789abcdef" for c in value), f"{field} is lowercase hex32")
 
-        # Authorized light command, confirmed exactly once via readback.
-        light_revision = connector.targets.get(light_power, "0")
-        writes_before = sim_writes(state_path)
-        connector.command(grant_id, freshness_token, "cmd-stage5-light", light_power, True, epoch1, light_revision)
-        light_result = connector.wait_result("cmd-stage5-light")
-        check(light_result is not None and light_result["body"]["status"] in ("confirmed", "submitted", "assumed"),
-              "authorized light command executed", str(light_result))
-        check(sim_writes(state_path) == writes_before + 1, "light command performed exactly one write",
-              str(sim_writes(state_path)))
+        def confirmed_command(command_id, target, value, offset_ms):
+            # The local snapshot RPC makes homed sample the new clock before
+            # the connector can issue the command, even in the same I/O tick.
+            write_clock(clock_path, MONO_BASE + offset_ms, UTC_BASE + offset_ms)
+            before = local.snapshot(f"before-{command_id}")
+            prior = next(obs for obs in before["observations"] if obs["target"] == target)
+            revision = prior["revision"]
+            writes_before = sim_writes(state_path)
+            connector.command(grant_id, freshness_token, command_id, target, value, epoch1, revision)
+            result = connector.wait_result(command_id, terminal=True)
+            check(result is not None and result["body"]["status"] == "confirmed",
+                  f"{command_id} confirmed by the board", str(result))
+            after = local.snapshot(f"after-{command_id}")
+            reported = next(obs for obs in after["observations"] if obs["target"] == target)
+            check(fresh_readback(reported, value, revision, UTC_BASE + offset_ms),
+                  f"{command_id} has fresh confirmed readback", str(reported))
+            check(sim_writes(state_path) == writes_before + 1, f"{command_id} performed exactly one write")
+            return result, revision
+
+        light_result, light_revision = confirmed_command("cmd-stage5-light", light_power, True, 1000)
 
         # Repeat identical command_id returns the stored outcome without a new write.
         writes_before = sim_writes(state_path)
@@ -545,14 +576,8 @@ def main():
               str(sim_writes(state_path)))
 
         # Authorized Daikin Heat then Off, confirmed through readback.
-        mode_revision = connector.targets.get(daikin_mode, "0")
-        writes_before = sim_writes(state_path)
-        connector.command(grant_id, freshness_token, "cmd-stage5-heat", daikin_mode, "heat", epoch1, mode_revision)
-        heat = connector.wait_result("cmd-stage5-heat")
-        check(heat is not None and heat["body"]["status"] in ("confirmed", "submitted", "assumed"),
-              "authorized Daikin Heat executed", str(heat))
-        check(sim_writes(state_path) == writes_before + 1, "Daikin Heat performed one write",
-              str(sim_writes(state_path)))
+        confirmed_command("cmd-stage5-heat", daikin_mode, "heat", 2000)
+        confirmed_command("cmd-stage5-off", daikin_mode, "off", 3000)
 
         # ---- Phase 3: adversarial denials, zero driver writes ----
         writes_before = sim_writes(state_path)
@@ -605,6 +630,10 @@ def main():
         check(status["kill_switch"] is True, "kill switch engaged", str(status))
         check(status["connector_connected"] is False, "kill switch stopped the connector", str(status))
         check(status["grants"] == [], "kill switch invalidated grants", str(status))
+        for enabled in (False, True):
+            kind, body = local.remote("set_targets", {"enabled": enabled, "targets": []}, f"locked-{enabled}")
+            check(kind == "error", f"kill switch blocks policy changes with enabled={enabled}", str(body))
+        check(local.remote_status() == status, "policy changes cannot release the kill switch or clear targets")
         # Local snapshot still works (local control plane unaffected).
         local.snapshot("req-snapshot-after-kill")
 

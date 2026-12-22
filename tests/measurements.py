@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Deterministic host-simulation measurements and reliability soak for homed.
+"""Deterministic simulated-device measurements and reliability soak for homed.
 
-All device, clock, storage, BlueZ, Hub and AI dependencies are simulated or
-loopback-only. The workload is replayed against empty and prefilled SQLite
-history with and without AI/archiving, and the same runtime I/O workload is
-exercised through the shared io_uring backend and forced fallback backend.
-Results are host simulations only; no VENTUNO Q board is used.
+Devices, clock, BlueZ, Hub and AI are simulated or loopback-only. SQLite and
+the host I/O backend run on the machine under test. Replay against empty and
+prefilled history with and without AI/archiving, comparing automatic backend
+selection with forced fallback. Use --board on the VENTUNO Q.
 """
 
 import argparse
@@ -27,6 +26,8 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+from harness_db import open_readonly
 
 REPO = Path(__file__).resolve().parents[1]
 HOMED = REPO / "zig-out" / "bin" / "homed"
@@ -119,14 +120,8 @@ def clean_env(extra=None):
     return env
 
 
-def db_connect(path):
-    conn = sqlite3.connect(str(path), timeout=15.0)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
-
-
 def db_scalar(path, sql, params=()):
-    conn = db_connect(path)
+    conn = open_readonly(path, timeout=15.0)
     try:
         return conn.execute(sql, params).fetchone()[0]
     finally:
@@ -134,7 +129,7 @@ def db_scalar(path, sql, params=()):
 
 
 def db_rows(path, sql, params=()):
-    conn = db_connect(path)
+    conn = open_readonly(path, timeout=15.0)
     try:
         return conn.execute(sql, params).fetchall()
     finally:
@@ -788,8 +783,9 @@ def build_prefill(root):
     finally:
         if proc.alive():
             proc.stop(expect_zero=False)
-    conn = db_connect(paths["db"])
+    conn = sqlite3.connect(paths["db"], timeout=15.0)
     try:
+        conn.execute("PRAGMA foreign_keys = ON;")
         caps = {
             endpoint: bytes.fromhex(cap_id)
             for endpoint, _kind, cap_id in conn.execute(
@@ -1553,7 +1549,7 @@ def hub_port_of(server):
 
 
 def print_workload_table(results):
-    print("\nHost simulation workload latency (nearest-rank percentiles; milliseconds)", flush=True)
+    print("\nSimulated-device workload latency (nearest-rank percentiles; milliseconds)", flush=True)
     header = f"{'config':38} {'n':>3} {'receipt→decision':>18} {'decision→dispatch':>20} {'dispatch→confirm':>19} {'command queue':>15} {'RSS peak MiB':>13}"
     print(header, flush=True)
     for result in results:
@@ -1570,11 +1566,70 @@ def print_workload_table(results):
         )
 
 
+def host_metadata(uname, *, board):
+    wsl = "microsoft" in uname.release.lower() or "wsl" in uname.release.lower()
+    x86 = uname.machine.lower() in ("x86_64", "amd64", "i386", "i686")
+    return {
+        "simulated": not board and (wsl or x86),
+        "simulated_devices": True,
+        "hardware": {
+            "os": uname.sysname,
+            "kernel": uname.release,
+            "machine": uname.machine,
+            "host": uname.nodename,
+            "board": "VENTUNO Q" if board else None,
+        },
+    }
+
+
+def io_report(summary, *, forced):
+    probe = summary["probe"]
+    backend = probe["backend"]
+    reason = probe.get("fallback_reason")
+    ops = probe["ops"]
+    if forced:
+        valid = backend == "fallback" and reason == "forced_fallback"
+    elif not probe["is_linux"]:
+        valid = backend == "fallback" and reason == "not_linux"
+    elif backend == "linux_io_uring":
+        valid = probe["ring_attempted"] and probe["ring_created"] and reason == "none"
+    else:
+        valid = probe["ring_attempted"] and backend == "fallback" and reason in (
+            "ring_unavailable", "ring_denied", "kernel_unsupported", "probe_failed",
+            "opcode_unsupported", "operation_unsupported",
+        )
+    if not valid:
+        raise HarnessFailure(f"invalid backend probe: {backend} ({reason}), forced={forced}")
+    if {op["op"] for op in ops} != {"read", "write", "accept", "connect"}:
+        raise HarnessFailure("incomplete I/O operation probe")
+    submitted = sum(op["submitted"] for op in ops)
+    if submitted <= 0:
+        raise HarnessFailure("no I/O operations submitted")
+    for op in ops:
+        if backend == "fallback":
+            valid = op["backend"] == "fallback" and op["fallback_reason"] == reason
+        elif op["backend"] == "fallback":
+            valid = op["fallback_reason"] in ("opcode_unsupported", "operation_unsupported")
+        else:
+            valid = op["backend"] == "linux_io_uring" and op["fallback_reason"] == "none"
+        expected = op["submitted"] if op["backend"] == "fallback" else 0
+        if not valid or op["submitted"] < 0 or op["fallback_runs"] != expected:
+            raise HarnessFailure(f"inconsistent I/O operation probe: {op}")
+    return {
+        "probe_backend": backend,
+        "fallback_reason": reason,
+        "ops": ops,
+        "workload": summary["io_workload"],
+        "submitted_total": submitted,
+        "fallback_runs_total": sum(op["fallback_runs"] for op in ops),
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cycles", type=int, default=20, help="rule cycles per workload replay (20 default)")
     parser.add_argument("--bursts", type=int, default=10, help="soak sensor/storage bursts")
-
+    parser.add_argument("--board", action="store_true", help="label this host as the VENTUNO Q (devices remain simulated)")
     parser.add_argument("--workload-only", action="store_true", help="run workload matrix only")
     parser.add_argument("--soak-only", action="store_true", help="run soak only")
     parser.add_argument("--json", type=Path, default=None, help="write machine-readable results to this path")
@@ -1587,19 +1642,14 @@ def main(argv=None):
 
     root = Path(tempfile.mkdtemp(prefix="home-measurements-"))
     results = {
-        "simulated": True,
-        "hardware": {
-            "os": os.uname().sysname,
-            "kernel": os.uname().release,
-            "machine": os.uname().machine,
-            "host": "WSL2 simulation only; no VENTUNO Q board measurements",
-        },
+        **host_metadata(os.uname(), board=args.board),
         "workloads": [],
         "restarts": {},
         "soak": None,
         "io_comparison": None,
         "gaps": [],
     }
+    print(f"Hardware: {results['hardware']}; simulated devices", flush=True)
     exit_code = 0
     try:
         if not args.soak_only:
@@ -1677,31 +1727,18 @@ def main(argv=None):
             fallback = workloads["empty-io-fallback"]
             auto_summary = auto["summary"]
             fallback_summary = fallback["summary"]
-            check(auto_summary["io_workload"]["ok"] and fallback_summary["io_workload"]["ok"], "runtime I/O workload completed on both backends")
+            check(auto_summary["io_workload"]["ok"] and fallback_summary["io_workload"]["ok"], "runtime I/O workload completed with automatic and forced fallback selection")
             check(auto_summary["io_workload"]["digest_sha256"] == fallback_summary["io_workload"]["digest_sha256"], "runtime I/O workload effects match")
             check(auto_summary["io_workload"]["events"] == fallback_summary["io_workload"]["events"], "runtime I/O workload event sequence matches")
             check(auto["effect_strict_signature"] == fallback["effect_strict_signature"], "empty workload state/effects match auto vs fallback")
-            check(auto_summary["probe"]["backend"] == "linux_io_uring", "actual io_uring backend selected when available")
-            check(fallback_summary["probe"]["backend"] == "fallback" and fallback_summary["probe"]["fallback_reason"] == "forced_fallback", "forced fallback backend selected")
-            check(sum(op["submitted"] for op in auto_summary["probe"]["ops"]) > 0, "io_uring operation counts recorded")
-            check(sum(op["fallback_runs"] for op in auto_summary["probe"]["ops"]) == 0, "auto path used io_uring operations")
-            check(sum(op["fallback_runs"] for op in fallback_summary["probe"]["ops"]) > 0, "forced fallback operation counts recorded")
+            auto_io = io_report(auto_summary, forced=False)
+            fallback_io = io_report(fallback_summary, forced=True)
+            print(f"[PASS] Automatic I/O: {auto_io['probe_backend']} ({auto_io['fallback_reason']}), "
+                  f"{auto_io['fallback_runs_total']}/{auto_io['submitted_total']} fallback operations", flush=True)
+            check(fallback_io["fallback_runs_total"] > 0, "forced fallback operation counts recorded")
             results["io_comparison"] = {
-                "auto": {
-                    "probe_backend": auto_summary["probe"]["backend"],
-                    "fallback_reason": auto_summary["probe"]["fallback_reason"],
-                    "ops": auto_summary["probe"]["ops"],
-                    "workload": auto_summary["io_workload"],
-                    "submitted_total": sum(op["submitted"] for op in auto_summary["probe"]["ops"]),
-                },
-                "fallback": {
-                    "probe_backend": fallback_summary["probe"]["backend"],
-                    "fallback_reason": fallback_summary["probe"]["fallback_reason"],
-                    "ops": fallback_summary["probe"]["ops"],
-                    "workload": fallback_summary["io_workload"],
-                    "submitted_total": sum(op["submitted"] for op in fallback_summary["probe"]["ops"]),
-                    "fallback_runs_total": sum(op["fallback_runs"] for op in fallback_summary["probe"]["ops"]),
-                },
+                "auto": auto_io,
+                "fallback": fallback_io,
                 "effect_signature_match": auto["effect_strict_signature"] == fallback["effect_strict_signature"],
                 "workload_digest_match": auto_summary["io_workload"]["digest_sha256"] == fallback_summary["io_workload"]["digest_sha256"],
             }

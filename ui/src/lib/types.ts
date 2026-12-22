@@ -427,7 +427,14 @@ export interface AvailabilityEvent {
   available: boolean;
 }
 
-export type SseEvent = DeltaEvent | CommandResultEvent | AvailabilityEvent;
+export interface ResyncEvent {
+  type: "resync";
+  event_id: string;
+  epoch: string;
+  revision: string;
+}
+
+export type SseEvent = DeltaEvent | CommandResultEvent | AvailabilityEvent | ResyncEvent;
 
 export interface ApiErrorBody {
   code: string;

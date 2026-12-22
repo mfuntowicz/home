@@ -152,6 +152,9 @@
         projection.applyEvent(event);
       },
       onStatus: (next) => {
+        if (next.phase === "live" && status.phase !== "live") {
+          void coordinator.reconcilePending();
+        }
         status = next;
       },
     });

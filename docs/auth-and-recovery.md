@@ -66,20 +66,70 @@ IDs and permitted values; an HF login alone grants no device write permission.
 - `HOME_HTTP_REMOTE_RP_ID` + `HOME_HTTP_REMOTE_ORIGIN` (must be configured
   together; exact Space host, e.g. the private Space hostname). The origin must
   be `https` with no path/query/fragment, and the RP ID must be an effective
-  domain of the origin.
-- `HOME_HTTP_REMOTE_CREDENTIAL_FILE`: the separately provisioned remote
-  WebAuthn credential (JSON `{"v":1,"principal":"local-owner","passkey":...}`,
-  mode 0600, written atomically). The remote credential is never the local
-  owner passkey and is bound to the single local owner principal.
+  domain of the origin. Configure the same values for `homed` as
+  `HOME_REMOTE_RP_ID` and `HOME_REMOTE_ORIGIN`.
+- `HOME_HTTP_REMOTE_CREDENTIAL_FILE`: path on the board to the **separate**
+  remote WebAuthn credential, e.g. `/var/lib/home-http-local/remote-credential.json`.
+  This is writable local service state, not the local owner's `auth.json`,
+  a Space secret or a connector credential.
 
 ### Provisioning the remote credential
 
-Initial provisioning is a **local, trusted-channel operation**: place the
-credential file at `HOME_HTTP_REMOTE_CREDENTIAL_FILE` through a separate
-trusted local channel (for example a one-time local console copy). There is
-intentionally **no HTTP route that provisions the remote credential**, and
-enrollment initiated solely by the Space is rejected. The service loads and
-validates the file at startup (version `1`, principal `local-owner`).
+There is **no registration CLI or HTTP provisioning route** in this project.
+The `/v1/remote/enroll` flow below authorizes an existing credential. If you have
+no trusted external registration process, leave remote control disabled.
+
+1. Use a trusted external WebAuthn registration ceremony for the exact HTTPS
+   Space origin and RP ID above. Require user verification, verify registration
+   and bind the resulting public credential to the single local owner. Use a
+   new passkey, not the local dashboard passkey. Its private key stays in the
+   authenticator.
+2. Export a UTF-8 JSON object with exactly three fields: integer `v` = `1`,
+   string `principal` = `"local-owner"` and object `passkey` = the complete
+   JSON serialization of the registered `webauthn_rs::prelude::Passkey`
+   (compatible with the version in `Cargo.lock`). This is the verifier's
+   record, **not** a browser registration response, assertion, PEM, credential
+   ID, or JSON string containing an object. There is no embedded checksum or
+   fingerprint field.
+3. Transfer the file privately to the board. Obtain its SHA-256 checksum,
+   credential ID and fingerprint independently from the trusted registration
+   record. The ID is **unpadded base64url** of `passkey.cred_id()`; the
+   fingerprint is the 64 lowercase hex digits of SHA-256 of that exact ID
+   **text** in UTF-8, with no newline. Do not hash the decoded bytes. Set
+   `credential_id` to the recorded ID in the shell, compare both results
+   locally, and stop on any mismatch. File integrity is an
+   installer check, not one performed by `home-http`.
+
+   ```sh
+   sudo sha256sum /secure-source/remote-credential.json
+   printf '%s' "$credential_id" | sha256sum
+   ```
+
+4. With the [local service state directory](systemd.md#optional-remote-access)
+   already created (mode `0700`), set `HOME_HTTP_REMOTE_CREDENTIAL_FILE` to
+   the destination and install atomically while the dashboard is stopped:
+
+   ```sh
+   sudo systemctl stop home-http-local.service
+   sudo install -m 0600 -o home-http-local -g home-http-local /secure-source/remote-credential.json \
+     /var/lib/home-http-local/remote-credential.new
+   sudo mv /var/lib/home-http-local/remote-credential.new /var/lib/home-http-local/remote-credential.json
+   sudo systemctl start home-http-local.service
+   ```
+
+   With the remote RP and origin configured, startup loads this file. A missing
+   file leaves the credential unavailable; invalid JSON, a malformed passkey,
+   the wrong version or a different principal fails startup. Successful
+   verification can update the stored passkey, so the initial file checksum
+   is not a permanent fingerprint.
+
+For approval, review the targets and permitted values under **Connectivity** on
+the local dashboard. Sign in at the private Space in a separate top-level tab.
+Start authorization locally with the recorded ID, origin and RP ID; match the
+displayed fingerprint to your trusted record. Copy only the approval request
+to **Connectivity → Space passkey**, use the remote passkey there, and copy
+the signed response back to the local UI for verification. Never transfer
+the credential file, console code, local passkey or session tokens.
 
 ### Local remote administration routes (owner session + CSRF)
 
@@ -87,25 +137,25 @@ validates the file at startup (version `1`, principal `local-owner`).
 |---|---|
 | `GET /v1/remote` | Status: `enabled`, `kill_switch`, approved `targets`, in-memory `grants`, `connector_connected`. |
 | `PUT /v1/remote/policy` | Enable/disable and set approved targets. Body `{"enabled":bool,"targets":[{"target":"<id>","allowed_values":[...]}]}`. Only writable kinds (power, brightness, color_temperature, rgb, climate_mode, target_temperature) are accepted; forbidden tokens (admin, safety_override, lock, alarm, pairing, shell, firmware, raw_packet, secret_export, model_install, credential, …) are denied; climate modes are limited to `heat`/`off`; numeric bounds intersect the descriptor. |
-| `POST /v1/remote/enroll/start` | Begin a remote authorization challenge. Body `{"credential_id":"...","origin":"...","rp_id":"..."}`; origin/RP ID must match configuration and the credential must be enrolled; remote control must be enabled with targets. Returns a board-issued challenge (`challenge_id`, `challenge_b64`, scope, expiry). |
-| `POST /v1/remote/enroll/finish` | Verify the remote assertion. Body `{"challenge_id":"<64 hex>","credential_id":"...","response":<PublicKeyCredential>}`. The board verifies challenge, exact origin, RP ID, signature and user verification, then creates a scoped grant. Returns the grant. |
-| `POST /v1/remote/revoke` | Revoke a grant. Body `{"grant_id":"<64 hex>"}`. |
+| `POST /v1/remote/enroll/start` | Begin authorization. Body `{"credential_id":"...","origin":"...","rp_id":"..."}` must match the configured credential and origin/RP pair. Remote control must be enabled with targets. Returns `challenge_id` (32 lowercase hex), `challenge_b64` (32 bytes, standard padded base64, 44 characters), `origin`, `rp_id`, `expires_utc_ms`. |
+| `POST /v1/remote/enroll/finish` | Verify the assertion. Body `{"challenge_id":"<32 lowercase hex>","credential_id":"...","response":<PublicKeyCredential>}`. The local service verifies the challenge, origin, RP ID, signature and user verification. The board checks the binding and issues a scoped grant (`grant_id`, `expires_mono_ms`). |
+| `POST /v1/remote/revoke` | Revoke a grant. Body `{"grant_id":"<32 lowercase hex>"}`. |
 | `POST /v1/remote/kill-switch` | Engage/disengage the kill switch. Body `{"engage":bool}`. Engaging revokes all grants, stops the connector and does not interrupt rules. |
 
-The remote credential fingerprint is SHA-256 of the credential ID (64 lowercase
-hex); confirm the fingerprint on the local UI before granting. Challenges are
-single-use random values bound in board memory to connection, principal,
+Challenges are single-use random values bound in board memory to connection, principal,
 credential, policy version, scope and expiry (60 s). Grants are in-memory,
 scoped, short-lived (15 minutes, monotonic timer) and invalidated on local
 revocation, restart, disconnect, policy change or expiry. The board issues a
-short-lived freshness token rotated per connection (max 10 s validity) and
-durable command IDs for replay protection.
+short-lived 32-lowercase-hex freshness token rotated per connection (max 10 s
+validity). Durable command IDs protect against replay.
 
 ### Revocation and kill switch
 
 - `POST /v1/remote/revoke` removes one grant immediately.
 - `POST /v1/remote/kill-switch` with `{"engage":true}` revokes all grants,
-  stops the connector and blocks new authorizations until disengaged locally.
+  stops the connector and blocks policy edits and new authorizations. Only an
+  explicit local `{"engage":false}` releases the switch. Saving a disabled
+  policy does not release it; release does not re-enable control or restore grants.
 - Restarting homed clears in-memory grants and keeps remote control disabled.
 - Removing `HOME_HTTP_REMOTE_CREDENTIAL_FILE` and restarting removes the remote
   credential; the next restart reports remote control not configured.

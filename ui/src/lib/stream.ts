@@ -28,6 +28,7 @@ export interface StreamControllerOptions {
 }
 
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
+const MAX_BUFFERED_EVENTS = 256;
 
 function defaultScheduler(): Scheduler {
   return {
@@ -76,7 +77,6 @@ export class StreamController {
   private subscription: { close(): void } | null = null;
   private generation = 0;
   private stopped = false;
-  private resyncing = false;
   private consecutiveGaps = 0;
   private reconnectAttempts = 0;
   private reconnectCancel: (() => void) | null = null;
@@ -96,17 +96,11 @@ export class StreamController {
   start(): void {
     this.stopped = false;
     this.reconnectAttempts = 0;
-    this.update({
-      phase: "connecting",
-      stale: true,
-      lastError: null,
-    });
-    void this.requestResync();
+    this.requestResync(true);
   }
 
   stop(): void {
     this.stopped = true;
-    this.resyncing = false;
     this.clearReconnectTimer();
     this.closeStream();
     this.update({ phase: "stopped", stale: true });
@@ -117,7 +111,7 @@ export class StreamController {
   }
 
   refreshSnapshot(): void {
-    void this.requestResync();
+    this.requestResync();
   }
 
   private update(patch: Partial<StreamStatus>): void {
@@ -142,17 +136,52 @@ export class StreamController {
     }
   }
 
-  private openStream(): void {
+  private openStream(needsSnapshot: boolean): void {
     if (this.stopped) {
       return;
     }
     this.closeStream();
-    const generation = ++this.generation;
+    const generation = this.generation;
+    // The server has registered this subscription when onOpen fires. Fetch
+    // the baseline only then, retaining intervening events in wire order.
+    let buffered: SseEvent[] | null = needsSnapshot ? [] : null;
     let firstEvent = true;
+    const deliver = (event: SseEvent) => {
+      const first = firstEvent;
+      firstEvent = false;
+      this.handleEvent(event, first);
+    };
     const handlers: EventHandlers = {
-      onOpen: () => {
+      onOpen: async () => {
         if (this.stopped || generation !== this.generation) {
           return;
+        }
+        if (buffered !== null) {
+          let snapshot: SnapshotResponse;
+          try {
+            snapshot = await this.client.getSnapshot();
+          } catch (error) {
+            if (generation === this.generation) {
+              this.update({ lastError: errorMessage(error) });
+              this.handleStreamClosed(true);
+            }
+            return;
+          }
+          if (generation !== this.generation) return;
+          this.update({
+            epoch: snapshot.epoch,
+            revision: snapshot.revision,
+            lastEventId: snapshot.epoch === this.status.epoch ? this.status.lastEventId : null,
+            lastSyncAtMs: this.now(),
+          });
+          this.onSnapshot(snapshot);
+          const events = buffered;
+          buffered = null;
+          for (const event of events) {
+            if (generation !== this.generation) return;
+            deliver(event);
+          }
+          if (generation !== this.generation) return;
         }
         this.reconnectAttempts = 0;
         this.update({ phase: "live", stale: false, lastError: null });
@@ -161,9 +190,14 @@ export class StreamController {
         if (this.stopped || generation !== this.generation) {
           return;
         }
-        const first = firstEvent;
-        firstEvent = false;
-        this.handleEvent(event, first);
+        if (buffered === null) {
+          deliver(event);
+        } else if (buffered.length < MAX_BUFFERED_EVENTS) {
+          buffered.push(event);
+        } else {
+          this.update({ lastEventId: null, lastError: "Snapshot event buffer exhausted" });
+          this.handleStreamClosed(true);
+        }
       },
       onError: (error) => {
         if (this.stopped || generation !== this.generation) {
@@ -175,7 +209,7 @@ export class StreamController {
         if (this.stopped || generation !== this.generation) {
           return;
         }
-        this.handleStreamClosed();
+        this.handleStreamClosed(buffered !== null);
       },
     };
     this.subscription = this.client.openEvents(handlers, {
@@ -183,17 +217,17 @@ export class StreamController {
     });
   }
 
-  private handleStreamClosed(): void {
+  private handleStreamClosed(needsSnapshot: boolean): void {
     this.closeStream();
     this.update({ phase: "stale", stale: true });
     this.reconnectAttempts += 1;
-    if (this.reconnectAttempts > this.maxReconnectAttempts) {
+    if (!needsSnapshot && this.reconnectAttempts > this.maxReconnectAttempts) {
       this.reconnectAttempts = 0;
-      void this.requestResync();
+      this.requestResync();
       return;
     }
-    this.scheduleReconnect(this.reconnectAttempts, () => {
-      this.openStream();
+    this.scheduleReconnect(Math.min(this.reconnectAttempts, 5), () => {
+      this.openStream(needsSnapshot || this.status.lastEventId === null);
     });
   }
 
@@ -209,29 +243,38 @@ export class StreamController {
   }
 
   private handleEvent(event: SseEvent, first: boolean): void {
-    if (event.epoch !== this.status.epoch || !/^evt-[1-9][0-9]{0,18}$/.test(event.event_id)) {
-      void this.requestResync();
+    const epochChanged = event.epoch !== this.status.epoch;
+    if ((epochChanged && event.type !== "resync") || !/^evt-[1-9][0-9]{0,18}$/.test(event.event_id)) {
+      this.requestResync(epochChanged);
       return;
     }
     const incoming = BigInt(event.event_id.slice(4));
     if (incoming > MAX_I64) {
-      void this.requestResync();
+      this.requestResync(epochChanged);
       return;
     }
     const lastId = this.status.lastEventId;
-    if (lastId !== null) {
-      const last = BigInt(lastId.slice(4));
-      if (incoming <= last) {
-        return;
-      }
-      // Outside the replay ring, the server starts a resumed subscription
-      // with a full-state delta at its high-water ID. Only that first delta
-      // may bridge a gap. Other gaps must go through a fresh snapshot.
-      if (incoming !== last + 1n && !(first && event.type === "delta")) {
-        this.consecutiveGaps += 1;
-        void this.requestResync();
-        return;
-      }
+    const last = lastId !== null && !epochChanged ? BigInt(lastId.slice(4)) : null;
+    if (last !== null && incoming <= last) {
+      return;
+    }
+    if (event.type === "resync") {
+      // Outside the replay ring, Space can jump to its high-water ID.
+      // Consume it before reopening so the marker isn't replayed forever.
+      this.consecutiveGaps = 0;
+      this.update({
+        phase: "stale", stale: true, epoch: event.epoch,
+        revision: event.revision, lastEventId: event.event_id,
+      });
+      this.requestResync();
+      return;
+    }
+    // Only the first full-state delta on a resumed stream may bridge a
+    // data gap. Give replay one chance before dropping a stale cursor.
+    if (last !== null && incoming !== last + 1n && !(first && event.type === "delta")) {
+      this.consecutiveGaps += 1;
+      this.requestResync(this.consecutiveGaps > 1);
+      return;
     }
     this.consecutiveGaps = 0;
     this.update({
@@ -243,55 +286,18 @@ export class StreamController {
     this.onEvent(event);
   }
 
-  private async requestResync(): Promise<void> {
-    if (this.stopped || this.resyncing) {
+  private requestResync(resetCursor = false): void {
+    if (this.stopped) {
       return;
     }
-    this.resyncing = true;
+    if (resetCursor) this.consecutiveGaps = 0;
     this.clearReconnectTimer();
-    this.closeStream();
     this.update({
       phase: this.status.epoch === "" ? "connecting" : "stale",
       stale: true,
+      lastEventId: resetCursor ? null : this.status.lastEventId,
       lastError: null,
     });
-    try {
-      const snapshot = await this.client.getSnapshot();
-      if (this.stopped) {
-        return;
-      }
-      // Give ring replay one chance. A second gap without progress means
-      // the old cursor cannot be resumed; start clean from this snapshot.
-      const resetCursor = snapshot.epoch !== this.status.epoch || this.consecutiveGaps > 1;
-      if (resetCursor) {
-        this.consecutiveGaps = 0;
-      }
-      this.update({
-        epoch: snapshot.epoch,
-        revision: snapshot.revision,
-        lastEventId: resetCursor ? null : this.status.lastEventId,
-        lastSyncAtMs: this.now(),
-        lastError: null,
-      });
-      this.onSnapshot(snapshot);
-      this.reconnectAttempts = 0;
-      this.resyncing = false;
-      this.openStream();
-    } catch (error) {
-      if (this.stopped) {
-        return;
-      }
-      this.resyncing = false;
-      this.reconnectAttempts += 1;
-      this.update({
-        phase: "stale",
-        stale: true,
-        lastError: errorMessage(error),
-      });
-      const attempt = Math.min(this.reconnectAttempts, 5);
-      this.scheduleReconnect(attempt, () => {
-        void this.requestResync();
-      });
-    }
+    this.openStream(true);
   }
 }

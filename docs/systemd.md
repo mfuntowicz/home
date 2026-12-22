@@ -1,13 +1,14 @@
 # Systemd deployment (VENTUNO Q)
 
-This guide matches `deploy/systemd/` and `deploy/config/`. The board runs three
+This guide matches `deploy/systemd/` and `deploy/config/`. The board runs four
 services under separate OS identities:
 
 | Service | User | Group | Role |
 |---|---|---|---|
-| `homed` | `homed` | `home-ipc` (+`homed`) | Device identity, state, policy, SQLite, archives, IPC. |
+| `homed` | `homed` | `home-ipc` (+`homed`, `home-http-transport`) | Device identity, state, policy, SQLite, archives, IPC. |
 | `home-http-local` | `home-http-local` | `home-http-local` (+`home-ipc`) | Local HTTPS dashboard, WebAuthn, owner API. |
 | `home-http-connect` | `home-http-connect` | `home-http-connect` (+`home-ipc`) | Outbound WSS connector to one private Space. |
+| `home-http-transport` | `home-http-transport` | `home-http-transport` | Bounded outbound HTTP/TLS transport for LAN/device drivers over a Unix socket. |
 
 Use systemd with `LoadCredential=` and the `%d` credential-directory specifier
 (systemd 247 or newer). The optional archive/inference workers get dedicated
@@ -33,10 +34,15 @@ sudo install -d -o root -g home-ipc -m 0710 /etc/home
 sudo install -d -o root -g root -m 0700 /etc/home/tls /etc/home/credentials
 ```
 
-The three service users can traverse `/etc/home` but cannot list or modify it.
+The service users can traverse `/etc/home` but cannot list or modify it.
 Only the system manager needs to read the TLS and connector credential sources.
 The connector needs no writable state. `StateDirectory=home-http-local` also
 creates or corrects the dashboard's private state directory at service start.
+The transport service uses `RuntimeDirectory=home-http-transport` (mode 0750,
+owned by `home-http-transport:home-http-transport`); `homed` is added to that
+private group by `home-users.conf` solely to traverse the directory and connect
+to the socket. Existing installations must re-run `systemd-sysusers` (or add
+the group membership and restart services).
 
 ## 2. Install binaries and the UI
 
@@ -66,9 +72,11 @@ sudo install -m 0640 -o root -g homed deploy/config/rules.json.example /etc/home
 sudo install -m 0600 deploy/config/homed.env.example /etc/home/homed.env
 sudo install -m 0600 deploy/config/home-http-local.env.example /etc/home/home-http-local.env
 sudo install -m 0600 deploy/config/home-http-connect.env.example /etc/home/home-http-connect.env
+sudo install -m 0600 deploy/config/home-http-transport.env.example /etc/home/home-http-transport.env
+id -u homed
 id -u home-http-local
 id -u home-http-connect
-sudoedit /etc/home/homed.env /etc/home/homed.json /etc/home/rules.json
+sudoedit /etc/home/homed.env /etc/home/home-http-transport.env /etc/home/homed.json /etc/home/rules.json
 ```
 
 - `homed.env` supplies the numeric peer UIDs used by `homed.service`
@@ -159,10 +167,12 @@ able to update this file after verification. Never give it to the connector.
 ## 4. Install and start units
 
 ```sh
+sudo install -m 0644 deploy/systemd/home-http-transport.service /etc/systemd/system/home-http-transport.service
 sudo install -m 0644 deploy/systemd/homed.service /etc/systemd/system/homed.service
 sudo install -m 0644 deploy/systemd/home-http-local.service /etc/systemd/system/home-http-local.service
 sudo install -m 0644 deploy/systemd/home-http-connect.service /etc/systemd/system/home-http-connect.service
 sudo systemctl daemon-reload
+sudo systemctl enable --now home-http-transport.service
 sudo systemctl enable --now homed.service
 sudo systemctl enable --now home-http-local.service
 sudo systemctl enable --now home-http-connect.service   # only after local approval
@@ -196,6 +206,16 @@ bind each identity to a fixed handler set:
 A wrong-UID peer is closed before dispatch. The remote socket derives its origin
 from the socket and ignores supplied roles, local flags and device IPs.
 
+`home-http-transport` creates `/run/home-http-transport/transport.sock` (mode
+0660, directory 0750) and accepts only the configured
+`HOME_HTTP_TRANSPORT_PEER_UID` (the `homed` UID) over the Unix socket. `homed`
+connects to it via `HOME_TRANSPORT_SOCKET`; no inbound network listener or
+generic outbound proxy is exposed. Device TLS identity is bound per request to
+the vendor certificate CN/SAN; metadata destinations and redirects are rejected.
+For a vendor LAN leaf sent without its issuer, TLS verifies validity, exact
+identity and key possession but not an independent vendor CA chain — see
+[hardware-matrix.md](hardware-matrix.md).
+
 ## 6. Hardening applied by the units
 
 The units use:
@@ -216,8 +236,9 @@ Board-specific guidance (verify on the actual board):
 
 - **BlueZ system bus:** allow the `homed` user only the required `org.bluez`
   operations via a D-Bus system policy drop-in; do not expose D-Bus to the
-  dashboard and do not grant raw Bluetooth privileges. This environment had no
-  adapter, so the exact policy is unverified.
+  dashboard and do not grant raw Bluetooth privileges. Real BlueZ discovery and
+  GetManagedObjects were verified on the board in a user process; the systemd
+  D-Bus policy drop-in itself was not installed/verified on the board.
 - **Egress/LAN restrictions:** enforce with OS firewall controls (nftables on the
   board): `home-http-connect` may initiate only WSS to the configured Space host
   on port 443; `homed` may reach only owner-approved LAN interfaces/ports for the

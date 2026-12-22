@@ -15,13 +15,14 @@ import os
 import shutil
 import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from harness_db import open_readonly
 
 REPO = Path(__file__).resolve().parent.parent
 HOMED = REPO / "zig-out" / "bin" / "homed"
@@ -262,12 +263,8 @@ def wait_until(predicate, timeout, label, interval=0.05):
     raise ExitTestFailure(f"timed out waiting for {label}: last={last_value!r}")
 
 
-def db_connect(db_path):
-    return sqlite3.connect(str(db_path), timeout=5.0)
-
-
 def db_device_capability_map(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         rows = conn.execute(
             "SELECT d.external_device_id, c.kind, c.endpoint, lower(hex(c.id)) "
@@ -279,7 +276,7 @@ def db_device_capability_map(db_path):
 
 
 def db_latest_outcome(db_path):
-    conn = db_connect(db_path)
+    conn = open_readonly(db_path, timeout=5.0)
     try:
         row = conn.execute(
             "SELECT status, outcome_redacted_json FROM commands ORDER BY rowid DESC LIMIT 1;"

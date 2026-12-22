@@ -777,6 +777,31 @@ test "SSDP LOCATION validation applies per-integration protocol and port policy"
     try std.testing.expectEqual(@as(usize, 1), engine.candidateCount());
 }
 
+test "canonical Hue locator prefers the board ULA and does not authorize link-local IPv4" {
+    const allocator = std.testing.allocator;
+    const interfaces = [_]h.Interface{.{ .name = "eth0" }};
+    const ula = "fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f";
+    const ipv4 = "169.254.10.59";
+    var engine = d.Engine.init(allocator, .{
+        .interfaces = &interfaces,
+        .enabled_integrations = &.{"hue"},
+        .index = .{ .mdns = &.{.{ .service = "_hue._tcp.local.", .driver_id = "hue", .driver_index = 0 }} },
+        .policy = .{ .allowed_interfaces = &interfaces, .allowed_ports = &.{d.PortRange.single(443)}, .allowed_protocols = &.{.https} },
+    });
+    defer engine.deinit();
+    const ad = mdnsAd(&.{ ipv4, ula, "fe80::2", "8.8.8.8" }, "Hue", 443, "bridgeid=ecb5fafffea3102f", 0);
+    _ = try engine.onAdvertisement(ad);
+    var snapshot = try engine.snapshot(allocator);
+    defer snapshot.deinit();
+    const addresses = snapshot.items[0].advertisement.addresses;
+    try std.testing.expectEqualStrings(ula, addresses[0]);
+    try engine.validateDestinationForIntegration("hue", .{ .protocol = .https, .interface = "eth0", .address = addresses[0] });
+    try std.testing.expectError(error.LinkLocalBlocked, engine.validateDestinationForIntegration("hue", .{ .protocol = .https, .interface = "eth0", .address = ipv4 }));
+    var reversed = ad;
+    reversed.addresses = &.{ "8.8.8.8", "fe80::2", ula, ipv4 };
+    try std.testing.expectEqual(d.IngestStatus.duplicate_rate_limited, (try engine.onAdvertisement(reversed)).status);
+}
+
 test "duplicate announcements dedup, rate limit, mDNS parsing and cross-protocol separation" {
     const allocator = std.testing.allocator;
     const interfaces = [_]h.Interface{.{ .name = "eth0", .index = 2 }};
@@ -1402,6 +1427,17 @@ test "changed-endpoint claims gate credential reuse until verified" {
     try std.testing.expect(!updated.endpoint_verification_required);
     try std.testing.expectEqual(@as(usize, 1), tally.count(.locator_updated));
     snapshot.deinit();
+    // At boot a known locator is seeded with the external ID for a label.
+    // A real DNS-SD label and additional addresses are not a new TLS peer.
+    const expanded = mdnsAd(&.{ "169.254.10.59", "192.168.1.11", "192.168.1.99" }, "Hue Bridge", 443, "id=42", 0);
+    _ = try engine.onAdvertisement(expanded);
+    try std.testing.expect(engine.credentialReuseAllowed(key));
+    snapshot = try engine.snapshot(allocator);
+    const pinned = snapshot.findKey(key).?;
+    try std.testing.expect(pinned.pending_advertisement == null);
+    try std.testing.expectEqual(@as(usize, 1), pinned.advertisement.addresses.len);
+    try std.testing.expectEqualStrings("192.168.1.99", pinned.advertisement.addresses[0]);
+    snapshot.deinit();
 
     // Verifying a fresh candidate never auto-grants remote control.
     engine.tickAt(6000);
@@ -1583,6 +1619,89 @@ test "builtin codec backend builds targeted mDNS and SSDP queries" {
     try std.testing.expect(search == .request);
     try std.testing.expectEqualStrings("urn:hue:device:1", search.request.st);
     try std.testing.expectEqualStrings("eth0", ssdp_recorder.packets.items[0].interface);
+}
+
+test "production multicast backend sends declared queries, receives datagrams on loopback and closes" {
+    const linux = std.os.linux;
+    const allocator = std.testing.allocator;
+    const interfaces = [_]h.Interface{.{ .name = "lo" }};
+    const services = [_][]const u8{"_hue._tcp.local."};
+    const targets = [_][]const u8{"urn:hue:device:1"};
+    const Capture = struct {
+        kind: d.BackendKind,
+        query: []const u8,
+        reply: []const u8,
+        got_query: bool = false,
+        got_reply: bool = false,
+
+        fn emit(ptr: *anyopaque, event: d.BackendEvent) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const packet = switch (event) {
+                .mdns_packet => |p| if (self.kind == .builtin_mdns and std.mem.eql(u8, p.interface, "lo")) p.data else return error.InvalidResponse,
+                .ssdp_message => |p| if (self.kind == .ssdp and std.mem.eql(u8, p.interface, "lo")) p.data else return error.InvalidResponse,
+                else => return error.InvalidResponse,
+            };
+            if (std.mem.eql(u8, packet, self.query)) self.got_query = true;
+            if (std.mem.eql(u8, packet, self.reply)) self.got_reply = true;
+        }
+    };
+    const mdns_reply = try buildMdnsFixture(allocator, 60);
+    defer allocator.free(mdns_reply);
+    for ([_]d.BackendKind{ .builtin_mdns, .ssdp }) |kind| {
+        var sockets = d.backend.SocketBackend.init(allocator, kind);
+        const backend = sockets.asBackend();
+        defer backend.stop();
+        try backend.start(&.{ .interfaces = &interfaces, .mdns_services = &services, .ssdp_types = &targets });
+        const query = if (kind == .builtin_mdns) try d.mdns.buildQuery(allocator, &services) else try d.ssdp.buildSearch(allocator, targets[0], 1);
+        defer allocator.free(query);
+        var capture = Capture{
+            .kind = kind, .query = query,
+            .reply = if (kind == .builtin_mdns) mdns_reply else "HTTP/1.1 200 OK\r\nST: urn:hue:device:1\r\nUSN: uuid:bridge\r\n\r\n",
+        };
+        const sink = d.BackendEventSink{ .ptr = &capture, .emit_fn = Capture.emit };
+        try backend.poll(1, sink);
+        try std.testing.expect(!capture.got_query and !capture.got_reply);
+        try backend.refresh(&.{ .interfaces = &interfaces, .mdns_services = &services, .ssdp_types = &targets, .deadline_mono_ms = 10_000 });
+        const fd = sockets.sockets[0].fd;
+        // Multicast on lo rather than unicast to a shared DNS/SSDP port:
+        // parallel listeners must each receive the fixture, not steal it.
+        const group: [4]u8 = if (kind == .builtin_mdns) .{ 224, 0, 0, 251 } else .{ 239, 255, 255, 250 };
+        const loopback = linux.sockaddr.in{
+            .addr = @bitCast(group),
+            .port = std.mem.nativeToBig(u16, if (kind == .builtin_mdns) 5353 else 1900),
+        };
+        try std.testing.expectEqual(capture.reply.len, linux.sendto(fd, capture.reply.ptr, capture.reply.len, 0, @ptrCast(&loopback), @sizeOf(linux.sockaddr.in)));
+        var readable = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        for (0..4) |_| {
+            if (linux.poll(&readable, readable.len, 100) != 1) break;
+            try backend.poll(2, sink);
+            if (capture.got_query and capture.got_reply) break;
+        }
+        try std.testing.expect(capture.got_query and capture.got_reply);
+        backend.stop();
+        var addr: linux.sockaddr = undefined;
+        var len: linux.socklen_t = @sizeOf(linux.sockaddr);
+        try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.getsockname(fd, &addr, &len)));
+        try backend.poll(3, sink);
+    }
+}
+
+test "invalid discovery interface fails closed and retries with backoff rather than every tick" {
+    var sockets = d.backend.SocketBackend.init(std.testing.allocator, .builtin_mdns);
+    var engine = d.Engine.init(std.testing.allocator, .{
+        .now_mono_ms = 1,
+        .interfaces = &.{.{ .name = "lo", .index = std.math.maxInt(u32) }},
+        .enabled_integrations = &.{"hue"},
+        .index = .{ .mdns = &.{.{ .service = "_hue._tcp.local.", .driver_id = "hue", .driver_index = 0 }} },
+        .backends = &.{sockets.asBackend()},
+    });
+    defer engine.deinit();
+    engine.tickAt(1);
+    engine.tickAt(51);
+    try std.testing.expectEqual(@as(u64, 1), engine.stats.backend_errors);
+    try std.testing.expectEqual(@as(usize, 0), sockets.count);
+    engine.tickAt(30_001);
+    try std.testing.expectEqual(@as(u64, 2), engine.stats.backend_errors);
 }
 
 test "system DNS-SD browser is preferred when the probe succeeds, with builtin fallback" {

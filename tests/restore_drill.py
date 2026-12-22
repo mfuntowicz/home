@@ -37,6 +37,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from harness_db import open_readonly
+
 REPO = Path(__file__).resolve().parent.parent
 HOMED = REPO / "zig-out" / "bin" / "homed"
 BRIDGE_ID = "001788fffe123456"
@@ -376,14 +378,8 @@ def advance(paths, utc_ms, lamp=None, motion=None, lux=None):
         mutate_state(paths, lamp=lamp, motion=motion, lux=lux)
 
 
-def db_connect(path, readonly=False):
-    if readonly:
-        return sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, timeout=10.0)
-    return sqlite3.connect(str(path), timeout=10.0)
-
-
 def db_scalar(path, sql, params=()):
-    conn = db_connect(path)
+    conn = open_readonly(path)
     try:
         row = conn.execute(sql, params).fetchone()
         return row[0] if row else None
@@ -393,7 +389,7 @@ def db_scalar(path, sql, params=()):
 
 def integrity_ok(path):
     try:
-        conn = db_connect(path, readonly=True)
+        conn = open_readonly(path)
         try:
             rows = conn.execute("PRAGMA integrity_check;").fetchall()
             return rows == [("ok",)]
@@ -414,7 +410,7 @@ def backup_instance(paths, backup_dir):
     backup_spool.mkdir()
 
     # SQLite online backup API: consistent snapshot (never a raw live copy).
-    src = sqlite3.connect(str(paths["db"]), timeout=10.0)
+    src = open_readonly(paths["db"])
     dst = sqlite3.connect(str(backup_db))
     try:
         src.backup(dst)
@@ -428,7 +424,7 @@ def backup_instance(paths, backup_dir):
     shutil.copyfile(paths["secrets"], backup_secrets)
     os.chmod(backup_secrets, 0o600)
 
-    conn = sqlite3.connect(str(paths["db"]), timeout=10.0)
+    conn = open_readonly(backup_db)
     try:
         rows = conn.execute(
             "SELECT id, stream, day_utc, part, byte_length, row_count, sha256_hex, status, spool_path "
@@ -515,7 +511,7 @@ def verify_backup(backup_dir):
     if db_path.stat().st_size != db_entry.get("size") or sha256_file(db_path) != db_entry.get("sha256"):
         raise RestoreError("corrupt backup database: digest or size mismatch")
     try:
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=10.0)
+        conn = open_readonly(db_path)
         try:
             rows = conn.execute("PRAGMA integrity_check;").fetchall()
             if rows != [("ok",)]:
@@ -671,7 +667,7 @@ def snapshot_fingerprint(snapshot):
 
 
 def db_fingerprint(db_path):
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn = open_readonly(db_path)
     try:
         device_ids = sorted(row[0].hex() for row in conn.execute("SELECT id FROM devices WHERE tombstoned = 0;"))
         capability_ids = sorted(row[0].hex() for row in conn.execute("SELECT id FROM capabilities WHERE tombstoned = 0;"))
@@ -778,7 +774,7 @@ def main():
             "sealed local archive job",
         )
         def sealed_spool_files_present():
-            conn = db_connect(origin["db"], readonly=True)
+            conn = open_readonly(origin["db"])
             try:
                 rows = conn.execute(
                     "SELECT id FROM archive_jobs WHERE status = 'sealed';"
