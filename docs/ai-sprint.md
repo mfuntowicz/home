@@ -152,4 +152,4 @@ Derived from LFM3-Omni pinned config and sources: `config.json` (revision `481be
 ## Commit log
 
 - `f380deb` `feat: add native inference engine foundation` — G0 engine/tensor/GGUF, CPU arena/pool/kernels/bench, voice boundary and manifest, dual-review fixes, sprint evidence.
-- Next commit: G0/G1 plan refresh — defer wake/Silero to late G4W/G4V, remove zztok license blocker, pin `hey_jarvis_v0.1` candidate, freeze LFM3-Omni operator inventory, update manifest/tests.
+- `578b946` `docs: defer wake/VAD gates and inventory LFM3 operators` — defer wake/Silero to late G4W/G4V, remove zztok license blocker, pin `hey_jarvis_v0.1` candidate, freeze LFM3-Omni operator inventory, update manifest/tests.
