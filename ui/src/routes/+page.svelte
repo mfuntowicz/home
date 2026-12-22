@@ -234,6 +234,9 @@
     </div>
     {#if session}
       <div class="row">
+        {#if !summary.localSession}
+          <a class="hearth-link" href="/hearth/">Hearth</a>
+        {/if}
         <div class={status.stale ? "stream-state stale" : "stream-state live"}>
           <span>
             {status.phase}
@@ -452,6 +455,18 @@
   .session-kind {
     color: #4a5868;
     font-size: 0.9rem;
+  }
+
+  .hearth-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 34px;
+    padding: 0 0.75rem;
+    border-radius: 999px;
+    background: #2755a2;
+    color: #f2f7ff;
+    font-weight: 600;
+    text-decoration: none;
   }
 
   .stream-state span {

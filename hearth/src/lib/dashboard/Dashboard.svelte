@@ -59,6 +59,7 @@
     onChoose={date => session.selectForecast(date)}
     {instant}
     updatedAt={session.domain.serverTime}
+    source={session.gateway.kind === 'fixture' ? 'Demo' : 'Live'}
   />
   <HousePanel
     domain={session.domain}
@@ -98,6 +99,7 @@
     <SuggestionCard
       suggestion={session.activeSuggestion}
       disabled={!session.domain.writable}
+      source={session.gateway.kind === 'fixture' ? 'Demo' : 'Live'}
       onApply={() => session.applySuggestion()}
       onDismiss={() => session.dismissSuggestion()}
     />
@@ -106,5 +108,5 @@
 
 <footer>
   <SceneBar disabled={!session.domain.writable} selectedScene={session.ui.scenePreset} onScene={sceneId => session.applyScene(sceneId)} />
-  <ActionFeedback message={session.ui.message} />
+  <ActionFeedback message={session.ui.message} mode={session.gateway.kind === 'fixture' ? 'Simulated home' : 'Ventuno read-only'} />
 </footer>

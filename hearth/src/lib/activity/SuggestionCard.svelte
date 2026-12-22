@@ -1,7 +1,7 @@
 <script>
   import {BrainCircuit} from '@lucide/svelte'
   import {tick} from 'svelte'
-  let {suggestion = null, disabled = false, onApply, onDismiss} = $props()
+  let {suggestion = null, disabled = false, source = 'Demo', onApply, onDismiss} = $props()
   let heading = $state(null)
 
   async function advance(action) {
@@ -12,7 +12,7 @@
 </script>
 
 <div class="tip">
-  <h2 tabindex="-1" bind:this={heading}><BrainCircuit /> AI suggestion <small>Demo</small></h2>
+  <h2 tabindex="-1" bind:this={heading}><BrainCircuit /> AI suggestion <small>{source}</small></h2>
   {#if suggestion}
     <p>{suggestion.text}</p>
     <div>

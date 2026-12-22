@@ -22,6 +22,13 @@ COPY protocol/ /build/protocol/
 COPY ui/ ./
 RUN bun run build
 
+FROM oven/bun:1.5.0 AS hearth
+WORKDIR /build/hearth
+COPY hearth/package.json hearth/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY hearth/ ./
+RUN bun --bun vite build --base=/hearth/
+
 FROM rust:1.100.0-bookworm AS rust
 ENV CARGO_TERM_COLOR=never
 RUN apt-get update \
@@ -41,6 +48,7 @@ RUN apt-get update \
     && useradd --system --gid home --home-dir /nonexistent --shell /usr/sbin/nologin home
 COPY --from=rust /build/target/release/home-http /opt/home/bin/home-http
 COPY --from=ui /build/ui/build /opt/home/ui/build
+COPY --from=hearth /build/hearth/dist /opt/home/ui/build/hearth
 USER home
 EXPOSE 7860
 ENV HOME_HTTP_MODE=space \

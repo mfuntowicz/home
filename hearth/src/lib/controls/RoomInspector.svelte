@@ -114,7 +114,7 @@
       <small class="unavailable">Climate unavailable</small>
     {/if}
     {#if !domain.writable}
-      <small class="unavailable">Inspect only · waiting for the home connection</small>
+      <small class="unavailable">{domain.connected ? 'Inspect only · live read-only' : 'Inspect only · waiting for the home connection'}</small>
     {:else if [related.light,related.cover,related.climate].some(entity => entity?.reported.quality === 'stale')}
       <small class="unavailable">Stale device readings · affected controls disabled</small>
     {/if}

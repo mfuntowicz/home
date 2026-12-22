@@ -62,11 +62,16 @@ own build steps:
 1. UI stage (`oven/bun:1.5.0`): `bun install --frozen-lockfile` + `bun run build`
    from `ui/` with the sibling `protocol/` fixtures produces the same static
    site the local service serves. Host `node_modules` are excluded.
-2. Rust stage (`rust:1.100.0-bookworm`): `cargo build --release --locked` from
+2. Hearth stage (`oven/bun:1.5.0`): builds `hearth/` with `--base=/hearth/` so
+   the read-only Ventuno projection is available under `/hearth/` alongside the
+   classic dashboard at `/`. Hearth fetches the same-origin `/v1/session`,
+   `/v1/snapshot` and `/v1/events` endpoints and reports commands as read-only
+   while the Space `remote_view` feature set is active.
+3. Rust stage (`rust:1.100.0-bookworm`): `cargo build --release --locked` from
    the workspace produces `home-http`.
-3. Runtime stage (`debian:bookworm-slim`): non-root `home` user, binary at
-   `/opt/home/bin/home-http`, static files at `/opt/home/ui/build`, listens on
-   port 7860.
+4. Runtime stage (`debian:bookworm-slim`): non-root `home` user, binary at
+   `/opt/home/bin/home-http`, static files at `/opt/home/ui/build` with Hearth
+   at `/opt/home/ui/build/hearth`, listens on port 7860.
 
 Build from the repository root:
 

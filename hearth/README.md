@@ -82,4 +82,18 @@ All readings, calendar entries, forecasts and device states are synthetic fixtur
 
 ## Remaining boundaries
 
-The simulator has no live Rust/Zig transport, authenticated sessions, durable journal, real device confirmation, persistent activity data or live weather/calendar providers. Forecast details contain only the daily fixture metrics. The model pipeline expects rectified traces and explicit registration; it does not infer plans from images, certify alignment, model holes or import a measured house into the renderer. Real touch, browser/theme and performance comparisons still require device verification.
+When served by the private Home Space at `/hearth/`, Hearth probes the
+same-origin `/v1/session` endpoint. After Hugging Face sign-in it loads the
+Space's filtered Ventuno replica from `/v1/snapshot` and `/v1/events` in
+read-only mode, mapping live areas, lights, covers, climate, sensors and solar
+signals into the fixed house model. Commands stay disabled while the Space
+exposes only `remote_view`. Vite dev and the offline artifact have no `/v1`
+backend and continue to use the in-memory fixture gateway.
+
+Outside the Space read-only projection, the simulator has no live Rust/Zig
+transport, durable journal, real device confirmation, persistent activity data
+or live weather/calendar providers. Forecast details contain only the daily
+fixture metrics. The model pipeline expects rectified traces and explicit
+registration; it does not infer plans from images, certify alignment, model
+holes or import a measured house into the renderer. Real touch, browser/theme
+and performance comparisons still require device verification.

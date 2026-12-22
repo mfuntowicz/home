@@ -419,6 +419,7 @@ export function validateSnapshot(value, path = 'snapshot') {
   validateForecast(value.forecast, path + '.forecast')
   validateActivityCollections(value)
   if (typeof value.connected !== 'boolean') fail('expected boolean', path + '.connected')
+  if (value.writable !== undefined && typeof value.writable !== 'boolean') fail('expected boolean', path + '.writable')
   return value
 }
 

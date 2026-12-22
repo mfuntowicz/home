@@ -60,7 +60,7 @@ export function applySnapshot(state, unknownSnapshot) {
     ...state,
     status: snapshot.connected ? 'ready' : 'offline',
     connected: snapshot.connected,
-    writable: snapshot.connected,
+    writable: snapshot.connected && snapshot.writable !== false,
     needsResync: false,
     error: null,
     generation: state.generation + 1,
