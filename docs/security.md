@@ -107,12 +107,23 @@ For actions needing stronger assurance, require a separate trusted confirmation
 surface showing the exact target and operation, or keep those actions local. Do
 not claim end-to-end command integrity against a compromised UI.
 
-The LAN device transport (`home-http transport`) accepts a self-signed vendor
-leaf whose issuer is not sent only when its exact CN/SAN matches the request's
-`tls_external_id`; it verifies validity, identity and TLS key possession but not
-an independent vendor CA chain. A network attacker able to impersonate the
-device identity could therefore pass this check unless certificate pinning is
-added. Public/cloud requests use WebPKI validation, redirects are not followed,
+The LAN device transport (`home-http transport`) has two distinct TLS trust
+models. Both check certificate dates and TLS proof of private-key possession:
+
+- For devices such as Hue, the leaf's CN and any SANs must match the requested
+  `tls_external_id` exactly. This does not pin the certificate or require an
+  independent vendor CA chain. An attacker with another certificate and key
+  claiming the same identity could impersonate the device.
+- **UniFi Network and Protect** require the owner-pinned SHA-256 digest of the
+  exact DER leaf instead of checking its CN/SAN or CA chain. No HTTP bytes,
+  including `X-API-KEY`, are sent until the pinned handshake succeeds. There is
+  no unpinned fallback. Verify the [fingerprint independently](hardware-matrix.md#unifi-setup-and-hardware-checks)
+  at setup and on every renewal. Pinning an attacker's certificate or losing
+  control of the pinned private key can expose the API key. The gateway `_id`
+  or recorder `nvr.id` is checked in the response **after** sending the key;
+  that application identity cannot protect against a bad pin.
+
+Public/cloud requests use WebPKI validation, redirects are not followed,
 metadata destinations are rejected, and Space/connector modes remain TLS 1.3
 only. SmartThings DTLS additionally requires a locally verified OCF server chain
 and passes only the enrolled `di` identity into the driver.
@@ -120,7 +131,8 @@ and passes only the enrolled `di` identity into the driver.
 Additional known gaps: real HF Bucket/Xet deployment, real private Space
 OIDC/header forwarding, physical Hue button pairing/actuation, physical BLE
 battery GATT, Somfy/Daikin hardware, full SmartThings driver hardware writes,
-NPU/GenieX inference, and systemd unit
+UniFi Network and Protect hardware (synthetic fixtures only; no live API-key,
+firmware or event validation), NPU/GenieX inference, and systemd unit
 installation/hardening on the board. AArch64 builds/tests, io_uring selection,
 measurement/restore runs, real Hue discovery/TLS identity transport and real
 BlueZ discovery were verified on the board. See

@@ -251,7 +251,6 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
     const WRINKLE: &str = "washer-1/main/wrinkle_prevention";
     const SANITIZE: &str = "washer-1/main/sanitize";
     const REMOTE_CONTROL: &str = "washer-1/main/machine_remote_control";
-    const SECONDS: &str = "washer-1/main/seconds";
     let base = |target: &str, kind: &str, unit: &str, access: &str| Descriptor {
         target: target.to_string(),
         device_id: WASHER.to_string(),
@@ -263,6 +262,14 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
         step: None,
         precision: None,
         enum_values: None,
+    };
+    // Exercise numeric units independently of the read-only kinds that use them.
+    let bounded_integer = |unit: &str| Descriptor {
+        min: Some(0),
+        max: Some(3_600),
+        step: Some(1),
+        precision: Some(0),
+        ..base(&format!("{WASHER}/main/{unit}"), "brightness", unit, "read_write")
     };
     let snapshot = snapshot_envelope(
         "boot-6dd9",
@@ -303,15 +310,10 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
             base(WRINKLE, "wrinkle_prevention", "boolean", "read_write"),
             base(SANITIZE, "sanitize", "boolean", "read_write"),
             base(REMOTE_CONTROL, "machine_remote_control", "boolean", "read"),
-            // Unit validation is descriptor-driven: a writable seconds capability
-            // accepts bounded integers and rejects other JSON types before dispatch.
-            Descriptor {
-                min: Some(0),
-                max: Some(3_600),
-                step: Some(1),
-                precision: Some(0),
-                ..base(SECONDS, "brightness", "seconds", "read_write")
-            },
+            bounded_integer("seconds"),
+            bounded_integer("count"),
+            bounded_integer("Mbps"),
+            bounded_integer("mbps"),
         ],
         vec![],
     );
@@ -335,23 +337,31 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
         .await
     };
 
-    let (status, _, body) = post("seconds-valid", SECONDS, json!(120)).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let command = commands.try_recv().expect("dispatched seconds command");
-    assert_eq!(command.target, SECONDS);
-    assert_eq!(command.value, TypedValue::Int(120));
-    wait_command_status(&env, &session, "seconds-valid", "confirmed").await;
-    env.clock.advance(300);
-    for (id, value) in [
-        ("seconds-low", json!(-1)),
-        ("seconds-high", json!(3_601)),
-        ("seconds-string", json!("120")),
-        ("seconds-null", json!(null)),
-    ] {
-        let (status, _, body) = post(id, SECONDS, value).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
-        assert_error_shape(&body, "invalid_value");
+    for unit in ["seconds", "count", "Mbps"] {
+        let target = format!("{WASHER}/main/{unit}");
+        let id = format!("{unit}-valid");
+        let (status, _, body) = post(&id, &target, json!(120)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{id}: {body}");
+        let command = commands.try_recv().expect("dispatched integer command");
+        assert_eq!(command.target, target);
+        assert_eq!(command.value, TypedValue::Int(120));
+        wait_command_status(&env, &session, &id, "confirmed").await;
+        env.clock.advance(300);
+        for (suffix, value) in [
+            ("low", json!(-1)),
+            ("high", json!(3_601)),
+            ("string", json!("120")),
+            ("null", json!(null)),
+        ] {
+            let id = format!("{unit}-{suffix}");
+            let (status, _, body) = post(&id, &target, value).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+            assert_error_shape(&body, "invalid_value");
+        }
     }
+    let (status, _, body) = post("wrong-case", "washer-1/main/mbps", json!(120)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_error_shape(&body, "invalid_value");
 
     for (id, action) in [
         ("action-start", "start"),
@@ -410,6 +420,95 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
         assert_error_shape(&body, "forbidden");
     }
     assert!(commands.try_recv().is_err(), "invalid or read-only commands must not dispatch");
+}
+
+#[tokio::test]
+async fn network_descriptor_kinds_and_units_are_read_only() {
+    let bytes = read_fixture("ipc/valid/snapshot-unifi.json");
+    let snapshot = ipc_client::parse_frame(&bytes).expect("UniFi board snapshot");
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let handler: FrameHandler = Arc::new(move |request, _peer| {
+        if let EnvelopeBody::Command(command) = request.body {
+            tx.send(command).unwrap();
+        }
+    });
+    let mut env = TestEnv::new("api-network-descriptors", handler).await;
+    env.connect_and_snapshot(Some(snapshot)).await;
+    let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
+
+    let (status, _, response) = env.send_json(Method::GET, "/v1/snapshot", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    validate_with_schema("api-responses.schema.json", &response).expect("browser snapshot");
+    let wire: Value = serde_json::from_slice(&bytes).unwrap();
+    for field in ["epoch", "revision", "areas", "devices", "descriptors", "observations"] {
+        assert_eq!(response[field], wire["body"][field], "changed {field} in HTTP projection");
+    }
+
+    let committed = env.ipc.snapshot().expect("UniFi snapshot committed");
+    for (kind, unit) in [
+        ("device_status", "symbol"),
+        ("wan_status", "symbol"),
+        ("client_count", "count"),
+        ("port_state", "symbol"),
+        ("link_speed", "Mbps"),
+        ("recording_state", "symbol"),
+        ("event", "boolean"),
+    ] {
+        let descriptor = committed.descriptors.iter().find(|d| d.kind == kind).expect(kind);
+        assert_eq!(descriptor.unit, unit, "{kind}");
+        assert_eq!(descriptor.access, "read", "{kind}");
+        let observation = committed.observations.iter()
+            .find(|o| o.target == descriptor.target).expect(kind);
+        assert_eq!(observation.device_id, descriptor.device_id, "{kind}");
+        let value = serde_json::to_value(&observation.value).unwrap();
+        let id = format!("{kind}-read-only");
+        let (status, _, body) = env
+            .send_json(
+                Method::POST,
+                "/v1/commands",
+                Some(&session),
+                Some(command_json(&id, &descriptor.target, value)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
+        assert_error_shape(&body, "forbidden");
+    }
+    assert!(commands.try_recv().is_err(), "read-only network commands must not dispatch");
+}
+
+#[tokio::test]
+async fn forged_unifi_access_and_units_cannot_enable_local_commands() {
+    let mut snapshot = ipc_client::parse_frame(&read_fixture("ipc/valid/snapshot-unifi.json")).unwrap();
+    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else { unreachable!() };
+    for descriptor in &mut data.descriptors {
+        // The event's null value would be a valid action. A forged generic
+        // numeric unit must not turn a link speed into a writable setting.
+        descriptor.access = if descriptor.kind == "event" { "action" } else { "read_write" }.into();
+        if descriptor.kind == "link_speed" {
+            descriptor.unit = "percent".into();
+        }
+    }
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let handler: FrameHandler = Arc::new(move |request, peer| {
+        if let EnvelopeBody::Command(command) = request.body {
+            peer.send(&result_envelope(&request.request_id, &command.command_id, "confirmed"));
+            tx.send(command).unwrap();
+        }
+    });
+    let mut env = TestEnv::new("api-forged-unifi", handler).await;
+    env.connect_and_snapshot(Some(snapshot)).await;
+    let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
+    let committed = env.ipc.snapshot().expect("forged snapshot committed");
+    for descriptor in &committed.descriptors {
+        let observation = committed.observations.iter()
+            .find(|o| o.target == descriptor.target).expect(&descriptor.kind);
+        let value = serde_json::to_value(&observation.value).unwrap();
+        let request = command_json(&descriptor.kind, &descriptor.target, value);
+        let (status, _, body) = env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{}: {body}", descriptor.kind);
+        assert_error_shape(&body, "forbidden");
+    }
+    assert!(commands.try_recv().is_err(), "forged UniFi commands must not dispatch");
 }
 
 #[tokio::test]

@@ -67,7 +67,14 @@ export type DescriptorKind =
   | "machine_action"
   | "wrinkle_prevention"
   | "sanitize"
-  | "machine_remote_control";
+  | "machine_remote_control"
+  | "device_status"
+  | "wan_status"
+  | "client_count"
+  | "port_state"
+  | "link_speed"
+  | "recording_state"
+  | "event";
 
 export interface Area {
   id: string;

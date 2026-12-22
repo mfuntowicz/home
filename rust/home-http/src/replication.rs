@@ -761,6 +761,13 @@ const DESCRIPTOR_KINDS: &[&str] = &[
     "wrinkle_prevention",
     "sanitize",
     "machine_remote_control",
+    "device_status",
+    "wan_status",
+    "client_count",
+    "port_state",
+    "link_speed",
+    "recording_state",
+    "event",
 ];
 
 fn validate_descriptor(descriptor: &Descriptor) -> Result<(), ReplicationError> {

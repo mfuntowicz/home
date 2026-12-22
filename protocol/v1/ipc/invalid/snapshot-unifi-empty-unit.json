@@ -1,0 +1,175 @@
+{
+  "v": 1,
+  "kind": "snapshot",
+  "request_id": "req-ipc-snapshot-unifi-1",
+  "body": {
+    "snapshot_id": "snap-unifi-1",
+    "part": 1,
+    "final": true,
+    "epoch": "boot-6dd9",
+    "revision": "34",
+    "areas": [],
+    "devices": [
+      {
+        "id": "80000000000000000000000000000001",
+        "instance_id": "70000000000000000000000000000001",
+        "name": "Gateway",
+        "available": true
+      },
+      {
+        "id": "80000000000000000000000000000002",
+        "instance_id": "70000000000000000000000000000001",
+        "name": "Port 1",
+        "available": true
+      },
+      {
+        "id": "80000000000000000000000000000003",
+        "instance_id": "70000000000000000000000000000002",
+        "name": "Doorbell",
+        "available": true
+      }
+    ],
+    "descriptors": [
+      {
+        "target": "90000000000000000000000000000001",
+        "device_id": "80000000000000000000000000000001",
+        "kind": "device_status",
+        "unit": "symbol",
+        "access": "read",
+        "enum_values": [
+          "online",
+          "offline",
+          "degraded",
+          "pending",
+          "upgrading",
+          "unknown"
+        ]
+      },
+      {
+        "target": "90000000000000000000000000000002",
+        "device_id": "80000000000000000000000000000001",
+        "kind": "wan_status",
+        "unit": "symbol",
+        "access": "read",
+        "enum_values": [
+          "up",
+          "down",
+          "degraded",
+          "unknown"
+        ]
+      },
+      {
+        "target": "90000000000000000000000000000003",
+        "device_id": "80000000000000000000000000000001",
+        "kind": "client_count",
+        "unit": "count",
+        "access": "read",
+        "min": 0,
+        "max": 1000000,
+        "step": 1
+      },
+      {
+        "target": "90000000000000000000000000000004",
+        "device_id": "80000000000000000000000000000002",
+        "kind": "port_state",
+        "unit": "symbol",
+        "access": "read",
+        "enum_values": [
+          "up",
+          "down",
+          "disabled",
+          "unknown"
+        ]
+      },
+      {
+        "target": "90000000000000000000000000000005",
+        "device_id": "80000000000000000000000000000002",
+        "kind": "link_speed",
+        "unit": "",
+        "access": "read",
+        "min": 0,
+        "max": 1000000,
+        "step": 1
+      },
+      {
+        "target": "90000000000000000000000000000006",
+        "device_id": "80000000000000000000000000000003",
+        "kind": "recording_state",
+        "unit": "symbol",
+        "access": "read",
+        "enum_values": [
+          "recording",
+          "idle",
+          "disabled",
+          "unavailable",
+          "unknown"
+        ]
+      },
+      {
+        "target": "90000000000000000000000000000007",
+        "device_id": "80000000000000000000000000000003",
+        "kind": "event",
+        "unit": "boolean",
+        "access": "read"
+      }
+    ],
+    "observations": [
+      {
+        "target": "90000000000000000000000000000001",
+        "device_id": "80000000000000000000000000000001",
+        "value": "online",
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      },
+      {
+        "target": "90000000000000000000000000000002",
+        "device_id": "80000000000000000000000000000001",
+        "value": "degraded",
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      },
+      {
+        "target": "90000000000000000000000000000003",
+        "device_id": "80000000000000000000000000000001",
+        "value": 42,
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      },
+      {
+        "target": "90000000000000000000000000000004",
+        "device_id": "80000000000000000000000000000002",
+        "value": "up",
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      },
+      {
+        "target": "90000000000000000000000000000005",
+        "device_id": "80000000000000000000000000000002",
+        "value": 2500,
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      },
+      {
+        "target": "90000000000000000000000000000006",
+        "device_id": "80000000000000000000000000000003",
+        "value": "recording",
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      },
+      {
+        "target": "90000000000000000000000000000007",
+        "device_id": "80000000000000000000000000000003",
+        "value": null,
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34"
+      }
+    ]
+  }
+}

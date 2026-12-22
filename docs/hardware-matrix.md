@@ -24,6 +24,8 @@ hardware** evidence (Arduino VENTUNO Q, Ubuntu on AArch64).
 | **Daikin** | `tests/stage4_exit.py`: Heat/Off/target-temperature separation, tenths-of-°C units, setpoint bound enforcement, one-click Heat with last approved setpoint, combined write preserving unrelated fields, Cool rejection, lockout respected, conflicting multi-split group mode rejected with room identified, timeout-after-write uncertain, cloud-only model requires local consent and is reported Internet-dependent, unverified group mapping leaves mode unverified (zero writes). Unit tests in `src/integrations/daikin/`. | Deterministic reversible unit with model/firmware/controller/outdoor-group metadata, target bounds, measured temperature, active heating, lockout/protective state, separate ONECTA cloud endpoints. | No Daikin unit was observed on the board LAN. Local-LAN requests are peer-bound to the configured endpoint/port and routed through the Rust transport service; ONECTA remains simulator-only until a host-managed cloud endpoint contract is verified. | Real model/firmware/controller, outdoor grouping, local-LAN protocol, manufacturer protections, ONECTA cloud dependency on hardware. |
 | **Shelly** | Unit tests in `src/integrations/shelly/` and runtime setup/refresh tests in `tests/runtime_test.zig`: `_shelly._tcp.local.` Gen2–Gen9 energy-meter identification, explicit local opt-in required for manual and discovered setup, device-identity verification, `auth_en=true` and HTTP 401/403 fail closed, two-channel `em1`/`em1data` enumeration, signed `power_flow` plus `energy`/`energy_returned` confirmed observations, malformed/duplicate/negative-energy/overflow payload rejection, no partial observations on error, and only unauthenticated plain-HTTP GETs on port 80 (no headers, TLS, body or writes). | Deterministic fixtures and in-process fake transport in `src/integrations/shelly/fixtures.zig`: synthetic `shellyproem50-001122334455` (`SPEM-002CEBEU50`, app `ProEM`, gen 2) with two out-of-order `em1`/`em1data` channels, including negative signed power and returned energy, plus malformed/auth-enabled/unsupported/gen-1/overflow variants. | **Board verified (read-only):** mDNS auto-discovery on `ventuno-01` observed the real Shelly Pro EM 50 on `_shelly._tcp.local.` (`gen=2`, `app=ProEM`, `ver=2.2.0`, port 80), and a read-only driver boot using the production Rust `home-http transport` service and `homed` with a persisted explicit local-opt-in config verified `Shelly.GetDeviceInfo` (`id shellyproem50-08f9e0e78ee4`, `model SPEM-002CEBEU50`, `auth_en=false`). `em1:0` and `em1:1` were enumerated with `power_flow`, `energy` and `energy_returned` and persisted confirmed observations (channel 0 reported negative and positive signed power with forward and returned energy; channel 1 reported positive power with forward and small returned energy). All requests were unauthenticated plain-HTTP GETs on port 80 with no headers, TLS or writes; `homed`/transport logs were clean. | No Pro3EM `EM`/`EMData` channel support; no authenticated Shelly (`auth_en=true` fails closed); no HTTPS/TLS or Shelly cloud; no channel role derivation — `power_flow` is signed net active power, `energy`/`energy_returned` are cumulative forward/exported energy, and solar/grid/consumption/reselling roles are not auto-assigned (real role mapping depends on CT wiring). |
 | **SmartThings** | `src/integrations/smartthings/` embedded tests (`release_smartthings_tests`): self-signed certificate minting and combined-PEM split, scripted DTLS/CoAP sessions, strict CoAP/CBOR parsing, `/device/0` plus per-leaf fallback, Block2, sanitized AirDresser TP2 and washer captures, setup `/oic/d` identity verification, read-only capabilities, guarded writes with zero sends when denied, timeout-after-write uncertainty without replay and idempotent deinit. Rust `transport_dtls` tests cover strict v2 IPC, loopback AWS-LC DTLS 1.2 interop, OCF root verification, session limits and event ordering; `runtime_test` covers v2 framing and SmartThings setup destination policy. | Sanitized Samsung capture shapes (AirDresser TP2-like with power/sanitize; washer-like with power flag false) and scripted DtlsTransport/CoAP fake. | **Board verified (partial):** AWS-LC-only DTLS 1.2 self-signed-certificate handshakes completed against the real dryer `192.168.1.87:49154` and washer `192.168.1.166:49154` (cipher `ECDHE-ECDSA-AES128-GCM-SHA256`, OCF root server verification `verify_result=0`); authenticated CoAP `GET /oic/d` and `GET /oic/sec/acl` returned `2.05` on both. The repo `home-http transport` v2 service (AArch64 build) also minted the cert and completed `open`/`send`/`poll`/`close` against both appliances with CoAP `/oic/d` `2.05`. No writes were sent. | Full `homed` setup/enumerate/refresh against hardware, exact model/firmware capability mapping, real start/pause/stop/power/option writes and readback, long reconnect/sleep behavior, OCF-PKI models and PSK/MFL-required models are unverified. AWS-LC currently lacks `ECDHE-PSK-AES128-CBC-SHA256` and `max_fragment_length`. |
+| **UniFi Network** | `src/integrations/unifi_network/` setup, codec and fake-transport tests: pinned manual probe, stable gateway/device/port identities, WAN and device status, client counts, port quality and Mbps, event deduplication, second-page recovery and gap warnings, auth rejection and zero writes. | Synthetic UDM-Pro (`4.0.0-synthetic`), AP, switch and ports on the default site; no real captures. | **Unverified on hardware.** No live gateway or controller API was validated. | Actual firmware, API-key access to the private paths, identity, station counts, port mapping, paging and certificate rotation. |
+| **UniFi Protect** | `src/integrations/unifi_protect/` setup, codec and fake-transport tests: pinned NVR probe, camera inventory, recording status, motion reconstruction, same-ID completion, ring events, paging/gaps, unsupported event endpoint and auth rejection. GETs only, no writes or media requests. | Synthetic Protect NVR (`5.0.0-synthetic`), G4 Doorbell and G4 Bullet shapes; no real captures. | **Unverified on hardware.** No live NVR, camera or doorbell was validated. | Actual firmware, API-key permissions, bootstrap size/fields, motion and ring timing, event retention/paging and certificate rotation. |
 | **Apple Home / Apple TV / HomePod** | Design/decision only: existing Apple Home pairings are preserved; no code imports, resets, re-pairs or duplicates devices. `apple_tv_later` decision records an attended Apple TV Companion/AirPlay pairing plan and hardware gates; HomePods are home hubs/media receivers rather than a HomeKit inventory API; Matter/Thread remain deferred. No Apple integration code or test exists. | None. | No Apple Home pairing or Apple device was touched during board probing. | All of it: no HAP/AirPlay/Companion/Matter implementation or verification here; any future Apple TV media feature needs new transports, media capability kinds and attended PIN/owner testing. |
 
 ## Hardware gates (tasks/v1.md §5.5)
@@ -36,7 +38,80 @@ hardware** evidence (Arduino VENTUNO Q, Ubuntu on AArch64).
 | Daikin | Simulated reversible unit first; documented discovery or manual setup for the verified adapter. Prefer LAN. ONECTA separately with local consent. | Record model, firmware, controller and outdoor-unit grouping. Validate heat, off, setpoint and readback. Mark cloud-only models Internet-dependent. |
 | Shelly | `_shelly._tcp.local.` Gen2–Gen9 unauthenticated energy meters, explicit local read-only opt-in, `em1`/`em1data` channels, signed power flow plus forward/returned energy over plain HTTP port 80. | Verify device identity, `auth_en=false`, model/firmware and channel count; confirm read-only observations over port 80 with zero writes. Channel roles remain manual and depend on CT wiring. |
 | SmartThings | Local SmartThings OCF/CoAP-over-DTLS: manual host/port setup, self-signed certificate minting, OCF root verification, `/device/0` + leaf fallback, machine state/remaining time/energy/power and guarded start/pause/stop/power/wrinkle/sanitize actions. | Record exact model/firmware, secure port, authenticated `di`, capability inventory and remote-control behavior. Verify every write with readback, zero denied sends, timeout uncertainty and reconnect after appliance sleep; do not reset/re-register appliances. |
+| UniFi Network | Manual pinned HTTPS, default site, device/health/station snapshots and bounded event polling. | Record console, Network and device versions. Match the gateway, counts, port indices, speeds and WAN state to the console. Check recovery after key/pin rotation and verify only the listed GETs. |
+| UniFi Protect | Manual pinned HTTPS, bootstrap **state** snapshot plus event metadata only. | Record console, Protect and camera versions. Verify NVR identity, camera/recording state, motion start/end, doorbell and missing-event behavior. Confirm zero writes, image requests or streams. |
 | Apple Home / Apple TV / HomePod | Preserve current pairings and observe external changes through vendor bridges. Apple TV Companion/AirPlay control is a later attended feature with new media kinds/transports; HomePod is a hub/media receiver and has no HomeKit inventory API. | Do not import existing Apple Home, reset/re-pair accessories, or assume HomePod/Apple TV exposes a controllable HomeKit bridge. Any Apple TV feature needs an awake Apple TV for PIN/pairing, explicit owner approval, new transport/capability contracts and proof that Apple Home pairings/aliases survived; Matter/Thread stays deferred. |
+
+## UniFi setup and hardware checks
+
+**Offline evidence only.** The driver fixtures are synthetic, not a firmware
+compatibility claim. `tests/runtime_test.zig` covers manual LAN destinations;
+`src/core/runtime.zig` tests the setup probe and remote filtering.
+`rust/home-http/tests/transport.rs` exercises pinned TLS locally, including
+wrong and expired certificates rejected before any HTTP bytes are sent.
+
+1. Sign in to the **local UniFi OS console** as an administrator. In
+   **Network → Integrations** (under **Control Plane** on some versions),
+   select **Create New API Key**.
+   For [Protect → Integrations](https://www.home-assistant.io/integrations/unifiprotect/#create-an-api-key),
+   name the key and select **Create API Key**. Use separate, least-privileged
+   keys, read-only where available. Copy each directly to local setup or its
+   scoped secret store. Do not copy keys into the instance JSON or logs.
+2. Obtain the TLS **leaf certificate** for that exact host and HTTPS port.
+   On a trusted workstation, this Bash example prints the SHA-256 digest of
+   the first certificate in DER form, not the PEM text, public key or chain:
+
+   ```bash
+   set -eo pipefail
+   host=unifi.local
+   port=443
+   pin=$(openssl s_client -connect "$host:$port" -servername "$host" -showcerts </dev/null |
+     openssl x509 -outform DER | sha256sum)
+   printf '%s\n' "${pin%% *}"
+   ```
+
+   A network probe alone does **not** establish trust. Compare all 64 hex digits
+   with the fingerprint from an independently trusted console session or a
+   known-good leaf export (`openssl x509 -in console-leaf.pem -outform DER |
+   sha256sum`). Stop on any error or discrepancy. Use the verified digest in
+   [manual setup or `--config`](configuration.md#unifi-network-and-protect).
+3. Check that the installed versions accept `X-API-KEY` on these **private**
+   proxy paths. A key that works on the public Integration API does not prove
+   access here. Neither driver falls back to password login, cloud access,
+   unpinned TLS or writes.
+
+| Application | Read-only HTTPS requests |
+|---|---|
+| Network | `GET /proxy/network/api/s/default/stat/device`, `GET /proxy/network/api/s/default/stat/health`, `GET /proxy/network/api/s/default/stat/sta`, `GET /proxy/network/api/s/default/stat/event?_limit=100&_sort=-time` (older page adds `&_start=100`). |
+| Protect | `GET /proxy/protect/api/bootstrap`, `GET /proxy/protect/api/events?limit=100&orderDirection=DESC` (older page adds `&offset=100`). Bootstrap is a JSON state snapshot. No video streaming, camera image snapshots or recording downloads. |
+
+**Rotation and identity.** An authenticated HTTP 401/403 stops further requests
+from that client until local reauthentication. Replace the scoped key, restart
+`homed`, check fresh readings and revoke the superseded key. A TLS failure is
+not proof that the key was rejected. On renewal, verify the new leaf independently,
+update `settings.certificate_sha256` for the same instance and restart. Pins
+are never learned automatically. The Network gateway `_id` and Protect `nvr.id`
+are the stable vendor identities, checked again on open and refresh. A changed
+vendor ID is rejected, not silently rebound. Network device identity uses the
+normalized MAC (plus port index for a port); camera identity uses its vendor ID.
+
+**Event limits.** This is polling, not a live stream or a complete event log.
+The first successful event page after opening establishes a baseline without
+replaying old triggers. Protect also reconstructs motion from that baseline.
+Later polls deduplicate by vendor ID and can recognize a motion end on the
+same ID. If a full 100-event page has no overlap with remembered IDs, the
+driver tries one older page (two pages maximum). If that page is unsupported
+or overlap is still lost, it logs an event gap. Unresolved target devices also
+produce gap warnings rather than triggers on another device. Bursts and outages
+can lose events. A first-page 404/405 permits state-only polling; Protect motion
+is then unavailable. Treat unknown or unavailable motion as **no evidence**,
+not an all-clear.
+
+**Remote privacy.** Both integrations are excluded from remote snapshots, live
+updates and availability by default. Projection requires separate opt-ins:
+`network_identifiers` for Network and `occupancy` for Protect, including camera
+status and motion. Projected names are `Network device` and `Camera`, not vendor
+labels. Projection does not grant writes or remote setup.
 
 ## NPU / GenieX gate (§11)
 
@@ -157,6 +232,8 @@ a production latency guarantee.
 - full physical hardware gates for Hue, BLE battery, Somfy, Daikin, Shelly and
   SmartThings listed above (SmartThings board evidence is limited to the
   authenticated DTLS/CoAP read path; no appliance writes were performed);
+- both UniFi hardware gates above; no live API-key, firmware or event behavior
+  has been verified;
 - Shelly authenticated devices (`auth_en=true`), HTTPS/TLS and Shelly cloud
   access, Pro3EM `EM`/`EMData` channels, and automatic channel-role derivation
   (real role mapping depends on CT wiring).
@@ -164,10 +241,10 @@ a production latency guarantee.
 **Rust LAN transport trust limitation:** for vendor LAN certificates whose leaf
 is sent without its issuer (for example the Hue bridge self-signed vendor leaf),
 the transport verifies certificate validity, exact CN/SAN identity matching and
-TLS key possession, but not an independent vendor CA chain. Certificate
-fingerprint pinning/rotation is a future hardening step; public/WebPKI clients
-keep normal chain verification and existing Space/connector modes remain
-TLS 1.3-only.
+TLS key possession, but not an independent vendor CA chain. This CN/SAN path
+does not pin the certificate. UniFi uses a separate owner-pinned leaf check as
+described above. Public/WebPKI clients keep normal chain verification and
+existing Space/connector modes remain TLS 1.3-only.
 
 ## §12 delivery checklist (confirmed on the development host and board probes)
 

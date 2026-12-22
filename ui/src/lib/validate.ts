@@ -114,6 +114,13 @@ const DESCRIPTOR_KINDS: readonly DescriptorKind[] = [
   "wrinkle_prevention",
   "sanitize",
   "machine_remote_control",
+  "device_status",
+  "wan_status",
+  "client_count",
+  "port_state",
+  "link_speed",
+  "recording_state",
+  "event",
 ];
 
 const TRANSPORTS = ["mdns", "ssdp", "ble", "vendor", "manual"] as const;

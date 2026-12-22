@@ -15,7 +15,9 @@ import {
 import type { CommandGate } from "../src/lib/dashboard";
 import type { Descriptor, Device, Observation } from "../src/lib/types";
 import type { PendingLookup as CapabilityPendingLookup } from "../src/lib/capabilities";
-import { validateDescriptor } from "../src/lib/validate";
+import { validateDescriptor, validateSnapshotResponse } from "../src/lib/validate";
+import unifiSnapshot from "../../protocol/v1/ipc/valid/snapshot-unifi.json";
+import { readProtocolStrictJson } from "./helpers";
 
 const LIVE_GATE: CommandGate = { stale: false, phase: "live" };
 const STALE_GATE: CommandGate = { stale: true, phase: "stale" };
@@ -897,5 +899,118 @@ describe("extended machine capabilities", () => {
     );
     expect(unavailable.enabled).toBe(false);
     expect(unavailable.disabledReason).toBe("Device is unavailable");
+  });
+});
+
+describe("network and recording capabilities", () => {
+  function browserSnapshot(body: Record<string, unknown>) {
+    const { epoch, revision, areas, devices, descriptors, observations } = body;
+    return validateSnapshotResponse({
+      epoch, revision, areas, devices, descriptors, observations,
+    });
+  }
+
+  const { devices, descriptors, observations } = browserSnapshot(unifiSnapshot.body);
+  function descriptorFor(kind: Descriptor["kind"]): Descriptor {
+    const descriptor = descriptors.find((item) => item.kind === kind);
+    if (!descriptor) throw new Error(`Missing ${kind} in UniFi snapshot`);
+    return descriptor;
+  }
+
+  const deviceStatus = descriptorFor("device_status");
+  const wanStatus = descriptorFor("wan_status");
+  const clientCount = descriptorFor("client_count");
+  const portState = descriptorFor("port_state");
+  const linkSpeed = descriptorFor("link_speed");
+  const recordingState = descriptorFor("recording_state");
+  const event = descriptorFor("event");
+
+  test("renders the board's read-only units, enum symbols and void event", () => {
+    for (const [descriptor, unit, value, displayValue] of [
+      [deviceStatus, "symbol", "online", "Online"],
+      [wanStatus, "symbol", "degraded", "Degraded"],
+      [clientCount, "count", 42, "42"],
+      [portState, "symbol", "up", "Up"],
+      [linkSpeed, "Mbps", 2500, "2500 Mbps"],
+      [recordingState, "symbol", "recording", "Recording"],
+      [event, "boolean", null, "—"],
+    ] as const) {
+      const observation = observations.find((item) => item.target === descriptor.target);
+      const device = devices.find((item) => item.id === descriptor.device_id);
+      expect(device?.available).toBe(true);
+      expect(observation?.device_id).toBe(descriptor.device_id);
+      if (typeof value === "string") {
+        expect(descriptor.enum_values).toContain(value);
+      }
+      const view = buildControlView(descriptor, observation, device, LIVE_GATE, NO_PENDING);
+      expect(view).toMatchObject({
+        unit, value, displayValue, access: "read", writable: false, enabled: false,
+      });
+    }
+  });
+
+  for (const [problem, field] of [
+    ["duplicate-enum", /enum_values/],
+    ["empty-unit", /\.unit/],
+    ["unknown-kind", /\.kind/],
+    ["wrong-type", /\.value/],
+  ] as const) {
+    test(`rejects the shared UniFi ${problem} snapshot`, async () => {
+      const frame = await readProtocolStrictJson(
+        `ipc/invalid/snapshot-unifi-${problem}.json`,
+      ) as { body: Record<string, unknown> };
+      expect(() => browserSnapshot(frame.body)).toThrow(field);
+    });
+  }
+
+  test("maps new kinds to read-only controls even when access claims write", () => {
+    for (const descriptor of descriptors) {
+      const expectedControl =
+        descriptor.kind === "client_count" || descriptor.kind === "link_speed"
+          ? "chart"
+          : "text";
+      expect(mapDescriptorControl(descriptor)).toEqual({
+        control: expectedControl,
+        writable: false,
+      });
+      for (const access of ["read_write", "action"] as const) {
+        expect(mapDescriptorControl({ ...descriptor, access })).toEqual({
+          control: expectedControl,
+          writable: false,
+        });
+      }
+    }
+  });
+
+  test("exposes exact labels for new kinds", () => {
+    expect(controlLabel("device_status")).toBe("Device status");
+    expect(controlLabel("wan_status")).toBe("WAN status");
+    expect(controlLabel("client_count")).toBe("Client count");
+    expect(controlLabel("port_state")).toBe("Port state");
+    expect(controlLabel("link_speed")).toBe("Link speed");
+    expect(controlLabel("recording_state")).toBe("Recording state");
+    expect(controlLabel("event")).toBe("Event");
+  });
+
+  test("formats counts, link speeds, friendly enums, and void events", () => {
+    expect(formatApiValue(clientCount, 0)).toBe("0");
+    expect(formatApiValue(clientCount, 42)).toBe("42");
+    expect(formatApiValue(clientCount, null)).toBe("—");
+    expect(formatApiValue(linkSpeed, 0)).toBe("0 Mbps");
+    expect(formatApiValue(linkSpeed, 2500)).toBe("2500 Mbps");
+    expect(formatApiValue(linkSpeed, null)).toBe("—");
+
+    expect(formatApiValue(deviceStatus, "online")).toBe("Online");
+    expect(formatApiValue(deviceStatus, "upgrading")).toBe("Upgrading");
+    expect(formatApiValue(wanStatus, "up")).toBe("Up");
+    expect(formatApiValue(wanStatus, "degraded")).toBe("Degraded");
+    expect(formatApiValue(portState, "disabled")).toBe("Disabled");
+    expect(formatApiValue(portState, "unknown")).toBe("Unknown");
+    expect(formatApiValue(recordingState, "recording")).toBe("Recording");
+    expect(formatApiValue(recordingState, "unavailable")).toBe("Unavailable");
+
+    expect(formatApiValue(event, "trigger")).toBe("—");
+    expect(formatApiValue(event, null)).toBe("—");
+    expect(formatApiValue(event, undefined)).toBe("No observation");
   });
 });

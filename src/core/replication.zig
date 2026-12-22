@@ -1294,6 +1294,10 @@ pub fn defaultChannelForKind(kind: home.Kind) Channel {
     return switch (kind) {
         .power, .brightness, .color_temperature, .rgb => .lighting,
         .climate_mode, .target_temperature, .fan_mode => .climate,
+        .device_status, .wan_status, .client_count, .port_state, .link_speed => .network_identifiers,
+        .recording_state, .event => .occupancy,
+        // Ordinary motion sensors remain sensors. The runtime labels the
+        // entire Protect inventory, including motion, as occupancy.
         else => .sensors,
     };
 }
@@ -1461,6 +1465,62 @@ pub const ProjectionFilter = struct {
         }
     }
 };
+
+test "unlabelled network and camera descriptors cannot expose observations through the sensor channel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const filter = ProjectionFilter{};
+    for ([_]home.Kind{ .device_status, .wan_status, .client_count, .port_state, .link_speed, .recording_state, .event }) |kind| {
+        const channel = defaultChannelForKind(kind);
+        const descriptor = home.descriptor(kind);
+        const observation = Observation{
+            .target = "opaque-capability",
+            .device_id = "opaque-device",
+            .value = if (kind == .event) .{ .trigger = {} } else if (descriptor.enum_symbols.len > 0)
+                .{ .symbol = descriptor.enum_symbols[0] }
+            else
+                .{ .integer = 42 },
+            .quality = .confirmed,
+            .observed_utc_ms = 100,
+            .revision = 1,
+        };
+        const raw = RawSnapshot{
+            .devices = &.{.{
+                .device = .{ .id = observation.device_id, .instance_id = "opaque-instance", .name = "Device" },
+                .channel = channel,
+                .network_identifier = "aa:bb:cc:dd:ee:ff",
+            }},
+            .descriptors = &.{.{ .descriptor = .{
+                .target = observation.target,
+                .device_id = observation.device_id,
+                .kind = kind,
+                .unit = if (descriptor.enum_symbols.len > 0) "symbol" else if (kind == .event) "boolean" else @tagName(descriptor.unit),
+                .access = .read,
+            } }},
+            .observations = &.{.{ .observation = observation }},
+        };
+        const hidden = try filter.projectSnapshot(allocator, raw);
+        try std.testing.expect(hidden.devices.len == 0 and hidden.descriptors.len == 0 and hidden.observations.len == 0);
+        try std.testing.expect(filter.projectDeltaChange(.{ .observation = observation }, channel) == null);
+
+        var opted_in = filter;
+        try opted_in.setChannel(if (kind == .recording_state or kind == .event) .occupancy else .network_identifiers, true);
+        const visible = try opted_in.projectSnapshot(allocator, raw);
+        try std.testing.expectEqual(kind, visible.descriptors[0].kind);
+        try std.testing.expectEqualStrings(observation.target, visible.observations[0].target);
+        const wire = try encodeFrame(allocator, .{ .request_id = "snapshot", .body = .{ .snapshot_part = .{
+            .snapshot_id = "snapshot",
+            .part = 1,
+            .epoch = "epoch",
+            .revision = 1,
+            .devices = visible.devices,
+            .descriptors = visible.descriptors,
+            .observations = visible.observations,
+        } } });
+        try std.testing.expect(std.mem.find(u8, wire, "aa:bb:cc:dd:ee:ff") == null);
+    }
+}
 
 
 pub const default_heartbeat_ms: u64 = 15_000;

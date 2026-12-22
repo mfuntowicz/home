@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rustls::RootCertStore;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::timeout;
@@ -85,6 +86,21 @@ fn tls_request() -> Value {
     req["tls"] = json!(true);
     req["port"] = json!(443);
     req["headers"] = json!([{"name":"Authorization", "value":"Bearer test-only"}]);
+    req
+}
+
+fn pin_for(cert_pem: &[u8]) -> String {
+    let cert = rustls_pemfile::certs(&mut &cert_pem[..]).next().unwrap().unwrap();
+    let digest = Sha256::digest(cert.as_ref());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn pinned_request(cert_pem: &[u8]) -> Value {
+    let pin = pin_for(cert_pem);
+    let mut req = tls_request();
+    req["port"] = json!(8443);
+    req["tls_external_id"] = json!(format!("sha256:{pin}"));
+    req["tls_certificate_sha256"] = json!(pin);
     req
 }
 
@@ -414,6 +430,111 @@ async fn binds_lan_tls_to_exact_leaf_identity_before_exposing_credentials() {
         assert!(!reply.to_string().contains("test-only"));
         assert!(wire.is_empty());
     }
+}
+
+#[tokio::test]
+async fn binds_pinned_tls_to_leaf_sha256_before_exposing_credentials() {
+    let f = Fixture::start(uid()).await;
+    let req = pinned_request(SELF_SIGNED);
+    let (reply, wire) = f.exchange(
+        &req,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        Some(SELF_SIGNED),
+    ).await;
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["body"], "{}");
+    assert_eq!(reply["verified_peer_id"], req["tls_external_id"]);
+    assert!(wire.contains("Bearer test-only"));
+    assert!(wire.contains("Host: 192.168.1.23:8443\r\n"));
+}
+
+#[tokio::test]
+async fn pinned_lan_rejects_link_local_routes_before_dialing_even_with_a_zone() {
+    let f = Fixture::start(uid()).await;
+    let mut req = pinned_request(SELF_SIGNED);
+    for host in [
+        "fe80::1%lo", "[fe80::1%1]", "febf:1234::1%1", "fe80::a9fe:a9fe%1",
+        "::ffff:169.254.10.59", "fd00:ec2::254", "2001:4860:4860::8888",
+    ] {
+        req["endpoint"] = json!(host);
+        assert_eq!(f.call(&req).await["error"], "invalid_config", "{host}");
+    }
+    assert!(timeout(Duration::from_millis(20), f.http.accept()).await.is_err());
+
+    req["endpoint"] = json!("fd01::abc");
+    let (reply, wire) = f.exchange(&req, b"HTTP/1.1 204 No Content\r\n\r\n", Some(SELF_SIGNED)).await;
+    assert_eq!(reply["status"], 204);
+    assert_eq!(reply["verified_peer_id"], req["tls_external_id"]);
+    assert!(wire.contains("Host: [fd01::abc]:8443\r\n"));
+}
+
+#[tokio::test]
+async fn rejects_wrong_pinned_certificate_without_sending_http_bytes() {
+    let f = Fixture::start(uid()).await;
+    let wrong_pin = pin_for(VENDOR_LEAF);
+    let mut req = tls_request();
+    req["port"] = json!(8443);
+    req["tls_external_id"] = json!(format!("sha256:{wrong_pin}"));
+    req["tls_certificate_sha256"] = json!(wrong_pin);
+    let (reply, wire) = f.exchange(
+        &req,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        Some(SELF_SIGNED),
+    ).await;
+    assert_eq!(reply["error"], "unauthorized");
+    assert!(reply.get("verified_peer_id").is_none());
+    assert!(!reply.to_string().contains("test-only"));
+    assert!(wire.is_empty());
+}
+
+#[tokio::test]
+async fn rejects_expired_pinned_certificate_without_sending_http_bytes() {
+    let f = Fixture::start(uid()).await;
+    let req = pinned_request(EXPIRED);
+    let (reply, wire) = f.exchange(
+        &req,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        Some(EXPIRED),
+    ).await;
+    assert_eq!(reply["error"], "unauthorized");
+    assert!(reply.get("verified_peer_id").is_none());
+    assert!(wire.is_empty());
+}
+
+#[tokio::test]
+async fn rejects_malformed_certificate_pins_and_binding_before_dialing() {
+    let f = Fixture::start(uid()).await;
+    let pin = pin_for(SELF_SIGNED);
+    let upper = pin.to_uppercase();
+    for (field, value) in [
+        ("tls_certificate_sha256", json!("")),
+        ("tls_certificate_sha256", json!("a".repeat(63))),
+        ("tls_certificate_sha256", json!("a".repeat(65))),
+        ("tls_certificate_sha256", json!("g".repeat(64))),
+        ("tls_certificate_sha256", json!(upper.clone())),
+        ("tls_external_id", json!("bridge-01")),
+        ("port", json!(80)),
+        ("port", json!(8444)),
+    ] {
+        let mut req = pinned_request(SELF_SIGNED);
+        req[field] = value;
+        assert_eq!(f.call(&req).await["error"], "invalid_config", "{field}");
+    }
+
+    let mut missing_id = pinned_request(SELF_SIGNED);
+    missing_id.as_object_mut().unwrap().remove("tls_external_id");
+    assert_eq!(f.call(&missing_id).await["error"], "invalid_config");
+
+    let mut uppercase = pinned_request(SELF_SIGNED);
+    uppercase["tls_certificate_sha256"] = json!(upper.clone());
+    uppercase["tls_external_id"] = json!(format!("sha256:{upper}"));
+    assert_eq!(f.call(&uppercase).await["error"], "invalid_config");
+
+    let mut no_tls = request();
+    no_tls["tls_external_id"] = json!(format!("sha256:{pin}"));
+    no_tls["tls_certificate_sha256"] = json!(pin);
+    assert_eq!(f.call(&no_tls).await["error"], "invalid_config");
+    assert!(timeout(Duration::from_millis(20), f.http.accept()).await.is_err());
 }
 
 #[tokio::test]

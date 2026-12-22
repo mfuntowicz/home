@@ -1483,13 +1483,24 @@ fn is_hvac_target(target: &str, descriptor: &Descriptor) -> bool {
 }
 
 fn validate_descriptor_value(value: &TypedValue, descriptor: &Descriptor) -> bool {
-    if descriptor.access == "read" {
+    if descriptor.access == "read"
+        || matches!(
+            descriptor.kind.as_str(),
+            "device_status"
+                | "wan_status"
+                | "client_count"
+                | "port_state"
+                | "link_speed"
+                | "recording_state"
+                | "event"
+        )
+    {
         return false;
     }
     match descriptor.unit.as_str() {
         "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" => match value {
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" | "count" | "Mbps" => match value {
             TypedValue::Int(number) => {
                 descriptor.min.map(|min| *number >= min).unwrap_or(true)
                     && descriptor.max.map(|max| *number <= max).unwrap_or(true)

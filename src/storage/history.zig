@@ -72,7 +72,8 @@ pub fn classifyKind(kind: home.Kind) MetricClass {
     return switch (kind) {
         .energy, .energy_returned => .cumulative,
         .power, .motion, .contact, .wrinkle_prevention, .sanitize, .machine_remote_control => .binary,
-        .rgb, .climate_mode, .fan_mode, .button, .cover_action, .machine_state, .machine_action => .latest,
+        .rgb, .climate_mode, .fan_mode, .button, .cover_action, .machine_state, .machine_action, .device_status, .wan_status, .port_state, .recording_state, .event => .latest,
+        .client_count, .link_speed => .gauge,
         else => .gauge,
     };
 }
@@ -1770,4 +1771,11 @@ test "metric classification matches catalog semantics" {
     try std.testing.expectEqual(MetricClass.binary, classifyKind(.wrinkle_prevention));
     try std.testing.expectEqual(MetricClass.binary, classifyKind(.sanitize));
     try std.testing.expectEqual(MetricClass.binary, classifyKind(.machine_remote_control));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.device_status));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.wan_status));
+    try std.testing.expectEqual(MetricClass.gauge, classifyKind(.client_count));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.port_state));
+    try std.testing.expectEqual(MetricClass.gauge, classifyKind(.link_speed));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.recording_state));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.event));
 }

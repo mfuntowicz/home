@@ -49,6 +49,8 @@ const NUMERIC_KINDS: Partial<Record<DescriptorKind, true>> = {
   power_flow: true,
   energy_returned: true,
   remaining_time: true,
+  client_count: true,
+  link_speed: true,
 };
 
 const NUMERIC_UNITS: Record<string, true> = {
@@ -57,6 +59,8 @@ const NUMERIC_UNITS: Record<string, true> = {
   lux: true,
   Wh: true,
   seconds: true,
+  count: true,
+  Mbps: true,
 };
 
 const BOOLEAN_KINDS: Partial<Record<DescriptorKind, true>> = {
@@ -66,6 +70,23 @@ const BOOLEAN_KINDS: Partial<Record<DescriptorKind, true>> = {
   wrinkle_prevention: true,
   sanitize: true,
   machine_remote_control: true,
+};
+
+const READ_ONLY_KINDS: Partial<Record<DescriptorKind, true>> = {
+  device_status: true,
+  wan_status: true,
+  client_count: true,
+  port_state: true,
+  link_speed: true,
+  recording_state: true,
+  event: true,
+};
+
+const ENUM_STATUS_KINDS: Partial<Record<DescriptorKind, true>> = {
+  device_status: true,
+  wan_status: true,
+  port_state: true,
+  recording_state: true,
 };
 
 const MACHINE_ACTIONS: readonly string[] = ["start", "pause", "stop"];
@@ -103,6 +124,13 @@ const KIND_LABELS: Record<DescriptorKind, string> = {
   wrinkle_prevention: "Wrinkle prevention",
   sanitize: "Sanitize",
   machine_remote_control: "Machine remote control",
+  device_status: "Device status",
+  wan_status: "WAN status",
+  client_count: "Client count",
+  port_state: "Port state",
+  link_speed: "Link speed",
+  recording_state: "Recording state",
+  event: "Event",
 };
 
 function friendlyEnumText(value: string): string {
@@ -147,6 +175,12 @@ function isNumericDescriptor(descriptor: Descriptor): boolean {
 }
 
 export function mapDescriptorControl(descriptor: Descriptor): ControlMapping {
+  if (READ_ONLY_KINDS[descriptor.kind] === true) {
+    return {
+      control: isNumericDescriptor(descriptor) ? "chart" : "text",
+      writable: false,
+    };
+  }
   if (descriptor.access === "action") {
     return { control: "button", writable: true };
   }
@@ -197,6 +231,9 @@ export function formatApiValue(
   if (value === null) {
     return "—";
   }
+  if (descriptor.kind === "event" && value === "trigger") {
+    return "—";
+  }
   if (typeof value === "boolean") {
     if (descriptor.kind === "motion") {
       return value ? "Detected" : "Clear";
@@ -209,6 +246,7 @@ export function formatApiValue(
   if (
     typeof value === "string" &&
     (descriptor.kind === "machine_state" ||
+      ENUM_STATUS_KINDS[descriptor.kind] === true ||
       (descriptor.access === "read" &&
         descriptor.enum_values !== undefined &&
         descriptor.enum_values.length > 0))
@@ -230,6 +268,10 @@ export function formatApiValue(
         return `${value} Wh`;
       case "seconds":
         return formatDurationSeconds(value);
+      case "count":
+        return String(Math.trunc(value));
+      case "Mbps":
+        return `${value} Mbps`;
       default:
         return descriptor.unit === "symbol"
           ? String(value)

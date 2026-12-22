@@ -17,6 +17,7 @@ There are no placeholder schemas or fixtures for undecided §7 messages. Every b
 - Within v1, documentation clarifications may change this README without changing wire behavior. Any change to a field name, field type, required field, enum value, unit, kind, status, endpoint shape, or size limit requires a new protocol version because strict consumers cannot ignore added or changed fields. Error `code` strings are opaque and may be extended without a version bump; the error shape and status mapping may not change without a version bump.
 - Schema and fixture changes must be accompanied by compatible Rust, Zig, and TypeScript fixture updates in the same change. A consumer that accepts a v1 fixture set the other consumers reject is incorrect.
 - **Approved v1 capability extension (2026-12-22):** the SmartThings appliance kinds `machine_state`, `remaining_time`, `machine_action`, `wrinkle_prevention`, `sanitize`, and `machine_remote_control` and the `seconds` descriptor unit are added to v1 by explicit owner decision, with Zig, Rust, TypeScript, and schema updates landed together. Remote-writable capability allowlists remain unchanged.
+- **Approved v1 capability extension (2026-12-22):** the UniFi Network/Protect kinds `device_status`, `wan_status`, `client_count`, `port_state`, `link_speed`, `recording_state`, and `event` and the `count` and `Mbps` descriptor units are added to v1 by explicit owner decision, with Zig, Rust, TypeScript, and schema updates landed together. These kinds are read-only and not remote-writable; remote-writable capability allowlists remain unchanged.
 
 ## Units and value encoding
 
@@ -25,6 +26,8 @@ There are no placeholder schemas or fixtures for undecided §7 messages. Every b
 | Temperature | Integer tenths of a degree Celsius | `215` for 21.5 °C | Fractional JSON numbers such as `21.5`, NaN, overflow, or implicit unit changes are rejected. |
 | Percentage | Integer points | `40` for 40% | Non-integers and fractional points are rejected. |
 | Energy | Integer Wh | `1250` | Non-integers and overflow are rejected. |
+| Count | Non-negative integer count | `12` | Non-integers, negative values, and overflow are rejected. |
+| Link speed | Non-negative integer Mbps | `1000` for 1000 Mbps | Non-integers, negative values, overflow, and implicit unit changes are rejected. |
 | Wire time | Non-negative integer UTC milliseconds | `1766352000000` | Non-integers, negative values, and overflow are rejected. |
 | Revision | Canonical decimal string, `0`..`9223372036854775807` | `"34"` | A JSON number, leading zero, noncanonical form, or value outside signed 64-bit range is rejected. |
 | Epoch | Opaque non-empty string | `"boot-6dd9"` | Empty strings are rejected. |
@@ -32,8 +35,31 @@ There are no placeholder schemas or fixtures for undecided §7 messages. Every b
 
 - Temperature, percentages, energy, and other numeric capability values are integers on the wire. Fractional JSON numbers are invalid even when the decimal fraction looks natural in a UI.
 - `off`, a missing value, and zero remain distinct. A missing observation is represented by absence of the observation; boolean `false`, integer `0`, and enum `"off"` are explicit values.
-- `null` is the wire representation of a void action trigger only. It is not a substitute for a missing required field.
-- Descriptor units use canonical strings such as `boolean`, `percent`, `tenths_c`, `lux`, `Wh`, `rgb`, and `symbol`. The driver boundary performs explicit conversion and range checks; protocol consumers never reinterpret units implicitly.
+- `null` is the wire representation of a void trigger (an action or a read-only event). It is not a substitute for a missing required field.
+- Descriptor units use canonical strings such as `boolean`, `percent`, `tenths_c`, `lux`, `Wh`, `rgb`, `count`, `Mbps`, and `symbol`. The driver boundary performs explicit conversion and range checks; protocol consumers never reinterpret units implicitly.
+
+### UniFi v1 compatibility
+
+The approved extension uses existing snapshot and observation shapes. All seven
+kinds have `access: "read"`. The board emits the following units on both local
+IPC and replication; the browser API preserves them unchanged.
+
+| Descriptor kind | Wire `unit` | Observation `value` |
+|---|---|---|
+| `device_status` | `symbol` | `online`, `offline`, `degraded`, `pending`, `upgrading`, `unknown` |
+| `wan_status` | `symbol` | `up`, `down`, `degraded`, `unknown` |
+| `client_count` | `count` | Integer 0–1,000,000, step 1 |
+| `port_state` | `symbol` | `up`, `down`, `disabled`, `unknown` |
+| `link_speed` | `Mbps` | Integer 0–1,000,000, step 1 |
+| `recording_state` | `symbol` | `recording`, `idle`, `disabled`, `unavailable`, `unknown` |
+| `event` | `boolean` | `null` (void trigger), not an on/off state or a writable action |
+
+Enum descriptors list their symbols in `enum_values`. Zero precision is omitted
+from the numeric descriptors. `none` is not the producer's wire unit. The v1
+schemas require a nonempty unit string, not a closed unit enum; they do not
+cross-check observation values against a separate descriptor. Check canonical
+unit spelling and typed values at the producer/consumer boundary. No new
+command, SSE event type or remote write permission is introduced.
 
 ## Byte framing
 
@@ -111,7 +137,7 @@ All IPC fixtures validate against `protocol/v1/schemas/ipc-envelope.schema.json`
 
 | Kind | Direction and purpose | Body shape | Valid fixture |
 |---|---|---|---|
-| `snapshot` | `homed` → local client. Numbered snapshot parts; `final=true` is the terminal marker. | `snapshot_id`, `part`, `final`, `epoch`, `revision`, `areas`, `devices`, `descriptors`, `observations` | `protocol/v1/ipc/valid/snapshot.json` |
+| `snapshot` | `homed` → local client. Numbered snapshot parts; `final=true` is the terminal marker. | `snapshot_id`, `part`, `final`, `epoch`, `revision`, `areas`, `devices`, `descriptors`, `observations` | `protocol/v1/ipc/valid/snapshot.json`, `protocol/v1/ipc/valid/snapshot-unifi.json` |
 | `command` | Local Rust → `homed`. Absolute command request; remote toggle and relative changes are rejected. | `command_id`, `target`, `value`, `expected_epoch`, `expected_revision` | `protocol/v1/ipc/valid/command.json` |
 | `commands` | Local Rust ↔ `homed`. Read an existing command’s status. | `action` is `status` | [Local requests and replies](#local-requests-and-replies) |
 | `result` | `homed` → caller. Command state-machine outcome. | `command_id`, `status` | `protocol/v1/ipc/valid/result.json` |
@@ -190,6 +216,11 @@ These exchanges are restricted to the authenticated local service on `local.sock
 
 `GET /v1/snapshot` returns filtered areas, devices, descriptors, observations, epoch, and revision. `GET /v1/events` carries deltas, command results, and availability. `GET /v1/history` is local-owner by default, bounds results to 2,000 rows, and accepts capability, start, end, resolution, and cursor query fields. `POST /v1/commands` returns 202 plus the command ID after durable board acceptance; if delivery is uncertain it returns the ID and `unknown`.
 
+The [UniFi compatibility example](#unifi-v1-compatibility) uses the `body` of
+`protocol/v1/ipc/valid/snapshot-unifi.json` without `snapshot_id`, `part` or
+`final` for `GET /v1/snapshot`. The same fixture supplies the browser
+descriptors and observations, including the explicit `null` trigger.
+
 `GET /v1/discovery` requires two arrays of the same candidate shape: `candidates` for active suggestions and `ignored` for suppressed candidates. Restore one with `{"ignored":false}` at `POST /v1/discovery/{id}/ignore`. The optional `pending_locators` array contains the same [pending locator objects](#local-discovery-details) as IPC `locators`. These local-only endpoint proposals are not verified addresses.
 
 `POST /v1/discovery/locators/confirm` requires a local owner session and a valid CSRF token. Send only `key`, `interface`, `address` and `port` from the reviewed pending locator. The board confirms that exact tuple; success returns `{"confirmed":true}`. On conflict or invalid value (409 or 422), reload discovery and review the current proposal rather than retrying an expired or mismatched one.
@@ -228,6 +259,12 @@ All replication fixtures validate against `protocol/v1/schemas/replication-frame
 | `command` | Space → board. Constrained remote command with live grant and freshness token. | `grant_id`, `freshness_token`, `command_id`, `target`, `value`, `expected_epoch`, `expected_revision` | `protocol/v1/replication/valid/command.json` |
 | `result` | board → Space. Command outcome relayed to the Space. | `command_id`, `status` | `protocol/v1/replication/valid/result.json` |
 | `heartbeat` | both directions. Liveness with sender time, epoch, and revision. | `sent_utc_ms`, `epoch`, `revision` | `protocol/v1/replication/valid/heartbeat.json` |
+
+`protocol/v1/replication/valid/snapshot_part.json` illustrates a projection with
+both UniFi channels opted in. Network (`network_identifiers`) and Protect
+(`occupancy`) are independently excluded by default, including availability.
+When enabled, opaque device IDs and generic labels replace vendor identifiers
+and local names. The seven descriptors remain read-only.
 
 Remote authorization starts disabled. A local owner enables specific targets and permitted values. A board-issued single-use challenge is bound to connection, principal, credential, policy version, scope, and expiry. The board issues a scoped 15-minute control grant and a short-lived freshness token with a maximum validity of 10 s. The board checks target, value, revision, grant, expiry, and durable command IDs independently before dispatch. Reused command IDs fetch existing outcomes without repeating effects.
 
@@ -306,6 +343,10 @@ Every invalid fixture violates exactly one documented rejection rule. Each is de
 | `protocol/v1/ipc/invalid/rules-put-numeric-revision.json` | `expected_revision` is a number instead of a canonical decimal string. |
 | `protocol/v1/ipc/invalid/rules-put-unknown-action-field.json` | The embedded rule adds an unknown `toggle` field to a set action. |
 | `protocol/v1/ipc/invalid/setup-string-option.json` | A typed form option is a bare label instead of a `{value, label}` object. |
+| `protocol/v1/ipc/invalid/snapshot-unifi-duplicate-enum.json` | The `wan_status` descriptor repeats `up` in `enum_values`; symbols must be unique. |
+| `protocol/v1/ipc/invalid/snapshot-unifi-empty-unit.json` | The `link_speed` descriptor has an empty `unit`. |
+| `protocol/v1/ipc/invalid/snapshot-unifi-unknown-kind.json` | `recording_status` is not a descriptor kind; the approved kind is `recording_state`. |
+| `protocol/v1/ipc/invalid/snapshot-unifi-wrong-type.json` | The `client_count` observation wraps its integer in an object; objects are not capability values. |
 | `protocol/v1/ipc/invalid/temperature-not-in-tenths.json` | Temperature value is fractional instead of integer tenths of a degree Celsius. |
 | `protocol/v1/ipc/invalid/traceparent-zero-trace-id.json` | The trace ID in `traceparent` is all zero. |
 | `protocol/v1/ipc/invalid/unknown-command-field.json` | Unknown field in a command body. |

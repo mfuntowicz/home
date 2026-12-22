@@ -1,9 +1,9 @@
 # Configuration
 
-All configuration is explicit and file/environment based. There is no default
-password, no dynamic plugin mechanism and no user-editable global switch. CLI
-flags override environment variables; both are listed below. Everything here
-runs offline with the deterministic simulators.
+Service configuration is explicit and file/environment based. Instances can
+also be added through local owner setup. There is no default password, dynamic
+plugin mechanism or user-editable global switch. CLI flags override environment
+variables; both are listed below.
 
 ## homed command line
 
@@ -103,6 +103,92 @@ A Shelly energy meter is configured without a secret reference:
   Wh; `energy_returned` is exported/resold cumulative Wh. Channel roles
   (solar/grid/consumption/reselling) are not auto-assigned and depend on CT
   wiring.
+
+### UniFi Network and Protect
+
+These are separate **read-only** integrations, even when both applications run
+on one console. They poll fixed local HTTPS endpoints through `home-http
+transport`; there is no auto-discovery, cloud login, device write or camera
+media access. Hardware compatibility is unverified. First
+[create application keys and verify the leaf certificate](hardware-matrix.md#unifi-setup-and-hardware-checks).
+
+In the local dashboard, open **Discovery → Manual setup**. Enter
+`unifi_network` or `unifi_protect` as the integration ID. For API clients the
+equivalent start is `POST /v1/setup` with
+`{"integration":"unifi_network","candidate_id":"manual"}`. Use the returned
+typed form; repeat for the other application if needed.
+
+| Field | What to enter |
+|---|---|
+| `host` | LAN host such as `unifi.local` or a private IP, without a scheme, port or path. Use the console/NVR, not an individual camera. |
+| `port` | Optional text: `443` (blank/default) or `8443`. |
+| `api_key` | The application's secret key, 1–512 printable ASCII characters without spaces. Not a password or a cloud token. |
+| `certificate_sha256` | SHA-256 of the HTTPS leaf certificate's DER bytes. The form accepts 64 hex digits with optional colons or whitespace and normalizes to lowercase. |
+
+Before sending any HTTP request or API key, the transport checks the exact
+leaf pin, certificate dates and TLS proof of key possession. The pin replaces
+CA and hostname checks; there is no automatic trust on first use. Verify it
+independently, even when the console has a familiar name.
+
+Setup reads the unique Network gateway `_id` from `stat/device` or Protect
+recorder `nvr.id` from `bootstrap`. This vendor ID becomes the instance's
+`external_id`. The driver checks it again on open and refresh and rejects a
+different ID, even if the TLS pin matches. Setup stores the key under the
+integration's own scope as `api_key-` followed by the first eight hex digits
+of the instance ID. Keep that reference when rotating a setup-created key.
+
+Alternatively, to seed or update known instances with `--config`, replace the
+example vendor IDs, hosts, ports and pins below. The form's `host` is `endpoint`
+in the file; `port` here is a number. The **only** `settings` field is
+`certificate_sha256`, exactly 64 lowercase hex digits without separators or a
+`sha256:` prefix. The pin is not the `external_id`.
+
+```json
+[
+  {
+    "integration": "unifi_network",
+    "external_id": "synthetic-gw-0001",
+    "endpoint": "unifi.local",
+    "port": 443,
+    "secret_scope": "unifi_network",
+    "secret_key": "api_key",
+    "settings": {
+      "certificate_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "integration": "unifi_protect",
+    "external_id": "nvr-synthetic-0001",
+    "endpoint": "unifi.local",
+    "port": 443,
+    "secret_scope": "unifi_protect",
+    "secret_key": "api_key",
+    "settings": {
+      "certificate_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
+]
+```
+
+For these file-configured examples, use the following entries in the **separate
+0600 secret file** (or `HOME_SECRET_UNIFI_NETWORK_API_KEY` and
+`HOME_SECRET_UNIFI_PROTECT_API_KEY`; see [Secrets](#secrets)). Use a distinct
+`secret_key` for each instance in one scope. Never put key values in `settings`
+or in the instance file.
+
+```json
+{
+  "unifi_network:api_key": "REPLACE_WITH_NETWORK_KEY",
+  "unifi_protect:api_key": "REPLACE_WITH_PROTECT_KEY"
+}
+```
+
+After an API key rejection, replace the referenced secret locally and restart
+`homed`. For certificate renewal, independently verify and update the pin in
+the instance configuration before restarting. Keep the same vendor ID; adding
+a second instance is not a rotation. See the [hardware checks](hardware-matrix.md#unifi-setup-and-hardware-checks)
+for event gaps, private API compatibility and remote privacy. Neither driver
+enables remote projection by default.
 
 ## Secrets
 
@@ -222,9 +308,11 @@ The Rust service is configured entirely by environment (see
   KiB request, 32 headers, 4 MiB body, 24 MiB+1 KiB response frame, 8 active
   connections. Allowed ports are 80 (HTTP) and 443/8443 (HTTPS); redirects are
   not followed; cloud metadata destinations are rejected. Public credentials use
-  WebPKI trust; LAN device certificates use exact CN/SAN binding to
-  `tls_external_id` and return `verified_peer_id` from the certificate. LAN TLS
-  permits 1.2/1.3; Space/connector/WebPKI modes remain TLS 1.3-only. The same
+  WebPKI trust. LAN certificates normally use exact CN/SAN binding to
+  `tls_external_id`. For UniFi, `tls_external_id` and `verified_peer_id` must
+  both be `sha256:<pin>`, where `<pin>` is the lowercase leaf digest in
+  `tls_certificate_sha256`, not the vendor ID. LAN TLS permits 1.2/1.3; Space/connector/WebPKI modes
+  remain TLS 1.3-only. The same
   socket carries strict v2 DTLS operations for SmartThings: DTLS 1.2 only,
   ECDHE-ECDSA-AES128-GCM-SHA256, P-256, OCF root server verification, bounded
   persistent sessions (8), and self-signed client certificates minted locally

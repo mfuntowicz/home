@@ -19,8 +19,8 @@ AI, the Space or the Internet.
 > reads (no writes), including the repo's AArch64 `home-http transport` v2
 > service. Physical Hue button pairing/actuation, a physical BLE battery
 > peripheral, Somfy/Daikin hardware, Shelly authentication/HTTPS/Pro3EM/role
-> mapping, full SmartThings driver hardware actuation, NPU/GenieX and real HF
-> Bucket export remain unverified. See
+> mapping, full SmartThings driver hardware actuation, UniFi Network and
+> Protect hardware, NPU/GenieX and real HF Bucket export remain unverified. See
 > [docs/hardware-matrix.md](docs/hardware-matrix.md) for the board evidence and
 > exact unverified items.
 
@@ -39,16 +39,25 @@ AI, the Space or the Internet.
 
 Drivers live in `src/integrations/<id>/` and are discovered by directory
 membership at build time — no global registry file is edited to add a device.
-Release drivers are `hue`, `somfy`, `daikin`, `shelly`, `battery` and
-`smartthings`; the `sample` driver under `tests/fixtures/integrations/` is a test
-fixture kept out of production builds. See
+Release drivers are `hue`, `somfy`, `daikin`, `shelly`, `battery`,
+`smartthings`, `unifi_network` and `unifi_protect`. The `sample` driver under
+`tests/fixtures/integrations/` is a test fixture kept out of production builds. See
 [docs/add-a-driver.md](docs/add-a-driver.md).
 
 Deterministic simulators/fakes for Hue (CLIP v2), Somfy TaHoma, Daikin,
-SmartThings (`src/integrations/smartthings/fixtures.zig`), Shelly and
-a file-driven BlueZ adapter make every test runnable without devices or network.
+SmartThings (`src/integrations/smartthings/fixtures.zig`), Shelly, UniFi
+Network and Protect, and a file-driven BlueZ adapter make every test runnable
+without devices or network.
 Host performance and soak numbers are recorded separately in
 `docs/measurements.md`.
+
+**UniFi is read-only and tested with synthetic data only.** Use
+[local manual setup](docs/configuration.md#unifi-network-and-protect) with a
+separate API key per application and a pinned HTTPS certificate. The dashboard
+shows network health, client counts, ports, camera state and polled events;
+Protect does not fetch video or camera images. The remote UI gets neither
+inventory nor updates by default. Network (`network_identifiers`) and Protect
+(`occupancy`) require separate projection opt-ins. Neither permits control.
 
 ## Toolchains (pinned)
 
@@ -131,8 +140,8 @@ Dependency-graph review after dependency changes: `cargo tree -e features` and
   validation covered AArch64 builds/tests, the io_uring probe,
   measurement/restore runs, real Hue/BlueZ discovery, Hue re-discovery and a
   read-only Shelly Pro EM 50 driver boot; physical pairing/actuation,
-  Somfy/Daikin hardware, NPU/GenieX, systemd hardening and real HF Bucket
-  export remain unverified. See
+  Somfy/Daikin and UniFi hardware, NPU/GenieX, systemd hardening and real HF
+  Bucket export remain unverified. See
   [docs/hardware-matrix.md](docs/hardware-matrix.md).
 
 ## Documentation

@@ -288,6 +288,7 @@ pub const TransportRequest = struct {
         endpoint: []const u8,
         port: u16,
         external_id: []const u8,
+        certificate_sha256: ?[]const u8 = null,
     };
 
     pub const Header = struct {

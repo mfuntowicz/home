@@ -71,6 +71,7 @@ struct Request {
     timeout_ms: u32,
     tls: bool,
     tls_external_id: Option<String>,
+    tls_certificate_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -265,13 +266,27 @@ impl Service {
     async fn exchange(&self, mut req: Request, reply: &mut HttpReply) -> Result<(), Failure> {
         let target = Target::parse(&req.endpoint, req.port)?;
         let head = req.http_head(target.host)?;
-        let lan_only = !req.tls || req.tls_external_id.is_some();
-        let tcp = self.dial(&target, req.port, lan_only).await?;
+        let route = if req.tls_certificate_sha256.is_some() {
+            Route::PinnedLan
+        } else if !req.tls || req.tls_external_id.is_some() {
+            Route::Lan
+        } else {
+            Route::PublicTls
+        };
+        let tcp = self.dial(&target, req.port, route).await?;
         if !req.tls {
             return exchange_http(tcp, &req, &head, reply).await;
         }
         let name = target.name.to_owned();
-        let stream = if let Some(id) = req.tls_external_id.take() {
+        let stream = if let Some(pin) = req.tls_certificate_sha256.take() {
+            let id = req.tls_external_id.take().ok_or(Unauthorized)?;
+            let (stream, verified) = tls::connect_device_pinned(tcp, name, id, pin).await.map_err(|err| match err {
+                tls::TlsError::Io(err) => handshake_failure(err),
+                _ => Unauthorized,
+            })?;
+            reply.verified_peer_id = Some(verified);
+            stream
+        } else if let Some(id) = req.tls_external_id.take() {
             let (stream, verified) = tls::connect_device(tcp, name, id).await.map_err(|err| match err {
                 tls::TlsError::Io(err) => handshake_failure(err),
                 _ => Unauthorized,
@@ -284,7 +299,7 @@ impl Service {
         exchange_http(stream, &req, &head, reply).await
     }
 
-    async fn dial(&self, target: &Target<'_>, port: u16, lan_only: bool) -> Result<TcpStream, Failure> {
+    async fn dial(&self, target: &Target<'_>, port: u16, route: Route) -> Result<TcpStream, Failure> {
         let resolved;
         let addresses = if let Some(addr) = &target.address {
             std::slice::from_ref(addr)
@@ -303,7 +318,7 @@ impl Service {
         if addresses.is_empty() {
             return Err(Transport);
         }
-        if addresses.len() > MAX_ADDRESSES || addresses.iter().any(|a| !allowed(a.ip(), lan_only)) {
+        if addresses.len() > MAX_ADDRESSES || addresses.iter().any(|a| !allowed(a.ip(), route)) {
             return Err(InvalidConfig);
         }
         #[cfg(test)]
@@ -390,7 +405,15 @@ fn metadata_ipv4(ip: Ipv4Addr) -> bool {
     )
 }
 
-fn allowed(ip: IpAddr, lan_only: bool) -> bool {
+#[derive(Clone, Copy)]
+enum Route {
+    PublicTls,
+    Lan,
+    PinnedLan,
+}
+
+fn allowed(ip: IpAddr, route: Route) -> bool {
+    let lan_only = !matches!(route, Route::PublicTls);
     let ip = ip.to_canonical();
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
@@ -413,7 +436,9 @@ fn allowed(ip: IpAddr, lan_only: bool) -> bool {
                 && !(link_local && metadata_ipv4(Ipv4Addr::from_bits(v6.to_bits() as u32)))
                 && (!lan_only
                     || v6.is_unique_local()
-                    || link_local
+                    // A certificate pin does not authorize an interface-local
+                    // destination, including one returned by DNS.
+                    || (link_local && matches!(route, Route::Lan))
                     || matches!(v6.segments(), [0x2001, 0x0db8, ..]))
         }
     }
@@ -425,6 +450,12 @@ impl Request {
     }
 
     fn http_head(&self, host: &str) -> Result<String, Failure> {
+        let bad_pin = self.tls_certificate_sha256.as_deref().is_some_and(|pin| {
+            !self.tls
+                || !matches!(self.port, 443 | 8443)
+                || !tls::valid_certificate_pin(pin)
+                || self.tls_external_id.as_deref().and_then(|id| id.strip_prefix("sha256:")) != Some(pin)
+        });
         if self.version != 1
             || !matches!(self.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             || !matches!((self.tls, self.port), (false, 80) | (true, 443 | 8443))
@@ -436,6 +467,7 @@ impl Request {
                     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
                 })
             })
+            || bad_pin
         {
             return Err(InvalidConfig);
         }

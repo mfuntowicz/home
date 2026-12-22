@@ -15,6 +15,10 @@ const expected_kind_names = [_][]const u8{
     "machine_state",     "remaining_time",
     "machine_action",    "wrinkle_prevention",
     "sanitize",          "machine_remote_control",
+    "device_status",     "wan_status",
+    "client_count",      "port_state",
+    "link_speed",        "recording_state",
+    "event",
 };
 
 test "Kind catalog exactly contains the required semantic types" {
@@ -165,6 +169,122 @@ test "appliance descriptors carry exact units symbols bounds and policies" {
     try std.testing.expect(machine_remote_control.freshness_policy.stale_on_missed_poll);
 }
 
+test "network and recording descriptors carry exact units symbols bounds and policies" {
+    const device_status = h.descriptor(.device_status);
+    try std.testing.expectEqual(h.Kind.device_status, device_status.kind);
+    try std.testing.expectEqual(h.Unit.none, device_status.unit);
+    try std.testing.expectEqual(h.Access.read, device_status.access);
+    try std.testing.expectEqual(h.Control.none, device_status.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, device_status.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), device_status.freshness_policy.max_age_ms);
+    try std.testing.expect(device_status.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(device_status.min == null);
+    try std.testing.expect(device_status.max == null);
+    try std.testing.expect(device_status.step == null);
+    try std.testing.expectEqual(@as(u8, 0), device_status.precision);
+    const device_statuses = [_][]const u8{ "online", "offline", "degraded", "pending", "upgrading", "unknown" };
+    try std.testing.expectEqual(device_statuses.len, device_status.enum_symbols.len);
+    for (device_status.enum_symbols, device_statuses) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const wan_status = h.descriptor(.wan_status);
+    try std.testing.expectEqual(h.Kind.wan_status, wan_status.kind);
+    try std.testing.expectEqual(h.Unit.none, wan_status.unit);
+    try std.testing.expectEqual(h.Access.read, wan_status.access);
+    try std.testing.expectEqual(h.Control.none, wan_status.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, wan_status.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), wan_status.freshness_policy.max_age_ms);
+    try std.testing.expect(wan_status.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(wan_status.min == null);
+    try std.testing.expect(wan_status.max == null);
+    try std.testing.expect(wan_status.step == null);
+    try std.testing.expectEqual(@as(u8, 0), wan_status.precision);
+    const wan_statuses = [_][]const u8{ "up", "down", "degraded", "unknown" };
+    try std.testing.expectEqual(wan_statuses.len, wan_status.enum_symbols.len);
+    for (wan_status.enum_symbols, wan_statuses) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const client_count = h.descriptor(.client_count);
+    try std.testing.expectEqual(h.Kind.client_count, client_count.kind);
+    try std.testing.expectEqual(h.Unit.count, client_count.unit);
+    try std.testing.expectEqual(h.Access.read, client_count.access);
+    try std.testing.expectEqual(@as(?i64, 0), client_count.min);
+    try std.testing.expectEqual(@as(?i64, 1_000_000), client_count.max);
+    try std.testing.expectEqual(@as(?i64, 1), client_count.step);
+    try std.testing.expectEqual(@as(u8, 0), client_count.precision);
+    try std.testing.expectEqual(h.Control.none, client_count.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, client_count.history_policy);
+    try std.testing.expectEqual(@as(?u64, 60_000), client_count.freshness_policy.max_age_ms);
+    try std.testing.expect(client_count.freshness_policy.stale_on_missed_poll);
+    try std.testing.expectEqual(@as(usize, 0), client_count.enum_symbols.len);
+
+    const port_state = h.descriptor(.port_state);
+    try std.testing.expectEqual(h.Kind.port_state, port_state.kind);
+    try std.testing.expectEqual(h.Unit.none, port_state.unit);
+    try std.testing.expectEqual(h.Access.read, port_state.access);
+    try std.testing.expectEqual(h.Control.none, port_state.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, port_state.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), port_state.freshness_policy.max_age_ms);
+    try std.testing.expect(port_state.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(port_state.min == null);
+    try std.testing.expect(port_state.max == null);
+    try std.testing.expect(port_state.step == null);
+    try std.testing.expectEqual(@as(u8, 0), port_state.precision);
+    const port_states = [_][]const u8{ "up", "down", "disabled", "unknown" };
+    try std.testing.expectEqual(port_states.len, port_state.enum_symbols.len);
+    for (port_state.enum_symbols, port_states) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const link_speed = h.descriptor(.link_speed);
+    try std.testing.expectEqual(h.Kind.link_speed, link_speed.kind);
+    try std.testing.expectEqual(h.Unit.mbps, link_speed.unit);
+    try std.testing.expectEqual(h.Access.read, link_speed.access);
+    try std.testing.expectEqual(@as(?i64, 0), link_speed.min);
+    try std.testing.expectEqual(@as(?i64, 1_000_000), link_speed.max);
+    try std.testing.expectEqual(@as(?i64, 1), link_speed.step);
+    try std.testing.expectEqual(@as(u8, 0), link_speed.precision);
+    try std.testing.expectEqual(h.Control.none, link_speed.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, link_speed.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), link_speed.freshness_policy.max_age_ms);
+    try std.testing.expect(link_speed.freshness_policy.stale_on_missed_poll);
+    try std.testing.expectEqual(@as(usize, 0), link_speed.enum_symbols.len);
+
+    const recording_state = h.descriptor(.recording_state);
+    try std.testing.expectEqual(h.Kind.recording_state, recording_state.kind);
+    try std.testing.expectEqual(h.Unit.none, recording_state.unit);
+    try std.testing.expectEqual(h.Access.read, recording_state.access);
+    try std.testing.expectEqual(h.Control.none, recording_state.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, recording_state.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), recording_state.freshness_policy.max_age_ms);
+    try std.testing.expect(recording_state.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(recording_state.min == null);
+    try std.testing.expect(recording_state.max == null);
+    try std.testing.expect(recording_state.step == null);
+    try std.testing.expectEqual(@as(u8, 0), recording_state.precision);
+    const recording_states = [_][]const u8{ "recording", "idle", "disabled", "unavailable", "unknown" };
+    try std.testing.expectEqual(recording_states.len, recording_state.enum_symbols.len);
+    for (recording_state.enum_symbols, recording_states) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const event = h.descriptor(.event);
+    try std.testing.expectEqual(h.Kind.event, event.kind);
+    try std.testing.expectEqual(h.Unit.none, event.unit);
+    try std.testing.expectEqual(h.Access.read, event.access);
+    try std.testing.expectEqual(h.Control.none, event.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.none, event.history_policy);
+    try std.testing.expectEqual(@as(?u64, null), event.freshness_policy.max_age_ms);
+    try std.testing.expect(event.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(event.min == null);
+    try std.testing.expect(event.max == null);
+    try std.testing.expect(event.step == null);
+    try std.testing.expectEqual(@as(u8, 0), event.precision);
+    try std.testing.expectEqual(@as(usize, 0), event.enum_symbols.len);
+}
+
 test "temperature percentages and energy use explicit wire units" {
     try std.testing.expectEqual(@as(i64, 212), try h.celsiusToTenths(21.2));
     try std.testing.expectEqual(@as(i64, 50), try h.percentageFromRatio(0.5));
@@ -240,6 +360,45 @@ test "appliance values validate symbols booleans and seconds bounds" {
     try std.testing.expectError(error.InvalidType, h.validateValue(.machine_remote_control, .{ .integer = 1 }));
 }
 
+test "network recording and event values enforce symbols bounds and triggers" {
+    for ([_][]const u8{ "online", "offline", "degraded", "pending", "upgrading", "unknown" }) |symbol| {
+        try h.validateValue(.device_status, .{ .symbol = symbol });
+    }
+    for ([_][]const u8{ "up", "down", "degraded", "unknown" }) |symbol| {
+        try h.validateValue(.wan_status, .{ .symbol = symbol });
+    }
+    for ([_][]const u8{ "up", "down", "disabled", "unknown" }) |symbol| {
+        try h.validateValue(.port_state, .{ .symbol = symbol });
+    }
+    for ([_][]const u8{ "recording", "idle", "disabled", "unavailable", "unknown" }) |symbol| {
+        try h.validateValue(.recording_state, .{ .symbol = symbol });
+    }
+    try h.validateValue(.client_count, .{ .integer = 0 });
+    try h.validateValue(.client_count, .{ .integer = 1_000_000 });
+    try h.validateValue(.link_speed, .{ .integer = 0 });
+    try h.validateValue(.link_speed, .{ .integer = 1_000_000 });
+    try h.validateValue(.event, .{ .trigger = {} });
+
+    try std.testing.expectError(error.UnknownSymbol, h.validateValue(.device_status, .{ .symbol = "ONLINE" }));
+    try std.testing.expectError(error.UnknownSymbol, h.validateValue(.wan_status, .{ .symbol = "UP" }));
+    try std.testing.expectError(error.UnknownSymbol, h.validateValue(.port_state, .{ .symbol = "UP" }));
+    try std.testing.expectError(error.UnknownSymbol, h.validateValue(.recording_state, .{ .symbol = "RECORDING" }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.device_status, .{ .integer = 0 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.wan_status, .{ .boolean = true }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.port_state, .{ .integer = 0 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.recording_state, .{ .boolean = false }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.client_count, .{ .integer = -1 }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.client_count, .{ .integer = 1_000_001 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.client_count, .{ .boolean = true }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.link_speed, .{ .integer = -1 }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.link_speed, .{ .integer = 1_000_001 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.link_speed, .{ .boolean = false }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.event, .{ .boolean = false }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.event, .{ .integer = 0 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.event, .{ .symbol = "event" }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.event, .{ .rgb = .{ 0, 0, 0 } }));
+}
+
 test "tampered descriptors are rejected by canonical catalog validation" {
     var desc = h.descriptor(.brightness);
     desc.max = 200;
@@ -288,6 +447,34 @@ test "tampered descriptors are rejected by canonical catalog validation" {
     desc = h.descriptor(.machine_remote_control);
     desc.default_control = .switch_toggle;
     try std.testing.expectError(error.InvalidDefaultControl, desc.validate());
+
+    desc = h.descriptor(.device_status);
+    desc.access = .read_write;
+    try std.testing.expectError(error.InvalidAccess, desc.validate());
+
+    desc = h.descriptor(.wan_status);
+    desc.enum_symbols = &[_][]const u8{"up"};
+    try std.testing.expectError(error.InvalidSymbols, desc.validate());
+
+    desc = h.descriptor(.client_count);
+    desc.max = 999_999;
+    try std.testing.expectError(error.InvalidBounds, desc.validate());
+
+    desc = h.descriptor(.port_state);
+    desc.default_control = .selector;
+    try std.testing.expectError(error.InvalidDefaultControl, desc.validate());
+
+    desc = h.descriptor(.link_speed);
+    desc.unit = .watt;
+    try std.testing.expectError(error.InvalidUnit, desc.validate());
+
+    desc = h.descriptor(.recording_state);
+    desc.freshness_policy.max_age_ms = 60_000;
+    try std.testing.expectError(error.InvalidFreshnessPolicy, desc.validate());
+
+    desc = h.descriptor(.event);
+    desc.history_policy = .changes;
+    try std.testing.expectError(error.InvalidHistoryPolicy, desc.validate());
 }
 
 test "canonical validation compares enum content rather than slice identity" {

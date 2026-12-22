@@ -474,6 +474,14 @@ fn encode(writer: *std.Io.Writer, request: h.TransportRequest, id: u64) h.Driver
         for (peer.external_id) |c| {
             if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return error.InvalidConfig;
         }
+        if (peer.certificate_sha256) |pin| {
+            if (pin.len != 64) return error.InvalidConfig;
+            for (pin) |c| {
+                if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidConfig;
+            }
+            if (peer.external_id.len != 7 + pin.len or !std.mem.startsWith(u8, peer.external_id, "sha256:") or
+                !std.mem.eql(u8, peer.external_id[7..], pin)) return error.InvalidConfig;
+        }
         break :blk .{ .endpoint = peer.endpoint, .port = peer.port };
     } else if (request.http_peer) |peer| blk: {
         if (peer.port != 80) return error.InvalidConfig;
@@ -505,6 +513,7 @@ fn encode(writer: *std.Io.Writer, request: h.TransportRequest, id: u64) h.Driver
         .timeout_ms = request.timeout_ms,
         .tls = request.tls_peer != null,
         .tls_external_id = if (request.tls_peer) |peer| peer.external_id else null,
+        .tls_certificate_sha256 = if (request.tls_peer) |peer| peer.certificate_sha256 else null,
     }, .{ .emit_null_optional_fields = false }, writer) catch return error.InvalidConfig;
 }
 
@@ -692,3 +701,60 @@ const DtlsResponse = struct {
         }
     }
 };
+
+test "encode accepts a pinned TLS peer and rejects invalid pin bindings" {
+    const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const id = "sha256:" ++ pin;
+    var frame: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&frame);
+    try encode(&writer, .{
+        .key = "GET /",
+        .tls_peer = .{ .endpoint = "192.168.1.20", .port = 8443, .external_id = id, .certificate_sha256 = pin },
+    }, 1);
+    try std.testing.expectEqualStrings(
+        "{\"version\":1,\"request_id\":1,\"method\":\"GET\",\"path\":\"/\",\"endpoint\":\"192.168.1.20\",\"port\":8443,\"headers\":[],\"body\":\"\",\"timeout_ms\":3000,\"tls\":true,\"tls_external_id\":\"sha256:" ++ pin ++ "\",\"tls_certificate_sha256\":\"" ++ pin ++ "\"}",
+        writer.buffered(),
+    );
+
+    const invalid = [_]h.TransportRequest{
+        .{ .key = "GET /", .tls_peer = .{ .endpoint = "192.168.1.20", .port = 443, .external_id = id, .certificate_sha256 = "a" } },
+        .{ .key = "GET /", .tls_peer = .{ .endpoint = "192.168.1.20", .port = 443, .external_id = id, .certificate_sha256 = "A" ++ pin[1..] } },
+        .{ .key = "GET /", .tls_peer = .{ .endpoint = "192.168.1.20", .port = 443, .external_id = "bridge", .certificate_sha256 = pin } },
+        .{ .key = "GET /", .tls_peer = .{ .endpoint = "192.168.1.20", .port = 80, .external_id = id, .certificate_sha256 = pin } },
+    };
+    for (invalid) |bad| {
+        var bad_writer = std.Io.Writer.fixed(&frame);
+        try std.testing.expectError(error.InvalidConfig, encode(&bad_writer, bad, 1));
+    }
+
+    writer = std.Io.Writer.fixed(&frame);
+    try encode(&writer, .{
+        .key = "GET /",
+        .tls_peer = .{ .endpoint = "192.168.1.20", .port = 443, .external_id = "bridge" },
+    }, 1);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "tls_certificate_sha256") == null);
+}
+
+test "Response.unpack verifies a pinned peer id against its external id" {
+    const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const id = "sha256:" ++ pin;
+    const peer = h.TransportRequest.TlsPeer{
+        .endpoint = "192.168.1.20",
+        .port = 443,
+        .external_id = id,
+        .certificate_sha256 = pin,
+    };
+    const response = Response{
+        .version = .{ .value = 1 },
+        .request_id = .{ .value = 1 },
+        .ok = true,
+        .status = .{ .value = 200 },
+        .body = .{ .value = "" },
+        .verified_peer_id = .{ .value = id },
+    };
+    const unpacked = try response.unpack(1, peer);
+    try std.testing.expectEqualStrings(id, unpacked.verified_peer_id.?);
+    var wrong = response;
+    wrong.verified_peer_id = .{ .value = "other" };
+    try std.testing.expectError(error.Unauthorized, wrong.unpack(1, peer));
+}

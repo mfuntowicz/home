@@ -314,13 +314,20 @@
             "machine_action",
             "wrinkle_prevention",
             "sanitize",
-            "machine_remote_control"
+            "machine_remote_control",
+            "device_status",
+            "wan_status",
+            "client_count",
+            "port_state",
+            "link_speed",
+            "recording_state",
+            "event"
           ]
         },
         "unit": {
           "type": "string",
           "minLength": 1,
-          "description": "Canonical unit, for example boolean, percent, tenths_c, lux, Wh, rgb, seconds or symbol."
+          "description": "Canonical unit, for example boolean, percent, tenths_c, lux, Wh, rgb, seconds, count, Mbps or symbol."
         },
         "access": {
           "$ref": "#/$defs/access"

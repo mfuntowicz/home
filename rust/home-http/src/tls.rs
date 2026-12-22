@@ -2,6 +2,8 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use rustls::crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
@@ -198,6 +200,95 @@ impl ServerCertVerifier for DeviceVerifier {
     }
 }
 
+pub(crate) fn valid_certificate_pin(pin: &str) -> bool {
+    pin.len() == 64 && pin.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn decode_certificate_pin(pin: &str) -> Option<[u8; 32]> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    if !valid_certificate_pin(pin) {
+        return None;
+    }
+    let mut decoded = [0u8; 32];
+    for (index, pair) in pin.as_bytes().chunks_exact(2).enumerate() {
+        decoded[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(decoded)
+}
+
+// A pinned device is authenticated by the exact leaf DER and its validity
+// window, without requiring a particular CN or SAN. The TLS handshake still
+// verifies key possession using the provider's signature algorithms.
+struct PinnedDeviceVerifier {
+    expected_pin: [u8; 32],
+    external_id: String,
+    verified: OnceLock<String>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for PinnedDeviceVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PinnedDeviceVerifier")
+    }
+}
+
+impl ServerCertVerifier for PinnedDeviceVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let cert = Certificate::from_der(leaf.as_ref()).map_err(|_| CertificateError::BadEncoding)?;
+        let validity = cert.tbs_certificate().validity();
+        if now.as_secs() < validity.not_before.to_unix_duration().as_secs() {
+            return Err(CertificateError::NotValidYet.into());
+        }
+        if now.as_secs() > validity.not_after.to_unix_duration().as_secs() {
+            return Err(CertificateError::Expired.into());
+        }
+
+        let digest: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
+        if !bool::from(digest.ct_eq(&self.expected_pin)) {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        self.verified.set(self.external_id.clone())
+            .map_err(|_| CertificateError::ApplicationVerificationFailure)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 /// Return the leaf's actual CN only after rustls has verified the handshake.
 pub(crate) async fn connect_device(
     tcp: TcpStream,
@@ -207,6 +298,38 @@ pub(crate) async fn connect_device(
     let provider = aws_lc_rs::default_provider();
     let verifier = Arc::new(DeviceVerifier {
         expected: external_id,
+        verified: OnceLock::new(),
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    let stream = TlsConnector::from(Arc::new(config)).connect(name, tcp).await?;
+    let identity = verifier.verified.get().ok_or(TlsError::NoCertificates)?;
+    Ok((stream, identity.clone()))
+}
+
+/// Authenticate a device by its exact pinned leaf certificate and validity
+/// dates, then return the configured external identity only after verification.
+pub(crate) async fn connect_device_pinned(
+    tcp: TcpStream,
+    name: ServerName<'static>,
+    external_id: String,
+    certificate_sha256: String,
+) -> Result<(TlsStream<TcpStream>, String), TlsError> {
+    if external_id.strip_prefix("sha256:") != Some(certificate_sha256.as_str()) {
+        return Err(TlsError::Rustls(rustls::Error::General("invalid certificate pin binding".into())));
+    }
+    let expected_pin = decode_certificate_pin(&certificate_sha256)
+        .ok_or_else(|| TlsError::Rustls(rustls::Error::General("invalid certificate pin".into())))?;
+    let provider = aws_lc_rs::default_provider();
+    let verifier = Arc::new(PinnedDeviceVerifier {
+        expected_pin,
+        external_id,
         verified: OnceLock::new(),
         algorithms: provider.signature_verification_algorithms,
     });

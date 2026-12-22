@@ -2140,7 +2140,16 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
     if descriptor.access == "read"
         || matches!(
             descriptor.kind.as_str(),
-            "remaining_time" | "machine_state" | "machine_remote_control"
+            "remaining_time"
+                | "machine_state"
+                | "machine_remote_control"
+                | "device_status"
+                | "wan_status"
+                | "client_count"
+                | "port_state"
+                | "link_speed"
+                | "recording_state"
+                | "event"
         )
     {
         return Err(ApiError::forbidden(
@@ -2151,7 +2160,7 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
     let valid = match unit {
         "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" => match value {
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" | "count" | "Mbps" => match value {
             TypedValue::Int(number) => {
                 let min_ok = descriptor.min.map(|min| *number >= min).unwrap_or(true);
                 let max_ok = descriptor.max.map(|max| *number <= max).unwrap_or(true);

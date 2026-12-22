@@ -33,6 +33,13 @@ pub const Kind = enum {
     wrinkle_prevention,
     sanitize,
     machine_remote_control,
+    device_status,
+    wan_status,
+    client_count,
+    port_state,
+    link_speed,
+    recording_state,
+    event,
 };
 
 pub const Unit = enum {
@@ -45,6 +52,8 @@ pub const Unit = enum {
     watt,
     rgb,
     seconds,
+    count,
+    mbps,
 };
 
 pub const Value = union(enum) {
@@ -136,6 +145,10 @@ const fan_mode_symbols = [_][]const u8{ "auto", "low", "medium", "high" };
 const cover_action_symbols = [_][]const u8{ "open", "close", "stop" };
 const machine_state_symbols = [_][]const u8{ "off", "ready", "delayed", "running", "paused", "finished", "error" };
 const machine_action_symbols = [_][]const u8{ "start", "pause", "stop" };
+const device_status_symbols = [_][]const u8{ "online", "offline", "degraded", "pending", "upgrading", "unknown" };
+const wan_status_symbols = [_][]const u8{ "up", "down", "degraded", "unknown" };
+const port_state_symbols = [_][]const u8{ "up", "down", "disabled", "unknown" };
+const recording_state_symbols = [_][]const u8{ "recording", "idle", "disabled", "unavailable", "unknown" };
 
 pub fn descriptor(kind: Kind) Descriptor {
     return switch (kind) {
@@ -371,6 +384,74 @@ pub fn descriptor(kind: Kind) Descriptor {
             .access = .read,
             .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
         },
+        .device_status => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .enum_symbols = &device_status_symbols,
+            .default_control = .none,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .wan_status => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .enum_symbols = &wan_status_symbols,
+            .default_control = .none,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .client_count => .{
+            .kind = kind,
+            .unit = .count,
+            .access = .read,
+            .min = 0,
+            .max = 1_000_000,
+            .step = 1,
+            .precision = 0,
+            .default_control = .none,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
+        },
+        .port_state => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .enum_symbols = &port_state_symbols,
+            .default_control = .none,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .link_speed => .{
+            .kind = kind,
+            .unit = .mbps,
+            .access = .read,
+            .min = 0,
+            .max = 1_000_000,
+            .step = 1,
+            .precision = 0,
+            .default_control = .none,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .recording_state => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .enum_symbols = &recording_state_symbols,
+            .default_control = .none,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .event => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .default_control = .none,
+            .history_policy = .none,
+            .freshness_policy = .{ .stale_on_missed_poll = true },
+        },
     };
 }
 
@@ -400,7 +481,7 @@ pub fn validateValue(kind: Kind, value: Value) (ValueError || DescriptorError)!v
         }
     }
 
-    if (kind == .button) {
+    if (kind == .button or kind == .event) {
         switch (value) {
             .trigger => return,
             else => return error.InvalidType,

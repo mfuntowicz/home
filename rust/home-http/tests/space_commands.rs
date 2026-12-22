@@ -1111,6 +1111,75 @@ async fn capability_extension_kinds_are_not_remote_writable() {
 }
 
 #[tokio::test]
+async fn forged_unifi_access_and_units_cannot_enable_remote_commands() {
+    // All descriptors claim read_write and have both a policy and a live grant.
+    // Even a unit that accepts the submitted integer cannot authorize these kinds.
+    let unifi = [
+        ("device_status", "percent"),
+        ("wan_status", "percent"),
+        ("client_count", "count"),
+        ("port_state", "percent"),
+        ("link_speed", "Mbps"),
+        ("recording_state", "percent"),
+        ("event", "percent"),
+    ];
+    let units = ["count", "Mbps", "mbps"];
+    let targets = || unifi.iter().map(|&(kind, _)| kind).chain(units);
+    let env = TestEnv::with_config(|config| {
+        for target in targets() {
+            config.remote_targets.insert(target.into(), RemoteTargetPolicy::bounds(0, 100));
+        }
+    }).await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    let (devices, mut descriptors, mut observations) = test_devices_and_descriptors();
+    let mut add = |target: &str, kind: &str, unit: &str| {
+        descriptors.push(descriptor("dev-1", target, kind, unit, Some(10), Some(90), None));
+        observations.push(Observation { target: target.into(), ..observations[0].clone() });
+    };
+    for (kind, unit) in unifi {
+        add(kind, kind, unit);
+    }
+    for unit in units {
+        add(unit, "brightness", unit);
+    }
+    send_frame(&mut board, &hello("boot-1", "1")).await;
+    send_frame(&mut board, &snapshot_part(
+        "forged-unifi", 1, "boot-1", "1", devices, descriptors, observations,
+    )).await;
+    send_frame(&mut board, &snapshot_end("forged-unifi", "boot-1", "1", 1)).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, targets().collect(), now + 900_000, now + 10_000)).await;
+    let post = async |id: &str, target: &str, value: serde_json::Value| {
+        let mut request = lamp_command(id);
+        request["target"] = target.into();
+        request["value"] = value;
+        env.post_command(&session, request, Some(ORIGIN)).await
+    };
+    for (kind, _) in unifi {
+        let (status, body) = post(kind, kind, 60.into()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{kind}: {body}");
+        assert_eq!(body["code"], "forbidden");
+    }
+    let (status, body) = post("wrong-case", "mbps", 60.into()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    for unit in ["count", "Mbps"] {
+        for (suffix, value) in [("low", 9.into()), ("high", 91.into()), ("string", "60".into())] {
+            let id = format!("{unit}-{suffix}");
+            let (status, body) = post(&id, unit, value).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+            assert_eq!(body["code"], "invalid_value");
+        }
+        let (status, body) = post(unit, unit, 60.into()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{unit}: {body}");
+        let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
+        assert_eq!(command.target, unit);
+        assert_eq!(command.value, TypedValue::Int(60));
+    }
+}
+
+#[tokio::test]
 async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live_deltas() {
     let env = TestEnv::new().await;
     let session = env.login().await;
