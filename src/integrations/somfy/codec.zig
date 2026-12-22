@@ -2,12 +2,6 @@ const std = @import("std");
 const h = @import("home");
 const fx = @import("fixtures.zig");
 
-fn tokenOfLength(length: usize) []const u8 {
-    var buffer: [1024]u8 = undefined;
-    @memset(buffer[0..length], 'a');
-    return buffer[0..length];
-}
-
 fn deviceByUrl(devices: []const Device, url: []const u8) ?Device {
     for (devices) |device| {
         if (std.mem.eql(u8, device.device_url, url)) return device;
@@ -60,8 +54,10 @@ test "developer token and endpoint policy validation" {
     try std.testing.expect(!validCredential("short"));
     try std.testing.expect(!validCredential("tahoma dev token"));
     try std.testing.expect(!validCredential("token\nwith control"));
-    try std.testing.expect(validCredential(tokenOfLength(512)));
-    try std.testing.expect(!validCredential(tokenOfLength(513)));
+    var token_buffer: [513]u8 = undefined;
+    @memset(&token_buffer, 'a');
+    try std.testing.expect(validCredential(token_buffer[0..512]));
+    try std.testing.expect(!validCredential(token_buffer[0..513]));
 
     try std.testing.expect(validEndpoint("192.0.2.20"));
     try std.testing.expect(validEndpoint("10.0.0.5"));
