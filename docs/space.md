@@ -8,12 +8,17 @@ HF OIDC, and accepts the board's outbound authenticated WSS connection at
 house. The board initiates every connection; there is no home WAN listener,
 router forwarding, VPN, mTLS or general reverse proxy.
 
-> **Unverified in this environment.** No HF account, Space, OIDC provider or
-> Internet access was available at test time. Offline tests use deterministic
-> fakes; the image build, private-Space header forwarding and end-to-end TLS
-> must be verified on the deployment platform (see
-> [hardware-matrix.md](hardware-matrix.md)). Verify the private Space upgrade
-> and header forwarding before enabling remote control.
+> **Verified on a real private Docker Space (2026-12-22).** The image built and
+> started on HF `cpu-basic` hardware; public HTTPS `GET /healthz` and the static
+> UI returned 200; `/v1/auth/login` issued a PKCE S256 redirect to
+> `https://huggingface.co/oauth/authorize`; and a WSS upgrade to `/v1/connect`
+> returned `101 Switching Protocols` with the board HF bearer token, device
+> credential and `x-forwarded-user`. HF does not inject `x-forwarded-user` on
+> machine WSS upgrades: without it the Space returns 401, and with the
+> connector-supplied identity header the upgrade succeeds. The Space still
+> verifies the private Space through the HF API and requires a hashed device
+> credential. Remote control remains disabled by default; browser owner login
+> and the full board connector service still require deployment credentials.
 
 ## Hugging Face Space settings
 
