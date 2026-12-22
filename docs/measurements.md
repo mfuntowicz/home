@@ -239,13 +239,14 @@ p50. `python3 tests/restore_drill.py` passed on the board.
 
 A controlled board micro-benchmark (8 s direct toggle commands) improved from
 163 commands (avg 46.46 ms, p50 46.27 ms; 3.75 s task-clock) before the Wave 2
-storage/AI optimizations to 226 commands in the final-tree run (avg 32.93 ms,
-p50 32.59 ms; 3.00 s task-clock; an earlier Wave 2 run measured 246 commands at
-avg 29.81 ms): roughly +39–51% throughput and −29–36% average command latency,
-with WAL and `synchronous=FULL` unchanged. Perf moved the dominant cost from
-repeated SQLite prepare/constraint compilation to `sqlite3VdbeExec`.
-`home-http local` `/healthz` baseline measured 1,379 keep-alive requests in 6 s
-(~4.34 ms avg) on the board.
+optimizations, through 226 commands after storage/AI changes, to 231 commands
+on the final event-loop run (avg 32.15 ms, p50 31.68 ms; 2.30 s task-clock; an
+earlier Wave 2 run measured 246 commands at avg 29.81 ms): roughly +42–51%
+throughput, −31–36% average command latency and a ~39% task-clock reduction
+versus baseline, with WAL and `synchronous=FULL` unchanged. Perf moved the
+dominant cost from repeated SQLite prepare/constraint compilation to
+`sqlite3VdbeExec`. `home-http local` `/healthz` baseline measured 1,379
+keep-alive requests in 6 s (~4.34 ms avg) on the board.
 
 The board originally exposed a harness issue: Python 3.12/sqlite3 3.45.1
 read-write connections removed the running daemon's SQLite 3.55 `-wal`/`-shm`

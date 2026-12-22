@@ -2,6 +2,7 @@ const std = @import("std");
 const h = @import("home");
 const core = @import("core");
 const ipc = @import("ipc");
+const st = @import("storage");
 const release_registry = @import("registry");
 const fixture_registry = @import("fixture_registry");
 const empty_registry = @import("empty_registry");
@@ -992,6 +993,7 @@ test "runtime wires hallway rule through pipeline, timers, overrides, restart sk
     defer alloc.free(command_status);
     try std.testing.expectEqualStrings("confirmed", command_status);
 
+    rt.storage.?.flush();
     const wal_before_explain = rt.storage.?.stats().wal_size_bytes;
     const explained = try runtime_release.explainDatabase(alloc, db_path, .{ .rule_id = "hallway" });
     defer alloc.free(explained);
@@ -3078,6 +3080,7 @@ test "diagnostic AI proposals and drafts distinguish Hue capabilities sharing an
     const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
     const motion = findRuntimeCapabilityByEndpoint(rt, "motion-1", .motion).?;
     const opts = runtime.runtime_ai.CliOptions{ .db_path = home.options.db_path, .sim_fake = true };
+    rt.storage.?.flush();
     const before = rt.storage.?.stats().wal_size_bytes;
     try std.testing.expect(before > 0);
     const text = try runtime.runtime_ai.proposeCli(alloc, std.testing.io, opts, "Turn on the light");
@@ -3639,7 +3642,13 @@ test "periodic inventory reconciliation preserves approved domains, scopes and l
     try std.testing.expectEqual(grant.id, policy.remoteGrants()[0].id);
 }
 
-test "one runtime tick commits a burst of observations together before returning" {
+fn settleObservations(rt: *runtime.Runtime) !void {
+    // The test, not the event loop, provides a deterministic writer barrier.
+    rt.storage.?.flush();
+    try rt.stepOnce();
+}
+
+test "a runtime tick publishes a burst while SQLite is locked and reaps only committed observations" {
     var home = TestHome.init();
     defer home.deinit();
     try home.prepare();
@@ -3647,16 +3656,106 @@ test "one runtime tick commits a burst of observations together before returning
     defer rt.deinit();
     const lux = findRuntimeCapabilityByEndpoint(rt, "lux-1", .illuminance).?;
     const brightness = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .brightness).?;
+    try settleObservations(rt);
+    const key = core.state.idKey(lux.id);
+    const durable = rt.last_persisted_revision.get(key).?;
     const before = rt.storage.?.stats().last_commit_seq;
-    _ = try rt.engine.observe(lux.id, .{ .integer = 77 }, .confirmed, stage3_utc_base + 10, .driver);
-    _ = try rt.engine.observe(brightness.id, .{ .integer = 23 }, .confirmed, stage3_utc_base + 10, .driver);
-    try home.tick(rt, 10);
+    {
+        var blocker = try st.sqlite.Db.open(rt.storage.?.path_z, st.sqlite.SQLITE_OPEN_READWRITE, 100);
+        defer blocker.close();
+        try blocker.exec("BEGIN IMMEDIATE;");
+        _ = try rt.engine.observe(lux.id, .{ .integer = 77 }, .confirmed, stage3_utc_base + 10, .driver);
+        _ = try rt.engine.observe(brightness.id, .{ .integer = 23 }, .confirmed, stage3_utc_base + 10, .driver);
+        try home.tick(rt, 10);
+        try home.tick(rt, 11);
+        try std.testing.expectEqual(@as(usize, 2), rt.storage.?.stats().pending_ops);
+        try std.testing.expectEqual(durable, rt.last_persisted_revision.get(key).?);
+        try std.testing.expectEqual(@as(i64, 77), lux.state.reported.?.integer);
+        try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM samples WHERE observed_utc_ms = 1700000000010;"));
+    }
+    try settleObservations(rt);
+    try std.testing.expectEqual(lux.state.revision, rt.last_persisted_revision.get(key).?);
     const stats = rt.storage.?.stats();
     try std.testing.expectEqual(@as(usize, 0), stats.pending_ops);
     try std.testing.expectEqual(before + 1, stats.last_commit_seq);
     try std.testing.expectEqual(@as(i64, 2), try dbCount(rt,
         "SELECT count(*) FROM latest WHERE observed_utc_ms = 1700000000010 AND reported_int IN (77,23);",
     ));
+}
+
+test "queued equal-time samples and a synchronous readback keep distinct identities through shutdown and restart" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.poll_budget_ms = 0;
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+        const lux = findRuntimeCapabilityByEndpoint(rt, "lux-1", .illuminance).?;
+        _ = try rt.engine.observe(power.id, .{ .boolean = false }, .confirmed, stage3_utc_base + 20, .driver);
+        try home.tick(rt, 20);
+        const result = try stage4Command(rt, "same-time-readback", power, .{ .boolean = true });
+        try std.testing.expectEqual(core.CommandStatus.confirmed, result.status);
+        try std.testing.expectEqual(power.state.revision, rt.last_persisted_revision.get(core.state.idKey(power.id)).?);
+        try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM latest WHERE observed_utc_ms = 1700000000020 AND reported_bool = 1 AND pending_command_id IS NULL;"));
+        for ([_]i64{ 71, 72, 73 }) |value| {
+            _ = try rt.engine.observe(lux.id, .{ .integer = value }, .confirmed, stage3_utc_base + 21, .driver);
+            try home.tick(rt, 21);
+        }
+        // No explicit barrier: deinit must retain and drain every pending row.
+    }
+    try writeSimClock(home.options.sim_clock_path.?, 1_100, stage3_utc_base + 100);
+    const rt = try home.start();
+    defer rt.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try dbCount(rt, "SELECT count(*) FROM samples WHERE observed_utc_ms = 1700000000020 AND bool_value IS NOT NULL;"));
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT sum(bool_value) FROM samples WHERE observed_utc_ms = 1700000000020;"));
+    try std.testing.expectEqual(@as(i64, 3), try dbCount(rt, "SELECT count(*) FROM samples WHERE observed_utc_ms = 1700000000021;"));
+    try std.testing.expectEqual(@as(i64, 3), try dbCount(rt, "SELECT count(DISTINCT int_value) FROM samples WHERE observed_utc_ms = 1700000000021 AND int_value BETWEEN 71 AND 73;"));
+    try std.testing.expectEqual(@as(u64, 1), rt.simulator.?.writeCount());
+}
+
+test "writer saturation leaves control slots and retries the refused sample exactly once" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    try settleObservations(rt);
+    const storage = rt.storage.?;
+    const lux = findRuntimeCapabilityByEndpoint(rt, "lux-1", .illuminance).?;
+    const key = core.state.idKey(lux.id);
+    const durable = rt.last_persisted_revision.get(key).?;
+    const capacity = storage.config.max_queue;
+    const pressure = try std.testing.allocator.alloc(st.Request, capacity);
+    defer std.testing.allocator.free(pressure);
+    var control = st.Request{ .op = .{ .inspect = {} } };
+    {
+        defer storage.flush();
+        var blocker = try st.sqlite.Db.open(storage.path_z, st.sqlite.SQLITE_OPEN_READWRITE, 100);
+        defer blocker.close();
+        try blocker.exec("BEGIN IMMEDIATE;");
+        // The first immediate write blocks the writer before it can drain
+        // the telemetry behind it. Leave one slot for an unreserved caller.
+        pressure[0] = .{ .op = .{ .put_area = .{ .id = .{ .bytes = @splat(1) }, .name = "Hall" } } };
+        try storage.submit(&pressure[0]);
+        for (pressure[1 .. capacity - 1]) |*request| {
+            request.* = .{ .op = .{ .event = .{ .utc_ms = stage3_utc_base, .kind = "pressure" } } };
+            try storage.submit(request);
+        }
+        _ = try rt.engine.observe(lux.id, .{ .integer = 76 }, .confirmed, stage3_utc_base + 10, .driver);
+        try home.tick(rt, 10);
+        try std.testing.expectEqual(@as(u64, 1), rt.observation_flush_failures);
+        try std.testing.expectEqual(durable, rt.last_persisted_revision.get(key).?);
+        try storage.submit(&control);
+    }
+    _ = try storage.wait(&control);
+    try home.tick(rt, 259);
+    try std.testing.expectEqual(@as(usize, 0), storage.stats().pending_ops);
+    try home.tick(rt, 260);
+    try settleObservations(rt);
+    try std.testing.expectEqual(lux.state.revision, rt.last_persisted_revision.get(key).?);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM samples WHERE observed_utc_ms = 1700000000010 AND int_value = 76;"));
 }
 
 test "a failed observation flush backs off without aborting ticks or blocking durable controls after recovery" {
@@ -3668,10 +3767,12 @@ test "a failed observation flush backs off without aborting ticks or blocking du
     try rt.startServer();
     const lux = findRuntimeCapabilityByEndpoint(rt, "lux-1", .illuminance).?;
     const key = core.state.idKey(lux.id);
+    try settleObservations(rt);
     const persisted = rt.last_persisted_revision.get(key).?;
     rt.storage.?.setInjectedFailure(.disk_full);
     _ = try rt.engine.observe(lux.id, .{ .integer = 77 }, .confirmed, stage3_utc_base + 10, .driver);
     try home.tick(rt, 10);
+    try settleObservations(rt);
     try std.testing.expectEqual(@as(u64, 1), rt.observation_flush_failures);
     try std.testing.expectEqual(persisted, rt.last_persisted_revision.get(key).?);
     _ = try rt.engine.observe(lux.id, .{ .integer = 78 }, .confirmed, stage3_utc_base + 11, .driver);
@@ -3692,9 +3793,102 @@ test "a failed observation flush backs off without aborting ticks or blocking du
     try std.testing.expectEqual(core.CommandStatus.confirmed, result.status);
     try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM events WHERE kind = 'command_intent';"));
     try home.tick(rt, 6_000);
+    try settleObservations(rt);
     try std.testing.expectEqual(lux.state.revision, rt.last_persisted_revision.get(key).?);
-    try std.testing.expect(rt.observation_drops > 0);
+    try std.testing.expectEqual(@as(i64, 2), try dbCount(rt, "SELECT count(*) FROM samples WHERE (observed_utc_ms = 1700000000010 AND int_value = 77) OR (observed_utc_ms = 1700000000011 AND int_value = 78);"));
+    try std.testing.expectEqual(@as(u64, 0), rt.observation_drops);
     try std.testing.expectEqual(@as(u64, 0), rt.observation_retry_at_ms);
+}
+
+test "idle ticks avoid inventory work and a due reconciliation does not rewrite unchanged descriptors" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.reconcile_interval_ms = 100;
+    const rt = try home.start();
+    defer rt.deinit();
+    try settleObservations(rt);
+    const before = rt.storage.?.stats().last_commit_seq;
+    const revision = rt.replication.?.currentRevision();
+    const observation_checks = rt.observation_checks;
+    const replication_checks = rt.replication_checks;
+    for (1..5) |i| try home.tick(rt, i);
+    try std.testing.expectEqual(before, rt.storage.?.stats().last_commit_seq);
+    try std.testing.expectEqual(revision, rt.replication.?.currentRevision());
+    try std.testing.expectEqual(observation_checks, rt.observation_checks);
+    try std.testing.expectEqual(replication_checks, rt.replication_checks);
+    try home.tick(rt, 100);
+    try settleObservations(rt);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM capabilities WHERE updated_utc_ms > 1700000000000;"));
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM devices WHERE updated_utc_ms > 1700000000000;"));
+    try std.testing.expect(rt.replication.?.currentRevision() > revision);
+}
+
+test "poll pacing respects monotonic timers, refresh, reconciliation, maintenance and the idle bound" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.tick_ms = 200;
+    home.options.refresh_interval_ms = 61;
+    home.options.reconcile_interval_ms = 90;
+    home.options.history_summary_interval_ms = 40;
+    const rt = try home.start();
+    defer rt.deinit();
+    try settleObservations(rt);
+    try std.testing.expectEqual(@as(i32, 40), rt.nextPollTimeoutMs());
+    _ = try rt.engine.timers.schedule(rt.clock_view, .{ .deadline_utc_ms = stage3_utc_base + 17 });
+    try std.testing.expectEqual(@as(i32, 17), rt.nextPollTimeoutMs());
+    try home.tick(rt, 16);
+    try std.testing.expectEqual(@as(i32, 1), rt.nextPollTimeoutMs());
+    try home.tick(rt, 17);
+    try std.testing.expectEqual(@as(u64, 1), rt.engine.stats.timers_fired);
+    rt.options.history_summary_interval_ms = 0;
+    try std.testing.expectEqual(@as(i32, 44), rt.nextPollTimeoutMs());
+    try home.tick(rt, 61);
+    try std.testing.expectEqual(@as(i32, 29), rt.nextPollTimeoutMs());
+    rt.options.refresh_interval_ms = 0;
+    rt.options.reconcile_interval_ms = 0;
+    try std.testing.expectEqual(@as(i32, 100), rt.nextPollTimeoutMs());
+}
+
+test "a climate command blocked behind an uncommitted outcome waits for a bounded poll instead of spinning" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const config = try stage4DaikinConfig("unit-living",
+        "[{\"unit_id\":\"unit-living\",\"room\":\"Living room\",\"outdoor_group\":\"OUT-1\"},{\"unit_id\":\"unit-bed\",\"room\":\"Bedroom\",\"outdoor_group\":\"OUT-1\"}]"
+    );
+    defer std.testing.allocator.free(config);
+    try writeTestText(home.options.config_path.?, config);
+    try writeTestText(home.options.simulator_state_path.?, stage4_daikin_runtime_state);
+    const rt = try home.start();
+    defer rt.deinit();
+    const target = stage4Capability(rt, "unit-living", .target_temperature).?;
+    const mode = stage4Capability(rt, "unit-living", .climate_mode).?;
+    const deadline = rt.clock_view.mono_ms + 30_000;
+    const owner = core.Actor.localOwner();
+    const first = core.CommandRequest.absolute(owner, @splat(1), target.id, .{ .integer = 220 }, target.state.revision, deadline);
+    const second = core.CommandRequest.absolute(owner, @splat(2), mode.id, .{ .symbol = "off" }, mode.state.revision, deadline);
+    try std.testing.expectEqual(core.CommandStatus.accepted, (try rt.engine.submitCommand(first)).status);
+    try std.testing.expectEqual(core.CommandStatus.accepted, (try rt.engine.submitCommand(second)).status);
+    // Both intents are durable. Fail the first outcome after dispatch, so
+    // the second target must stay queued behind the shared outdoor group.
+    rt.storage.?.setInjectedFailure(.disk_full);
+    defer rt.storage.?.setInjectedFailure(.none);
+    var elapsed: u64 = 1;
+    for (0..2) |_| {
+        try home.tick(rt, elapsed);
+        try std.testing.expectEqual(core.Reason.persistence_failed, rt.engine.getCommandOutcome(owner.principal, first.command_id).?.reason);
+        try std.testing.expectEqual(core.CommandStatus.accepted, rt.engine.getCommandOutcome(owner.principal, second.command_id).?.status);
+        try std.testing.expectEqual(@as(u64, 1), rt.engine.commands.stats.dispatched);
+        const timeout = rt.nextPollTimeoutMs();
+        try std.testing.expect(timeout > 0 and timeout <= rt.options.tick_ms);
+        elapsed += @intCast(timeout);
+    }
+    rt.storage.?.setInjectedFailure(.none);
+    try home.tick(rt, elapsed);
+    try std.testing.expectEqual(core.CommandStatus.confirmed, rt.engine.getCommandOutcome(owner.principal, second.command_id).?.status);
+    try std.testing.expectEqual(@as(u64, 2), rt.engine.commands.stats.dispatched);
 }
 
 fn startManualDaikin(home: *TestHome, rt: *runtime.Runtime) !ipc.SetupBody {
@@ -4552,6 +4746,58 @@ test "spoofed Hue TXT never migrates credentials and confirmation is bound to th
     try std.testing.expect(std.mem.find(u8, rt.drivers.items[0].settings_json, "untrusted") == null);
 }
 
+test "dirty replication preserves dense inventory order, then availability, including same-time symbols and expiry" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const config = try stage4DaikinConfig("unit-living", "[]");
+    defer std.testing.allocator.free(config);
+    try writeTestText(home.options.config_path.?, config);
+    try writeTestText(home.options.simulator_state_path.?, stage4_daikin_runtime_state);
+    const rt = try home.start();
+    defer rt.deinit();
+    try settleObservations(rt);
+    const board = rt.replication.?;
+    const device = findRuntimeDevice(rt, "unit-living").?;
+    const mode = stage4Capability(rt, "unit-living", .climate_mode).?;
+    const target = stage4Capability(rt, "unit-living", .target_temperature).?;
+    const before = board.currentRevision();
+    const delta_start = board.ring.items.len;
+    const checks = rt.replication_checks;
+    const first = if (mode.handle.index < target.handle.index) mode else target;
+    const second = if (mode.handle.index < target.handle.index) target else mode;
+    for ([_]*core.state.Capability{ second, first }) |cap| {
+        const value: h.Value = if (cap.kind == .climate_mode) .{ .symbol = "heat" } else .{ .integer = 210 };
+        _ = try rt.engine.observe(cap.id, value, .confirmed, stage3_utc_base + 10, .driver);
+    }
+    rt.setReachable(device.instance_id, false);
+    try home.tick(rt, 10);
+    try std.testing.expectEqual(before + 3, board.currentRevision());
+    try std.testing.expectEqual(checks + 3, rt.replication_checks);
+    const deltas = board.ring.items[delta_start..];
+    for ([_]h.PublicId{ first.id, second.id, device.id }, 0..) |id, i| {
+        var text: [32]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, deltas[i].body, runtime.encodePublicId(id, &text)) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, deltas[2].body, "\"available\":false") != null);
+    _ = try rt.engine.observe(mode.id, .{ .symbol = "off" }, .confirmed, stage3_utc_base + 10, .driver);
+    try home.tick(rt, 11);
+    try settleObservations(rt);
+    try std.testing.expectEqual(before + 4, board.currentRevision());
+    try std.testing.expectEqual(@as(i64, 2), try dbCount(rt, "SELECT count(DISTINCT symbol_value) FROM samples WHERE observed_utc_ms = 1700000000010 AND symbol_value IN ('heat','off');"));
+    const expiry = 11 + mode.descriptor.freshness_policy.max_age_ms.?;
+    try home.tick(rt, expiry + 1);
+    try settleObservations(rt);
+    try std.testing.expectEqual(h.Quality.stale, mode.state.quality);
+    for (board.state.observations.items) |row| {
+        if (!runtime.decodePublicId(row.target).?.eql(mode.id)) continue;
+        try std.testing.expectEqual(h.Quality.stale, row.quality);
+        try std.testing.expectEqual(mode.state.revision, row.revision);
+        break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(mode.state.revision, rt.last_persisted_revision.get(core.state.idKey(mode.id)).?);
+}
+
 test "climate availability deltas survive disabled lighting and resume after filtering" {
     var home = TestHome.init();
     defer home.deinit();
@@ -4568,7 +4814,7 @@ test "climate availability deltas survive disabled lighting and resume after fil
     try board.setChannel(.lighting, false);
     try board.setChannel(.climate, false);
     try board.setChannel(.sensors, false);
-    device.reachability = .@"unreachable";
+    rt.setReachable(device.instance_id, false);
     try home.tick(rt, 10);
     try std.testing.expect(rt.replication_synced_devices.get(key).?);
     for (board.state.devices.items) |row| try std.testing.expect(!runtime.decodePublicId(row.id).?.eql(device.id));
@@ -4582,7 +4828,7 @@ test "climate availability deltas survive disabled lighting and resume after fil
     try std.testing.expect(!rt.replication_synced_devices.get(key).?);
     try std.testing.expect(!projected.available);
     try std.testing.expectEqual(before + 1, board.currentRevision());
-    device.reachability = .reachable;
+    rt.setReachable(device.instance_id, true);
     try home.tick(rt, 30);
     try std.testing.expect(rt.replication_synced_devices.get(key).?);
     try std.testing.expect(projected.available);
@@ -4719,6 +4965,7 @@ test "trusted IPC traces link validation, durability and dispatch without export
     var capture = TraceCapture{};
     const rt = try home.start();
     defer rt.deinit();
+    try settleObservations(rt);
     rt.trace.deinit();
     rt.trace = try h.Trace.init(std.testing.allocator, .{
         .seed = 1, .success_sample_every = 1, .sink = .{ .ptr = &capture, .emit_fn = TraceCapture.emit },

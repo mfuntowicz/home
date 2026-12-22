@@ -387,8 +387,14 @@ pub const Request = struct {
     op: Op,
     result: WriteResult = .ok,
     failure: ?Error = null,
-    done: bool = false,
+    /// Published after the writer's final access to the request and its
+    /// borrowed inputs. An acquiring caller may then inspect or reuse both.
+    done: std.atomic.Value(bool) = .init(false),
     enqueued_mono_ms: u64 = 0,
+
+    pub fn completed(self: *const Request) bool {
+        return self.done.load(.acquire);
+    }
 };
 
 pub const Stats = struct {
@@ -643,11 +649,17 @@ pub const Storage = struct {
     }
 
     pub fn submit(self: *Storage, req: *Request) Error!void {
+        return self.submitLeaving(req, 0);
+    }
+
+    /// Low-priority producers can leave queue space for durable controls.
+    /// Admission and the reservation check share the same critical section.
+    pub fn submitLeaving(self: *Storage, req: *Request, reserved: usize) Error!void {
         if (self.read_only) return error.ReadOnly;
         const io_ = sqlite.io;
         req.result = .ok;
         req.failure = null;
-        req.done = false;
+        req.done.store(false, .monotonic);
         req.enqueued_mono_ms = sqlite.nowMonoMs();
         self.state.mutex.lockUncancelable(io_);
         defer self.state.mutex.unlock(io_);
@@ -655,7 +667,7 @@ pub const Storage = struct {
             self.state.dropped_requests += 1;
             return error.StorageClosed;
         }
-        if (self.state.queue_count >= self.state.queue.len) {
+        if (self.state.queue_count >= self.state.queue.len -| reserved) {
             self.state.dropped_requests += 1;
             return error.QueueFull;
         }
@@ -670,7 +682,7 @@ pub const Storage = struct {
         const io_ = sqlite.io;
         self.state.mutex.lockUncancelable(io_);
         defer self.state.mutex.unlock(io_);
-        while (!req.done) {
+        while (!req.completed()) {
             self.state.done_cond.waitUncancelable(io_, &self.state.mutex);
         }
         if (req.failure) |err| return err;
@@ -2816,7 +2828,7 @@ fn noteDurabilityFailures(storage: *Storage, count: u64) void {
 fn completeReq(storage: *Storage, req: *Request) void {
     const io_ = sqlite.io;
     storage.state.mutex.lockUncancelable(io_);
-    req.done = true;
+    req.done.store(true, .release);
     if (storage.state.pending_ops > 0) storage.state.pending_ops -= 1;
     storage.state.done_cond.broadcast(io_);
     storage.state.mutex.unlock(io_);
@@ -2826,7 +2838,7 @@ fn completeBatch(storage: *Storage, batch: []*Request) void {
     const io_ = sqlite.io;
     storage.state.mutex.lockUncancelable(io_);
     for (batch) |req| {
-        req.done = true;
+        req.done.store(true, .release);
         if (storage.state.pending_ops > 0) storage.state.pending_ops -= 1;
     }
     storage.state.done_cond.broadcast(io_);
@@ -3044,6 +3056,11 @@ fn batchClassOf(op: Op) ?Batch {
     };
 }
 
+fn batchDeadline(storage: *const Storage, req: *const Request, class: Batch) u64 {
+    const window = if (class == .transition) storage.config.transition_batch_ms else storage.config.telemetry_batch_ms;
+    return req.enqueued_mono_ms +| window;
+}
+
 fn writerEntry(storage: *Storage) void {
     writerLoop(storage);
     writerFinalize(storage);
@@ -3101,18 +3118,19 @@ fn writerLoop(storage: *Storage) void {
 
         var batch_len: usize = 1;
         storage.batch_buf[0] = first_req;
-        const window_ms = if (cls.? == .transition) storage.config.transition_batch_ms else storage.config.telemetry_batch_ms;
-        const deadline = sqlite.nowMonoMs() + window_ms;
+        // A transition shortens a telemetry batch rather than forcing a
+        // separate commit for every alternation of sensor and edge reports.
+        var deadline = batchDeadline(storage, first_req, cls.?);
         while (batch_len < storage.batch_buf.len) {
             var stop = false;
             state.mutex.lockUncancelable(io_);
             while (state.queue_count > 0 and batch_len < storage.batch_buf.len) {
                 const front = state.queue[state.queue_head];
-                const fcls = batchClassOf(front.op);
-                if (fcls == null or fcls.? != cls.?) {
+                const front_class = batchClassOf(front.op) orelse {
                     stop = true;
                     break;
-                }
+                };
+                deadline = @min(deadline, batchDeadline(storage, front, front_class));
                 state.queue_head = (state.queue_head + 1) % state.queue.len;
                 state.queue_count -= 1;
                 storage.batch_buf[batch_len] = front;

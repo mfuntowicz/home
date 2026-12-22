@@ -1297,6 +1297,7 @@ pub const DriverEntry = struct {
     next_reconcile_ms: u64 = 0,
     last_poll_error_ms: u64 = 0,
     policy_configured: bool = false,
+    inventory_persist_pending: bool = false,
 };
 
 const ReadbackCapture = struct {
@@ -1577,6 +1578,91 @@ const PendingBleEnrollment = struct {
     }
 };
 
+// Store handles are append-only, including across tombstone/reactivation.
+// Retain indices, never pointers into resizable inventory arrays. Allocate
+// the marks before publishing inventory so marking cannot fail mid-pump.
+const DirtyIndices = struct {
+    indices: std.ArrayList(u32) = .empty,
+    marked: std.ArrayList(bool) = .empty,
+    sorted: bool = true,
+
+    fn reserve(self: *DirtyIndices, allocator: std.mem.Allocator, count: usize) !void {
+        const old = self.marked.items.len;
+        if (old >= count) return;
+        try self.indices.ensureTotalCapacity(allocator, count);
+        try self.marked.resize(allocator, count);
+        @memset(self.marked.items[old..], false);
+    }
+
+    fn deinit(self: *DirtyIndices, allocator: std.mem.Allocator) void {
+        self.marked.deinit(allocator);
+        self.indices.deinit(allocator);
+    }
+
+    fn mark(self: *DirtyIndices, index: u32) void {
+        if (self.marked.items[index]) return;
+        self.marked.items[index] = true;
+        const items = self.indices.items;
+        if (items.len != 0 and items[items.len - 1] > index) self.sorted = false;
+        self.indices.appendAssumeCapacity(index);
+    }
+
+    fn markAll(self: *DirtyIndices, count: usize) void {
+        for (0..count) |index| self.mark(@intCast(index));
+    }
+
+    fn less(_: void, a: u32, b: u32) bool {
+        return a < b;
+    }
+
+    fn ordered(self: *DirtyIndices) []const u32 {
+        if (!self.sorted) std.mem.sort(u32, self.indices.items, {}, less);
+        self.sorted = true;
+        return self.indices.items;
+    }
+
+    fn consume(self: *DirtyIndices, count: usize) void {
+        const items = self.indices.items;
+        for (items[0..count]) |index| self.marked.items[index] = false;
+        const remaining = items.len - count;
+        if (count != 0 and remaining != 0) std.mem.copyForwards(u32, items[0..remaining], items[count..]);
+        self.indices.items.len = remaining;
+    }
+
+    fn clear(self: *DirtyIndices) void {
+        self.consume(self.indices.items.len);
+        self.sorted = true;
+    }
+};
+
+const ObservationWrite = struct {
+    request: st.Request,
+    symbol: [(core.OwnedValue{}).symbol.len]u8,
+
+    fn set(self: *ObservationWrite, observation: st.Observation) void {
+        self.request = .{ .op = .{ .observe = observation } };
+        if (observation.value == .symbol) {
+            const text = observation.value.symbol;
+            @memcpy(self.symbol[0..text.len], text);
+            self.request.op.observe.value.symbol = self.symbol[0..text.len];
+        }
+    }
+};
+
+// The writer owns the submitted prefix until completion. The rest holds
+// exact snapshots during backoff, even if the same target changes again.
+const ObservationWrites = struct {
+    slots: []ObservationWrite = &.{},
+    first: usize = 0,
+    len: usize = 0,
+    submitted: usize = 0,
+    span: ?h.TraceSpan = null,
+
+    fn at(self: *ObservationWrites, offset: usize) *ObservationWrite {
+        return &self.slots[(self.first + offset) % self.slots.len];
+    }
+};
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1640,7 +1726,11 @@ pub const Runtime = struct {
     secrets_path: []u8 = &.{},
     epoch: []u8 = &.{},
     drivers: std.ArrayList(*DriverEntry) = .empty,
-    next_refresh_ms: u64 = 0,
+    next_staleness_ms: u64 = 0,
+    observation_dirty: DirtyIndices = .{},
+    observation_staged_revision: std.ArrayList(u64) = .empty,
+    observation_writes: ObservationWrites = .{},
+    observation_checks: u64 = 0,
     last_persisted_revision: std.AutoHashMapUnmanaged(u128, u64) = .empty,
     observation_seq: std.AutoHashMapUnmanaged(u128, u64) = .empty,
     observation_flush_failures: u64 = 0,
@@ -1666,6 +1756,11 @@ pub const Runtime = struct {
     replication_challenges: std.StringHashMapUnmanaged(ReplicationChallengeBinding) = .empty,
     replication_synced_caps: std.AutoHashMapUnmanaged(u128, ReplicationSyncedCap) = .empty,
     replication_synced_devices: std.AutoHashMapUnmanaged(u128, bool) = .empty,
+    replication_dirty_caps: DirtyIndices = .{},
+    replication_dirty_devices: DirtyIndices = .{},
+    replication_device_channels: std.ArrayList(?replication.Channel) = .empty,
+    replication_filter_generation: u32 = 0,
+    replication_checks: u64 = 0,
     replication_inventory_dirty: bool = false,
     deinitialized: bool = false,
 
@@ -2077,7 +2172,7 @@ pub const Runtime = struct {
                 return error.TransportUnavailable;
             }
         }
-        self.engine.pump() catch return error.Internal;
+        self.pump() catch return error.Internal;
         self.syncClimateSetpoints();
         try self.reconcileInFlightCommands();
         self.flushObservations();
@@ -2091,7 +2186,6 @@ pub const Runtime = struct {
             self.clock_view.mono_ms +| options.history_purge_interval_ms
         else
             0;
-        self.next_refresh_ms = self.clock_view.mono_ms + options.refresh_interval_ms;
         if (self.measure) |m| m.noteInitDone(runtime_measure.nowNs());
         return self;
     }
@@ -2467,8 +2561,7 @@ pub const Runtime = struct {
                 },
             };
         }
-        var pump: usize = 0;
-        while (pump < 3) : (pump += 1) self.blePump();
+        for (0..3) |_| self.blePump();
     }
 
     // The battery driver refuses initialization without an authorized
@@ -2719,8 +2812,7 @@ pub const Runtime = struct {
         self.ble_host = host;
         self.ble = host.bleService();
         host.start(self.clock_view.mono_ms);
-        var pump: usize = 0;
-        while (pump < 3) : (pump += 1) self.blePump();
+        for (0..3) |_| self.blePump();
     }
 
     fn deinitBle(self: *Runtime) void {
@@ -2767,8 +2859,9 @@ pub const Runtime = struct {
             if (device.tombstoned or !device.instance_id.eql(instance_id)) continue;
             for (self.engine.state.capabilities.items) |*capability| {
                 if (capability.tombstoned or !capability.device_id.eql(device.id)) continue;
-                if (capability.state.reported == null) continue;
+                if (capability.state.reported == null or capability.state.quality == .stale) continue;
                 capability.state.quality = .stale;
+                self.replication_dirty_caps.mark(capability.handle.index);
             }
         }
     }
@@ -4154,6 +4247,7 @@ pub const Runtime = struct {
             .status = coreStatusFromStorage(committed.status),
         };
         if (!committed.inserted) return result;
+        if (self.engine.state.capabilityHandle(record.target)) |handle| self.replication_dirty_caps.mark(handle.index);
         // One outstanding mutation per target. Copy only IDs into the pending
         // work, so a later pump never inherits an unrelated IPC request.
         if (span.context()) |context| {
@@ -4167,14 +4261,20 @@ pub const Runtime = struct {
     fn observationSequence(self: *Runtime, capability_id: h.PublicId, revision: u64) u64 {
         const key = core.state.idKey(capability_id);
         const current = self.observation_seq.get(key) orelse 0;
-        // The remote journal and core outcome may commit the same readback.
-        // Reuse its sample identity rather than writing a duplicate history row.
-        if (self.last_persisted_revision.get(key) == revision) return current;
-        return current + 1;
+        // A readback can overtake un-reaped telemetry for the same target.
+        // Anchor sequences to the durable pair so every revision gets a
+        // stable identity, including retries and the remote journal copy.
+        const durable = self.last_persisted_revision.get(key) orelse 0;
+        return current +| (revision -| durable);
     }
 
     fn persistenceOutcome(ptr: *anyopaque, record: *const core.CommandRecord) core.commands.PersistenceError!void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
+        // Readbacks (including mismatches) bypass the driver input queue.
+        // The core clears pending only after this hook commits successfully.
+        if (self.engine.state.capabilityById(record.target)) |capability| {
+            self.markObservation(capability, capability.state.receipt_mono_ms, capability.state.quality);
+        }
         const parent = self.commandTrace(record.target, record.command_id);
         defer if (parent != null and mapCoreStatus(record.status).isTerminal()) {
             _ = self.command_traces.remove(core.state.idKey(record.target));
@@ -4382,6 +4482,7 @@ pub const Runtime = struct {
                 capability.write_only = descriptor.access == .action;
             }
         }
+        try self.reserveTracking(self.engine.state.capabilities.items.len, self.engine.state.devices.items.len);
         for (snapshot.states) |loaded| {
             const capability = self.engine.state.capabilityById(loaded.capability_id) orelse continue;
             if (capability.tombstoned) continue;
@@ -4402,8 +4503,9 @@ pub const Runtime = struct {
                 self.engine.state.setDesired(loaded.capability_id, desired) catch {};
             }
             const key = core.state.idKey(loaded.capability_id);
-            self.last_persisted_revision.put(self.allocator, key, capability.state.revision) catch return error.OutOfMemory;
-            self.observation_seq.put(self.allocator, key, loaded.observation_seq) catch return error.OutOfMemory;
+            self.last_persisted_revision.putAssumeCapacity(key, capability.state.revision);
+            self.observation_seq.putAssumeCapacity(key, loaded.observation_seq);
+            self.observation_staged_revision.items[capability.handle.index] = loaded.revision;
         }
     }
 
@@ -4539,13 +4641,29 @@ pub const Runtime = struct {
             self.logger.warn("driver enumerate failed for {s}: {s}", .{ self.driverIdAt(entry.driver_index), @errorName(err) });
             return;
         };
-        const changed = self.replication != null and !self.replication_inventory_dirty and inventoryChanged(&tx);
-        tx.commit() catch |err| {
-            self.logger.warn("inventory commit failed for {s}: {s}", .{ self.driverIdAt(entry.driver_index), @errorName(err) });
-            return;
-        };
-        if (changed) self.replication_inventory_dirty = true;
-        try self.persistInventory(entry.instance_id);
+        if (inventoryChanged(&tx)) {
+            const state = &self.engine.state;
+            try self.reserveTracking(
+                state.capabilities.items.len + tx.staged_capabilities.items.len,
+                state.devices.items.len + tx.staged_devices.items.len,
+            );
+            tx.commit() catch |err| {
+                self.logger.warn("inventory commit failed for {s}: {s}", .{ self.driverIdAt(entry.driver_index), @errorName(err) });
+                return;
+            };
+            if (self.replication != null) {
+                self.replication_inventory_dirty = true;
+                self.observation_dirty.markAll(state.capabilities.items.len);
+            }
+            self.next_staleness_ms = 0;
+            entry.inventory_persist_pending = true;
+        }
+        // An unchanged enumeration must not rebuild descriptors or write
+        // every row. Do retry an earlier partial inventory commit.
+        if (entry.inventory_persist_pending) {
+            try self.persistInventory(entry.instance_id);
+            entry.inventory_persist_pending = false;
+        }
     }
 
     fn refreshDriver(self: *Runtime, entry: *DriverEntry) bool {
@@ -4581,13 +4699,16 @@ pub const Runtime = struct {
         }
     }
 
-    fn setReachable(self: *Runtime, instance_id: h.PublicId, reachable: bool) void {
+    pub fn setReachable(self: *Runtime, instance_id: h.PublicId, reachable: bool) void {
         const target: h.Reachability = if (reachable) .reachable else .@"unreachable";
         if (self.engine.state.instanceById(instance_id)) |instance| {
+            if (instance.reachability == target and !self.replication_inventory_dirty and self.replication != null) return;
             if (!instance.tombstoned) instance.reachability = target;
         }
         for (self.engine.state.devices.items) |*device| {
             if (!device.instance_id.eql(instance_id) or device.tombstoned) continue;
+            if (device.reachability == target) continue;
+            self.replication_dirty_devices.mark(device.handle.index);
             device.reachability = target;
         }
     }
@@ -4634,6 +4755,66 @@ pub const Runtime = struct {
         }
     }
 
+    fn reserveTracking(self: *Runtime, capabilities: usize, devices: usize) !void {
+        const allocator = self.allocator;
+        try self.observation_dirty.reserve(allocator, capabilities);
+        try self.replication_dirty_caps.reserve(allocator, capabilities);
+        try self.replication_dirty_devices.reserve(allocator, devices);
+        try self.last_persisted_revision.ensureTotalCapacity(allocator, @intCast(capabilities));
+        try self.observation_seq.ensureTotalCapacity(allocator, @intCast(capabilities));
+        try self.replication_synced_caps.ensureTotalCapacity(allocator, @intCast(capabilities));
+        try self.replication_synced_devices.ensureTotalCapacity(allocator, @intCast(devices));
+        const old = self.observation_staged_revision.items.len;
+        if (capabilities > old) {
+            try self.observation_staged_revision.resize(allocator, capabilities);
+            @memset(self.observation_staged_revision.items[old..], 0);
+        }
+        if (devices > self.replication_device_channels.items.len) {
+            try self.replication_device_channels.resize(allocator, devices);
+        }
+        if (capabilities != 0 and self.observation_writes.slots.len == 0) {
+            self.observation_writes.slots = try allocator.alloc(ObservationWrite, self.engine.config.max_observations);
+        }
+    }
+
+    fn trackFreshness(self: *Runtime, capability: *const core.state.Capability, receipt_ms: u64, quality: h.Quality) void {
+        const max_age = capability.descriptor.freshness_policy.max_age_ms orelse return;
+        if (receipt_ms == 0 or quality == .unknown or quality == .unavailable or quality == .stale) return;
+        // StateStore considers the value stale strictly *after* max_age.
+        self.next_staleness_ms = @min(self.next_staleness_ms, receipt_ms +| max_age +| 1);
+    }
+
+    fn markObservation(self: *Runtime, capability: *const core.state.Capability, receipt_ms: u64, quality: h.Quality) void {
+        self.observation_dirty.mark(capability.handle.index);
+        self.replication_dirty_caps.mark(capability.handle.index);
+        self.trackFreshness(capability, receipt_ms, quality);
+    }
+
+    fn pump(self: *Runtime) !void {
+        // The core consumes the queue in pump. Track candidates beforehand;
+        // the resulting revision, not enqueue success, decides persistence.
+        for (self.engine.observations.items) |*input| {
+            const capability = self.engine.state.capabilityById(input.capability) orelse continue;
+            self.markObservation(capability, input.receipt_mono_ms, input.quality);
+        }
+        try self.engine.pump();
+    }
+
+    fn refreshStaleness(self: *Runtime) void {
+        if (self.clock_view.mono_ms < self.next_staleness_ms) return;
+        self.next_staleness_ms = std.math.maxInt(u64);
+        const changed = self.engine.refreshStaleness() != 0;
+        for (self.engine.state.capabilities.items) |*capability| {
+            if (capability.tombstoned or capability.state.reported == null) continue;
+            const state = &capability.state;
+            if (changed and state.quality == .stale) {
+                self.markObservation(capability, state.receipt_mono_ms, state.quality);
+            } else {
+                self.trackFreshness(capability, state.receipt_mono_ms, state.quality);
+            }
+        }
+    }
+
     fn currentObservation(self: *Runtime, capability: *const core.state.Capability, value: h.Value) st.Observation {
         return .{
             .capability_id = capability.id,
@@ -4650,79 +4831,126 @@ pub const Runtime = struct {
 
     fn notePersistedObservation(self: *Runtime, observation: st.Observation) void {
         const key = core.state.idKey(observation.capability_id);
-        if (self.observation_retry_at_ms != 0) {
-            const previous = self.last_persisted_revision.get(key) orelse 0;
-            const skipped = observation.revision -| previous -| 1;
-            self.observation_drops +|= skipped;
-            if (skipped != 0) self.trace.count(.queue_drops, @intCast(@min(skipped, std.math.maxInt(i64))));
+        if (self.last_persisted_revision.get(key)) |previous| {
+            if (observation.revision <= previous) return;
         }
-        self.observation_seq.put(self.allocator, key, observation.observation_seq) catch {};
-        self.last_persisted_revision.put(self.allocator, key, observation.revision) catch {};
+        self.observation_seq.putAssumeCapacity(key, observation.observation_seq);
+        self.last_persisted_revision.putAssumeCapacity(key, observation.revision);
+    }
+
+    fn observationFailed(self: *Runtime, err: st.Error) void {
+        const now = self.clock_view.mono_ms;
+        if (self.observation_writes.span) |*span| span.finishWithError(.failed, .storage_error);
+        self.observation_writes.span = null;
+        self.observation_flush_failures +|= 1;
+        self.observation_backoff_ms = @min(5_000, @max(250, self.observation_backoff_ms * 2));
+        self.observation_retry_at_ms = now +| self.observation_backoff_ms;
+        if (now >= self.observation_warn_at_ms) {
+            self.logger.warn("observation storage unavailable: {s} (failures={d}, dropped={d})", .{
+                @errorName(err), self.observation_flush_failures, self.observation_drops,
+            });
+            self.observation_warn_at_ms = now +| 5_000;
+        }
+    }
+
+    fn reapObservations(self: *Runtime) void {
+        const writes = &self.observation_writes;
+        var failure: ?st.Error = null;
+        // The single writer publishes completions in FIFO order.
+        while (writes.submitted != 0) {
+            const slot = writes.at(0);
+            if (!slot.request.completed()) break;
+            writes.first = (writes.first + 1) % writes.slots.len;
+            writes.submitted -= 1;
+            writes.len -= 1;
+            if (slot.request.failure) |err| {
+                failure = err;
+                const retry = writes.at(writes.len);
+                if (retry != slot) retry.set(slot.request.op.observe);
+                writes.len += 1;
+            } else {
+                self.notePersistedObservation(slot.request.op.observe);
+            }
+        }
+        if (failure) |err| self.observationFailed(err);
+        if (writes.submitted == 0) {
+            if (writes.span) |*span| span.finish(.ok);
+            writes.span = null;
+            if (writes.len == 0) self.observation_backoff_ms = 0;
+        }
+    }
+
+    fn stageObservations(self: *Runtime) void {
+        const writes = &self.observation_writes;
+        const dirty = &self.observation_dirty;
+        const indices = dirty.indices.items;
+        var checked: usize = 0;
+        while (checked < indices.len and writes.len < writes.slots.len) : (checked += 1) {
+            const index = indices[checked];
+            const capability = &self.engine.state.capabilities.items[index];
+            if (capability.tombstoned) continue;
+            const reported = capability.state.reported orelse continue;
+            const staged = &self.observation_staged_revision.items[index];
+            const durable = self.last_persisted_revision.get(core.state.idKey(capability.id)) orelse 0;
+            const previous = @max(staged.*, durable);
+            if (capability.state.revision <= previous) continue;
+            // Once the bounded queue saturates, retain dirty targets in
+            // RAM and report any revisions superseded before admission.
+            const skipped = capability.state.revision - previous - 1;
+            if (skipped != 0) {
+                self.observation_drops +|= skipped;
+                self.trace.count(.queue_drops, @intCast(@min(skipped, std.math.maxInt(i64))));
+                self.engine.state.markNeedsReconcileForCapability(capability.id);
+            }
+            var observation = self.currentObservation(capability, reported);
+            observation.batch = switch (capability.kind) {
+                .power, .motion, .contact, .button, .climate_mode, .fan_mode, .cover_action => .transition,
+                else => .telemetry,
+            };
+            writes.at(writes.len).set(observation);
+            writes.len += 1;
+            staged.* = observation.revision;
+        }
+        self.observation_checks +|= checked;
+        dirty.consume(checked);
     }
 
     fn flushObservations(self: *Runtime) void {
         const storage = self.storage orelse return;
-        const now = self.clock_view.mono_ms;
-        if (now < self.observation_retry_at_ms) return;
-        // Submit a bounded burst before requesting a commit. A synchronous
-        // observe per capability would wait out a full batch window per row.
-        // Keep the requests (and any borrowed symbols) alive until flush
-        // completes, including when submission fails partway through.
-        var requests: [64]st.Request = undefined;
-        const capabilities = self.engine.state.capabilities.items;
-        var index: usize = 0;
-        while (index < capabilities.len) {
-            var count: usize = 0;
-            while (index < capabilities.len and count < requests.len) : (index += 1) {
-                const capability = &capabilities[index];
-                if (capability.tombstoned) continue;
-                const reported = capability.state.reported orelse continue;
-                const key = core.state.idKey(capability.id);
-                const last_revision = self.last_persisted_revision.get(key) orelse 0;
-                if (capability.state.revision <= last_revision) continue;
-                requests[count] = .{ .op = .{ .observe = self.currentObservation(capability, reported) } };
-                requests[count].op.observe.batch = .telemetry;
-                count += 1;
-            }
-            if (count == 0) break;
+        const writes = &self.observation_writes;
+        if (writes.submitted != 0) self.reapObservations();
+        if (self.observation_dirty.indices.items.len != 0) self.stageObservations();
+        if (writes.len == writes.submitted or self.clock_view.mono_ms < self.observation_retry_at_ms) return;
 
-            var span = self.trace.start(self.requestTrace(), .storage_transaction);
-            var failure: ?st.Error = null;
-            var submitted: usize = 0;
-            for (requests[0..count]) |*request| {
-                storage.submit(request) catch |err| {
-                    failure = err;
-                    break;
-                };
-                submitted += 1;
-            }
-            if (submitted != 0) storage.flush();
-            for (requests[0..submitted]) |*request| {
-                if (request.failure) |err| {
-                    failure = err;
-                } else {
-                    self.notePersistedObservation(request.op.observe);
-                }
-            }
-            if (failure) |err| {
-                span.finishWithError(.failed, .storage_error);
-                // Retry from RAM, not an unbounded queue of old measurements.
-                // Only successful rows advance their durable watermarks.
-                self.observation_flush_failures +|= 1;
-                self.observation_backoff_ms = @min(5_000, @max(250, self.observation_backoff_ms * 2));
-                self.observation_retry_at_ms = now +| self.observation_backoff_ms;
-                if (now >= self.observation_warn_at_ms) {
-                    self.logger.warn("observation storage unavailable: {s} (failures={d}, dropped={d})", .{
-                        @errorName(err), self.observation_flush_failures, self.observation_drops,
-                    });
-                    self.observation_warn_at_ms = now +| 5_000;
-                }
-                return;
-            }
-            span.finish(.ok);
-        }
         self.observation_retry_at_ms = 0;
-        self.observation_backoff_ms = 0;
+        const reserved = @min(self.engine.config.max_pending_commands, storage.config.max_queue - 1);
+        if (writes.span == null) writes.span = self.trace.start(self.requestTrace(), .storage_transaction);
+        while (writes.submitted < writes.len and writes.submitted < storage.batch_buf.len) {
+            storage.submitLeaving(&writes.at(writes.submitted).request, reserved) catch |err| {
+                self.observationFailed(err);
+                return;
+            };
+            writes.submitted += 1;
+        }
+    }
+
+    // Only finalization waits on the writer. Retry a previously failed
+    // batch once without its timer, but never loop on a failed disk.
+    fn finishObservations(self: *Runtime) void {
+        const storage = self.storage orelse return;
+        const writes = &self.observation_writes;
+        storage.flush();
+        self.reapObservations();
+        while (writes.len != 0 or self.observation_dirty.indices.items.len != 0) {
+            const failures = self.observation_flush_failures;
+            self.observation_retry_at_ms = 0;
+            self.flushObservations();
+            if (writes.submitted != 0) {
+                storage.flush();
+                self.reapObservations();
+            }
+            if (self.observation_flush_failures != failures) break;
+        }
     }
 
     // -------------------------------------------------------------------
@@ -4784,23 +5012,61 @@ pub const Runtime = struct {
         self.server = server;
     }
 
+    pub fn nextPollTimeoutMs(self: *Runtime) i32 {
+        const now = self.clock_view.mono_ms;
+        var due = now +| @min(self.options.tick_ms, 100);
+        if (self.next_staleness_ms != 0) due = @min(due, self.next_staleness_ms);
+        if (self.engine.timers.nextDeadlineMonoMs()) |timer| due = @min(due, timer);
+        for (self.engine.commands.pending.items) |command| {
+            // Submission paths already pump. An accepted command can be
+            // waiting on its climate group, not runnable work.
+            if (command.status == .submitted) due = @min(due, command.deadline_mono_ms);
+        }
+        for (self.drivers.items) |entry| {
+            if (!entry.initialized) continue;
+            if (self.options.refresh_interval_ms != 0) due = @min(due, entry.next_refresh_ms);
+            if (self.options.reconcile_interval_ms != 0) due = @min(due, entry.next_reconcile_ms);
+        }
+        if (self.observation_retry_at_ms != 0) due = @min(due, self.observation_retry_at_ms);
+        if (self.options.history_summary_interval_ms != 0) due = @min(due, self.next_history_summary_ms);
+        if (self.options.history_purge_interval_ms != 0) due = @min(due, self.next_history_purge_ms);
+        if (self.archive) |ar| {
+            if (self.options.archive_seal_interval_ms != 0) due = @min(due, ar.next_seal_ms);
+            if (self.options.archive_upload_interval_ms != 0) due = @min(due, ar.next_upload_ms);
+        }
+        for (self.setup_sessions.items) |session| {
+            const deadline = if (session.ble_wait) |wait| wait.deadline_mono_ms else session.last_activity_mono_ms +| setup_idle_timeout_ms +| 1;
+            due = @min(due, deadline);
+        }
+        if (self.ble_host != null) {
+            for (self.ble_pending.items) |pending| {
+                if (!self.bleRestoreInProgress(pending.instance_id)) due = @min(due, pending.next_retry_ms);
+            }
+        }
+        return @intCast(due -| now);
+    }
+
     pub fn serve(self: *Runtime) !void {
         try self.startServer();
         if (self.measure) |m| m.noteServeStart(runtime_measure.nowNs());
         while (!shutdown_requested.load(.acquire)) {
-            const poll_result = self.server.?.poll(@intCast(@min(self.options.tick_ms, 100))) catch |err| {
+            // Simulator time advances externally, not by sleeping for the
+            // virtual remaining duration. Keep its normal polling cadence.
+            if (self.options.sim_clock_path == null) self.updateClock();
+            const timeout: i32 = if (self.options.sim_clock_path != null)
+                @intCast(@min(self.options.tick_ms, 100))
+            else
+                self.nextPollTimeoutMs();
+            _ = self.server.?.poll(timeout) catch |err| {
                 self.logger.warn("IPC poll failed: {s}", .{@errorName(err)});
                 return error.IpcFailure;
             };
-            _ = poll_result;
             if (shutdown_requested.load(.acquire)) break;
-            self.updateClock();
             try self.tickWork();
         }
         self.updateClock();
-        self.engine.pump() catch {};
-        self.observation_retry_at_ms = 0;
-        self.flushObservations();
+        self.pump() catch {};
+        self.finishObservations();
         if (self.measure) |m| {
             self.io_service.shutdown();
             self.writeMeasureSummary(self.io_service.activeCount(), true);
@@ -4810,7 +5076,6 @@ pub const Runtime = struct {
     }
 
     pub fn stepOnce(self: *Runtime) !void {
-        self.updateClock();
         try self.tickWork();
     }
 
@@ -5013,7 +5278,6 @@ pub const Runtime = struct {
     }
 
     fn tickWork(self: *Runtime) !void {
-        self.updateClock();
         self.blePump();
         self.pollBleSetups();
         try self.retryPendingBleEnrollments();
@@ -5077,7 +5341,7 @@ pub const Runtime = struct {
         self.applySimStimulus();
         self.prioritizeRuleInputs();
         if (self.measure) |m| m.onPumpStart(runtime_measure.nowNs());
-        self.engine.pump() catch |err| {
+        self.pump() catch |err| {
             self.logger.warn("core pump failed: {s}", .{@errorName(err)});
             return err;
         };
@@ -5086,14 +5350,14 @@ pub const Runtime = struct {
             self.tickRules();
             self.prioritizeRuleInputs();
             if (self.measure) |m| m.onPumpStart(runtime_measure.nowNs());
-            self.engine.pump() catch |err| {
+            self.pump() catch |err| {
                 self.logger.warn("core rule pump failed: {s}", .{@errorName(err)});
                 return err;
             };
             self.rule_engine.refreshCommandOutcomes(&self.engine);
             self.flushRuleDecisions();
         }
-        _ = self.engine.refreshStaleness();
+        self.refreshStaleness();
         self.flushObservations();
         self.syncReplication();
         self.tickReplication();
@@ -5275,11 +5539,11 @@ pub const Runtime = struct {
         request.cause = .user;
         var outcome = self.submitTraced(request) catch return error.Failed;
         if (outcome.status == .accepted) {
-            self.engine.pump() catch return error.Failed;
+            self.pump() catch return error.Failed;
             if (self.rule_engine_initialized) {
                 self.tickRules();
                 self.prioritizeRuleInputs();
-                self.engine.pump() catch return error.Failed;
+                self.pump() catch return error.Failed;
                 self.rule_engine.refreshCommandOutcomes(&self.engine);
                 self.flushRuleDecisions();
             }
@@ -5341,6 +5605,7 @@ pub const Runtime = struct {
     }
 
     fn rawReplicationSnapshot(self: *Runtime, alloc: std.mem.Allocator) !replication.RawSnapshot {
+        self.indexReplicationChannels();
         var areas = std.ArrayList(replication.Area).empty;
         for (self.engine.state.areas.items) |area| {
             if (area.tombstoned) continue;
@@ -5355,7 +5620,7 @@ pub const Runtime = struct {
         var observations = std.ArrayList(replication.RawObservation).empty;
         for (self.engine.state.devices.items) |*device| {
             if (device.tombstoned) continue;
-            const channel = self.replicationDeviceChannel(device.id);
+            const channel = self.replication_device_channels.items[device.handle.index] orelse .sensors;
             const instance_id = try idString(alloc, device.instance_id);
             try devices.append(alloc, .{
                 .device = .{
@@ -5423,40 +5688,47 @@ pub const Runtime = struct {
         };
     }
 
-    fn replicationDeviceChannel(self: *Runtime, device_id: h.PublicId) replication.Channel {
-        var fallback: replication.Channel = .sensors;
-        for (self.engine.state.capabilities.items) |*capability| {
-            if (capability.tombstoned or !capability.device_id.eql(device_id)) continue;
-            fallback = replication.defaultChannelForKind(capability.kind);
-            const board = self.replication orelse return fallback;
-            if (board.projectionFilter().allowsChannel(fallback)) return fallback;
+    fn indexReplicationChannels(self: *Runtime) void {
+        const state = &self.engine.state;
+        const channels = self.replication_device_channels.items[0..state.devices.items.len];
+        @memset(channels, null);
+        for (state.capabilities.items) |*capability| {
+            if (capability.tombstoned) continue;
+            const device = state.device_index.get(core.state.idKey(capability.device_id)) orelse continue;
+            if (channels[device]) |channel| {
+                const board = self.replication orelse continue;
+                if (board.projectionFilter().allowsChannel(channel)) continue;
+            }
+            channels[device] = replication.defaultChannelForKind(capability.kind);
         }
-        return fallback;
     }
 
     fn cacheReplicationState(self: *Runtime) void {
         self.replication_synced_caps.clearRetainingCapacity();
         self.replication_synced_devices.clearRetainingCapacity();
         const board = self.replication orelse return;
+        self.replication_dirty_caps.clear();
+        self.replication_dirty_devices.clear();
+        self.replication_filter_generation = board.projectionFilter().policy.generation;
         for (self.engine.state.capabilities.items) |*capability| {
             if (capability.tombstoned) continue;
             if (!board.projectionFilter().allowsChannel(replication.defaultChannelForKind(capability.kind))) continue;
             if (capability.state.reported) |reported| {
-                self.replication_synced_caps.put(self.allocator, core.state.idKey(capability.id), .{
+                self.replication_synced_caps.putAssumeCapacity(core.state.idKey(capability.id), .{
                     .value = reported,
                     .quality = capability.state.quality,
                     .observed_utc_ms = capability.state.observed_utc_ms,
                     .revision = capability.state.revision,
                     .desired = capability.state.desired,
                     .pending_command_id = capability.state.pending_command_id,
-                }) catch {};
+                });
             }
         }
         for (self.engine.state.devices.items) |*device| {
             if (device.tombstoned) continue;
-            const channel = self.replicationDeviceChannel(device.id);
+            const channel = self.replication_device_channels.items[device.handle.index] orelse .sensors;
             if (!board.projectionFilter().allowsChannel(channel)) continue;
-            self.replication_synced_devices.put(self.allocator, core.state.idKey(device.id), device.reachability != .@"unreachable") catch {};
+            self.replication_synced_devices.putAssumeCapacity(core.state.idKey(device.id), device.reachability != .@"unreachable");
         }
     }
 
@@ -5478,7 +5750,22 @@ pub const Runtime = struct {
             self.cacheReplicationState();
             return;
         }
-        for (self.engine.state.capabilities.items) |*capability| {
+        const caps = &self.replication_dirty_caps;
+        const devices = &self.replication_dirty_devices;
+        const generation = board.projectionFilter().policy.generation;
+        if (generation != self.replication_filter_generation) {
+            // Hidden changes did not advance the old visible cache. Revisit
+            // them only when the filter changes, retaining its rotated epoch.
+            self.indexReplicationChannels();
+            caps.markAll(self.engine.state.capabilities.items.len);
+            devices.markAll(self.engine.state.devices.items.len);
+            self.replication_filter_generation = generation;
+        }
+        if (caps.indices.items.len == 0 and devices.indices.items.len == 0) return;
+        self.replication_checks +|= caps.indices.items.len + devices.indices.items.len;
+        var retry_caps = false;
+        for (caps.ordered()) |index| {
+            const capability = &self.engine.state.capabilities.items[index];
             if (capability.tombstoned) continue;
             const reported = capability.state.reported orelse continue;
             const channel = replication.defaultChannelForKind(capability.kind);
@@ -5520,28 +5807,34 @@ pub const Runtime = struct {
             };
             const applied = board.applyStateChange(.{ .observation = observation }, channel) catch |err| {
                 self.logger.warn("replication apply failed: {s}", .{@errorName(err)});
+                retry_caps = true;
                 continue;
             };
             if (!applied.visible) continue;
-            self.replication_synced_caps.put(self.allocator, key, current) catch {};
+            self.replication_synced_caps.putAssumeCapacity(key, current);
         }
-        for (self.engine.state.devices.items) |*device| {
+        if (!retry_caps) caps.clear();
+        var retry_devices = false;
+        for (devices.ordered()) |index| {
+            const device = &self.engine.state.devices.items[index];
             if (device.tombstoned) continue;
             const available = device.reachability != .@"unreachable";
             const key = core.state.idKey(device.id);
             if (self.replication_synced_devices.get(key)) |previous| {
                 if (previous == available) continue;
             }
-            const channel = self.replicationDeviceChannel(device.id);
+            const channel = self.replication_device_channels.items[index] orelse .sensors;
             if (!board.projectionFilter().allowsChannel(channel)) continue;
             var id_buf: [32]u8 = undefined;
             const id_text = encodeHex16(device.id.bytes, &id_buf);
             const applied = board.applyStateChange(.{ .availability = .{ .device_id = id_text, .available = available } }, channel) catch |err| {
                 self.logger.warn("replication availability failed: {s}", .{@errorName(err)});
+                retry_devices = true;
                 continue;
             };
-            if (applied.visible) self.replication_synced_devices.put(self.allocator, key, available) catch {};
+            if (applied.visible) self.replication_synced_devices.putAssumeCapacity(key, available);
         }
+        if (!retry_devices) devices.clear();
     }
 
     fn tickReplication(self: *Runtime) void {
@@ -6210,14 +6503,14 @@ pub const Runtime = struct {
         };
         if (outcome.status == .accepted) {
             self.updateClock();
-            self.engine.pump() catch |err| {
+            self.pump() catch |err| {
                 self.logger.warn("command pump failed: {s}", .{@errorName(err)});
                 return error.Internal;
             };
             if (self.rule_engine_initialized) {
                 self.tickRules();
                 self.prioritizeRuleInputs();
-                self.engine.pump() catch |err| {
+                self.pump() catch |err| {
                     self.logger.warn("manual command rule pump failed: {s}", .{@errorName(err)});
                 };
                 self.rule_engine.refreshCommandOutcomes(&self.engine);
@@ -7398,7 +7691,7 @@ pub const Runtime = struct {
             self.activateBleDriver(entry);
         }
         _ = self.refreshDriver(entry);
-        self.engine.pump() catch {};
+        self.pump() catch {};
         self.flushObservations();
         self.syncReplication();
     }
@@ -7560,7 +7853,7 @@ pub const Runtime = struct {
         self.configureDriverPolicy(entry);
         self.configureLocalGrants();
         _ = self.refreshDriver(entry);
-        self.engine.pump() catch {};
+        self.pump() catch {};
         self.syncClimateSetpoints();
         self.flushObservations();
         self.syncReplication();
@@ -7722,7 +8015,7 @@ pub const Runtime = struct {
         self.configureDriverPolicy(entry);
         self.configureLocalGrants();
         _ = self.refreshDriver(entry);
-        self.engine.pump() catch {};
+        self.pump() catch {};
         self.syncClimateSetpoints();
         self.flushObservations();
         self.syncReplication();
@@ -7906,7 +8199,7 @@ pub const Runtime = struct {
         stats.obs_enqueued = self.engine.stats.observations_enqueued;
         stats.obs_applied = self.engine.stats.observations_applied;
         stats.obs_coalesced = self.engine.stats.observations_coalesced;
-        stats.obs_dropped = self.engine.stats.observations_dropped;
+        stats.obs_dropped = self.engine.stats.observations_dropped +| self.observation_drops;
         stats.obs_rejected = self.engine.stats.observations_rejected;
         stats.obs_gaps = self.engine.stats.observation_gaps;
         stats.obs_queue_high_water = self.engine.stats.observation_queue_high_water;
@@ -8066,13 +8359,16 @@ pub const Runtime = struct {
         self.instance_preferences.deinit(self.allocator);
         if (self.rule_file) |*file| file.deinit();
         if (self.engine_initialized and self.storage != null) {
-            self.engine.pump() catch {};
+            self.pump() catch {};
             if (self.rule_engine_initialized) {
                 self.rule_engine.refreshCommandOutcomes(&self.engine);
                 self.tickRules();
                 self.flushRuleDecisions();
             }
-            self.flushObservations();
+            self.finishObservations();
+            if (self.observation_writes.len != 0) {
+                self.logger.warn("shutdown with {d} uncommitted observations", .{self.observation_writes.len});
+            }
         }
         self.cancellation.cancel();
         if (self.discovery_engine_initialized) {
@@ -8122,6 +8418,12 @@ pub const Runtime = struct {
             self.engine.deinit();
             self.engine_initialized = false;
         }
+        self.observation_dirty.deinit(self.allocator);
+        self.observation_staged_revision.deinit(self.allocator);
+        self.allocator.free(self.observation_writes.slots);
+        self.replication_dirty_caps.deinit(self.allocator);
+        self.replication_dirty_devices.deinit(self.allocator);
+        self.replication_device_channels.deinit(self.allocator);
         self.last_persisted_revision.deinit(self.allocator);
         self.observation_seq.deinit(self.allocator);
         self.command_traces.deinit(self.allocator);

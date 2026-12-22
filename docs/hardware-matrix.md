@@ -118,10 +118,12 @@ workloads passed; empty-baseline peak RSS was about 11.6 MiB, prefilled-baseline
 peak RSS about 12.7 MiB, and startup-to-ready about 0.24–0.36 s across the final
 run. Direct-command micro-benchmark on the board (8 s loop) improved from 163
 commands (avg 46.46 ms, p50 46.27 ms; 3.75 s task-clock) before the Wave 2
-storage/AI optimizations to 226 commands in the final-tree run (avg 32.93 ms,
-p50 32.59 ms; 3.00 s task-clock; an earlier Wave 2 run measured 246 commands at
-avg 29.81 ms) — roughly +39–51% throughput and −29–36% average latency. The
-storage/WAL durability settings (`synchronous=FULL`, WAL) were unchanged.
+optimizations, through 226 commands after storage/AI changes, to 231 commands
+on the final event-loop run (avg 32.15 ms, p50 31.68 ms; 2.30 s task-clock; an
+earlier Wave 2 run measured 246 commands at avg 29.81 ms) — roughly +42–51%
+throughput, −31–36% average latency and a ~39% task-clock reduction versus
+baseline. The storage/WAL durability settings (`synchronous=FULL`, WAL) were
+unchanged.
 Perf showed the dominant cost moved from repeated SQLite prepare/constraint
 compilation to `sqlite3VdbeExec`. Board filesystem `fsync` measured ~5.4 ms p50.
 `home-http local` `/healthz` baseline measured 1379 keep-alive requests in 6 s
