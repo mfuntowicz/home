@@ -152,6 +152,34 @@ The connector unit loads these two files at start. Restart after rotation. If
 using an additional public CA file, install `/etc/home/space-ca.pem` as
 `root:home-http-connect` mode 0640. Verify the [read-only Space](space.md) first.
 
+**Provision connector secrets without environment variables.** The unit enforces
+`LoadCredential=` and unsets `HOME_HTTP_HF_TOKEN` and
+`HOME_HTTP_DEVICE_CREDENTIAL`, so values placed in `/etc/home/home-http-connect.env`
+or exported in a shell are ignored. Do not run an installer script from a
+user-writable home directory as root. Provision the root-only source files from
+a hidden prompt in a root shell, for example:
+
+```sh
+sudo /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/bash -ec '
+umask 077
+install -d -o root -g root -m 0700 /etc/home/credentials
+cd /etc/home/credentials
+IFS= read -rsp "HF Space token: " token </dev/tty
+echo >/dev/tty
+[[ ${#token} -ge 8 && ${#token} -le 8192 && $token != *[![:graph:]]* ]] || exit 1
+tmp=$(mktemp .hf.XXXXXXXX)
+trap "rm -f -- $tmp" EXIT
+printf %s "$token" >"$tmp"
+unset token
+mv -fT -- "$tmp" hf-space-token
+'
+```
+
+Provision the distinct device credential the same way (using the value stored in
+the Space secret), then `systemctl restart home-http-connect.service`. Rotate
+both credentials by atomic replacement and restart; never paste them into shell
+history, URLs, service env files or diagnostics.
+
 For control, configure matching remote RP and origin pairs in `homed.env` and
 `home-http-local.env`. Install the separate, locally approved WebAuthn credential
 from the trusted enrollment channel while the local dashboard is stopped:

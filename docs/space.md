@@ -183,8 +183,12 @@ Follow [systemd.md](systemd.md) to provision the board connector. Set
 sent as `x-forwarded-user` over TLS because HF does not inject it on machine
 WSS upgrades; when unset/empty it falls back to `HOME_HTTP_INSTANCE_ID`. The
 unit sets `HOME_HTTP_HF_TOKEN_FILE` and `HOME_HTTP_DEVICE_CREDENTIAL_FILE` to
-private systemd credential copies, not the root-only sources in `/etc/home`.
-After local approval, start the dedicated outbound-only service:
+private systemd credential copies, not the root-only sources in `/etc/home`,
+and unsets `HOME_HTTP_HF_TOKEN`/`HOME_HTTP_DEVICE_CREDENTIAL` so inline env
+overrides cannot bypass `LoadCredential=`. Provision the source files from a
+root hidden prompt (see [systemd.md](systemd.md#optional-remote-access)); never
+export tokens or run a user-owned installer as root. After local approval, start
+the dedicated outbound-only service:
 
 ```sh
 sudo systemctl enable --now home-http-connect.service

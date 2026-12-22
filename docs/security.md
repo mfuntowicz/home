@@ -70,7 +70,10 @@ Covered in detail by [auth-and-recovery.md](auth-and-recovery.md):
 device credentials are imported into the same mutable store as paired devices.
 Optional local machine-token and enrollment-code overrides are environment
 variables, not `LoadCredential=` inputs. Keep any environment file root-only;
-prefer automatic one-time enrollment on the physical console. Verify credential
+prefer automatic one-time enrollment on the physical console. The connector's
+HF token and device credential are root-only `LoadCredential=` sources, and its
+unit unsets the inline env overrides; provision them interactively into 0600
+files rather than shell exports or user-owned root scripts. Verify credential
 delivery, rotation and service isolation on the board before deployment.
 
 ## §12 delivery checklist verification

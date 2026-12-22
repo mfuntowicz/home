@@ -14,6 +14,8 @@ LoadCredential=device-credential:/etc/home/credentials/device-credential
 Environment=HOME_HTTP_HF_TOKEN_FILE=%d/hf-space-token
 Environment=HOME_HTTP_DEVICE_CREDENTIAL_FILE=%d/device-credential
 EnvironmentFile=/etc/home/home-http-connect.env
+# Credentials must come only from LoadCredential, never inline env overrides.
+UnsetEnvironment=HOME_HTTP_HF_TOKEN HOME_HTTP_DEVICE_CREDENTIAL
 ExecStart=/opt/home/bin/home-http connect
 Restart=on-failure
 RestartSec=5
