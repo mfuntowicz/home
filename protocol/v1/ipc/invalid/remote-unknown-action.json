@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-unknown-action",
+  "body": {
+    "action": "grant"
+  }
+}

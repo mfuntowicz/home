@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-missing-field",
+  "body": {
+    "action": "set_targets",
+    "targets": []
+  }
+}

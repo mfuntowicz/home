@@ -1,0 +1,28 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-status-1",
+  "body": {
+    "enabled": true,
+    "kill_switch": false,
+    "policy_version": 7,
+    "connector_connected": true,
+    "targets": [
+      {
+        "target": "0123456789abcdef0123456789abcdef",
+        "kind": "power",
+        "allowed_values": [
+          true,
+          false
+        ]
+      }
+    ],
+    "grants": [
+      {
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "target": "0123456789abcdef0123456789abcdef",
+        "expires_mono_ms": 1766352900000
+      }
+    ]
+  }
+}

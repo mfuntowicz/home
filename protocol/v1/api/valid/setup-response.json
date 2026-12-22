@@ -1,0 +1,8 @@
+{
+  "setup_id": "setup-1",
+  "step": {
+    "type": "physical_button",
+    "step_token": "step-1",
+    "text": "Press the button on the Hue bridge."
+  }
+}

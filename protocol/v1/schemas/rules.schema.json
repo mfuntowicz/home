@@ -1,0 +1,587 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Home v1 rule definition",
+  "description": "Versioned JSON automation rule. Triggers, conditions and actions are bounded and strictly typed; no user-supplied scripts are accepted. References (capabilities, scenes, rule IDs) are validated on save by the engine.",
+  "type": "object",
+  "required": [
+    "v",
+    "id",
+    "when",
+    "then"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "$ref": "#/$defs/id"
+    },
+    "when": {
+      "$ref": "#/$defs/trigger"
+    },
+    "if": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/condition"
+      }
+    },
+    "then": {
+      "$ref": "#/$defs/actions"
+    },
+    "release": {
+      "type": "object",
+      "required": [
+        "when",
+        "then"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/release_trigger"
+        },
+        "then": {
+          "$ref": "#/$defs/nest_actions"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "value": {
+      "description": "Typed capability value. Temperatures use integer tenths of a degree Celsius; percentages use integer points. null is the wire representation of a void action trigger only.",
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "time": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+    },
+    "days": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 7,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ]
+      }
+    },
+    "timezone": {
+      "type": "string",
+      "enum": [
+        "Europe/Paris"
+      ],
+      "default": "Europe/Paris"
+    },
+    "for_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 604800
+    },
+    "schedule": {
+      "type": "object",
+      "required": [
+        "time"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "time": {
+          "$ref": "#/$defs/time"
+        },
+        "days": {
+          "$ref": "#/$defs/days"
+        },
+        "timezone": {
+          "$ref": "#/$defs/timezone"
+        }
+      }
+    },
+    "window": {
+      "type": "object",
+      "description": "Start and end must differ. An earlier end wraps to the next day.",
+      "$comment": "HH:MM has four decimal digits. Each oneOf tests whether exactly one endpoint has a particular bit set in that digit (2, 4, 3 and 4 bits respectively). At least one bit must differ.",
+      "anyOf": [
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^1" } } },
+          { "properties": { "end":   { "pattern": "^1" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^2" } } },
+          { "properties": { "end":   { "pattern": "^2" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[13579]" } } },
+          { "properties": { "end":   { "pattern": "^.[13579]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[2367]" } } },
+          { "properties": { "end":   { "pattern": "^.[2367]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[4-7]" } } },
+          { "properties": { "end":   { "pattern": "^.[4-7]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[89]" } } },
+          { "properties": { "end":   { "pattern": "^.[89]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": ":[135]" } } },
+          { "properties": { "end":   { "pattern": ":[135]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": ":[23]" } } },
+          { "properties": { "end":   { "pattern": ":[23]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": ":[45]" } } },
+          { "properties": { "end":   { "pattern": ":[45]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[13579]$" } } },
+          { "properties": { "end":   { "pattern": "[13579]$" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[2367]$" } } },
+          { "properties": { "end":   { "pattern": "[2367]$" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[4-7]$" } } },
+          { "properties": { "end":   { "pattern": "[4-7]$" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[89]$" } } },
+          { "properties": { "end":   { "pattern": "[89]$" } } }
+        ] }
+      ],
+      "required": [
+        "start",
+        "end"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/time"
+        },
+        "end": {
+          "$ref": "#/$defs/time"
+        },
+        "days": {
+          "$ref": "#/$defs/days"
+        },
+        "timezone": {
+          "$ref": "#/$defs/timezone"
+        }
+      }
+    },
+    "trigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Observation edge trigger: fires when cap transitions into the given value.",
+          "required": [
+            "cap",
+            "becomes"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Elapsed-duration trigger: fires when cap transitions into and remains at the given value freshly for for_s seconds.",
+          "required": [
+            "cap",
+            "becomes",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Observation equality edge trigger: fires when cap transitions into the given value.",
+          "required": [
+            "cap",
+            "equals"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "equals": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Elapsed-duration trigger: fires when cap has equaled the given value continuously and freshly for for_s seconds.",
+          "required": [
+            "cap",
+            "equals",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "equals": {
+              "$ref": "#/$defs/value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Local time schedule in Europe/Paris (default). days defaults to every day.",
+          "required": [
+            "schedule"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "schedule": {
+              "$ref": "#/$defs/schedule"
+            }
+          }
+        }
+      ]
+    },
+    "release_trigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "becomes"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Elapsed-duration trigger: fires when cap transitions into and remains at the given value freshly for for_s seconds.",
+          "required": [
+            "cap",
+            "becomes",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "equals"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "equals": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "equals",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "equals": {
+              "$ref": "#/$defs/value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        }
+      ]
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Local time window [start, end) in Europe/Paris. When end is earlier than start the window wraps past midnight; days defaults to every day.",
+          "required": [
+            "window"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "window": {
+              "$ref": "#/$defs/window"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "equals"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "equals": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "lt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "lt": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "lte"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "lte": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "gt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "gt": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "gte"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/id"
+            },
+            "gte": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        }
+      ]
+    },
+    "set_action": {
+      "type": "object",
+      "required": [
+        "cap",
+        "set"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cap": {
+          "$ref": "#/$defs/id"
+        },
+        "set": {
+          "$ref": "#/$defs/value"
+        }
+      }
+    },
+    "scene_action": {
+      "type": "object",
+      "required": [
+        "scene"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "nest_action": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/set_action"
+        },
+        {
+          "$ref": "#/$defs/scene_action"
+        }
+      ]
+    },
+    "nest_actions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/nest_action"
+      }
+    },
+    "timer_body": {
+      "type": "object",
+      "required": [
+        "name",
+        "after_s",
+        "then"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "after_s": {
+          "$ref": "#/$defs/for_s"
+        },
+        "then": {
+          "$ref": "#/$defs/nest_actions"
+        }
+      }
+    },
+    "timer_action": {
+      "type": "object",
+      "required": [
+        "timer"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "timer": {
+          "$ref": "#/$defs/timer_body"
+        }
+      }
+    },
+    "action": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/set_action"
+        },
+        {
+          "$ref": "#/$defs/scene_action"
+        },
+        {
+          "$ref": "#/$defs/timer_action"
+        }
+      ]
+    },
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/action"
+      }
+    }
+  }
+}

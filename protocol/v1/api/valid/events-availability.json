@@ -1,0 +1,8 @@
+{
+  "type": "availability",
+  "event_id": "evt-37",
+  "epoch": "boot-6dd9",
+  "revision": "37",
+  "device_id": "hue-bridge-1/bulb-3",
+  "available": false
+}

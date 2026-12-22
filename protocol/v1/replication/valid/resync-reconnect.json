@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "resync",
+  "request_id": "repl-0013",
+  "body": {
+    "reason": "reconnect",
+    "last_epoch": null,
+    "last_revision": null
+  }
+}

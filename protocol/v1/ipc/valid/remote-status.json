@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-status-1",
+  "body": {
+    "action": "status"
+  }
+}

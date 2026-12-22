@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Home v1 history query",
+  "description": "JSON representation of GET /v1/history query parameters. Query strings are encoded with the same field names.",
+  "type": "object",
+  "required": [
+    "capability",
+    "start_utc_ms",
+    "end_utc_ms",
+    "resolution"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "capability": {
+      "$ref": "#/$defs/id"
+    },
+    "start_utc_ms": {
+      "$ref": "#/$defs/timestamp_ms"
+    },
+    "end_utc_ms": {
+      "$ref": "#/$defs/timestamp_ms"
+    },
+    "resolution": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cursor": {
+      "$ref": "#/$defs/id"
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    }
+  }
+}

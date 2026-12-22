@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-unknown-field",
+  "body": {
+    "action": "set_targets",
+    "enabled": true,
+    "wildcard": true,
+    "targets": []
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "v": 1,
+  "kind": "setup",
+  "request_id": "req-ipc-setup-2",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "body": {
+    "action": "step",
+    "setup_id": "setup-2",
+    "step": {
+      "type": "typed_form",
+      "step_token": "step-2",
+      "fields": [
+        {
+          "name": "mode",
+          "kind": "enum",
+          "required": true,
+          "label": "Operating mode",
+          "options": [
+            {
+              "value": "heat",
+              "label": "Heat"
+            },
+            {
+              "value": "off",
+              "label": "Off"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

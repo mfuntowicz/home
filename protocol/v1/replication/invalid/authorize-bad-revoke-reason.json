@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "authorize",
+  "request_id": "repl-0012",
+  "body": {
+    "phase": "revoked",
+    "grant_id": "grant-1",
+    "reason": "other"
+  }
+}

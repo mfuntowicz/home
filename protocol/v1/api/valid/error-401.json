@@ -1,0 +1,6 @@
+{
+  "code": "unauthenticated",
+  "request_id": "req-error-401",
+  "message": "Authentication is required.",
+  "retryable": false
+}

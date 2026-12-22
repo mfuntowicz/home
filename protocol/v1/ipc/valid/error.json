@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "error",
+  "request_id": "req-ipc-error-1",
+  "body": {
+    "code": "invalid_request",
+    "message": "Command validation failed.",
+    "retryable": false
+  }
+}

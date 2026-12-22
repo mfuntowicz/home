@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "kind": "instances",
+  "request_id": "req-ipc-instances-patch-enabled-1",
+  "body": {
+    "action": "patched",
+    "instance": {
+      "id": "0123456789abcdef0123456789abcdef",
+      "integration": "hue",
+      "name": "Hallway bridge",
+      "area_id": "11112222333344445555666677778888",
+      "enabled": false,
+      "status": "disconnected"
+    }
+  }
+}

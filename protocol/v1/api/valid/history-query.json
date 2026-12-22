@@ -1,0 +1,7 @@
+{
+  "capability": "hue-bridge-1/bulb-3/main/brightness",
+  "start_utc_ms": 1766352000000,
+  "end_utc_ms": 1766355600000,
+  "resolution": "1m",
+  "cursor": "cursor-1"
+}

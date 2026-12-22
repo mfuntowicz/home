@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-empty-scope",
+  "body": {
+    "action": "challenge",
+    "principal": "owner-local-1",
+    "credential_id": "remote-passkey-1",
+    "origin": "https://space.example.invalid",
+    "rp_id": "space.example.invalid",
+    "scope": []
+  }
+}

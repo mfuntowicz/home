@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-missing-action",
+  "body": {
+    "action": "set_targets",
+    "enabled": true,
+    "targets": [
+      {
+        "allowed_values": [
+          true,
+          false
+        ]
+      }
+    ]
+  }
+}

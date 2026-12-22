@@ -1,0 +1,45 @@
+{
+  "v": 1,
+  "id": "hall-schedule",
+  "when": {
+    "schedule": {
+      "time": "18:30",
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ],
+      "timezone": "Europe/Paris"
+    }
+  },
+  "if": [
+    {
+      "cap": "lux-1",
+      "lt": 40
+    },
+    {
+      "window": {
+        "start": "18:00",
+        "end": "23:00",
+        "days": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ],
+        "timezone": "Europe/Paris"
+      }
+    }
+  ],
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": true
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-pending-locators-1",
+  "body": {
+    "action": "pending_locators"
+  }
+}

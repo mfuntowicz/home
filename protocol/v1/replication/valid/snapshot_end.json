@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "kind": "snapshot_end",
+  "request_id": "repl-0003",
+  "body": {
+    "snapshot_id": "snap-1",
+    "epoch": "boot-6dd9",
+    "revision": "34",
+    "parts": 1
+  }
+}

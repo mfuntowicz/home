@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "kind": "history",
+  "request_id": "req-ipc-history-query-1",
+  "body": {
+    "action": "query",
+    "target": "aabbccddeeff00112233445566778899",
+    "start_utc_ms": 1766352000000,
+    "end_utc_ms": 1766352120000,
+    "resolution": "15m",
+    "cursor": null,
+    "limit": 1
+  }
+}

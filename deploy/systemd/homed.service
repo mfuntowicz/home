@@ -1,0 +1,44 @@
+[Unit]
+Description=Home controller daemon (homed)
+Documentation=file:/opt/home/docs/systemd.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=exec
+User=homed
+Group=home-ipc
+SupplementaryGroups=homed
+RuntimeDirectory=homed
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/home/homed.env
+ExecStart=/opt/home/bin/homed --socket-dir /run/homed --db /var/lib/home/homed.db \
+    --secrets /var/lib/home/homed.secrets --config /etc/home/homed.json --rules /etc/home/rules.json \
+    --local-peer-uid ${HOME_LOCAL_PEER_UID} --remote-peer-uid ${HOME_REMOTE_PEER_UID}
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0027
+LimitCORE=0
+LimitNOFILE=4096
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivateDevices=yes
+ReadWritePaths=/var/lib/home /run/homed
+
+[Install]
+WantedBy=multi-user.target

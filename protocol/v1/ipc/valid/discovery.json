@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-1",
+  "body": {
+    "action": "candidates",
+    "candidates": [
+      {
+        "id": "cand-hue-1",
+        "integration": "hue",
+        "transport": "mdns",
+        "interface": "eth0",
+        "service_type": "_hue._tcp.local.",
+        "instance_name": "Philips Hue bridge",
+        "addresses": [
+          "192.0.2.10"
+        ],
+        "port": 443,
+        "attributes": {
+          "bridgeid": "001788fffe123456"
+        },
+        "expires_mono_ms": 123456
+      }
+    ]
+  }
+}

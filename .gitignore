@@ -1,0 +1,12 @@
+.zig-cache/
+zig-out/
+target/
+**/node_modules/
+ui/.svelte-kit/
+ui/build/
+**/__pycache__/
+**/*.pyc
+*.log
+**/.env
+**/.env.*
+**/*.secrets

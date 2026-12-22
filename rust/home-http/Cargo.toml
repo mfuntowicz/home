@@ -1,0 +1,70 @@
+[package]
+name = "home-http"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "home-http"
+path = "src/main.rs"
+
+# New direct dependencies (minimized; alternatives noted):
+# - webauthn-rs 0.6: audited Kanidm WebAuthn implementation using RustCrypto (MSRV 1.89).
+#   Alternatives: passkey-auth (smaller, less established) or webauthn-rs-core (lower level).
+#   webauthn-rs 0.5 used OpenSSL and would conflict with the aws-lc-rs-only TLS policy.
+# - futures-util: SSE event stream combinators and WebSocket split/sink helpers.
+#   Alternative: tokio-stream (new crate).
+# - tokio-tungstenite 0.29: WebSocket framing/handshake, matched to axum 0.8.9's transitive
+#   version so only one copy resolves. TLS is provided by our rustls/aws-lc-rs config; no
+#   tungstenite TLS features are enabled and compression extensions are not enabled.
+#   Alternative: hand-rolled RFC 6455 framing (more security-sensitive code) or axum ws-only
+#   (no outbound WSS client).
+# - openidconnect 4.1: maintained OIDC authorization-code/PKCE and ID-token verification
+#   (issuer, audience, expiry, nonce, signature) with no reqwest/TLS feature; OAuth2 HTTP calls
+#   use our bounded rustls client. Alternative: jsonwebtoken 12 aws_lc_rs (manual OIDC flow,
+#   PKCE, nonce and discovery handling).
+# - webpki-roots 1.0: deterministic production trust anchors for outbound Space/OIDC TLS.
+#   Alternative: rustls-native-certs (OS store, less deterministic tests).
+# - getrandom: OS CSPRNG for session/CSRF/enrollment tokens. Alternative: rand (heavier).
+# - subtle: constant-time secret comparison. Alternative: hand-written comparison (worse).
+# - url: WebAuthn origin parsing (already transitive through webauthn-rs).
+# - uuid: WebAuthn owner user id (already transitive through webauthn-rs).
+# - base64: RFC 4648 decoding of board standard-base64 challenge_b64 and
+#   base64url encoding of the WebAuthn authentication challenge state.
+#   Alternative: hand-rolled base64 (avoided; maintained parser only).
+# - sha2: SHA-256 key fingerprint for the separate remote WebAuthn credential.
+#   Alternative: none; already in the RustCrypto dependency graph.
+# Dev-only: jsonschema validates the shared protocol fixtures against the
+# normative schemas offline. p256 builds the test-only software WebAuthn
+# authenticator and is already in the webauthn-rs RustCrypto dependency graph.
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pemfile = "2.2.0"
+openidconnect = { version = "4.1.0", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+sha2 = "0.11"
+subtle = "2"
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["fs"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "std"] }
+url = "2"
+uuid = { version = "1.19.0", features = ["v4"] }
+webpki-roots = "1.0.12"
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["danger-allow-state-serialisation"] }
+# The state-serialisation feature only lets this server reconstruct its own
+# PasskeyAuthentication state with the board-issued challenge; the state is
+# never serialized to clients or persisted outside server memory.
+[dev-dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+jsonschema = { version = "0.67", default-features = false }
+p256 = "0.14"
+tower = { version = "0.5", default-features = false, features = ["util"] }

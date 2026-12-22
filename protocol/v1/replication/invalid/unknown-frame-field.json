@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "ack",
+  "request_id": "repl-0105",
+  "body": {
+    "epoch": "boot-6dd9",
+    "revision": "35",
+    "raw": "unexpected"
+  }
+}

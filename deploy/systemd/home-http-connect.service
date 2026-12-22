@@ -1,0 +1,42 @@
+[Unit]
+Description=Home outbound Space connector (home-http connect)
+Documentation=file:/opt/home/docs/systemd.md
+After=network-online.target homed.service
+Wants=network-online.target homed.service
+
+[Service]
+Type=exec
+User=home-http-connect
+Group=home-http-connect
+SupplementaryGroups=home-ipc
+LoadCredential=hf-space-token:/etc/home/credentials/hf-space-token
+LoadCredential=device-credential:/etc/home/credentials/device-credential
+Environment=HOME_HTTP_HF_TOKEN_FILE=%d/hf-space-token
+Environment=HOME_HTTP_DEVICE_CREDENTIAL_FILE=%d/device-credential
+EnvironmentFile=/etc/home/home-http-connect.env
+ExecStart=/opt/home/bin/home-http connect
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+LimitCORE=0
+LimitNOFILE=4096
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

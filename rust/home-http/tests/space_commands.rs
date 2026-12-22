@@ -1,0 +1,1450 @@
+#![allow(dead_code)]
+#[path = "../src/tls.rs"]
+mod tls;
+#[path = "../src/ipc_client.rs"]
+mod ipc_client;
+#[path = "../src/replication.rs"]
+mod replication;
+#[path = "../src/oidc.rs"]
+mod oidc;
+#[path = "../src/replica.rs"]
+mod replica;
+#[path = "../src/space.rs"]
+mod space;
+mod support;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use axum::Router;
+use futures_util::{SinkExt as _, StreamExt as _};
+use ipc_client::{Area, Descriptor, Device, Observation, Revision, TypedValue};
+use oidc::{AllowedIdentity, HttpsClient, OidcConfig, OidcProvider};
+use replica::ReplicaSnapshot;
+use replication::{
+    encode_frame, parse_frame, AckBody, AuthorizeBody, Clock as _, CommandBody, DeltaBody, DeltaChange,
+    HeartbeatBody, HelloBody, ReplicationBody, ReplicationFrame, ResyncReason, SnapshotEndBody,
+    SnapshotPartBody, MAX_FRAME_BYTES,
+};
+use space::{
+    build_router, RemoteTargetPolicy, SpaceConfig, SpaceState, StaticHfVerifier,
+};
+use support::space_http::{
+    login_cookie, raw_https_get_location, start_tls_router_on, tls_root_store, TestOidcServer,
+};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode as WsStatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+use tower::ServiceExt as _;
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+const DEVICE_CREDENTIAL: &str = "space-command-device-credential";
+const HF_TOKEN: &str = "hf_space_machine_token";
+const ORIGIN: &str = "https://space.test";
+const HOST: &str = "space.test";
+const OWNER: &str = "local-owner";
+const LAMP: &str = "dev-1/main/brightness";
+const CLIMATE: &str = "climate-1/main/climate_mode";
+
+fn static_dir() -> PathBuf {
+    let counter = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("home-space-commands-{}-{counter}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+    dir
+}
+
+fn rev(value: &str) -> Revision {
+    Revision::parse(value).unwrap()
+}
+
+fn descriptor(device_id: &str, target: &str, kind: &str, unit: &str, min: Option<i64>, max: Option<i64>, enums: Option<Vec<&str>>) -> Descriptor {
+    Descriptor {
+        device_id: device_id.to_string(),
+        target: target.to_string(),
+        kind: kind.to_string(),
+        unit: unit.to_string(),
+        access: "read_write".to_string(),
+        min,
+        max,
+        step: Some(1),
+        precision: Some(0),
+        enum_values: enums.map(|values| values.into_iter().map(str::to_string).collect()),
+    }
+}
+
+fn test_devices_and_descriptors() -> (Vec<Device>, Vec<Descriptor>, Vec<Observation>) {
+    let devices = vec![
+        Device {
+            id: "dev-1".to_string(),
+            instance_id: "inst-1".to_string(),
+            name: "Living room lamp".to_string(),
+            area_id: Some("living-room".to_string()),
+            available: true,
+        },
+        Device {
+            id: "climate-1".to_string(),
+            instance_id: "inst-1".to_string(),
+            name: "Hall climate".to_string(),
+            area_id: Some("hall".to_string()),
+            available: true,
+        },
+    ];
+    let descriptors = vec![
+        descriptor("dev-1", LAMP, "brightness", "percent", Some(0), Some(100), None),
+        descriptor(
+            "climate-1",
+            "climate-1/main/climate_mode",
+            "climate_mode",
+            "symbol",
+            None,
+            None,
+            Some(vec!["heat", "off"]),
+        ),
+        descriptor(
+            "climate-1",
+            "climate-1/main/target_temperature",
+            "target_temperature",
+            "tenths_c",
+            Some(100),
+            Some(300),
+            None,
+        ),
+    ];
+    let observations = vec![
+        Observation {
+            device_id: "dev-1".to_string(),
+            target: "dev-1/main/brightness".to_string(),
+            value: TypedValue::Int(40),
+            quality: "confirmed".to_string(),
+            observed_utc_ms: 1_766_352_000_000,
+            revision: rev("1"),
+            desired: None,
+            pending_command_id: None,
+        },
+        Observation {
+            device_id: "climate-1".to_string(),
+            target: "climate-1/main/climate_mode".to_string(),
+            value: TypedValue::Str("off".to_string()),
+            quality: "confirmed".to_string(),
+            observed_utc_ms: 1_766_352_000_000,
+            revision: rev("1"),
+            desired: None,
+            pending_command_id: None,
+        },
+        Observation {
+            device_id: "climate-1".to_string(),
+            target: "climate-1/main/target_temperature".to_string(),
+            value: TypedValue::Int(210),
+            quality: "confirmed".to_string(),
+            observed_utc_ms: 1_766_352_000_000,
+            revision: rev("1"),
+            desired: None,
+            pending_command_id: None,
+        },
+    ];
+    (devices, descriptors, observations)
+}
+
+fn hello(epoch: &str, revision: &str) -> ReplicationFrame {
+    ReplicationFrame::new(
+        "hello-1",
+        ReplicationBody::Hello(HelloBody {
+            instance_id: "home-board-1".to_string(),
+            epoch: epoch.to_string(),
+            revision: rev(revision),
+        }),
+    )
+}
+
+fn snapshot_part(
+    snapshot_id: &str,
+    part: i64,
+    epoch: &str,
+    revision: &str,
+    devices: Vec<Device>,
+    descriptors: Vec<Descriptor>,
+    observations: Vec<Observation>,
+) -> ReplicationFrame {
+    ReplicationFrame::new(
+        "snapshot",
+        ReplicationBody::SnapshotPart(SnapshotPartBody {
+            snapshot_id: snapshot_id.to_string(),
+            part,
+            epoch: epoch.to_string(),
+            revision: rev(revision),
+            areas: vec![Area {
+                id: "living-room".to_string(),
+                name: "Living room".to_string(),
+                parent_id: None,
+            }],
+            devices,
+            descriptors,
+            observations,
+        }),
+    )
+}
+
+fn snapshot_end(snapshot_id: &str, epoch: &str, revision: &str, parts: i64) -> ReplicationFrame {
+    ReplicationFrame::new(
+        "snapshot-end",
+        ReplicationBody::SnapshotEnd(SnapshotEndBody {
+            snapshot_id: snapshot_id.to_string(),
+            epoch: epoch.to_string(),
+            revision: rev(revision),
+            parts,
+        }),
+    )
+}
+
+fn grant(principal: &str, scope: Vec<&str>, expires_utc_ms: i64, freshness_expires_utc_ms: i64) -> ReplicationFrame {
+    grant_with_token(principal, scope, expires_utc_ms, "fresh-1", freshness_expires_utc_ms)
+}
+
+fn grant_with_token(
+    principal: &str,
+    scope: Vec<&str>,
+    expires_utc_ms: i64,
+    token: &str,
+    freshness_expires_utc_ms: i64,
+) -> ReplicationFrame {
+    ReplicationFrame::new(
+        "grant",
+        ReplicationBody::Authorize(AuthorizeBody::Grant {
+            grant_id: "grant-1".to_string(),
+            principal_id: principal.to_string(),
+            policy_version: "1".to_string(),
+            scope: scope.into_iter().map(str::to_string).collect(),
+            expires_utc_ms,
+            freshness_token: token.to_string(),
+            freshness_expires_utc_ms,
+        }),
+    )
+}
+
+fn delta(epoch: &str, revision: &str, target: &str, value: TypedValue) -> ReplicationFrame {
+    ReplicationFrame::new(
+        "delta",
+        ReplicationBody::Delta(DeltaBody {
+            epoch: epoch.to_string(),
+            revision: rev(revision),
+            changes: vec![DeltaChange::Observation(Observation {
+                device_id: "dev-1".to_string(),
+                target: target.to_string(),
+                value,
+                quality: "confirmed".to_string(),
+                observed_utc_ms: 1_766_352_001_000,
+                revision: rev(revision),
+                desired: None,
+                pending_command_id: None,
+            })],
+        }),
+    )
+}
+
+fn lamp_command(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "v": 1, "command_id": id, "target": LAMP, "value": 60,
+        "expected_epoch": "boot-1", "expected_revision": "1"
+    })
+}
+
+fn result(id: &str, status: &str) -> ReplicationFrame {
+    ReplicationFrame::new(
+        format!("result-{status}"),
+        ReplicationBody::Result(replication::ResultBody {
+            command_id: id.into(),
+            status: status.into(),
+        }),
+    )
+}
+
+struct TestEnv {
+    state: SpaceState,
+    app: Router,
+    server: support::space_http::TestServer,
+    oidc_server: TestOidcServer,
+    clock: Arc<replication::FixedClock>,
+    static_dir: PathBuf,
+    port: u16,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.static_dir);
+    }
+}
+
+impl TestEnv {
+    async fn new() -> Self {
+        Self::with_config(|_| {}).await
+    }
+
+    async fn with_config(configure: impl FnOnce(&mut SpaceConfig)) -> Self {
+        let oidc_server = TestOidcServer::start().await;
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = tcp.local_addr().unwrap().port();
+        let mut config = SpaceConfig::new(static_dir());
+        config
+            .allowed_hosts
+            .push(format!("localhost:{port}"));
+        config.allowed_hosts.push(HOST.to_string());
+        config.allowed_origins.push(ORIGIN.to_string());
+        config.device_credential = DEVICE_CREDENTIAL.to_string();
+        config.remote_control_enabled = true;
+        config.remote_targets.insert(
+            "dev-1/main/brightness".to_string(),
+            RemoteTargetPolicy::bounds(0, 100),
+        );
+        config.remote_targets.insert(
+            "climate-1/main/climate_mode".to_string(),
+            RemoteTargetPolicy::exact(vec![
+                TypedValue::Str("heat".to_string()),
+                TypedValue::Str("off".to_string()),
+            ]),
+        );
+        config.remote_targets.insert(
+            "climate-1/main/target_temperature".to_string(),
+            RemoteTargetPolicy::bounds(150, 250),
+        );
+        configure(&mut config);
+        let static_dir = config.static_dir.clone();
+        let oidc_config = OidcConfig::new(
+            oidc_server.issuer.clone(),
+            oidc_server.client_id.clone(),
+            oidc_server.redirect_uri.clone(),
+            oidc_server.authorization_endpoint.clone(),
+            oidc_server.token_endpoint.clone(),
+            oidc_server.jwks_uri.clone(),
+        )
+        .allow(AllowedIdentity::new(&oidc_server.issuer, "subject-1", OWNER))
+        .allow(AllowedIdentity::new(&oidc_server.issuer, "subject-2", "guest"));
+        let http = Arc::new(HttpsClient::with_roots(tls_root_store()).expect("https client"));
+        let oidc = Arc::new(OidcProvider::new(oidc_config, http).await.expect("oidc"));
+        let clock = Arc::new(replication::FixedClock::new(1_760_000_000_000));
+        let verifier = Arc::new(StaticHfVerifier::new(vec![HF_TOKEN.to_string()]));
+        let state = SpaceState::new(config, oidc, verifier, clock.clone());
+        let app = build_router(state.clone());
+        let server = start_tls_router_on(tcp, app.clone()).await;
+        Self {
+            state,
+            app,
+            server,
+            oidc_server,
+            clock,
+            static_dir,
+            port,
+        }
+    }
+
+    async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    async fn login(&self) -> (String, String) {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/auth/login")
+            .header("host", format!("localhost:{}", self.port))
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, _) = self.send(request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let location = headers.get("location").unwrap().to_str().unwrap().to_string();
+        let callback = raw_https_get_location(&location).await.expect("authorize");
+        let callback_url = url::Url::parse(&callback).unwrap();
+        let params: HashMap<String, String> = callback_url
+            .query_pairs()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let path = format!(
+            "/v1/auth/callback?code={}&state={}",
+            params.get("code").unwrap(),
+            params.get("state").unwrap()
+        );
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .header("host", format!("localhost:{}", self.port))
+            .header("cookie", login_cookie(&headers))
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, _) = self.send(request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "callback");
+        let cookie = headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|c| c.starts_with("__Host-home_space_session="))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = headers
+            .get("x-csrf-token")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        (cookie, csrf)
+    }
+
+    async fn post_command(
+        &self,
+        session: &(String, String),
+        body: serde_json::Value,
+        origin: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/commands")
+            .header("host", format!("localhost:{}", self.port))
+            .header("cookie", &session.0)
+            .header("x-csrf-token", &session.1)
+            .header("content-type", "application/json");
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        let request = builder
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let (status, _, bytes) = self.send(request).await;
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    async fn get_command(&self, session: &(String, String), id: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .uri(format!("/v1/commands/{id}"))
+            .header("host", format!("localhost:{}", self.port))
+            .header("cookie", &session.0)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, bytes) = self.send(request).await;
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn events(&self, session: &(String, String), cursor: &str) -> axum::response::Response {
+        let request = Request::builder()
+            .uri("/v1/events")
+            .header("host", format!("localhost:{}", self.port))
+            .header("cookie", &session.0)
+            .header("last-event-id", cursor)
+            .body(Body::empty())
+            .unwrap();
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn connect_board(
+        &self,
+        headers: &[(&str, &str)],
+        query: &str,
+    ) -> Result<(WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, tokio_tungstenite::tungstenite::handshake::client::Response), String> {
+        let uri = format!("wss://localhost:{}/v1/connect{query}", self.port);
+        let mut request = uri.into_client_request().map_err(|e| e.to_string())?;
+        for (name, value) in headers {
+            let header_name = tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| e.to_string())?;
+            request
+                .headers_mut()
+                .insert(header_name, HeaderValue::from_str(value).map_err(|e| e.to_string())?);
+        }
+        let roots = tls_root_store();
+        let config = tls::client_config_with_roots(roots).map_err(|e| e.to_string())?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string())
+            .map_err(|e| e.to_string())?;
+        let stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME_BYTES))
+            .max_frame_size(Some(MAX_FRAME_BYTES));
+        tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn connect_authorized_board(&self) -> WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let (mut ws, response) = self
+            .connect_board(
+                &[
+                    ("authorization", &format!("Bearer {HF_TOKEN}")),
+                    ("x-home-device-credential", DEVICE_CREDENTIAL),
+                    ("x-forwarded-user", "owner"),
+                ],
+                "",
+            )
+            .await
+            .expect("board WSS connect");
+        assert_eq!(response.status(), WsStatusCode::SWITCHING_PROTOCOLS);
+        assert!(!response.headers().contains_key("sec-websocket-extensions"));
+        // Space asks the board for a fresh snapshot immediately on reconnect.
+        let initial = recv_frame(&mut ws).await;
+        match initial.body {
+            ReplicationBody::Resync(body) => assert_eq!(body.reason, ResyncReason::Reconnect),
+            other => panic!("expected initial resync, got {other:?}"),
+        }
+        ws
+    }
+}
+
+async fn next_delta(stream: &mut axum::body::BodyDataStream) -> serde_json::Value {
+    let bytes = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("timed out receiving SSE")
+        .expect("stream ended")
+        .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix)).unwrap().trim();
+    assert_eq!(field("event:"), "delta");
+    let data: serde_json::Value = serde_json::from_str(field("data:")).unwrap();
+    assert_eq!(data["type"], "delta");
+    assert_eq!(data["event_id"], field("id:"));
+    data
+}
+
+async fn send_frame(ws: &mut WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, frame: &ReplicationFrame) {
+    let bytes = encode_frame(frame).expect("encode frame");
+    let text = String::from_utf8(bytes).expect("utf8");
+    ws.send(Message::text(text)).await.expect("send ws frame");
+    // These frame types have no protocol ACK. A pong from the same socket
+    // establishes that the preceding update ran before the next browser request.
+    if matches!(&frame.body, ReplicationBody::Authorize(_) | ReplicationBody::Result(_)) {
+        ws.send(Message::Ping(Default::default())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("board barrier timed out");
+        assert!(matches!(reply, Some(Ok(Message::Pong(_)))), "{reply:?}");
+    }
+}
+
+async fn recv_frame(ws: &mut WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>) -> ReplicationFrame {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("timed out receiving ws frame")
+            .expect("ws stream ended")
+            .expect("ws frame error");
+        match message {
+            Message::Text(text) => {
+                return parse_frame(text.as_bytes()).expect("space sent valid frame");
+            }
+            Message::Binary(bytes) => return parse_frame(&bytes).expect("space sent valid frame"),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(frame) => panic!("unexpected close: {frame:?}"),
+            Message::Frame(_) => continue,
+        }
+    }
+}
+
+async fn try_recv_frame(ws: &mut WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, timeout: Duration) -> Option<Result<ReplicationFrame, String>> {
+    let message = tokio::time::timeout(timeout, ws.next()).await.ok()?;
+    match message {
+        Some(Ok(Message::Text(text))) => Some(parse_frame(text.as_bytes()).map_err(|e| e.to_string())),
+        Some(Ok(Message::Binary(bytes))) => Some(parse_frame(&bytes).map_err(|e| e.to_string())),
+        Some(Ok(Message::Close(_))) | None => Some(Err("closed".to_string())),
+        Some(Ok(_)) => None,
+        Some(Err(err)) => Some(Err(err.to_string())),
+    }
+}
+
+async fn install_snapshot(env: &TestEnv, ws: &mut WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>) -> ReplicaSnapshot {
+    let (devices, descriptors, observations) = test_devices_and_descriptors();
+    send_frame(ws, &hello("boot-1", "1")).await;
+    send_frame(
+        ws,
+        &snapshot_part(
+            "snap-1",
+            1,
+            "boot-1",
+            "1",
+            devices,
+            descriptors,
+            observations,
+        ),
+    )
+    .await;
+    send_frame(ws, &snapshot_end("snap-1", "boot-1", "1", 1)).await;
+    let ack = recv_frame(ws).await;
+    match ack.body {
+        ReplicationBody::Ack(AckBody { epoch, revision }) => {
+            assert_eq!(epoch, "boot-1");
+            assert_eq!(revision.as_str(), "1");
+        }
+        other => panic!("expected ack, got {other:?}"),
+    }
+    env.state.replica_snapshot().expect("replica ready")
+}
+
+#[tokio::test]
+async fn board_wss_machine_auth_headers_and_unauthorized_upgrades_are_rejected() {
+    let env = TestEnv::new().await;
+    // Missing device credential: stolen HF token alone is not enough.
+    assert!(env
+        .connect_board(&[("authorization", &format!("Bearer {HF_TOKEN}")), ("x-forwarded-user", "owner")], "")
+        .await
+        .is_err());
+    // Wrong device credential.
+    assert!(env
+        .connect_board(
+            &[
+                ("authorization", &format!("Bearer {HF_TOKEN}")),
+                ("x-home-device-credential", "wrong-credential-1234"),
+                ("x-forwarded-user", "owner"),
+            ],
+            "",
+        )
+        .await
+        .is_err());
+    // Wrong HF token.
+    assert!(env
+        .connect_board(
+            &[
+                ("authorization", "Bearer hf_wrong_token"),
+                ("x-home-device-credential", DEVICE_CREDENTIAL),
+                ("x-forwarded-user", "owner"),
+            ],
+            "",
+        )
+        .await
+        .is_err());
+    // Missing forwarded HF identity header (private Space header forwarding check).
+    assert!(env
+        .connect_board(
+            &[
+                ("authorization", &format!("Bearer {HF_TOKEN}")),
+                ("x-home-device-credential", DEVICE_CREDENTIAL),
+            ],
+            "",
+        )
+        .await
+        .is_err());
+    // Wrong origin on a browser-originated machine request.
+    assert!(env
+        .connect_board(
+            &[
+                ("authorization", &format!("Bearer {HF_TOKEN}")),
+                ("x-home-device-credential", DEVICE_CREDENTIAL),
+                ("x-forwarded-user", "owner"),
+                ("origin", "https://evil.example"),
+            ],
+            "",
+        )
+        .await
+        .is_err());
+    // Secrets in query are rejected.
+    assert!(env
+        .connect_board(
+            &[
+                ("authorization", &format!("Bearer {HF_TOKEN}")),
+                ("x-home-device-credential", DEVICE_CREDENTIAL),
+                ("x-forwarded-user", "owner"),
+            ],
+            "?token=secret",
+        )
+        .await
+        .is_err());
+    assert!(!env.state.board_connected());
+
+    // Valid connection upgrades, does not negotiate compression, and receives initial resync.
+    let mut ws = env.connect_authorized_board().await;
+    assert!(env.state.board_connected());
+    // Compression extension requested by a client is not negotiated in the response.
+    let (_, response) = env
+        .connect_board(
+            &[
+                ("authorization", &format!("Bearer {HF_TOKEN}")),
+                ("x-home-device-credential", DEVICE_CREDENTIAL),
+                ("x-forwarded-user", "owner"),
+                ("sec-websocket-extensions", "permessage-deflate"),
+            ],
+            "",
+        )
+        .await
+        .expect("compression-handshake");
+    assert!(!response.headers().contains_key("sec-websocket-extensions"));
+    // Drop the replacement; the first connection is shut down and no longer active.
+    drop(ws);
+}
+
+#[tokio::test]
+async fn space_relays_snapshot_delta_resync_heartbeat_command_and_result() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    let snapshot = install_snapshot(&env, &mut board).await;
+    assert_eq!(snapshot.descriptors.len(), 3);
+
+    // The browser snapshot projection is served only after authentication and carries
+    // the filtered replica with no-store semantics.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/snapshot")
+        .header("host", format!("localhost:{}", env.port))
+        .header("cookie", &session.0)
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = env.send(request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+    let snapshot_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(snapshot_json["epoch"], "boot-1");
+    assert_eq!(snapshot_json["revision"], "1");
+    assert_eq!(snapshot_json["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(snapshot_json["descriptors"].as_array().unwrap().len(), 3);
+    assert!(snapshot_json["descriptors"].as_array().unwrap().iter().any(|d| {
+        d["target"] == LAMP && d["device_id"] == "dev-1"
+    }));
+    assert!(snapshot_json["observations"].as_array().unwrap().iter().any(|o| {
+        o["target"] == CLIMATE && o["device_id"] == "climate-1"
+    }));
+
+    // Immediate board delta and heartbeat are applied/acknowledged.
+    send_frame(&mut board, &delta("boot-1", "2", "dev-1/main/brightness", TypedValue::Int(55))).await;
+    match recv_frame(&mut board).await.body {
+        ReplicationBody::Ack(AckBody { revision, .. }) => assert_eq!(revision.as_str(), "2"),
+        other => panic!("expected delta ack: {other:?}"),
+    }
+    send_frame(
+        &mut board,
+        &ReplicationFrame::new(
+            "heartbeat-1",
+            ReplicationBody::Heartbeat(HeartbeatBody {
+                sent_utc_ms: 1_766_352_001_000,
+                epoch: "boot-1".to_string(),
+                revision: rev("2"),
+            }),
+        ),
+    )
+    .await;
+    let snapshot = env.state.replica_snapshot().expect("replica");
+    assert_eq!(snapshot.revision.as_str(), "2");
+    let lamp = snapshot
+        .observations
+        .iter()
+        .find(|observation| observation.target == "dev-1/main/brightness")
+        .expect("lamp observation");
+    assert_eq!(lamp.value, TypedValue::Int(55));
+    assert_eq!(lamp.device_id, "dev-1");
+
+    // Resync request from Space after a gap: board receives resync and replies with a fresh snapshot.
+    send_frame(&mut board, &delta("boot-1", "4", "dev-1/main/brightness", TypedValue::Int(99))).await;
+    match recv_frame(&mut board).await.body {
+        ReplicationBody::Resync(_) => {}
+        other => panic!("expected resync on gap: {other:?}"),
+    }
+    assert!(env.state.replica_snapshot().is_none());
+
+    // Fresh snapshot recovery, then authorize a principal and relay a command.
+    let (devices, descriptors, observations) = test_devices_and_descriptors();
+    send_frame(&mut board, &hello("boot-1", "4")).await;
+    send_frame(
+        &mut board,
+        &snapshot_part("snap-2", 1, "boot-1", "4", devices, descriptors, observations),
+    )
+    .await;
+    send_frame(&mut board, &snapshot_end("snap-2", "boot-1", "4", 1)).await;
+    let _ = recv_frame(&mut board).await;
+    let now_ms = env.clock.now_ms() as i64;
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec!["dev-1/main/brightness", "climate-1/main/climate_mode", "climate-1/main/target_temperature"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 5_000,
+        ),
+    )
+    .await;
+    let mut stale = lamp_command("cmd-lamp-1");
+    stale["expected_revision"] = "4".into();
+    assert_eq!(env.post_command(&session, stale, Some(ORIGIN)).await.0, StatusCode::CONFLICT);
+    let (status, response) = env.post_command(&session, lamp_command("cmd-lamp-1"), Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(response["command_id"], "cmd-lamp-1");
+    assert_eq!(response["status"], "submitted");
+    let command = recv_frame(&mut board).await;
+    match command.body {
+        ReplicationBody::Command(CommandBody {
+            grant_id,
+            freshness_token,
+            command_id,
+            target,
+            value,
+            expected_epoch,
+            expected_revision,
+        }) => {
+            assert_eq!(grant_id, "grant-1");
+            assert_eq!(freshness_token, "fresh-1");
+            assert_eq!(command_id, "cmd-lamp-1");
+            assert_eq!(target, "dev-1/main/brightness");
+            assert_eq!(value, TypedValue::Int(60));
+            assert_eq!(expected_epoch, "boot-1");
+            assert_eq!(expected_revision.as_str(), "1");
+        }
+        other => panic!("expected command frame, got {other:?}"),
+    }
+
+    // Result is relayed back to the browser command status.
+    send_frame(&mut board, &result("cmd-lamp-1", "confirmed")).await;
+    let (status, value) = env.get_command(&session, "cmd-lamp-1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "confirmed");
+
+    // One pending command per target: second command while first is unacked is rate-limited.
+    let body = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-lamp-2",
+        "target": "dev-1/main/brightness",
+        "value": 70,
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    // First command already finished (result removes pending target); advance past the
+    // per-target minimum interval, then this one is accepted.
+    env.clock.advance(400);
+    let (status, response) = env.post_command(&session, body, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    let _ = recv_frame(&mut board).await;
+    let body_next = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-lamp-3",
+        "target": "dev-1/main/brightness",
+        "value": 75,
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    env.clock.advance(400);
+    let (status, _) = env.post_command(&session, body_next, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(try_recv_frame(&mut board, Duration::from_millis(100)).await.is_none());
+}
+
+#[tokio::test]
+async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live_deltas() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    let snapshot = install_snapshot(&env, &mut board).await;
+    send_frame(&mut board, &delta("boot-1", "2", LAMP, TypedValue::Int(41))).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+
+    // Both climate changes are lost from the ring before the browser reconnects.
+    let mut climate = snapshot.observations.into_iter().find(|o| o.target == CLIMATE).unwrap();
+    climate.value = TypedValue::Str("heat".into());
+    climate.revision = rev("3");
+    let missed = ReplicationFrame::new(
+        "climate",
+        ReplicationBody::Delta(DeltaBody {
+            epoch: "boot-1".into(),
+            revision: rev("3"),
+            changes: vec![
+                DeltaChange::Observation(climate),
+                DeltaChange::Availability { device_id: "climate-1".into(), available: false },
+            ],
+        }),
+    );
+    send_frame(&mut board, &missed).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    for revision in 4..=259 {
+        let update = delta("boot-1", &revision.to_string(), LAMP, TypedValue::Int(revision % 100));
+        send_frame(&mut board, &update).await;
+        assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    }
+
+    let response = env.events(&session, "evt-1").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stale = response.into_body().into_data_stream();
+    let checkpoint = next_delta(&mut stale).await;
+    support::validate_with_schema("api-responses.schema.json", &checkpoint).unwrap();
+    assert_eq!(checkpoint["event_id"], "evt-258");
+    assert_eq!(checkpoint["epoch"], "boot-1");
+    assert_eq!(checkpoint["revision"], "259");
+    let changes = checkpoint["changes"].as_array().unwrap();
+    let snapshot = env.state.replica_snapshot().unwrap();
+    assert_eq!(changes.len(), snapshot.observations.len() + snapshot.devices.len());
+    for observation in snapshot.observations {
+        let change = DeltaChange::Observation(observation);
+        assert!(changes.contains(&serde_json::to_value(change).unwrap()));
+    }
+    for device in snapshot.devices {
+        let change = DeltaChange::Availability { device_id: device.id, available: device.available };
+        assert!(changes.contains(&serde_json::to_value(change).unwrap()));
+    }
+    assert!(changes.iter().any(|change| change["target"] == CLIMATE && change["value"] == "heat"));
+    assert!(changes.iter().any(|change| change["device_id"] == "climate-1" && change["available"] == false));
+
+    // The last evicted ID and a cursor unknown to this Space both need the
+    // same private checkpoint, without advancing anyone else's event IDs.
+    for cursor in ["evt-2", "evt-999999"] {
+        let mut unknown = env.events(&session, cursor).await.into_body().into_data_stream();
+        assert_eq!(next_delta(&mut unknown).await, checkpoint);
+    }
+    send_frame(&mut board, &delta("boot-1", "260", LAMP, TypedValue::Int(80))).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let live = next_delta(&mut stale).await;
+    assert_eq!(live["event_id"], "evt-259");
+    assert_eq!(live["changes"][0]["value"], 80);
+    assert_eq!(live["changes"].as_array().unwrap().len(), 1);
+    let mut resumed = env.events(&session, "evt-258").await.into_body().into_data_stream();
+    assert_eq!(next_delta(&mut resumed).await, live);
+
+    // A resync in progress has no coherent checkpoint to bridge the gap.
+    send_frame(&mut board, &delta("boot-1", "262", LAMP, TypedValue::Int(90))).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Resync(_)));
+    assert_eq!(env.events(&session, "evt-1").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn retries_return_the_stored_principal_scoped_outcome_before_revalidation() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], now + 900_000, now + 10_000)).await;
+    let request = lamp_command("lost-ack");
+    assert_eq!(env.post_command(&session, request.clone(), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(_)));
+    send_frame(&mut board, &result("lost-ack", "confirmed")).await;
+    send_frame(&mut board, &delta("boot-1", "2", LAMP, TypedValue::Int(60))).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+
+    let (status, response) = env.post_command(&session, request.clone(), Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(response["status"], "confirmed");
+    env.state.set_remote_targets(HashMap::new());
+    env.clock.advance(10_001);
+    let mut different = request.clone();
+    different["value"] = 255.into();
+    assert_eq!(env.post_command(&session, different, Some(ORIGIN)).await.0, StatusCode::CONFLICT);
+    assert_eq!(env.post_command(&session, request.clone(), Some(ORIGIN)).await.1["status"], "confirmed");
+    env.oidc_server.update_settings(|s| s.subject = "subject-2".into());
+    let guest = env.login().await;
+    assert_eq!(env.get_command(&guest, "lost-ack").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(env.post_command(&guest, request.clone(), Some(ORIGIN)).await.0, StatusCode::CONFLICT);
+    assert!(try_recv_frame(&mut board, Duration::from_millis(100)).await.is_none());
+    env.state.revoke_device_credential();
+    assert_eq!(env.post_command(&session, request, Some(ORIGIN)).await.1["status"], "confirmed");
+}
+
+#[tokio::test]
+async fn nonterminal_results_hold_the_target_and_timeout_reports_unknown_without_replay() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], now + 900_000, now + 10_000)).await;
+    let first = lamp_command("slow");
+    assert_eq!(env.post_command(&session, first.clone(), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(_)));
+    for status in ["accepted", "submitted"] {
+        send_frame(&mut board, &result("slow", status)).await;
+        env.clock.advance(500);
+        assert_eq!(env.get_command(&session, "slow").await.1["status"], status);
+        assert_eq!(
+            env.post_command(&session, lamp_command("next"), Some(ORIGIN)).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    env.clock.advance(9_000);
+    assert_eq!(env.get_command(&session, "slow").await.1["status"], "unknown");
+    assert_eq!(env.post_command(&session, first, Some(ORIGIN)).await.1["status"], "unknown");
+    send_frame(&mut board, &grant_with_token(OWNER, vec![LAMP], now + 900_000, "fresh-2", now + 20_000)).await;
+    assert_eq!(env.post_command(&session, lamp_command("next"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.command_id == "next"));
+    send_frame(&mut board, &result("slow", "submitted")).await;
+    assert_eq!(env.get_command(&session, "slow").await.1["status"], "unknown");
+    send_frame(&mut board, &result("next", "submitted")).await;
+    send_frame(&mut board, &result("next", "confirmed")).await;
+    assert_eq!(env.get_command(&session, "next").await.1["status"], "confirmed");
+    env.clock.advance(500);
+    assert_eq!(env.post_command(&session, lamp_command("last"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.command_id == "last"));
+}
+
+#[tokio::test]
+async fn freshness_uses_first_local_receipt_despite_board_clock_skew() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    for (name, skew) in [("ahead", 3_600_000), ("behind", -3_600_000)] {
+        let mut board = env.connect_authorized_board().await;
+        install_snapshot(&env, &mut board).await;
+        let board_now = env.clock.now_ms() as i64 + skew;
+        let live = grant(OWNER, vec![LAMP], board_now + 900_000, board_now + 10_000);
+        send_frame(&mut board, &live).await;
+        env.clock.advance(9_000);
+        send_frame(&mut board, &live).await;
+        assert_eq!(env.post_command(&session, lamp_command(name), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+        assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.freshness_token == "fresh-1"));
+        send_frame(&mut board, &result(name, "confirmed")).await;
+
+        // Neither the duplicate at 9s nor another at expiry can renew this generation.
+        env.clock.advance(1_000);
+        send_frame(&mut board, &live).await;
+        let expired = lamp_command(&format!("{name}-expired"));
+        assert_eq!(env.post_command(&session, expired, Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn invalid_refresh_and_stale_rotation_preserve_the_live_grant() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    let expires = now + 900_000;
+    let first = grant(OWNER, vec![LAMP], expires, now + 10_000);
+    send_frame(&mut board, &first).await;
+    env.clock.advance(5_000);
+    let rotation = grant_with_token(OWNER, vec![LAMP], expires, "fresh-2", now + 15_000);
+    send_frame(&mut board, &rotation).await;
+    // An expired replacement must not evict grant-1, change the scope or rotate the token.
+    let invalid = grant_with_token(OWNER, vec![CLIMATE], now, "invalid", now + 16_000);
+    send_frame(&mut board, &invalid).await;
+    send_frame(&mut board, &first).await;
+    assert_eq!(env.post_command(&session, lamp_command("live"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
+    assert_eq!(command.grant_id, "grant-1");
+    assert_eq!(command.freshness_token, "fresh-2");
+    send_frame(&mut board, &result("live", "confirmed")).await;
+
+    env.clock.advance(10_000);
+    send_frame(&mut board, &first).await;
+    let reused = grant_with_token(OWNER, vec![LAMP], expires, "fresh-2", now + 25_000);
+    send_frame(&mut board, &reused).await;
+    assert_eq!(env.post_command(&session, lamp_command("expired"), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn only_matching_grants_use_the_current_connection_freshness_token() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    let expires = now + 900_000;
+    send_frame(&mut board, &grant("remote-uid-42", vec![LAMP], expires, now + 10_000)).await;
+    assert_eq!(env.post_command(&session, lamp_command("uid"), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], expires, now + 10_001)).await;
+    env.clock.advance(1);
+    assert_eq!(env.post_command(&session, lamp_command("changed-token-expiry"), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], expires, now + 10_000)).await;
+    env.clock.advance(10_000);
+    assert_eq!(env.post_command(&session, lamp_command("expired"), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
+    let mut rotation = grant(OWNER, vec![CLIMATE], expires, now + 20_001);
+    if let ReplicationBody::Authorize(AuthorizeBody::Grant { grant_id, freshness_token, .. }) = &mut rotation.body {
+        *grant_id = "grant-2".into();
+        *freshness_token = "rotated".into();
+    }
+    send_frame(&mut board, &rotation).await;
+    assert_eq!(env.post_command(&session, lamp_command("fresh"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
+    assert_eq!(command.grant_id, "grant-1");
+    assert_eq!(command.freshness_token, "rotated");
+    let mut climate = lamp_command("climate");
+    climate["target"] = CLIMATE.into();
+    climate["value"] = "heat".into();
+    assert_eq!(env.post_command(&session, climate, Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
+    assert_eq!(command.grant_id, "grant-2");
+    assert_eq!(command.freshness_token, "rotated");
+}
+
+#[tokio::test]
+async fn full_command_cache_preserves_retries_until_retention_expires() {
+    let env = TestEnv::with_config(|config| config.max_command_results = 1).await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], now + 900_000, now + 10_000)).await;
+    assert_eq!(env.post_command(&session, lamp_command("first"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(_)));
+    send_frame(&mut board, &result("first", "failed")).await;
+    env.clock.advance(500);
+    assert_eq!(env.post_command(&session, lamp_command("second"), Some(ORIGIN)).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(env.post_command(&session, lamp_command("first"), Some(ORIGIN)).await.1["status"], "failed");
+    env.clock.advance(86_400_000 - 501);
+    let session = env.login().await;
+    assert_eq!(env.get_command(&session, "first").await.1["status"], "failed");
+    env.clock.advance(1);
+    assert_eq!(env.get_command(&session, "first").await.0, StatusCode::FORBIDDEN);
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant_with_token(OWNER, vec![LAMP], now + 900_000, "fresh-2", now + 10_000)).await;
+    assert_eq!(env.post_command(&session, lamp_command("second"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.command_id == "second"));
+}
+
+#[tokio::test]
+async fn stale_epoch_stops_writes_and_new_scope_cannot_reuse_old_grants() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now = env.clock.now_ms() as i64;
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], now + 900_000, now + 10_000)).await;
+    assert_eq!(env.post_command(&session, lamp_command("old"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(_)));
+    send_frame(&mut board, &delta("new-scope", "2", LAMP, TypedValue::Int(20))).await;
+    let ReplicationBody::Resync(body) = recv_frame(&mut board).await.body else { panic!("resync") };
+    assert_eq!(body.reason, ResyncReason::StaleEpoch);
+    assert_eq!((body.last_epoch, body.last_revision), (None, None));
+    env.clock.advance(500);
+    assert_eq!(
+        env.post_command(&session, lamp_command("during"), Some(ORIGIN)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (devices, descriptors, observations) = test_devices_and_descriptors();
+    send_frame(&mut board, &hello("new-scope", "0")).await;
+    send_frame(&mut board, &snapshot_part(
+        "fresh", 1, "new-scope", "0", devices, descriptors, observations,
+    )).await;
+    send_frame(&mut board, &snapshot_end("fresh", "new-scope", "0", 1)).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    assert_eq!(env.post_command(&session, lamp_command("old"), Some(ORIGIN)).await.1["status"], "unknown");
+    let mut fresh = lamp_command("after");
+    fresh["expected_epoch"] = "new-scope".into();
+    assert_eq!(env.post_command(&session, fresh.clone(), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
+    send_frame(&mut board, &grant(OWNER, vec![LAMP], now + 900_000, now + 10_000)).await;
+    assert_eq!(env.post_command(&session, fresh, Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.command_id == "after"));
+}
+
+#[tokio::test]
+async fn unauthorized_origin_target_temperature_and_stale_commands_send_zero_frames() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now_ms = env.clock.now_ms() as i64;
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec!["dev-1/main/brightness", "climate-1/main/climate_mode", "climate-1/main/target_temperature"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 5_000,
+        ),
+    )
+    .await;
+
+    let cases = [
+        // Wrong origin is rejected before the command handler.
+        (
+            serde_json::json!({
+                "v": 1,
+                "command_id": "cmd-origin",
+                "target": "dev-1/main/brightness",
+                "value": 50,
+                "expected_epoch": "boot-1",
+                "expected_revision": "1"
+            }),
+            Some("https://evil.example"),
+            StatusCode::FORBIDDEN,
+        ),
+        // Disallowed target (not in local Space policy).
+        (
+            serde_json::json!({
+                "v": 1,
+                "command_id": "cmd-target",
+                "target": "hidden/target",
+                "value": true,
+                "expected_epoch": "boot-1",
+                "expected_revision": "1"
+            }),
+            Some(ORIGIN),
+            StatusCode::FORBIDDEN,
+        ),
+        // Widened temperature range beyond locally scoped bounds.
+        (
+            serde_json::json!({
+                "v": 1,
+                "command_id": "cmd-temp",
+                "target": "climate-1/main/target_temperature",
+                "value": 300,
+                "expected_epoch": "boot-1",
+                "expected_revision": "1"
+            }),
+            Some(ORIGIN),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Stale revision.
+        (
+            serde_json::json!({
+                "v": 1,
+                "command_id": "cmd-stale",
+                "target": "dev-1/main/brightness",
+                "value": 55,
+                "expected_epoch": "boot-1",
+                "expected_revision": "0"
+            }),
+            Some(ORIGIN),
+            StatusCode::CONFLICT,
+        ),
+    ];
+    for (body, origin, expected) in cases {
+        let (status, response) = env.post_command(&session, body, origin).await;
+        assert_eq!(status, expected, "{response}");
+    }
+    match try_recv_frame(&mut board, Duration::from_millis(150)).await {
+        Some(Ok(frame)) => panic!("unauthorized command should not relay: {frame:?}"),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn revoked_grant_and_revoked_credential_and_replaced_board_stop_relaying() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now_ms = env.clock.now_ms() as i64;
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec!["dev-1/main/brightness"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 5_000,
+        ),
+    )
+    .await;
+
+    // Revoke the grant: command is forbidden and no frame is relayed.
+    send_frame(
+        &mut board,
+        &ReplicationFrame::new(
+            "revoke-1",
+            ReplicationBody::Authorize(AuthorizeBody::Revoked {
+                grant_id: "grant-1".to_string(),
+                reason: "revoked".to_string(),
+            }),
+        ),
+    )
+    .await;
+    let body = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-revoked-grant",
+        "target": "dev-1/main/brightness",
+        "value": 60,
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, body, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    match try_recv_frame(&mut board, Duration::from_millis(100)).await {
+        Some(Ok(frame)) => panic!("revoked grant should not relay: {frame:?}"),
+        _ => {}
+    }
+
+    // Re-authorize, then replace the board connection: the old socket closes and only the
+    // replacement receives subsequent commands.
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec!["dev-1/main/brightness"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 5_000,
+        ),
+    )
+    .await;
+    let mut replacement = env.connect_authorized_board().await;
+    let _ = install_snapshot(&env, &mut replacement).await;
+    let old_closed = try_recv_frame(&mut board, Duration::from_millis(200)).await;
+    assert!(old_closed.is_none() || matches!(old_closed, Some(Err(_))));
+    let now_ms = env.clock.now_ms() as i64;
+    send_frame(
+        &mut replacement,
+        &grant(
+            OWNER,
+            vec!["dev-1/main/brightness"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 5_000,
+        ),
+    )
+    .await;
+    let body = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-replaced-1",
+        "target": "dev-1/main/brightness",
+        "value": 65,
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, body, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    match recv_frame(&mut replacement).await.body {
+        ReplicationBody::Command(command) => assert_eq!(command.command_id, "cmd-replaced-1"),
+        other => panic!("unexpected replacement frame: {other:?}"),
+    }
+    match try_recv_frame(&mut board, Duration::from_millis(100)).await {
+        Some(Ok(frame)) => panic!("replaced board should not receive commands: {frame:?}"),
+        _ => {}
+    }
+
+    // Revoking the device credential closes the live connection and rejects reconnect + commands.
+    env.state.revoke_device_credential();
+    let closed = try_recv_frame(&mut replacement, Duration::from_millis(250)).await;
+    assert!(closed.is_none() || matches!(closed, Some(Err(_))));
+    assert!(!env.state.board_connected());
+    let body = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-after-revoke",
+        "target": "dev-1/main/brightness",
+        "value": 70,
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, body, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(env
+        .connect_board(
+            &[
+                ("authorization", &format!("Bearer {HF_TOKEN}")),
+                ("x-home-device-credential", DEVICE_CREDENTIAL),
+                ("x-forwarded-user", "owner"),
+            ],
+            "",
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn offline_board_rejects_commands_and_never_replays_them() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let body = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-offline",
+        "target": "dev-1/main/brightness",
+        "value": 80,
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, body.clone(), Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Connect a board, install state and a live grant, then drop the board.
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now_ms = env.clock.now_ms() as i64;
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec!["dev-1/main/brightness"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 5_000,
+        ),
+    )
+    .await;
+    drop(board);
+    support::wait_until("board disconnect", || !env.state.board_connected()).await;
+    assert!(!env.state.board_connected());
+    let (status, _) = env.post_command(&session, body.clone(), Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Reconnect: the offline command is not queued/replayed. New connection gets only resync.
+    let mut reconnected = env.connect_authorized_board().await;
+    assert!(matches!(
+        try_recv_frame(&mut reconnected, Duration::from_millis(150)).await,
+        None
+    ));
+    let _ = body;
+}
+
+#[tokio::test]
+async fn hvac_commands_have_a_stricter_minimum_interval_than_general_targets() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let now_ms = env.clock.now_ms() as i64;
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec!["climate-1/main/climate_mode", "dev-1/main/brightness"],
+            now_ms + 15 * 60 * 1000,
+            now_ms + 10_000,
+        ),
+    )
+    .await;
+    let climate = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-hvac-1",
+        "target": "climate-1/main/climate_mode",
+        "value": "heat",
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, climate, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let _ = recv_frame(&mut board).await;
+    // Result clears pending, but the HVAC target interval remains stricter (5 s).
+    send_frame(
+        &mut board,
+        &ReplicationFrame::new(
+            "result-hvac",
+            ReplicationBody::Result(replication::ResultBody {
+                command_id: "cmd-hvac-1".to_string(),
+                status: "confirmed".to_string(),
+            }),
+        ),
+    )
+    .await;
+    env.clock.advance(1_000);
+    let climate2 = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-hvac-2",
+        "target": "climate-1/main/climate_mode",
+        "value": "off",
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, climate2, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    env.clock.advance(5_000);
+    let climate3 = serde_json::json!({
+        "v": 1,
+        "command_id": "cmd-hvac-3",
+        "target": "climate-1/main/climate_mode",
+        "value": "off",
+        "expected_epoch": "boot-1",
+        "expected_revision": "1"
+    });
+    let (status, _) = env.post_command(&session, climate3, Some(ORIGIN)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}

@@ -1,0 +1,112 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-candidates-1",
+  "body": {
+    "action": "candidates",
+    "candidates": [
+      {
+        "id": "cand-ble-1",
+        "integration": "battery",
+        "integrations": [
+          "battery",
+          "battery"
+        ],
+        "driver_selection_required": true,
+        "transport": "ble",
+        "interface": "hci0",
+        "service_type": "180f",
+        "instance_name": "Battery sensor",
+        "addresses": [],
+        "attributes": {
+          "profile": "battery"
+        },
+        "expires_mono_ms": 135000
+      }
+    ],
+    "ble": {
+      "enabled": true,
+      "scanning": true,
+      "active_scan_used": true,
+      "selected_adapters": 2,
+      "reason": "none",
+      "adapters": [
+        {
+          "adapter_id": "hci0",
+          "state": "scanning",
+          "reason": "none",
+          "powered": true,
+          "blocked": false,
+          "active_scan_used": true,
+          "scan_started_by_us": true,
+          "last_retry_mono_ms": 0
+        },
+        {
+          "adapter_id": "hci1",
+          "state": "absent",
+          "reason": "adapter_absent"
+        }
+      ],
+      "stats": {
+        "bus_connects": 1,
+        "bus_disconnects": 0,
+        "bluez_restarts": 0,
+        "adapter_start_denied": 0,
+        "adapter_start_failures": 0,
+        "enrollments": 1,
+        "enroll_rejections": 0,
+        "pair_attempts": 0,
+        "pair_failures": 0,
+        "connect_attempts": 1,
+        "connect_failures": 0,
+        "disconnects": 0,
+        "gatt_reads": 1,
+        "gatt_read_failures": 0,
+        "gatt_subscribes": 1,
+        "gatt_unsubscribes": 0,
+        "gatt_writes": 0,
+        "gatt_unauthorized_writes": 0,
+        "security_rejections": 0,
+        "stale_notifications_dropped": 0,
+        "duplicate_reports": 0,
+        "freshness_events": 0,
+        "malformed_reports": 0,
+        "reports_emitted": 2,
+        "reports_matched": 2,
+        "reports_unmatched": 0,
+        "callback_drops": 0,
+        "callback_errors": 0,
+        "tracked_devices": 2,
+        "tracked_enrollments": 1,
+        "pump_count": 4,
+        "stale_events": 0
+      },
+      "enrollments": [
+        {
+          "integration": "battery",
+          "external_device": "sensor-1",
+          "endpoint": "main",
+          "state": "connected",
+          "reason": "none",
+          "subscriptions": 1,
+          "verified": true,
+          "rotation_pending": false,
+          "writes_enabled": false
+        }
+      ]
+    },
+    "history": {
+      "enabled": true,
+      "raw_rows": 2,
+      "hourly_summaries": 1,
+      "daily_summaries": 1,
+      "semantic_events": 0,
+      "commands": 0,
+      "dirty_buckets": 0,
+      "purge_runs": 1,
+      "summary_rebuilds": 1,
+      "last_build_utc_ms": 1766352120000,
+      "last_purge_utc_ms": 1766352120000
+    }
+  }
+}

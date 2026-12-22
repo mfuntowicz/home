@@ -1,0 +1,6 @@
+{
+  "code": "invalid_request",
+  "request_id": "req-error-400",
+  "message": "Request validation failed.",
+  "retryable": false
+}

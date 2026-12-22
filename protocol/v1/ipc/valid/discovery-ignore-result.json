@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-set-ignore-1",
+  "body": {
+    "action": "ignore_result",
+    "candidate_id": "cand-hue-1",
+    "ignored": true
+  }
+}

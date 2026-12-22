@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "rules",
+  "request_id": "req-ipc-rules-delete-1",
+  "body": {
+    "action": "delete",
+    "expected_revision": "1"
+  }
+}

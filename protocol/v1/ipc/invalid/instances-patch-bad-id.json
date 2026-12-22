@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "kind": "instances",
+  "request_id": "req-ipc-instances-patch-1",
+  "body": {
+    "action": "patch",
+    "instance_id": "hue-bridge-1",
+    "patch": {
+      "area_id": null,
+      "request_reauthentication": true
+    }
+  }
+}

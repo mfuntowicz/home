@@ -1,0 +1,32 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-set-targets-1",
+  "body": {
+    "action": "set_targets",
+    "enabled": true,
+    "targets": [
+      {
+        "target": "0123456789abcdef0123456789abcdef",
+        "allowed_values": [
+          true,
+          false
+        ]
+      },
+      {
+        "target": "23456789abcdef0123456789abcdef01",
+        "allowed_values": [
+          "heat",
+          "off"
+        ]
+      },
+      {
+        "target": "3456789abcdef0123456789abcdef012",
+        "allowed_values": [
+          160,
+          240
+        ]
+      }
+    ]
+  }
+}

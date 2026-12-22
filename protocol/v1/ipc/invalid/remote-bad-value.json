@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-bad-value",
+  "body": {
+    "action": "set_targets",
+    "enabled": true,
+    "targets": [
+      {
+        "target": "0123456789abcdef0123456789abcdef",
+        "allowed_values": [
+          {
+            "not": "a value"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "step_token": "step-1",
+  "input": {
+    "type": "confirmation",
+    "confirmed": "true"
+  }
+}

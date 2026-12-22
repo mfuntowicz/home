@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "command",
+  "request_id": "req-ipc-command-1",
+  "body": {
+    "command_id": "018fd7e6-40b5-75a0-972d-44c2f78ccd78",
+    "target": "living-room-climate-mode",
+    "value": "heat",
+    "expected_epoch": "boot-6dd9",
+    "expected_revision": "34"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "commands",
+  "request_id": "req-ipc-commands-status-1",
+  "body": {
+    "action": "status",
+    "command_id": "018FD7E640B575A0972D44C2F78CCD78"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "kind": "delta",
+  "request_id": "repl-0109",
+  "body": {
+    "epoch": "boot-6dd9",
+    "revision": "35",
+    "changes": [
+      {
+        "type": "observation",
+        "target": "living-room-target-temperature",
+        "device_id": "living-room-climate",
+        "value": 21.5,
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352001000,
+        "revision": "35"
+      }
+    ]
+  }
+}

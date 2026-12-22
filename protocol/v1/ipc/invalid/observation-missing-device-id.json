@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "kind": "snapshot",
+  "request_id": "req-ipc-snapshot-1",
+  "body": {
+    "snapshot_id": "snap-1",
+    "part": 1,
+    "final": true,
+    "epoch": "boot-6dd9",
+    "revision": "34",
+    "areas": [
+      {
+        "id": "living-room",
+        "name": "Living room"
+      }
+    ],
+    "devices": [
+      {
+        "id": "hue-bridge-1/bulb-3",
+        "instance_id": "hue-bridge-1",
+        "name": "Living room lamp",
+        "area_id": "living-room",
+        "available": true
+      }
+    ],
+    "descriptors": [
+      {
+        "target": "hue-bridge-1/bulb-3/main/brightness",
+        "device_id": "hue-bridge-1/bulb-3",
+        "kind": "brightness",
+        "unit": "percent",
+        "access": "read_write",
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "precision": 0
+      }
+    ],
+    "observations": [
+      {
+        "target": "hue-bridge-1/bulb-3/main/brightness",
+        "value": 60,
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352000000,
+        "revision": "34",
+        "desired": 60
+      }
+    ]
+  }
+}

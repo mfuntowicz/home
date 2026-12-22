@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-challenge-1",
+  "body": {
+    "challenge_id": "0123456789abcdef0123456789abcdef",
+    "challenge_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "origin": "https://space.example.invalid",
+    "rp_id": "space.example.invalid",
+    "expires_utc_ms": 1766352060000
+  }
+}

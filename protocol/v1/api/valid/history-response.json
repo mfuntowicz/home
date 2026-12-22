@@ -1,0 +1,12 @@
+{
+  "capability": "hue-bridge-1/bulb-3/main/brightness",
+  "resolution": "1m",
+  "cursor": null,
+  "rows": [
+    {
+      "value": 60,
+      "quality": "confirmed",
+      "ts_utc_ms": 1766352000000
+    }
+  ]
+}

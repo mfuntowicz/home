@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "setup",
+  "request_id": "req-ipc-setup-1",
+  "body": {
+    "action": "start",
+    "integration": "hue",
+    "candidate_id": "cand-hue-1"
+  }
+}

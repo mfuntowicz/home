@@ -1,0 +1,51 @@
+{
+  "candidates": [
+    {
+      "id": "cand-hue-1",
+      "integration": "hue",
+      "transport": "mdns",
+      "interface": "eth0",
+      "service_type": "_hue._tcp.local.",
+      "instance_name": "Philips Hue bridge",
+      "addresses": [
+        "192.0.2.10"
+      ],
+      "port": 443,
+      "attributes": {
+        "bridgeid": "001788fffe123456"
+      },
+      "expires_mono_ms": 123456
+    }
+  ],
+  "ignored": [
+    {
+      "id": "cand-hue-2",
+      "integration": "hue",
+      "transport": "mdns",
+      "interface": "eth0",
+      "service_type": "_hue._tcp.local.",
+      "instance_name": "Workshop bridge",
+      "addresses": [
+        "192.0.2.12"
+      ],
+      "port": 443,
+      "attributes": {
+        "bridgeid": "001788fffe123458"
+      },
+      "expires_mono_ms": 123456
+    }
+  ],
+  "pending_locators": [
+    {
+      "key": "731f6875651f30303137383866666665313233343537",
+      "integration": "hue",
+      "identity": "001788fffe123457",
+      "instance_id": "0123456789abcdef0123456789abcdef",
+      "interface": "eth0",
+      "address": "192.0.2.11",
+      "port": 443,
+      "service_type": "_hue._tcp.local.",
+      "expires_mono_ms": 180000
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-scan-2",
+  "body": {
+    "action": "scan_started",
+    "scan_id": "scan-2",
+    "history": {
+      "enabled": true,
+      "error": "unavailable"
+    }
+  }
+}

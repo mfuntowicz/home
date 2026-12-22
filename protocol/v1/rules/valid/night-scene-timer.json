@@ -1,0 +1,47 @@
+{
+  "v": 1,
+  "id": "night-scene-timer",
+  "when": {
+    "cap": "motion-1",
+    "equals": true
+  },
+  "if": [
+    {
+      "window": {
+        "start": "22:00",
+        "end": "06:00",
+        "timezone": "Europe/Paris"
+      }
+    }
+  ],
+  "then": [
+    {
+      "scene": "evening"
+    },
+    {
+      "timer": {
+        "name": "late-off",
+        "after_s": 60,
+        "then": [
+          {
+            "cap": "lamp-1",
+            "set": false
+          }
+        ]
+      }
+    }
+  ],
+  "release": {
+    "when": {
+      "cap": "motion-1",
+      "equals": false,
+      "for_s": 180
+    },
+    "then": [
+      {
+        "cap": "lamp-1",
+        "set": false
+      }
+    ]
+  }
+}

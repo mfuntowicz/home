@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-set-targets-1",
+  "body": {
+    "action": 0,
+    "ok": true
+  }
+}

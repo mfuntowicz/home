@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-verify-result-1",
+  "body": {
+    "grant_id": "0123456789abcdef0123456789abcdef",
+    "expires_mono_ms": 1766352900000
+  }
+}

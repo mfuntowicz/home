@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "hall-evening",
+  "when": {
+    "schedule": {
+      "time": "7:30"
+    }
+  },
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": true
+    }
+  ]
+}

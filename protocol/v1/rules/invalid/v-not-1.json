@@ -1,0 +1,14 @@
+{
+  "v": 2,
+  "id": "hall-evening",
+  "when": {
+    "cap": "motion-1",
+    "becomes": true
+  },
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": true
+    }
+  ]
+}

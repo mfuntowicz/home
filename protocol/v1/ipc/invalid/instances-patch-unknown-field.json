@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "kind": "instances",
+  "request_id": "req-ipc-instances-patch-enabled-1",
+  "body": {
+    "action": "patch",
+    "instance_id": "0123456789abcdef0123456789abcdef",
+    "patch": {
+      "enabled": false,
+      "status": "connected"
+    }
+  }
+}

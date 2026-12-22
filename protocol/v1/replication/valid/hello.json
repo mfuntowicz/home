@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "hello",
+  "request_id": "repl-0001",
+  "body": {
+    "instance_id": "home-board-1",
+    "epoch": "boot-6dd9",
+    "revision": "34"
+  }
+}

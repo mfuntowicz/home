@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "rules",
+  "request_id": "req-ipc-rules-delete-1",
+  "body": {
+    "action": "delete",
+    "rule_id": "hall-evening",
+    "deleted": true
+  }
+}

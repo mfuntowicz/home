@@ -1,0 +1,782 @@
+// Single-owner core state engine, command pipeline, policy and timers.
+const std = @import("std");
+const home = @import("home");
+
+pub const state = @import("state.zig");
+pub const policy = @import("policy.zig");
+pub const commands = @import("commands.zig");
+pub const timers = @import("timers.zig");
+
+pub const StateStore = state.StateStore;
+pub const Policy = policy.Policy;
+pub const CommandPipeline = commands.CommandPipeline;
+pub const TimerService = timers.TimerService;
+pub const Ports = commands.Ports;
+pub const Persistence = commands.Persistence;
+pub const DriverExecutor = commands.DriverExecutor;
+pub const Readback = commands.Readback;
+pub const ReadbackResult = commands.ReadbackResult;
+pub const ReadbackStatus = commands.ReadbackStatus;
+pub const ExecutionRequest = commands.ExecutionRequest;
+pub const CommandRequest = commands.CommandRequest;
+pub const CommandOutcome = commands.CommandOutcome;
+pub const CommandRecord = commands.CommandRecord;
+pub const CommandStatus = commands.CommandStatus;
+pub const OwnedValue = commands.OwnedValue;
+pub const Actor = policy.Actor;
+pub const Principal = policy.Principal;
+pub const Channel = policy.Channel;
+pub const PrincipalKind = policy.PrincipalKind;
+pub const Reason = policy.Reason;
+
+pub const Config = struct {
+    max_observations: usize = 1024,
+    max_observation_bytes: usize = 256 * 1024,
+    max_pending_commands: usize = 64,
+    max_pending_command_bytes: usize = 128 * 1024,
+    dedup_retention_ms: u64 = 24 * 60 * 60 * 1000,
+    readback_max_age_ms: u64 = 10 * 1000,
+    max_timers: usize = 1024,
+    max_cause_depth: usize = timers.CauseChain.max_depth,
+    max_fires_per_poll: usize = 64,
+};
+
+pub const ObservationKind = enum {
+    measurement,
+    event,
+};
+
+pub const EnqueueResult = enum {
+    queued,
+    coalesced,
+};
+
+pub const EnqueueError = error{
+    UnknownTarget,
+    Unavailable,
+    InvalidValue,
+    Busy,
+    OutOfMemory,
+};
+
+pub const PendingObservation = struct {
+    capability: home.PublicId,
+    value: commands.OwnedValue,
+    quality: home.Quality,
+    observed_utc_ms: u64,
+    receipt_mono_ms: u64,
+    source: home.Source,
+    kind: ObservationKind,
+    coalescable: bool = false,
+
+    pub fn bytes(self: *const PendingObservation) usize {
+        return @sizeOf(PendingObservation) + self.value.memoryBytes();
+    }
+};
+
+pub const Stats = struct {
+    observations_enqueued: u64 = 0,
+    observations_applied: u64 = 0,
+    observations_coalesced: u64 = 0,
+    observations_dropped: u64 = 0,
+    observations_rejected: u64 = 0,
+    observation_gaps: u64 = 0,
+    observation_queue_high_water: usize = 0,
+    rule_evaluations: u64 = 0,
+    timers_fired: u64 = 0,
+};
+
+pub const RuleId = [16]u8;
+
+pub const CauseRecord = struct {
+    cause_id: u64 = 0,
+    rule_id: RuleId = @splat(0),
+    trigger: home.PublicId = home.PublicId.nil(),
+    trigger_revision: u64 = 0,
+    value: commands.OwnedValue = .{},
+    source: home.Source = .unknown,
+    observed_utc_ms: u64 = 0,
+    evaluated_mono_ms: u64 = 0,
+};
+
+pub const RuleInvocation = struct {
+    rule_id: RuleId,
+    trigger: home.PublicId,
+    handle: home.Handle,
+    value: home.Value,
+    quality: home.Quality,
+    source: home.Source,
+    revision: u64,
+    observed_utc_ms: u64,
+    cause: CauseRecord,
+};
+
+pub const RuleHook = *const fn (ctx: ?*anyopaque, invocation: *const RuleInvocation) void;
+
+const RuleEntry = struct {
+    id: RuleId,
+    triggers: []home.PublicId,
+    hook: ?RuleHook,
+    ctx: ?*anyopaque,
+};
+
+pub const RuleIndex = struct {
+    allocator: std.mem.Allocator,
+    entries: std.ArrayListUnmanaged(RuleEntry) = .empty,
+    dependencies: std.AutoHashMapUnmanaged(u128, std.ArrayListUnmanaged(usize)) = .empty,
+    cause_log: std.ArrayListUnmanaged(CauseRecord) = .empty,
+    max_cause_log: usize = 256,
+    next_cause_id: u64 = 1,
+    evaluations: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator) RuleIndex {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *RuleIndex) void {
+        const allocator = self.allocator;
+        for (self.entries.items) |entry| allocator.free(entry.triggers);
+        self.entries.deinit(allocator);
+        var iterator = self.dependencies.iterator();
+        while (iterator.next()) |entry| {
+            entry.value_ptr.deinit(allocator);
+        }
+        self.dependencies.deinit(allocator);
+        self.cause_log.deinit(allocator);
+    }
+
+    pub fn registerRule(
+        self: *RuleIndex,
+        id: RuleId,
+        triggers: []const home.PublicId,
+        hook: ?RuleHook,
+        ctx: ?*anyopaque,
+    ) !void {
+        const allocator = self.allocator;
+        const trigger_copy = try allocator.dupe(home.PublicId, triggers);
+        errdefer allocator.free(trigger_copy);
+        const entry_index = self.entries.items.len;
+        try self.entries.append(allocator, .{
+            .id = id,
+            .triggers = trigger_copy,
+            .hook = hook,
+            .ctx = ctx,
+        });
+        for (trigger_copy) |trigger| {
+            const key = @as(u128, @bitCast(trigger.bytes));
+            const gop = try self.dependencies.getOrPut(allocator, key);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .empty;
+            }
+            var duplicate = false;
+            for (gop.value_ptr.items) |existing| {
+                if (existing == entry_index) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                gop.value_ptr.append(allocator, entry_index) catch |err| {
+                    // Leave already-added dependencies intact; the entry is
+                    // still registered and can be cleaned up on deinit.
+                    return err;
+                };
+            }
+        }
+    }
+
+    fn storeCause(self: *RuleIndex, cause: CauseRecord) void {
+        if (self.max_cause_log == 0) return;
+        if (self.cause_log.items.len >= self.max_cause_log) {
+            _ = self.cause_log.orderedRemove(0);
+        }
+        self.cause_log.append(self.allocator, cause) catch {};
+    }
+
+    pub fn evaluate(
+        self: *RuleIndex,
+        trigger: home.PublicId,
+        handle: home.Handle,
+        value: home.Value,
+        quality: home.Quality,
+        source: home.Source,
+        revision: u64,
+        observed_utc_ms: u64,
+        now_mono_ms: u64,
+    ) usize {
+        const key = @as(u128, @bitCast(trigger.bytes));
+        const dependency_list = self.dependencies.getPtr(key) orelse return 0;
+        var count: usize = 0;
+        // Copy entry indices because hooks are allowed to register more rules.
+        const count_snapshot = dependency_list.items.len;
+        var index: usize = 0;
+        while (index < count_snapshot) : (index += 1) {
+            const entry_index = dependency_list.items[index];
+            if (entry_index >= self.entries.items.len) continue;
+            const entry = self.entries.items[entry_index];
+            const cause = CauseRecord{
+                .cause_id = self.next_cause_id,
+                .rule_id = entry.id,
+                .trigger = trigger,
+                .trigger_revision = revision,
+                .value = commands.OwnedValue.fromValue(value) catch .{},
+                .source = source,
+                .observed_utc_ms = observed_utc_ms,
+                .evaluated_mono_ms = now_mono_ms,
+            };
+            self.next_cause_id +%= 1;
+            self.storeCause(cause);
+            const invocation = RuleInvocation{
+                .rule_id = entry.id,
+                .trigger = trigger,
+                .handle = handle,
+                .value = value,
+                .quality = quality,
+                .source = source,
+                .revision = revision,
+                .observed_utc_ms = observed_utc_ms,
+                .cause = cause,
+            };
+            if (entry.hook) |hook| hook(entry.ctx, &invocation);
+            count += 1;
+        }
+        self.evaluations += count;
+        return count;
+    }
+};
+
+pub const DriverSink = struct {
+    engine: *Engine,
+    instance_id: home.PublicId,
+
+    pub fn sink(self: *DriverSink) home.Sink {
+        return .{
+            .ptr = self,
+            .observe_fn = observeHook,
+            .event_fn = eventHook,
+        };
+    }
+
+    fn observeHook(ptr: *anyopaque, key: home.Key, value: home.Value, quality: home.Quality, observed_utc_ms: u64) home.DriverError!void {
+        const self: *DriverSink = @ptrCast(@alignCast(ptr));
+        const capability = self.engine.state.resolveKey(self.instance_id, key) orelse return error.InvalidResponse;
+        _ = self.engine.enqueueObservation(capability, value, quality, observed_utc_ms, .driver, .measurement) catch |err| {
+            return mapDriverError(err);
+        };
+    }
+
+    fn eventHook(ptr: *anyopaque, key: home.Key, value: home.Value, vendor_event_id: []const u8) home.DriverError!void {
+        _ = vendor_event_id;
+        const self: *DriverSink = @ptrCast(@alignCast(ptr));
+        const capability = self.engine.state.resolveKey(self.instance_id, key) orelse return error.InvalidResponse;
+        _ = self.engine.enqueueObservation(capability, value, .confirmed, self.engine.clock.utc_ms, .driver, .event) catch |err| {
+            return mapDriverError(err);
+        };
+    }
+
+    fn mapDriverError(err: EnqueueError) home.DriverError {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Busy => error.Busy,
+            error.Unavailable => error.Offline,
+            error.UnknownTarget, error.InvalidValue => error.InvalidResponse,
+        };
+    }
+};
+
+pub const Engine = struct {
+    allocator: std.mem.Allocator,
+    config: Config,
+    state: StateStore,
+    policy: Policy,
+    commands: CommandPipeline,
+    timers: TimerService,
+    ports: Ports,
+    rules: RuleIndex,
+    observations: std.ArrayListUnmanaged(PendingObservation) = .empty,
+    observation_bytes: usize = 0,
+    stats: Stats = .{},
+    input_gap: bool = false,
+    clock: home.Clock = .{},
+    trace: ?*home.Trace = null,
+    /// The synchronous submission and its persistence callbacks share a
+    /// context. The runtime copies only IDs for work deferred to a later pump.
+    trace_context: ?home.TraceContext = null,
+
+    pub fn init(allocator: std.mem.Allocator, config: Config, ports: Ports) Engine {
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .state = StateStore.init(allocator),
+            .policy = Policy.init(allocator),
+            .commands = CommandPipeline.init(allocator, .{
+                .max_pending_commands = config.max_pending_commands,
+                .max_pending_bytes = config.max_pending_command_bytes,
+                .dedup_retention_ms = config.dedup_retention_ms,
+                .readback_max_age_ms = config.readback_max_age_ms,
+            }),
+            .timers = TimerService.init(allocator, .{
+                .max_timers = config.max_timers,
+                .max_cause_depth = config.max_cause_depth,
+                .max_fires_per_poll = config.max_fires_per_poll,
+            }),
+            .ports = ports,
+            .rules = RuleIndex.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Engine) void {
+        self.observations.deinit(self.allocator);
+        self.rules.deinit();
+        self.timers.deinit();
+        self.commands.deinit();
+        self.policy.deinit();
+        self.state.deinit();
+    }
+
+    pub fn driverSink(self: *Engine, instance: home.PublicId) DriverSink {
+        return .{ .engine = self, .instance_id = instance };
+    }
+
+    fn isReplaceableMeasurement(kind: home.Kind) bool {
+        return switch (kind) {
+            .temperature,
+            .humidity,
+            .illuminance,
+            .battery,
+            .energy,
+            .power_draw,
+            .brightness,
+            .color_temperature,
+            .target_temperature,
+            .rgb,
+            => true,
+            else => false,
+        };
+    }
+
+    fn markObservationGap(self: *Engine, capability: ?home.PublicId) void {
+        self.input_gap = true;
+        self.stats.observation_gaps += 1;
+        if (capability) |cap_id| {
+            self.state.markNeedsReconcileForCapability(cap_id);
+        } else {
+            self.state.markAllNeedsReconcile();
+        }
+    }
+
+    pub fn enqueueObservation(
+        self: *Engine,
+        capability_id: home.PublicId,
+        value: home.Value,
+        quality: home.Quality,
+        observed_utc_ms: u64,
+        source: home.Source,
+        kind: ObservationKind,
+    ) EnqueueError!EnqueueResult {
+        const capability = self.state.capabilityById(capability_id) orelse return error.UnknownTarget;
+        if (capability.tombstoned) return error.Unavailable;
+        home.validateValue(capability.kind, value) catch return error.InvalidValue;
+        const owned = commands.OwnedValue.fromValue(value) catch return error.InvalidValue;
+        const coalescable = kind == .measurement and isReplaceableMeasurement(capability.kind);
+
+        if (coalescable) {
+            for (self.observations.items) |*pending| {
+                if (!pending.coalescable) continue;
+                if (!pending.capability.eql(capability_id)) continue;
+                const old_bytes = pending.bytes();
+                pending.value = owned;
+                pending.quality = quality;
+                pending.observed_utc_ms = observed_utc_ms;
+                pending.receipt_mono_ms = self.clock.mono_ms;
+                pending.source = source;
+                const new_bytes = pending.bytes();
+                if (new_bytes >= old_bytes) {
+                    self.observation_bytes += new_bytes - old_bytes;
+                } else if (self.observation_bytes >= old_bytes - new_bytes) {
+                    self.observation_bytes -= old_bytes - new_bytes;
+                } else {
+                    self.observation_bytes = 0;
+                }
+                self.stats.observations_coalesced += 1;
+                return .coalesced;
+            }
+        }
+
+        const entry = PendingObservation{
+            .capability = capability_id,
+            .value = owned,
+            .quality = quality,
+            .observed_utc_ms = observed_utc_ms,
+            .receipt_mono_ms = self.clock.mono_ms,
+            .source = source,
+            .kind = kind,
+            .coalescable = coalescable,
+        };
+        const entry_bytes = entry.bytes();
+        if (self.observations.items.len >= self.config.max_observations or
+            self.observation_bytes + entry_bytes > self.config.max_observation_bytes)
+        {
+            self.stats.observations_dropped += 1;
+            self.markObservationGap(capability_id);
+            return error.Busy;
+        }
+        self.observations.append(self.allocator, entry) catch return error.OutOfMemory;
+        self.observation_bytes += entry_bytes;
+        self.stats.observations_enqueued += 1;
+        if (self.observations.items.len > self.stats.observation_queue_high_water) {
+            self.stats.observation_queue_high_water = self.observations.items.len;
+        }
+        return .queued;
+    }
+
+    pub fn observe(
+        self: *Engine,
+        capability_id: home.PublicId,
+        value: home.Value,
+        quality: home.Quality,
+        observed_utc_ms: u64,
+        source: home.Source,
+    ) EnqueueError!EnqueueResult {
+        return self.enqueueObservation(capability_id, value, quality, observed_utc_ms, source, .measurement);
+    }
+
+    pub fn observeEvent(
+        self: *Engine,
+        capability_id: home.PublicId,
+        value: home.Value,
+        observed_utc_ms: u64,
+    ) EnqueueError!EnqueueResult {
+        return self.enqueueObservation(capability_id, value, .confirmed, observed_utc_ms, .external, .event);
+    }
+
+    fn valueEqual(a: home.Value, b: home.Value) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .boolean => |value| value == b.boolean,
+            .integer => |value| value == b.integer,
+            .symbol => |value| std.mem.eql(u8, value, b.symbol),
+            .rgb => |value| std.mem.eql(u8, &value, &b.rgb),
+            .trigger => true,
+        };
+    }
+
+    pub fn drainObservations(self: *Engine) void {
+        while (self.observations.items.len != 0) {
+            const observation = self.observations.orderedRemove(0);
+            const bytes = observation.bytes();
+            if (self.observation_bytes >= bytes) {
+                self.observation_bytes -= bytes;
+            } else {
+                self.observation_bytes = 0;
+            }
+            const capability_ptr = self.state.capabilityById(observation.capability) orelse continue;
+            var state_source = observation.source;
+            if (state_source == .driver) {
+                const previous = capability_ptr.state.reported;
+                const value_changed = previous == null or !valueEqual(previous.?, observation.value.toValue());
+                if (value_changed or capability_ptr.state.pending_command_id != null) {
+                    // Unexplained changes are external. We never infer that
+                    // an unmatched observation was a physical button press.
+                    state_source = .external;
+                }
+            }
+            const result = self.state.applyObservation(
+                capability_ptr.handle,
+                observation.value.toValue(),
+                observation.quality,
+                observation.observed_utc_ms,
+                observation.receipt_mono_ms,
+                state_source,
+            ) catch {
+                self.stats.observations_rejected += 1;
+                continue;
+            };
+            if (!result.applied) {
+                self.stats.observations_rejected += 1;
+                continue;
+            }
+            self.stats.observations_applied += 1;
+            const current = self.state.capabilityById(observation.capability) orelse continue;
+            const observed_value = current.state.reported orelse observation.value.toValue();
+            const evaluations = self.rules.evaluate(
+                observation.capability,
+                current.handle,
+                observed_value,
+                observation.quality,
+                state_source,
+                current.state.revision,
+                observation.observed_utc_ms,
+                self.clock.mono_ms,
+            );
+            self.stats.rule_evaluations += evaluations;
+            self.commands.notifyObservation(
+                &self.state,
+                self.clock,
+                self.ports,
+                observation.capability,
+                observed_value,
+                observation.quality,
+                observation.observed_utc_ms,
+                observation.receipt_mono_ms,
+                state_source,
+            );
+        }
+    }
+
+    pub fn pump(self: *Engine) !void {
+        self.drainObservations();
+        self.commands.pollTimeouts(&self.state, self.clock, self.ports);
+        try self.commands.pump(&self.state, &self.policy, self.clock, self.ports);
+        const timer_stats = self.timers.poll(self.clock);
+        self.stats.timers_fired += timer_stats.fired;
+    }
+
+    pub fn submitCommand(self: *Engine, request: CommandRequest) !CommandOutcome {
+        var span = if (self.trace) |trace| trace.start(self.trace_context, .command_validate) else home.TraceSpan{};
+        var result: home.trace.Outcome = .failed;
+        defer span.finish(result);
+        const parent = self.trace_context;
+        self.trace_context = span.context();
+        defer self.trace_context = parent;
+        const outcome = try self.commands.submit(&self.state, &self.policy, self.ports, request, self.clock);
+        result = switch (outcome.status) {
+            .rejected => if (outcome.isBusy()) .busy else .rejected,
+            .expired => .timeout,
+            .conflict => .conflict,
+            .failed => .failed,
+            .unknown => .uncertain,
+            else => .ok,
+        };
+        if (result != .ok and !outcome.deduplicated) {
+            if (self.trace) |trace| trace.count(.rejected_commands, 1);
+        }
+        if (outcome.isBusy()) {
+            self.input_gap = true;
+            self.stats.observation_gaps += 1;
+        }
+        return outcome;
+    }
+
+    pub fn getCommandOutcome(self: *Engine, principal: Principal, command_id: [16]u8) ?CommandOutcome {
+        return self.commands.getOutcome(principal, command_id);
+    }
+
+    pub fn refreshStaleness(self: *Engine) usize {
+        return self.state.refreshStaleness(self.clock.mono_ms);
+    }
+
+    pub fn registerRule(
+        self: *Engine,
+        id: RuleId,
+        triggers: []const home.PublicId,
+        hook: ?RuleHook,
+        ctx: ?*anyopaque,
+    ) !void {
+        try self.rules.registerRule(id, triggers, hook, ctx);
+    }
+};
+
+const testing = std.testing;
+
+fn addObservationFixture(engine: *Engine, kind: home.Kind) !home.PublicId {
+    const instance = try engine.state.ensureInstance("test", "observation-bridge", "Bridge");
+    const device = try engine.state.ensureDevice(instance, "sensor-1", "Sensor");
+    return engine.state.ensureCapability(device, .{
+        .external_device = "sensor-1",
+        .endpoint = "main",
+        .kind = kind,
+    }, home.descriptor(kind));
+}
+
+test "observations coalesce replaceable measurements but preserve transitions and button edges" {
+    const allocator = testing.allocator;
+    var engine = Engine.init(allocator, .{}, .{});
+    defer engine.deinit();
+    engine.clock = .{ .mono_ms = 100, .utc_ms = 1_000 };
+
+    const brightness = try addObservationFixture(&engine, .brightness);
+    const motion = try engine.state.ensureCapability(
+        engine.state.deviceById(state.deviceId(
+            try engine.state.ensureInstance("test", "observation-bridge", "Bridge"),
+            "sensor-1",
+        )).?.id,
+        .{ .external_device = "sensor-1", .endpoint = "motion", .kind = .motion },
+        home.descriptor(.motion),
+    );
+    const button = try engine.state.ensureCapability(
+        engine.state.deviceById(state.deviceId(
+            try engine.state.ensureInstance("test", "observation-bridge", "Bridge"),
+            "sensor-1",
+        )).?.id,
+        .{ .external_device = "sensor-1", .endpoint = "button", .kind = .button },
+        home.descriptor(.button),
+    );
+
+    // Drivers only enqueue; the store is not mutated until the serialized loop
+    // pumps the observation queue.
+    _ = try engine.observe(brightness, .{ .integer = 10 }, .confirmed, 100, .driver);
+    _ = try engine.observe(brightness, .{ .integer = 20 }, .confirmed, 101, .driver);
+    _ = try engine.observe(brightness, .{ .integer = 30 }, .confirmed, 102, .driver);
+    try testing.expectEqual(@as(usize, 1), engine.observations.items.len);
+    try testing.expectEqual(@as(u64, 2), engine.stats.observations_coalesced);
+    try testing.expect(engine.state.capabilityById(brightness).?.state.reported == null);
+
+    // Motion transitions and button edges are never coalesced.
+    _ = try engine.observe(motion, .{ .boolean = true }, .confirmed, 103, .driver);
+    _ = try engine.observe(motion, .{ .boolean = false }, .confirmed, 104, .driver);
+    _ = try engine.observeEvent(button, .{ .trigger = {} }, 105);
+    _ = try engine.observeEvent(button, .{ .trigger = {} }, 106);
+    try testing.expectEqual(@as(usize, 5), engine.observations.items.len);
+
+    try engine.pump();
+    try testing.expectEqual(@as(i64, 30), engine.state.capabilityById(brightness).?.state.reported.?.integer);
+    try testing.expectEqual(@as(u64, 1), engine.state.capabilityById(brightness).?.state.revision);
+    try testing.expectEqual(@as(bool, false), engine.state.capabilityById(motion).?.state.reported.?.boolean);
+    try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(motion).?.state.revision);
+    try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(button).?.state.revision);
+    try testing.expectEqual(@as(usize, 0), engine.observations.items.len);
+}
+
+test "observation overflow marks a gap, drops without fabricating, and flags source reconciliation" {
+    const allocator = testing.allocator;
+    var engine = Engine.init(allocator, .{ .max_observations = 2 }, .{});
+    defer engine.deinit();
+    engine.clock = .{ .mono_ms = 10, .utc_ms = 100 };
+    const motion = try addObservationFixture(&engine, .motion);
+
+    _ = try engine.observe(motion, .{ .boolean = true }, .confirmed, 100, .driver);
+    _ = try engine.observe(motion, .{ .boolean = false }, .confirmed, 101, .driver);
+    try testing.expectError(error.Busy, engine.observe(motion, .{ .boolean = true }, .confirmed, 102, .driver));
+    try testing.expectEqual(@as(usize, 2), engine.observations.items.len);
+    try testing.expectEqual(@as(u64, 1), engine.stats.observations_dropped);
+    try testing.expectEqual(@as(u64, 1), engine.stats.observation_gaps);
+    try testing.expect(engine.input_gap);
+    const cap_state = engine.state.capabilityById(motion).?.state;
+    try testing.expect(cap_state.reported == null);
+    const device = engine.state.deviceById(engine.state.capabilityById(motion).?.device_id).?;
+    try testing.expect(device.needs_reconcile);
+
+    try engine.pump();
+    // Only the two queued observations are applied; no missing event is
+    // fabricated for the overloaded drop.
+    try testing.expectEqual(@as(bool, false), engine.state.capabilityById(motion).?.state.reported.?.boolean);
+    try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(motion).?.state.revision);
+
+    // Byte bound rejects independently of count.
+    var byte_engine = Engine.init(allocator, .{ .max_observation_bytes = @sizeOf(PendingObservation) }, .{});
+    defer byte_engine.deinit();
+    const byte_cap = try addObservationFixture(&byte_engine, .motion);
+    const first_bytes = byte_engine.observe(byte_cap, .{ .boolean = true }, .confirmed, 1, .driver) catch unreachable;
+    try testing.expectEqual(EnqueueResult.queued, first_bytes);
+    try testing.expectError(error.Busy, byte_engine.observe(byte_cap, .{ .boolean = false }, .confirmed, 2, .driver));
+}
+
+test "driver sink enqueues without mutating store, and rule index evaluates only dependencies with cause storage" {
+    const allocator = testing.allocator;
+    var engine = Engine.init(allocator, .{}, .{});
+    defer engine.deinit();
+    engine.clock = .{ .mono_ms = 500, .utc_ms = 5_000 };
+    const brightness = try addObservationFixture(&engine, .brightness);
+    const motion = try engine.state.ensureCapability(
+        engine.state.deviceById(state.deviceId(
+            try engine.state.ensureInstance("test", "observation-bridge", "Bridge"),
+            "sensor-1",
+        )).?.id,
+        .{ .external_device = "sensor-1", .endpoint = "motion", .kind = .motion },
+        home.descriptor(.motion),
+    );
+    const instance = try engine.state.ensureInstance("test", "observation-bridge", "Bridge");
+
+    var rule_a_calls: usize = 0;
+    var rule_b_calls: usize = 0;
+    var last_cause: CauseRecord = .{};
+    const Hooks = struct {
+        var a_count: *usize = undefined;
+        var b_count: *usize = undefined;
+        var last: *CauseRecord = undefined;
+        fn a(ctx: ?*anyopaque, invocation: *const RuleInvocation) void {
+            _ = ctx;
+            a_count.* += 1;
+            last.* = invocation.cause;
+        }
+        fn b(ctx: ?*anyopaque, invocation: *const RuleInvocation) void {
+            _ = ctx;
+            _ = invocation;
+            b_count.* += 1;
+        }
+    };
+    Hooks.a_count = &rule_a_calls;
+    Hooks.b_count = &rule_b_calls;
+    Hooks.last = &last_cause;
+    const rule_a_id: RuleId = @splat(1);
+    const rule_b_id: RuleId = @splat(2);
+    try engine.registerRule(rule_a_id, &.{brightness}, Hooks.a, null);
+    try engine.registerRule(rule_b_id, &.{motion}, Hooks.b, null);
+
+    var binding = engine.driverSink(instance);
+    var sink = binding.sink();
+    try sink.observe(.{ .external_device = "sensor-1", .endpoint = "main", .kind = .brightness }, .{ .integer = 55 }, .confirmed, 5_000);
+    try testing.expect(engine.state.capabilityById(brightness).?.state.reported == null);
+    try testing.expectEqual(@as(usize, 1), engine.observations.items.len);
+    try engine.pump();
+    try testing.expectEqual(@as(usize, 1), rule_a_calls);
+    try testing.expectEqual(@as(usize, 0), rule_b_calls);
+    try testing.expectEqual(@as(usize, 1), engine.rules.cause_log.items.len);
+    try testing.expect(last_cause.rule_id[0] == 1);
+    try testing.expectEqual(brightness, last_cause.trigger);
+    try testing.expectEqual(@as(u64, 1), last_cause.trigger_revision);
+    try testing.expectEqual(home.Source.external, last_cause.source);
+
+    try sink.observe(.{ .external_device = "sensor-1", .endpoint = "motion", .kind = .motion }, .{ .boolean = true }, .confirmed, 5_001);
+    try engine.pump();
+    try testing.expectEqual(@as(usize, 1), rule_a_calls);
+    try testing.expectEqual(@as(usize, 1), rule_b_calls);
+    try testing.expectEqual(@as(usize, 2), engine.rules.cause_log.items.len);
+    try testing.expectEqual(@as(u64, 2), engine.stats.rule_evaluations);
+}
+
+test "engine busy command overload exposes gaps and counters" {
+    const allocator = testing.allocator;
+    const FakePersistence = struct {
+        intents: usize = 0,
+        fn persistIntent(ctx: *anyopaque, record: *const CommandRecord) commands.PersistenceError!void {
+            _ = record;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.intents += 1;
+        }
+        fn port(self: *@This()) Persistence {
+            return .{ .ptr = self, .persist_intent_fn = persistIntent };
+        }
+    };
+    var fake = FakePersistence{};
+    var engine = Engine.init(allocator, .{ .max_pending_commands = 1 }, .{ .persistence = fake.port(), .executor = .{ .ptr = &fake, .execute_fn = struct {
+        fn execute(ctx: *anyopaque, request: ExecutionRequest) home.DriverError!home.Delivery {
+            _ = ctx;
+            _ = request;
+            return .submitted;
+        }
+    }.execute } });
+    defer engine.deinit();
+    engine.clock = .{ .mono_ms = 100, .utc_ms = 1_000 };
+    const instance = try engine.state.ensureInstance("test", "busy-bridge", "Bridge");
+    const device = try engine.state.ensureDevice(instance, "lamp", "Lamp");
+    const cap1 = try engine.state.ensureCapability(device, .{ .external_device = "lamp", .endpoint = "main", .kind = .brightness }, home.descriptor(.brightness));
+    const cap2 = try engine.state.ensureCapability(device, .{ .external_device = "lamp", .endpoint = "backup", .kind = .brightness }, home.descriptor(.brightness));
+    try engine.policy.configureTarget(cap1, home.descriptor(.brightness), .any, .{ .local = true });
+    try engine.policy.configureTarget(cap2, home.descriptor(.brightness), .any, .{ .local = true });
+
+    _ = try engine.submitCommand(CommandRequest.absolute(Actor.localOwner(), @splat(1), cap1, .{ .integer = 50 }, 0, 5_000));
+    const busy = try engine.submitCommand(CommandRequest.absolute(Actor.localOwner(), @splat(2), cap2, .{ .integer = 50 }, 0, 5_000));
+    try testing.expect(busy.isBusy());
+    try testing.expect(engine.input_gap);
+    try testing.expectEqual(@as(u64, 1), engine.stats.observation_gaps);
+    try testing.expectEqual(@as(u64, 1), engine.commands.stats.busy);
+}
+
+test {
+    _ = state;
+    _ = policy;
+    _ = commands;
+    _ = timers;
+}

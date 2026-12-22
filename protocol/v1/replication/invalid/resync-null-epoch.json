@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "resync",
+  "request_id": "repl-0006",
+  "body": {
+    "reason": "gap",
+    "last_epoch": null,
+    "last_revision": "34"
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "id": "hall-evening",
+  "when": {
+    "cap": "motion-1",
+    "becomes": true
+  },
+  "if": [
+    {
+      "cap": "lux-1",
+      "lt": 40
+    }
+  ],
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": true
+    }
+  ],
+  "release": {
+    "when": {
+      "cap": "motion-1",
+      "equals": false,
+      "for_s": 120
+    },
+    "then": [
+      {
+        "cap": "lamp-1",
+        "set": false
+      }
+    ]
+  }
+}

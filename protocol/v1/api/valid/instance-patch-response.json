@@ -1,0 +1,10 @@
+{
+  "instance": {
+    "id": "hue-bridge-1",
+    "integration": "hue",
+    "name": "Hallway bridge",
+    "area_id": "living-room",
+    "enabled": true,
+    "status": "connected"
+  }
+}

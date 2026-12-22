@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-revoke-1",
+  "body": {
+    "action": "revoke",
+    "grant_id": "0123456789abcdef0123456789abcdef"
+  }
+}

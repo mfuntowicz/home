@@ -1,0 +1,11 @@
+[
+  {
+    "integration": "hue",
+    "external_id": "001788fffe123456",
+    "endpoint": "192.0.2.10",
+    "port": 443,
+    "secret_scope": "hue",
+    "secret_key": "clip_v2",
+    "settings": {"bridgeid": "001788fffe123456"}
+  }
+]

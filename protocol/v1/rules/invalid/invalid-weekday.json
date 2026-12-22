@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "hall-evening",
+  "when": {
+    "schedule": {
+      "time": "07:30",
+      "days": [
+        "mon",
+        "funday"
+      ]
+    }
+  },
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": true
+    }
+  ]
+}

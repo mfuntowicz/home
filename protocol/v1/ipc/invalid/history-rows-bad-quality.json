@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "kind": "history",
+  "request_id": "req-ipc-history-query-1",
+  "body": {
+    "action": "rows",
+    "rows": [
+      {
+        "value": 60,
+        "quality": "offline",
+        "ts_utc_ms": 1766352000000
+      }
+    ],
+    "next_cursor": "cursor-1766352000000"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-candidates-1",
+  "body": {
+    "action": "candidates",
+    "candidates": []
+  }
+}

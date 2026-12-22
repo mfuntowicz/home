@@ -1,0 +1,47 @@
+[Unit]
+Description=Home local HTTPS dashboard (home-http local)
+Documentation=file:/opt/home/docs/systemd.md
+After=homed.service
+Wants=homed.service
+
+[Service]
+Type=exec
+User=home-http-local
+Group=home-http-local
+SupplementaryGroups=home-ipc
+StateDirectory=home-http-local
+StateDirectoryMode=0700
+LoadCredential=local-cert.pem:/etc/home/tls/local-cert.pem
+LoadCredential=local-key.pem:/etc/home/tls/local-key.pem
+Environment=HOME_HTTP_TLS_CERT_FILE=%d/local-cert.pem
+Environment=HOME_HTTP_TLS_KEY_FILE=%d/local-key.pem
+EnvironmentFile=/etc/home/home-http-local.env
+ExecStart=/opt/home/bin/home-http local
+# The automatic single-use enrollment code goes to the physical console, not the journal.
+StandardError=tty
+TTYPath=/dev/console
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+LimitCORE=0
+LimitNOFILE=4096
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

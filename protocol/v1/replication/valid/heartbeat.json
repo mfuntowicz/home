@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "heartbeat",
+  "request_id": "repl-0010",
+  "body": {
+    "sent_utc_ms": 1766352000000,
+    "epoch": "boot-6dd9",
+    "revision": "35"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "code": "unavailable",
+  "request_id": "req-error-503",
+  "message": "The board is disconnected or busy.",
+  "retryable": true
+}

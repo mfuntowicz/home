@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "commands",
+  "request_id": "req-ipc-commands-status-1",
+  "body": {
+    "action": "status",
+    "command_id": "018fd7e640b575a0972d44c2f78ccd78",
+    "status": "confirmed"
+  }
+}

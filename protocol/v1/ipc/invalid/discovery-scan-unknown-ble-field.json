@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-scan-1",
+  "body": {
+    "action": "scan_started",
+    "scan_id": "scan-1",
+    "ble": {
+      "enabled": false,
+      "scanning": false,
+      "active_scan_used": false,
+      "selected_adapters": 0,
+      "reason": "bluez_unavailable",
+      "adapters": [],
+      "stats": {},
+      "enrollments": [],
+      "debug": true
+    },
+    "history": {
+      "enabled": false
+    }
+  }
+}

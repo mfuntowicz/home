@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "kind": "instances",
+  "request_id": "req-ipc-instances-list-1",
+  "body": {
+    "action": "list",
+    "instances": [
+      {
+        "id": "0123456789abcdef0123456789abcdef",
+        "integration": "hue",
+        "name": "Hallway bridge",
+        "area_id": "11112222333344445555666677778888",
+        "enabled": true,
+        "status": "connected"
+      }
+    ]
+  }
+}

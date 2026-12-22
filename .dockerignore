@@ -1,0 +1,10 @@
+.git
+.zig-cache
+zig-out
+target
+**/node_modules
+ui/.svelte-kit
+ui/build
+**/.env
+**/.env.*
+**/*.secrets

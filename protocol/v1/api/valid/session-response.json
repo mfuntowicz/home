@@ -1,0 +1,8 @@
+{
+  "features": [
+    "local_ui",
+    "owner_setup",
+    "rules",
+    "history"
+  ]
+}

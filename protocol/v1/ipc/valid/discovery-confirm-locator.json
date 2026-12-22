@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-confirm-locator-1",
+  "body": {
+    "action": "confirm_locator",
+    "key": "731f6875651f30303137383866666665313233343537",
+    "interface": "eth0",
+    "address": "192.0.2.11",
+    "port": 443
+  }
+}

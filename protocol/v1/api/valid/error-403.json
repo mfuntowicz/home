@@ -1,0 +1,6 @@
+{
+  "code": "forbidden",
+  "request_id": "req-error-403",
+  "message": "The principal is not allowed to perform this operation.",
+  "retryable": false
+}

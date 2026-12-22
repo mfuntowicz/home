@@ -1,0 +1,17 @@
+{
+  "rule": {
+    "v": 1,
+    "id": "hall-evening",
+    "when": {
+      "cap": "motion-1",
+      "becomes": true
+    },
+    "then": [
+      {
+        "cap": "lamp-1",
+        "set": true
+      }
+    ]
+  },
+  "revision": "4"
+}

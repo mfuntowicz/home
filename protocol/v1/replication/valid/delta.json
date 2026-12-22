@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "kind": "delta",
+  "request_id": "repl-0004",
+  "body": {
+    "epoch": "boot-6dd9",
+    "revision": "35",
+    "changes": [
+      {
+        "type": "observation",
+        "target": "hue-bridge-1/bulb-3/main/brightness",
+        "device_id": "hue-bridge-1/bulb-3",
+        "value": 75,
+        "quality": "confirmed",
+        "observed_utc_ms": 1766352001000,
+        "revision": "35"
+      }
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-wrong-type",
+  "body": {
+    "action": "kill_switch",
+    "engage": "true"
+  }
+}

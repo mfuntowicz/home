@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "hall-away",
+  "when": {
+    "cap": "motion-1",
+    "becomes": false,
+    "for_s": 120
+  },
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": false
+    }
+  ]
+}

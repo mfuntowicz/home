@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "kind": "remote",
+  "request_id": "req-ipc-remote-bad-challenge-id",
+  "body": {
+    "action": "verify_result",
+    "challenge_id": "0123456789ABCDEF0123456789abcdef",
+    "verified": true,
+    "credential_id": "remote-passkey-1",
+    "origin": "https://space.example.invalid",
+    "rp_id": "space.example.invalid",
+    "user_verification": true,
+    "fingerprint": "b63de61543def9c1068273ddf84e40023347f97590dee10da66a71cee44ee021"
+  }
+}

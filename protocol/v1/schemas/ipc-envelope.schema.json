@@ -1,0 +1,3037 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Home v1 board IPC envelope",
+  "description": "One JSON envelope after the 4-byte unsigned big-endian length prefix. The total encoded envelope is capped at 256 KiB before allocation.",
+  "type": "object",
+  "required": [
+    "v",
+    "kind",
+    "request_id",
+    "body"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "enum": [
+        "snapshot",
+        "command",
+        "result",
+        "error",
+        "discovery",
+        "setup",
+        "commands",
+        "rules",
+        "history",
+        "instances",
+        "remote"
+      ]
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "traceparent": {
+      "description": "Optional trusted-hop W3C version 00 context. Neither the trace ID nor the parent span ID may be all zero.",
+      "type": "string",
+      "maxLength": 55,
+      "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
+      "not": {
+        "pattern": "^00-(0{32}-|[0-9a-f]{32}-0{16}-)"
+      }
+    },
+    "body": {
+      "description": "Kind-specific body. Every kind requires exactly one documented body shape."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {
+          "const": "snapshot"
+        },
+        "body": {
+          "$ref": "#/$defs/snapshot_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "command"
+        },
+        "body": {
+          "$ref": "#/$defs/command_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "result"
+        },
+        "body": {
+          "$ref": "#/$defs/result_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "error"
+        },
+        "body": {
+          "$ref": "#/$defs/error_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "discovery"
+        },
+        "body": {
+          "$ref": "#/$defs/discovery_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "setup"
+        },
+        "body": {
+          "$ref": "#/$defs/setup_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "commands"
+        },
+        "body": {
+          "$ref": "#/$defs/commands_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "rules"
+        },
+        "body": {
+          "$ref": "#/$defs/rules_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "history"
+        },
+        "body": {
+          "$ref": "#/$defs/history_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "instances"
+        },
+        "body": {
+          "$ref": "#/$defs/instances_body"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "remote"
+        },
+        "body": {
+          "$ref": "#/$defs/remote_body"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "string",
+      "description": "Canonical unsigned decimal string for a signed 64-bit revision (0..9223372036854775807).",
+      "pattern": "^(0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[01][0-9]{17}|92[01][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[01][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$"
+    },
+    "timestamp_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "value": {
+      "description": "Typed capability value. Temperatures use integer tenths of a degree Celsius; percentages use integer points.",
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "quality": {
+      "enum": [
+        "unknown",
+        "restored",
+        "confirmed",
+        "estimated",
+        "assumed",
+        "stale",
+        "unavailable"
+      ]
+    },
+    "access": {
+      "enum": [
+        "read",
+        "read_write",
+        "action"
+      ]
+    },
+    "area": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_id": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "id",
+        "instance_id",
+        "name",
+        "available"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "instance_id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "area_id": {
+          "$ref": "#/$defs/id"
+        },
+        "available": {
+          "type": "boolean"
+        }
+      }
+    },
+    "descriptor": {
+      "type": "object",
+      "required": [
+        "target",
+        "device_id",
+        "kind",
+        "unit",
+        "access"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/id"
+        },
+        "device_id": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "enum": [
+            "power",
+            "brightness",
+            "color_temperature",
+            "rgb",
+            "motion",
+            "illuminance",
+            "contact",
+            "temperature",
+            "humidity",
+            "battery",
+            "button",
+            "climate_mode",
+            "target_temperature",
+            "fan_mode",
+            "cover_position",
+            "cover_action",
+            "energy",
+            "power_draw"
+          ]
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical unit, for example boolean, percent, tenths_c, lux, Wh, rgb or symbol."
+        },
+        "access": {
+          "$ref": "#/$defs/access"
+        },
+        "min": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "max": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "precision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        },
+        "enum_values": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "observation": {
+      "type": "object",
+      "required": [
+        "target",
+        "device_id",
+        "value",
+        "quality",
+        "observed_utc_ms",
+        "revision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/id"
+        },
+        "device_id": {
+          "$ref": "#/$defs/id"
+        },
+        "value": {
+          "$ref": "#/$defs/value"
+        },
+        "quality": {
+          "$ref": "#/$defs/quality"
+        },
+        "observed_utc_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        },
+        "revision": {
+          "$ref": "#/$defs/revision"
+        },
+        "desired": {
+          "$ref": "#/$defs/value"
+        },
+        "pending_command_id": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "required": [
+        "id",
+        "integration",
+        "transport",
+        "service_type",
+        "instance_name",
+        "addresses",
+        "expires_mono_ms"
+      ],
+      "dependentSchemas": {
+        "integrations": {
+          "required": [
+            "driver_selection_required"
+          ],
+          "properties": {
+            "transport": {
+              "const": "ble"
+            }
+          }
+        },
+        "driver_selection_required": {
+          "required": [
+            "integrations"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "integration": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "integrations": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        },
+        "driver_selection_required": {
+          "const": true
+        },
+        "transport": {
+          "enum": [
+            "mdns",
+            "ssdp",
+            "ble",
+            "vendor",
+            "manual"
+          ]
+        },
+        "interface": {
+          "type": "string",
+          "minLength": 1
+        },
+        "service_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instance_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "expires_mono_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        }
+      }
+    },
+    "setup_step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "step_token",
+            "text"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "information"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "step_token",
+            "text"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "physical_button"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "step_token",
+            "fields"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "typed_form"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "fields": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "kind"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "$ref": "#/$defs/id"
+                  },
+                  "kind": {
+                    "enum": [
+                      "text",
+                      "secret",
+                      "pin",
+                      "boolean",
+                      "enum",
+                      "host"
+                    ]
+                  },
+                  "required": {
+                    "type": "boolean"
+                  },
+                  "label": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "options": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "value",
+                        "label"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "label": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "step_token",
+            "options"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "selection"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "options": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "label"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/id"
+                  },
+                  "label": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "step_token",
+            "instance_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "completion"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "instance_id": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "step_token",
+            "message",
+            "retryable"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "recoverable_failure"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "setup_input": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "confirmed"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "confirmation"
+            },
+            "confirmed": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "values"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "fields"
+            },
+            "values": {
+              "type": "object",
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "retry"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "cancel"
+            }
+          }
+        }
+      ]
+    },
+    "snapshot_body": {
+      "type": "object",
+      "description": "One numbered snapshot part. The final part carries final=true; partial snapshots never replace valid state.",
+      "required": [
+        "snapshot_id",
+        "part",
+        "final",
+        "epoch",
+        "revision",
+        "areas",
+        "devices",
+        "descriptors",
+        "observations"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "snapshot_id": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "final": {
+          "type": "boolean"
+        },
+        "epoch": {
+          "$ref": "#/$defs/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/revision"
+        },
+        "areas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/area"
+          }
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/device"
+          }
+        },
+        "descriptors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/descriptor"
+          }
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/observation"
+          }
+        }
+      }
+    },
+    "command_body": {
+      "type": "object",
+      "description": "Absolute command request body; the outer envelope supplies v. Remote toggle and relative changes are rejected.",
+      "required": [
+        "command_id",
+        "target",
+        "value",
+        "expected_epoch",
+        "expected_revision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/id"
+        },
+        "target": {
+          "$ref": "#/$defs/id"
+        },
+        "value": {
+          "$ref": "#/$defs/value"
+        },
+        "expected_epoch": {
+          "$ref": "#/$defs/id"
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/revision"
+        }
+      }
+    },
+    "command_status": {
+      "enum": [
+        "accepted",
+        "submitted",
+        "confirmed",
+        "assumed",
+        "unknown",
+        "failed",
+        "rejected",
+        "expired",
+        "conflict"
+      ]
+    },
+    "commands_body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "command_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "status"
+            },
+            "command_id": {
+              "$ref": "#/$defs/hex32"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "command_id",
+            "status"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "status"
+            },
+            "command_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "status": {
+              "$ref": "#/$defs/command_status"
+            }
+          }
+        }
+      ]
+    },
+    "result_body": {
+      "type": "object",
+      "description": "Command state-machine outcome for an IPC request.",
+      "required": [
+        "command_id",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/id"
+        },
+        "status": {
+          "$ref": "#/$defs/command_status"
+        }
+      }
+    },
+    "error_body": {
+      "type": "object",
+      "description": "IPC error body. The outer request_id identifies the failed request; messages are sanitized.",
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "locator_key": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^([0-9a-f]{2})+$"
+    },
+    "pending_locator": {
+      "type": "object",
+      "required": [
+        "key",
+        "integration",
+        "identity",
+        "instance_id",
+        "interface",
+        "address",
+        "port",
+        "service_type",
+        "expires_mono_ms"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/locator_key"
+        },
+        "integration": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "identity": {
+          "$ref": "#/$defs/id"
+        },
+        "instance_id": {
+          "$ref": "#/$defs/hex32"
+        },
+        "interface": {
+          "$ref": "#/$defs/id"
+        },
+        "address": {
+          "$ref": "#/$defs/id"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "service_type": {
+          "$ref": "#/$defs/id"
+        },
+        "expires_mono_ms": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "ble_disabled_reason": {
+      "enum": [
+        "none",
+        "no_adapter_selected",
+        "adapter_absent",
+        "adapter_blocked",
+        "adapter_powered_off",
+        "unauthorized",
+        "bluez_unavailable",
+        "bus_disconnected",
+        "passive_scan_unsupported",
+        "discovery_failed"
+      ]
+    },
+    "ble_adapter": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "adapter_id",
+            "state",
+            "reason"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "adapter_id": {
+              "$ref": "#/$defs/id"
+            },
+            "state": {
+              "const": "absent"
+            },
+            "reason": {
+              "const": "adapter_absent"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "adapter_id",
+            "state",
+            "reason",
+            "powered",
+            "blocked",
+            "active_scan_used",
+            "scan_started_by_us",
+            "last_retry_mono_ms"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "adapter_id": {
+              "$ref": "#/$defs/id"
+            },
+            "state": {
+              "enum": [
+                "absent",
+                "blocked",
+                "unauthorized",
+                "powered_off",
+                "disabled",
+                "ready",
+                "scanning"
+              ]
+            },
+            "reason": {
+              "$ref": "#/$defs/ble_disabled_reason"
+            },
+            "powered": {
+              "type": "boolean"
+            },
+            "blocked": {
+              "type": "boolean"
+            },
+            "active_scan_used": {
+              "type": "boolean"
+            },
+            "scan_started_by_us": {
+              "type": "boolean"
+            },
+            "last_retry_mono_ms": {
+              "$ref": "#/$defs/u64"
+            }
+          }
+        }
+      ]
+    },
+    "ble_enrollment": {
+      "type": "object",
+      "required": [
+        "integration",
+        "external_device",
+        "endpoint",
+        "state",
+        "reason",
+        "subscriptions",
+        "verified",
+        "rotation_pending",
+        "writes_enabled"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "integration": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "external_device": {
+          "$ref": "#/$defs/id"
+        },
+        "endpoint": {
+          "$ref": "#/$defs/id"
+        },
+        "state": {
+          "enum": [
+            "disconnected",
+            "connecting",
+            "connected",
+            "backoff",
+            "stale",
+            "failed"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "none",
+            "owner_disconnect",
+            "connect_failed",
+            "service_lost",
+            "bluez_restart",
+            "bus_disconnected",
+            "adapter_disabled",
+            "security_rejected",
+            "revoked",
+            "rotation_required",
+            "device_removed",
+            "call_failed"
+          ]
+        },
+        "subscriptions": {
+          "$ref": "#/$defs/u64"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "rotation_pending": {
+          "type": "boolean"
+        },
+        "writes_enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ble_stats": {
+      "type": "object",
+      "required": [
+        "bus_connects",
+        "bus_disconnects",
+        "bluez_restarts",
+        "adapter_start_denied",
+        "adapter_start_failures",
+        "enrollments",
+        "enroll_rejections",
+        "pair_attempts",
+        "pair_failures",
+        "connect_attempts",
+        "connect_failures",
+        "disconnects",
+        "gatt_reads",
+        "gatt_read_failures",
+        "gatt_subscribes",
+        "gatt_unsubscribes",
+        "gatt_writes",
+        "gatt_unauthorized_writes",
+        "security_rejections",
+        "stale_notifications_dropped",
+        "duplicate_reports",
+        "freshness_events",
+        "malformed_reports",
+        "reports_emitted",
+        "reports_matched",
+        "reports_unmatched",
+        "callback_drops",
+        "callback_errors",
+        "tracked_devices",
+        "tracked_enrollments",
+        "pump_count",
+        "stale_events"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "bus_connects": {
+          "$ref": "#/$defs/u64"
+        },
+        "bus_disconnects": {
+          "$ref": "#/$defs/u64"
+        },
+        "bluez_restarts": {
+          "$ref": "#/$defs/u64"
+        },
+        "adapter_start_denied": {
+          "$ref": "#/$defs/u64"
+        },
+        "adapter_start_failures": {
+          "$ref": "#/$defs/u64"
+        },
+        "enrollments": {
+          "$ref": "#/$defs/u64"
+        },
+        "enroll_rejections": {
+          "$ref": "#/$defs/u64"
+        },
+        "pair_attempts": {
+          "$ref": "#/$defs/u64"
+        },
+        "pair_failures": {
+          "$ref": "#/$defs/u64"
+        },
+        "connect_attempts": {
+          "$ref": "#/$defs/u64"
+        },
+        "connect_failures": {
+          "$ref": "#/$defs/u64"
+        },
+        "disconnects": {
+          "$ref": "#/$defs/u64"
+        },
+        "gatt_reads": {
+          "$ref": "#/$defs/u64"
+        },
+        "gatt_read_failures": {
+          "$ref": "#/$defs/u64"
+        },
+        "gatt_subscribes": {
+          "$ref": "#/$defs/u64"
+        },
+        "gatt_unsubscribes": {
+          "$ref": "#/$defs/u64"
+        },
+        "gatt_writes": {
+          "$ref": "#/$defs/u64"
+        },
+        "gatt_unauthorized_writes": {
+          "$ref": "#/$defs/u64"
+        },
+        "security_rejections": {
+          "$ref": "#/$defs/u64"
+        },
+        "stale_notifications_dropped": {
+          "$ref": "#/$defs/u64"
+        },
+        "duplicate_reports": {
+          "$ref": "#/$defs/u64"
+        },
+        "freshness_events": {
+          "$ref": "#/$defs/u64"
+        },
+        "malformed_reports": {
+          "$ref": "#/$defs/u64"
+        },
+        "reports_emitted": {
+          "$ref": "#/$defs/u64"
+        },
+        "reports_matched": {
+          "$ref": "#/$defs/u64"
+        },
+        "reports_unmatched": {
+          "$ref": "#/$defs/u64"
+        },
+        "callback_drops": {
+          "$ref": "#/$defs/u64"
+        },
+        "callback_errors": {
+          "$ref": "#/$defs/u64"
+        },
+        "tracked_devices": {
+          "$ref": "#/$defs/u64"
+        },
+        "tracked_enrollments": {
+          "$ref": "#/$defs/u64"
+        },
+        "pump_count": {
+          "$ref": "#/$defs/u64"
+        },
+        "stale_events": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "ble_status": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "enabled",
+            "scanning",
+            "active_scan_used",
+            "selected_adapters",
+            "reason",
+            "adapters",
+            "stats",
+            "enrollments"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "scanning": {
+              "type": "boolean"
+            },
+            "active_scan_used": {
+              "type": "boolean"
+            },
+            "selected_adapters": {
+              "$ref": "#/$defs/u64"
+            },
+            "reason": {
+              "$ref": "#/$defs/ble_disabled_reason"
+            },
+            "adapters": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ble_adapter"
+              }
+            },
+            "stats": {
+              "$ref": "#/$defs/ble_stats"
+            },
+            "enrollments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ble_enrollment"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "enabled",
+            "scanning",
+            "active_scan_used",
+            "selected_adapters",
+            "reason",
+            "adapters",
+            "stats",
+            "enrollments"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": false
+            },
+            "scanning": {
+              "const": false
+            },
+            "active_scan_used": {
+              "const": false
+            },
+            "selected_adapters": {
+              "const": 0
+            },
+            "reason": {
+              "const": "bluez_unavailable"
+            },
+            "adapters": {
+              "type": "array",
+              "maxItems": 0
+            },
+            "stats": {
+              "type": "object",
+              "additionalProperties": false
+            },
+            "enrollments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ble_enrollment"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "history_status": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": false
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "enabled",
+            "error"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": true
+            },
+            "error": {
+              "const": "unavailable"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "enabled",
+            "raw_rows",
+            "hourly_summaries",
+            "daily_summaries",
+            "semantic_events",
+            "commands",
+            "dirty_buckets",
+            "purge_runs",
+            "summary_rebuilds",
+            "last_build_utc_ms",
+            "last_purge_utc_ms"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": true
+            },
+            "raw_rows": {
+              "$ref": "#/$defs/u64"
+            },
+            "hourly_summaries": {
+              "$ref": "#/$defs/u64"
+            },
+            "daily_summaries": {
+              "$ref": "#/$defs/u64"
+            },
+            "semantic_events": {
+              "$ref": "#/$defs/u64"
+            },
+            "commands": {
+              "$ref": "#/$defs/u64"
+            },
+            "dirty_buckets": {
+              "$ref": "#/$defs/u64"
+            },
+            "purge_runs": {
+              "$ref": "#/$defs/u64"
+            },
+            "summary_rebuilds": {
+              "$ref": "#/$defs/u64"
+            },
+            "last_build_utc_ms": {
+              "$ref": "#/$defs/u64"
+            },
+            "last_purge_utc_ms": {
+              "$ref": "#/$defs/u64"
+            }
+          }
+        }
+      ]
+    },
+    "discovery_body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "scan"
+            },
+            "integrations": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "scan_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "scan_started"
+            },
+            "ble": {
+              "$ref": "#/$defs/ble_status"
+            },
+            "history": {
+              "$ref": "#/$defs/history_status"
+            },
+            "scan_id": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "candidate_id",
+            "ignored"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "set_ignore",
+                "ignore_result"
+              ]
+            },
+            "candidate_id": {
+              "$ref": "#/$defs/id"
+            },
+            "ignored": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "ignored"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "candidates"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "ignored"
+            },
+            "candidates": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/candidate"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "pending_locators"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "locators"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "pending_locators"
+            },
+            "locators": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/pending_locator"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "key",
+            "interface",
+            "address",
+            "port"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "confirm_locator"
+            },
+            "key": {
+              "$ref": "#/$defs/locator_key"
+            },
+            "interface": {
+              "$ref": "#/$defs/id"
+            },
+            "address": {
+              "$ref": "#/$defs/id"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "locator_confirmed"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "candidates"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "candidates"
+            },
+            "ble": {
+              "$ref": "#/$defs/ble_status"
+            },
+            "history": {
+              "$ref": "#/$defs/history_status"
+            },
+            "candidates": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/candidate"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "rules_body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "rules",
+            "revisions"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list"
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/rule"
+              }
+            },
+            "revisions": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/rule_id"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/revision"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "expected_revision",
+            "rule"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "put"
+            },
+            "expected_revision": {
+              "$ref": "#/$defs/revision"
+            },
+            "rule": {
+              "$ref": "#/$defs/rule"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "rule",
+            "revision"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "put"
+            },
+            "rule": {
+              "$ref": "#/$defs/rule"
+            },
+            "revision": {
+              "$ref": "#/$defs/revision"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "rule_id",
+            "expected_revision"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "delete"
+            },
+            "rule_id": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "expected_revision": {
+              "$ref": "#/$defs/revision"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "rule_id",
+            "deleted"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "delete"
+            },
+            "rule_id": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "deleted": {
+              "const": true
+            }
+          }
+        }
+      ]
+    },
+    "history_cursor": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "history_row": {
+      "type": "object",
+      "required": [
+        "value",
+        "quality",
+        "ts_utc_ms"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/value"
+        },
+        "quality": {
+          "$ref": "#/$defs/quality"
+        },
+        "ts_utc_ms": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "history_body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "target",
+            "start_utc_ms",
+            "end_utc_ms",
+            "resolution",
+            "cursor",
+            "limit"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "query"
+            },
+            "target": {
+              "$ref": "#/$defs/hex32"
+            },
+            "start_utc_ms": {
+              "$ref": "#/$defs/u64"
+            },
+            "end_utc_ms": {
+              "$ref": "#/$defs/u64"
+            },
+            "resolution": {
+              "enum": [
+                "raw",
+                "1m",
+                "5m",
+                "1h",
+                "hourly",
+                "daily"
+              ]
+            },
+            "cursor": {
+              "$ref": "#/$defs/history_cursor"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "rows",
+            "next_cursor"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "rows"
+            },
+            "rows": {
+              "type": "array",
+              "maxItems": 2000,
+              "items": {
+                "$ref": "#/$defs/history_row"
+              }
+            },
+            "next_cursor": {
+              "$ref": "#/$defs/history_cursor"
+            }
+          }
+        }
+      ]
+    },
+    "nullable_area_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/hex32"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "instance": {
+      "type": "object",
+      "required": [
+        "id",
+        "integration",
+        "name",
+        "area_id",
+        "enabled",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/hex32"
+        },
+        "integration": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "area_id": {
+          "$ref": "#/$defs/nullable_area_id"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "connected",
+            "disconnected",
+            "reauth_required"
+          ]
+        }
+      }
+    },
+    "instance_patch": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "area_id": {
+          "$ref": "#/$defs/nullable_area_id"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "request_reauthentication": {
+          "type": "boolean"
+        }
+      }
+    },
+    "instances_body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "instances"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list"
+            },
+            "instances": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/instance"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "instance_id",
+            "patch"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "patch"
+            },
+            "instance_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "patch": {
+              "$ref": "#/$defs/instance_patch"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "instance"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "patched"
+            },
+            "instance": {
+              "$ref": "#/$defs/instance"
+            }
+          }
+        }
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "required": [
+        "v",
+        "id",
+        "when",
+        "then"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "type": "integer",
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/rule_id"
+        },
+        "when": {
+          "$ref": "#/$defs/trigger"
+        },
+        "if": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/condition"
+          }
+        },
+        "then": {
+          "$ref": "#/$defs/actions"
+        },
+        "release": {
+          "type": "object",
+          "required": [
+            "when",
+            "then"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "when": {
+              "$ref": "#/$defs/release_trigger"
+            },
+            "then": {
+              "$ref": "#/$defs/nest_actions"
+            }
+          }
+        }
+      }
+    },
+    "rule_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "rule_value": {
+      "description": "Typed capability value. Temperatures use integer tenths of a degree Celsius; percentages use integer points. null is the wire representation of a void action trigger only.",
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "time": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+    },
+    "days": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 7,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ]
+      }
+    },
+    "timezone": {
+      "type": "string",
+      "enum": [
+        "Europe/Paris"
+      ],
+      "default": "Europe/Paris"
+    },
+    "for_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 604800
+    },
+    "schedule": {
+      "type": "object",
+      "required": [
+        "time"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "time": {
+          "$ref": "#/$defs/time"
+        },
+        "days": {
+          "$ref": "#/$defs/days"
+        },
+        "timezone": {
+          "$ref": "#/$defs/timezone"
+        }
+      }
+    },
+    "window": {
+      "type": "object",
+      "description": "Start and end must differ. An earlier end wraps to the next day.",
+      "$comment": "HH:MM has four decimal digits. Each oneOf tests whether exactly one endpoint has a particular bit set in that digit (2, 4, 3 and 4 bits respectively). At least one bit must differ.",
+      "anyOf": [
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^1" } } },
+          { "properties": { "end":   { "pattern": "^1" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^2" } } },
+          { "properties": { "end":   { "pattern": "^2" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[13579]" } } },
+          { "properties": { "end":   { "pattern": "^.[13579]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[2367]" } } },
+          { "properties": { "end":   { "pattern": "^.[2367]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[4-7]" } } },
+          { "properties": { "end":   { "pattern": "^.[4-7]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "^.[89]" } } },
+          { "properties": { "end":   { "pattern": "^.[89]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": ":[135]" } } },
+          { "properties": { "end":   { "pattern": ":[135]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": ":[23]" } } },
+          { "properties": { "end":   { "pattern": ":[23]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": ":[45]" } } },
+          { "properties": { "end":   { "pattern": ":[45]" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[13579]$" } } },
+          { "properties": { "end":   { "pattern": "[13579]$" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[2367]$" } } },
+          { "properties": { "end":   { "pattern": "[2367]$" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[4-7]$" } } },
+          { "properties": { "end":   { "pattern": "[4-7]$" } } }
+        ] },
+        { "oneOf": [
+          { "properties": { "start": { "pattern": "[89]$" } } },
+          { "properties": { "end":   { "pattern": "[89]$" } } }
+        ] }
+      ],
+      "required": [
+        "start",
+        "end"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/time"
+        },
+        "end": {
+          "$ref": "#/$defs/time"
+        },
+        "days": {
+          "$ref": "#/$defs/days"
+        },
+        "timezone": {
+          "$ref": "#/$defs/timezone"
+        }
+      }
+    },
+    "trigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Observation edge trigger: fires when cap transitions into the given value.",
+          "required": [
+            "cap",
+            "becomes"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Elapsed-duration trigger: fires when cap transitions into and remains at the given value freshly for for_s seconds.",
+          "required": [
+            "cap",
+            "becomes",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/rule_value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Observation equality edge trigger: fires when cap transitions into the given value.",
+          "required": [
+            "cap",
+            "equals"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "equals": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Elapsed-duration trigger: fires when cap has equaled the given value continuously and freshly for for_s seconds.",
+          "required": [
+            "cap",
+            "equals",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "equals": {
+              "$ref": "#/$defs/rule_value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Local time schedule in Europe/Paris (default). days defaults to every day.",
+          "required": [
+            "schedule"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "schedule": {
+              "$ref": "#/$defs/schedule"
+            }
+          }
+        }
+      ]
+    },
+    "release_trigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "becomes"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Elapsed-duration trigger: fires when cap transitions into and remains at the given value freshly for for_s seconds.",
+          "required": [
+            "cap",
+            "becomes",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "becomes": {
+              "$ref": "#/$defs/rule_value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "equals"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "equals": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "equals",
+            "for_s"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "equals": {
+              "$ref": "#/$defs/rule_value"
+            },
+            "for_s": {
+              "$ref": "#/$defs/for_s"
+            }
+          }
+        }
+      ]
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Local time window [start, end) in Europe/Paris. When end is earlier than start the window wraps past midnight; days defaults to every day.",
+          "required": [
+            "window"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "window": {
+              "$ref": "#/$defs/window"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "equals"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "equals": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "lt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "lt": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "lte"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "lte": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "gt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "gt": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cap",
+            "gte"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/rule_id"
+            },
+            "gte": {
+              "$ref": "#/$defs/rule_value"
+            }
+          }
+        }
+      ]
+    },
+    "set_action": {
+      "type": "object",
+      "required": [
+        "cap",
+        "set"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cap": {
+          "$ref": "#/$defs/rule_id"
+        },
+        "set": {
+          "$ref": "#/$defs/rule_value"
+        }
+      }
+    },
+    "scene_action": {
+      "type": "object",
+      "required": [
+        "scene"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene": {
+          "$ref": "#/$defs/rule_id"
+        }
+      }
+    },
+    "nest_action": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/set_action"
+        },
+        {
+          "$ref": "#/$defs/scene_action"
+        }
+      ]
+    },
+    "nest_actions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/nest_action"
+      }
+    },
+    "timer_body": {
+      "type": "object",
+      "required": [
+        "name",
+        "after_s",
+        "then"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/rule_id"
+        },
+        "after_s": {
+          "$ref": "#/$defs/for_s"
+        },
+        "then": {
+          "$ref": "#/$defs/nest_actions"
+        }
+      }
+    },
+    "timer_action": {
+      "type": "object",
+      "required": [
+        "timer"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "timer": {
+          "$ref": "#/$defs/timer_body"
+        }
+      }
+    },
+    "action": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/set_action"
+        },
+        {
+          "$ref": "#/$defs/scene_action"
+        },
+        {
+          "$ref": "#/$defs/timer_action"
+        }
+      ]
+    },
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/action"
+      }
+    },
+    "hex32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "fingerprint": {
+      "type": "string",
+      "description": "Lowercase hex SHA-256 of the UTF-8 credential_id string bound to the remote enrollment challenge.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "remote_target_request": {
+      "type": "object",
+      "required": [
+        "target",
+        "allowed_values"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/id"
+        },
+        "allowed_values": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Typed allowed values. Enumerations list allowed symbols, booleans list permitted booleans, numeric capabilities use [min, max] integers as an inclusive range, and rgb lists [r,g,b] values.",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        }
+      }
+    },
+    "remote_target_status": {
+      "type": "object",
+      "required": [
+        "target",
+        "kind",
+        "allowed_values"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "enum": [
+            "power",
+            "brightness",
+            "color_temperature",
+            "rgb",
+            "motion",
+            "illuminance",
+            "contact",
+            "temperature",
+            "humidity",
+            "battery",
+            "button",
+            "climate_mode",
+            "target_temperature",
+            "fan_mode",
+            "cover_position",
+            "cover_action",
+            "energy",
+            "power_draw"
+          ]
+        },
+        "allowed_values": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        }
+      }
+    },
+    "remote_grant": {
+      "type": "object",
+      "required": [
+        "grant_id",
+        "target",
+        "expires_mono_ms"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "grant_id": {
+          "$ref": "#/$defs/hex32"
+        },
+        "target": {
+          "$ref": "#/$defs/id"
+        },
+        "expires_mono_ms": {
+          "$ref": "#/$defs/timestamp_ms"
+        }
+      }
+    },
+    "remote_body": {
+      "description": "Local-owner remote control policy and authorization exchange. Requests carry action; responses carry only the documented result fields.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "status"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "enabled",
+            "targets"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "set_targets"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "targets": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "$ref": "#/$defs/remote_target_request"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "principal",
+            "credential_id",
+            "origin",
+            "rp_id",
+            "scope"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "challenge"
+            },
+            "principal": {
+              "$ref": "#/$defs/id"
+            },
+            "credential_id": {
+              "$ref": "#/$defs/id"
+            },
+            "origin": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rp_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scope": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "challenge_id",
+            "verified",
+            "credential_id",
+            "origin",
+            "rp_id",
+            "user_verification",
+            "fingerprint"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "verify_result"
+            },
+            "challenge_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "verified": {
+              "type": "boolean"
+            },
+            "credential_id": {
+              "$ref": "#/$defs/id"
+            },
+            "origin": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rp_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "user_verification": {
+              "type": "boolean"
+            },
+            "fingerprint": {
+              "$ref": "#/$defs/fingerprint"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "grant_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke"
+            },
+            "grant_id": {
+              "$ref": "#/$defs/hex32"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "engage"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "kill_switch"
+            },
+            "engage": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "enabled",
+            "kill_switch",
+            "policy_version",
+            "connector_connected",
+            "targets",
+            "grants"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "kill_switch": {
+              "type": "boolean"
+            },
+            "policy_version": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "connector_connected": {
+              "type": "boolean"
+            },
+            "targets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/remote_target_status"
+              }
+            },
+            "grants": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/remote_grant"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "challenge_id",
+            "challenge_b64",
+            "origin",
+            "rp_id",
+            "expires_utc_ms"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "challenge_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "challenge_b64": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9+/]{43}=$"
+            },
+            "origin": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rp_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expires_utc_ms": {
+              "$ref": "#/$defs/timestamp_ms"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "grant_id",
+            "expires_mono_ms"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "grant_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "expires_mono_ms": {
+              "$ref": "#/$defs/timestamp_ms"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ok"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "ok": {
+              "const": true
+            }
+          }
+        }
+      ]
+    },
+    "setup_body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "integration",
+            "candidate_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "start"
+            },
+            "integration": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]*$"
+            },
+            "candidate_id": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "setup_id",
+            "step_token",
+            "input"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "advance"
+            },
+            "setup_id": {
+              "$ref": "#/$defs/id"
+            },
+            "step_token": {
+              "$ref": "#/$defs/id"
+            },
+            "input": {
+              "$ref": "#/$defs/setup_input"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "setup_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "cancel"
+            },
+            "setup_id": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "setup_id",
+            "step"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "step"
+            },
+            "setup_id": {
+              "$ref": "#/$defs/id"
+            },
+            "step": {
+              "$ref": "#/$defs/setup_step"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

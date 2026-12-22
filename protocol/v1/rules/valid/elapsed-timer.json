@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "id": "garage-close",
+  "when": {
+    "cap": "contact-1",
+    "equals": true,
+    "for_s": 300
+  },
+  "if": [
+    {
+      "cap": "temp-1",
+      "gte": 50
+    }
+  ],
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": false
+    }
+  ]
+}

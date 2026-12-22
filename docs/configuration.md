@@ -1,0 +1,207 @@
+# Configuration
+
+All configuration is explicit and file/environment based. There is no default
+password, no dynamic plugin mechanism and no user-editable global switch. CLI
+flags override environment variables; both are listed below. Everything here
+runs offline with the deterministic simulators.
+
+## homed command line
+
+`zig-out/bin/homed --help` is the authoritative reference. Summary:
+
+| Flag | Environment | Default | Purpose |
+|---|---|---|---|
+| `--socket-dir PATH` | `HOME_SOCKET_DIR` | `/run/homed` | Unix socket directory (`local.sock`, `remote.sock`), mode 0750, sockets 0660. |
+| `--db PATH` | `HOME_DB` | `homed.db` | SQLite database. |
+| `--config PATH` | `HOME_CONFIG` | none | JSON array of integration instances. |
+| `--secrets PATH` | `HOME_SECRETS` | `<db>.secrets` | Scoped secret file, mode 0600. |
+| `--local-peer-uid N` | — | only homed's own UID | Additional UID allowed on `local.sock` (repeatable). |
+| `--remote-peer-uid N` | — | only homed's own UID | Additional UID allowed on `remote.sock` (repeatable). |
+| `--simulator` | `HOME_SIMULATOR=1` | off | Deterministic in-process simulator transport. |
+| `--simulator-state PATH` | `HOME_SIMULATOR=1` + `HOME_SIMULATOR_STATE` | none | Simulator state file (enables the simulator). |
+| `--discovery-announcements PATH` | `HOME_DISCOVERY_ANNOUNCEMENTS` | none | Simulation-only mDNS announcement file. |
+| `--interface NAME` | `HOME_INTERFACES` (comma-separated) | `eth0` | Discovery interface (repeatable). |
+| `--ble-adapter NAME` | `HOME_BLE_ADAPTERS` | `hci0` | BLE adapter to scan/enroll (repeatable). |
+| `--ble-scan-transport VALUE` | `HOME_BLE_SCAN_TRANSPORT` | `le` | BlueZ discovery transport. |
+| `--ble-passive-scan` | `HOME_BLE_PASSIVE_SCAN=1` | off | Request passive-only scanning. |
+| `--simulate-bluez PATH` | `HOME_SIMULATE_BLUEZ` | none | Simulation-only file-driven BlueZ fixture/control file. |
+| `--refresh-ms N` | `HOME_REFRESH_MS` | `5000` | Scheduled refresh interval. |
+| `--reconcile-ms N` | `HOME_RECONCILE_MS` | `900000` | Inventory reconcile interval (15 min). |
+| `--rules PATH` | `HOME_RULES` | none | Rules/scenes/overrides file. |
+| `--sim-clock PATH` | `HOME_SIM_CLOCK` | none | Simulation-only `{"mono_ms":N,"utc_ms":N}` clock file. |
+| `--sim-stimulus PATH` | `HOME_SIM_STIMULUS` | none | Simulation-only capability stimulus file. |
+| `--history-summary-ms N` | `HOME_HISTORY_SUMMARY_MS` | `3600000` | History summary build interval (0 disables). |
+| `--history-purge-ms N` | `HOME_HISTORY_PURGE_MS` | `86400000` | History purge interval (0 disables). |
+| `--remote-origin URL` | `HOME_REMOTE_ORIGIN` | none | Expected remote WebAuthn origin for local enrollment. |
+| `--remote-rp-id HOST` | `HOME_REMOTE_RP_ID` | none | Expected remote WebAuthn RP ID for local enrollment. |
+| `--archive-*` | `HOME_ARCHIVE_*` | see below | Cold archive spool/export/dataset/ops options. |
+| `--ai-*` | `HOME_AI_*` | see below | Local inference options. |
+
+Subcommands (no daemon):
+
+```text
+homed explain --db PATH [--rule ID] [--correlation ID] [--event ID]
+homed ai explain|propose|draft-rule|status ...
+homed archive delete --path P --owner O --reason R --bucket B [...]
+```
+
+## Instance configuration (`--config`)
+
+JSON array. Each object seeds or updates one instance; instances persisted in
+SQLite that are absent from the file keep their stored configuration:
+
+```json
+[
+  {
+    "integration": "hue",
+    "external_id": "001788fffe123456",
+    "endpoint": "192.0.2.10",
+    "port": 443,
+    "secret_scope": "hue",
+    "secret_key": "clip_v2",
+    "settings": {"bridgeid": "001788fffe123456"}
+  }
+]
+```
+
+- `integration` must match a compiled driver ID.
+- `endpoint`/`port` are the verified locator; a manual entry accepts a host and
+  allowed port for one selected driver, never an arbitrary URL or script.
+- `secret_scope`/`secret_key` must be present together. SQLite stores only the
+  `scope:key` reference; the value lives in the secret file or the environment.
+- `settings` is driver-specific JSON (for example `bridgeid`); it is validated
+  by the driver, never by the core.
+
+## Secrets
+
+Resolution order at boot: persisted secret file first, then environment for any
+remaining reference.
+
+- Secret file (`--secrets`, default `<db>.secrets`): JSON object mapping
+  `"scope:key"` to the credential value. Written atomically with mode 0600.
+  A missing file is not an error; individual unavailable references are logged
+  as warnings and never logged with their values.
+- Environment: `HOME_SECRET_<SCOPE>_<KEY>` (uppercase; non-alphanumeric
+  characters become `_`). For example scope `hue`, key `clip_v2` resolves to
+  `HOME_SECRET_HUE_CLIP_V2`.
+- Values are redacted from every log, trace and export. The drill and stage
+  tests assert that credential values never appear in SQLite, logs or
+  backups.
+
+## Rules (`--rules`)
+
+An absent file, a blank file or `[]` adds no rules and does not clear persisted
+automations. For configured rules, use one rule object, an array of rule objects,
+or a wrapper:
+
+```json
+{
+  "rules": [ ... ],
+  "scenes": [{"id": "evening", "steps": [{"cap": "lamp-1", "set": true}]}],
+  "overrides": [{"id": "manual-1", "capability": "lamp-1", "owner": "owner-1", "expires_utc_ms": null}]
+}
+```
+
+Capability references resolve by endpoint name (unique endpoints, or the power
+capability of a light), `endpoint:kind`, or `external_device:endpoint:kind`.
+Rules, scenes, timers and overrides persist in SQLite; on restart rules restore
+from the database, timers restore with UTC deadlines and skip missed physical
+actions by default. The canonical rule schema and fixtures live in
+`protocol/v1/schemas/rules.schema.json` and `protocol/v1/rules/`.
+
+## Simulator flags (development and tests only)
+
+Production builds must omit simulation routes; these flags exist for the stage
+exit tests and local development.
+
+- `--simulator-state PATH`: JSON device state. The `hue` section models a CLIP
+  v2 bridge (lights, motion/light-level/temperature/device-power/button
+  sensors, optional `*_valid` flags for staleness tests). The same file may
+  contain deterministic `somfy` (TaHoma developer mode gateway) and `daikin`
+  (reversible unit, bounds, lockouts, outdoor groups, cloud endpoints)
+  sections. Editing the file adds/changes resources; the event stream reports
+  add/update events. Fault entries use
+  `{"operation":"set_control","kind":"timeout_after_write","skip":0,"remaining":1}`.
+- `--sim-clock PATH`: `{"mono_ms":N,"utc_ms":N}`, read each tick.
+- `--sim-stimulus PATH`: `{"seq":N,"ops":[{"capability":"motion-1","kind":"motion","quality":"stale"}]}`,
+  applied once per content change.
+- `--discovery-announcements PATH`:
+  `{"interface":"eth0","announcements":[{"transport":"mdns","service_type":"_hue._tcp.local.","instance_name":"Hue bridge","addresses":["192.0.2.10"],"port":443,"attributes":"bridgeid=001788fffe123456;modelid=BSB002","ttl_ms":120000}]}`.
+  Duplicate entries exercise deduplication; changing the address exercises
+  identity-checked locator updates.
+- `--simulate-bluez PATH`:
+  `{"version":1,"adapter":{"id":"hci0","present":true,"powered":true,"blocked":false},"restart_seq":0,"notify_seq":0,"revoke_permissions":false,"devices":[{"address":"AA:BB:CC:DD:EE:01","name":"Battery Sensor","service_uuids":["0000180f-0000-1000-8000-00805f9b34fb"],"manufacturer_data":[{"company_id":4660,"data":[66,84,1,78]}],"battery_level":87,"flags":["read","notify"]}]}`.
+  Editing advertisement fields emits Device1 updates; `battery_level` changes
+  notify or update reads; `restart_seq` restarts BlueZ; `notify_seq` emits
+  battery notifications; adapter present/blocked/powered changes disable and
+  recover BLE.
+
+## Cold archive (`--archive-*`)
+
+Local sealing is opt-in. Dataset projection and operations data are separate
+opt-ins. See [backup-restore.md](backup-restore.md).
+
+**Production Hub export is unavailable.** This build has no verified TLS
+transport for archive uploads. Setting `--archive-hub-endpoint` or
+`HOME_ARCHIVE_HUB_ENDPOINT` makes `homed` reject the configuration at startup
+with `InvalidConfig`, even if a CA file is supplied. Leave the endpoint unset
+to use the local spool. The loopback simulator is for testing only; do not
+give it production tokens or use it to bypass TLS.
+
+| Flag | Environment | Default |
+|---|---|---|
+| `--archive-spool-dir PATH` | `HOME_ARCHIVE_SPOOL_DIR` | `<db>.archive-spool` when enabled |
+| `--archive-projection-dir PATH` | `HOME_ARCHIVE_PROJECTION_DIR` | `<db>.dataset-projection` when enabled |
+| `--archive-bucket NAME` | `HOME_ARCHIVE_BUCKET` | none (remote export off) |
+| `--archive-sim-endpoint HOST:PORT` | `HOME_ARCHIVE_SIM_ENDPOINT` | none (simulation only) |
+| `--archive-hub-endpoint HOST` | `HOME_ARCHIVE_HUB_ENDPOINT` | unset (unsupported; rejected at startup) |
+| `--archive-tls-ca PATH` | `HOME_ARCHIVE_TLS_CA` | none (a CA alone does not enable uploads) |
+| `--archive-token-ref NAME` | `HOME_ARCHIVE_TOKEN_REF` | `HOME_ARCHIVE_TOKEN` |
+| `--archive-device-credential-ref NAME` | `HOME_ARCHIVE_DEVICE_CREDENTIAL_REF` | none |
+| `--archive-quota-capacity-bytes N` | `HOME_ARCHIVE_QUOTA_CAPACITY_BYTES` | 0 |
+| `--archive-seal-ms N` / `--archive-upload-ms N` | `HOME_ARCHIVE_SEAL_MS` / `HOME_ARCHIVE_UPLOAD_MS` | 0 (disabled) |
+| `--archive-dataset-repo OWNER/NAME` | `HOME_ARCHIVE_DATASET_REPO` | none |
+| `--archive-ops-dataset` / `--archive-ops-repo` / `--archive-ops-sampled` / `--archive-ops-salt HEX32` | `HOME_ARCHIVE_OPS_*` | off |
+| `--archive-allow-sensitive` | `HOME_ARCHIVE_ALLOW_SENSITIVE` | false (default excludes credentials, occupancy, presence schedules, network IDs, images, audio, AI transcripts) |
+
+## Local inference (`--ai-*`)
+
+Loopback-only, disabled by default. `--ai-endpoint URL` (loopback required),
+`--ai-model ID` (default `qwen/qwen3.5-4b`), `--ai-sim-fake`,
+`--ai-request-timeout-ms`, `--ai-max-queue`. The AI never gets a command socket,
+credentials or shell, and cannot perform automatic physical writes in v1.
+
+## home-http environment
+
+The Rust service is configured entirely by environment (see
+[space.md](space.md) and [systemd.md](systemd.md)):
+
+- local mode: `HOME_HTTP_LOCAL_ADDR` (loopback only), `HOME_HTTP_TLS_CERT_FILE`,
+  `HOME_HTTP_TLS_KEY_FILE`, `HOME_HTTP_STATIC_DIR`, `HOME_HTTP_LOCAL_SOCKET`,
+  `HOME_HTTP_RP_ID`, `HOME_HTTP_RP_ORIGIN`, `HOME_HTTP_ALLOWED_HOSTS`,
+  `HOME_HTTP_ALLOWED_ORIGINS`, `HOME_HTTP_AUTH_STATE_FILE`,
+  `HOME_HTTP_REMOTE_RP_ID`, `HOME_HTTP_REMOTE_ORIGIN`,
+  `HOME_HTTP_REMOTE_CREDENTIAL_FILE`, `HOME_HTTP_MACHINE_TOKEN`,
+  `HOME_HTTP_ENROLLMENT_CODE`.
+- connect mode: `HOME_HTTP_SPACE_WSS_URL` (must be `wss://…/v1/connect` on port
+  443), `HOME_HTTP_REMOTE_SOCKET`, `HOME_HTTP_INSTANCE_ID`,
+  `HOME_HTTP_HF_TOKEN`/`HOME_HTTP_HF_TOKEN_FILE`,
+  `HOME_HTTP_DEVICE_CREDENTIAL`/`HOME_HTTP_DEVICE_CREDENTIAL_FILE`,
+  `HOME_HTTP_SPACE_CA_FILE`.
+- space mode: `HOME_HTTP_SPACE_ADDR`, `HOME_HTTP_SPACE_HOST`,
+  `HOME_HTTP_SPACE_ORIGIN`, `HOME_HTTP_STATIC_DIR`,
+  `HOME_HTTP_DEVICE_CREDENTIAL`/`_FILE`, `HOME_HTTP_REMOTE_CONTROL_ENABLED`,
+  `HOME_HTTP_REMOTE_TARGETS_FILE`, `HOME_HTTP_FORWARDED_IDENTITY_HEADER`,
+  `HOME_HTTP_TLS_CERT_FILE`, `HOME_HTTP_TLS_KEY_FILE`,
+  `HOME_HTTP_OIDC_ISSUER`, `HOME_HTTP_OIDC_CLIENT_ID`,
+  `HOME_HTTP_OIDC_REDIRECT_URI`, `HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT`,
+  `HOME_HTTP_OIDC_TOKEN_ENDPOINT`, `HOME_HTTP_OIDC_JWKS_URI`,
+  `HOME_HTTP_OIDC_ALLOWED_IDENTITIES` (comma-separated `issuer|subject|principal`
+  entries; map only the owner's verified `iss`/`sub` to `local-owner` to match
+  the board's WebAuthn grants, never to the connector UID; see the
+  [Space example](space.md#environment-space)),
+  `HOME_HTTP_HF_SPACE_OWNER`, `HOME_HTTP_HF_SPACE_NAME`,
+  `HOME_HTTP_HF_API_BASE`.
+
+No example file in `deploy/` contains a real credential; placeholders are
+marked `REPLACE`.

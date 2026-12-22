@@ -1,0 +1,25 @@
+{
+  "setup_id": "setup-2",
+  "step": {
+    "type": "typed_form",
+    "step_token": "step-2",
+    "fields": [
+      {
+        "name": "mode",
+        "kind": "enum",
+        "required": true,
+        "label": "Operating mode",
+        "options": [
+          {
+            "value": "heat",
+            "label": "Heat"
+          },
+          {
+            "value": "off",
+            "label": "Off"
+          }
+        ]
+      }
+    ]
+  }
+}

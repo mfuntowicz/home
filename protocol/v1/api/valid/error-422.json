@@ -1,0 +1,6 @@
+{
+  "code": "invalid_value",
+  "request_id": "req-error-422",
+  "message": "The capability value is invalid.",
+  "retryable": false
+}

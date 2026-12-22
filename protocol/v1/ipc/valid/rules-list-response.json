@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "kind": "rules",
+  "request_id": "req-ipc-rules-list-1",
+  "body": {
+    "action": "list",
+    "rules": [
+      {
+        "v": 1,
+        "id": "hall-evening",
+        "when": {
+          "cap": "motion-1",
+          "becomes": true
+        },
+        "then": [
+          {
+            "cap": "lamp-1",
+            "set": true
+          }
+        ]
+      }
+    ],
+    "revisions": {
+      "hall-evening": "1"
+    }
+  }
+}

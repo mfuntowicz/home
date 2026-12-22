@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "id": "hall-schedule",
+  "when": {
+    "schedule": {
+      "time": "18:30"
+    }
+  },
+  "if": [
+    {
+      "window": {
+        "start": "18:30",
+        "end": "18:30"
+      }
+    }
+  ],
+  "then": [
+    {
+      "cap": "lamp-1",
+      "set": true
+    }
+  ]
+}

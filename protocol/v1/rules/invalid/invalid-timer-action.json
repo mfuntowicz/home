@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "id": "hall-evening",
+  "when": {
+    "cap": "motion-1",
+    "becomes": true
+  },
+  "then": [
+    {
+      "timer": {
+        "name": "late-off",
+        "after_s": 0,
+        "then": [
+          {
+            "cap": "lamp-1",
+            "set": false
+          }
+        ]
+      }
+    }
+  ]
+}

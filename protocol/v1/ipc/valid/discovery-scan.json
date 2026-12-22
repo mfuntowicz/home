@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "discovery",
+  "request_id": "req-ipc-discovery-scan-1",
+  "body": {
+    "action": "scan",
+    "integrations": [
+      "hue",
+      "battery"
+    ]
+  }
+}
