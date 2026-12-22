@@ -34,7 +34,7 @@ runs offline with the deterministic simulators.
 | `--history-purge-ms N` | `HOME_HISTORY_PURGE_MS` | `86400000` | History purge interval (0 disables). |
 | `--remote-origin URL` | `HOME_REMOTE_ORIGIN` | none | Expected remote WebAuthn origin for local enrollment. |
 | `--remote-rp-id HOST` | `HOME_REMOTE_RP_ID` | none | Expected remote WebAuthn RP ID for local enrollment. |
-| `--transport-socket PATH` | `HOME_TRANSPORT_SOCKET` | `/run/home-http-transport/transport.sock` | Unix socket of `home-http transport` for device HTTP/TLS. Ignored when simulator transport is active. |
+| `--transport-socket PATH` | `HOME_TRANSPORT_SOCKET` | `/run/home-http-transport/transport.sock` | Unix socket of `home-http transport` for device HTTP/TLS and SmartThings CoAP/DTLS. Ignored when simulator transport is active. |
 | `--archive-*` | `HOME_ARCHIVE_*` | see below | Cold archive spool/export/dataset/ops options. |
 | `--ai-*` | `HOME_AI_*` | see below | Local inference options. |
 
@@ -224,7 +224,12 @@ The Rust service is configured entirely by environment (see
   not followed; cloud metadata destinations are rejected. Public credentials use
   WebPKI trust; LAN device certificates use exact CN/SAN binding to
   `tls_external_id` and return `verified_peer_id` from the certificate. LAN TLS
-  permits 1.2/1.3; Space/connector/WebPKI modes remain TLS 1.3-only. See
+  permits 1.2/1.3; Space/connector/WebPKI modes remain TLS 1.3-only. The same
+  socket carries strict v2 DTLS operations for SmartThings: DTLS 1.2 only,
+  ECDHE-ECDSA-AES128-GCM-SHA256, P-256, OCF root server verification, bounded
+  persistent sessions (8), and self-signed client certificates minted locally
+  by the transport. SmartThings may reach LAN UDP ports 49152–49160 and 5684;
+  no other integration receives that policy. See
   [systemd.md](systemd.md) for the dedicated service and
   [hardware-matrix.md](hardware-matrix.md) for the vendor-leaf trust limitation.
 - connect mode: `HOME_HTTP_SPACE_WSS_URL` (must be `wss://…/v1/connect` on port

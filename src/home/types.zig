@@ -304,6 +304,81 @@ pub const TransportResponse = struct {
     verified_peer_id: ?[]const u8 = null,
 };
 
+pub const DtlsCertificate = struct {
+    certificate_pem: []const u8,
+    private_key_pem: []const u8,
+};
+
+pub const DtlsOpenOptions = struct {
+    endpoint: []const u8,
+    port: u16,
+    certificate_chain_pem: []const u8,
+    private_key_pem: []const u8,
+    timeout_ms: u32 = 12_000,
+    mtu: u16 = 1200,
+};
+
+pub const DtlsEvent = struct {
+    seq: u64,
+    payload: []const u8,
+};
+
+pub const DtlsCloseReason = enum {
+    peer,
+    timeout,
+    transport,
+    idle,
+    overflow,
+    service_shutdown,
+};
+
+pub const DtlsPollResult = struct {
+    events: []const DtlsEvent = &.{},
+    latest_seq: u64 = 0,
+    gap_after_seq: ?u64 = null,
+    gap_dropped: u32 = 0,
+    close_reason: ?DtlsCloseReason = null,
+};
+
+pub const DtlsTransport = struct {
+    ptr: ?*anyopaque = null,
+    open_fn: ?*const fn (*anyopaque, DtlsOpenOptions, *u64) DriverError!void = null,
+    send_fn: ?*const fn (*anyopaque, u64, []const u8, u32) DriverError!void = null,
+    poll_fn: ?*const fn (*anyopaque, u64, u64, u32, u8, *DtlsPollResult) DriverError!void = null,
+    close_fn: ?*const fn (*anyopaque, u64, u32) DriverError!void = null,
+    mint_certificate_fn: ?*const fn (*anyopaque, *DtlsCertificate) DriverError!void = null,
+
+    pub fn open(self: DtlsTransport, options: DtlsOpenOptions, session_id: *u64) DriverError!void {
+        const open_fn = self.open_fn orelse return error.Unsupported;
+        const ptr = self.ptr orelse return error.Unsupported;
+        return open_fn(ptr, options, session_id);
+    }
+
+    pub fn send(self: DtlsTransport, session_id: u64, payload: []const u8, timeout_ms: u32) DriverError!void {
+        const send_fn = self.send_fn orelse return error.Unsupported;
+        const ptr = self.ptr orelse return error.Unsupported;
+        return send_fn(ptr, session_id, payload, timeout_ms);
+    }
+
+    pub fn poll(self: DtlsTransport, session_id: u64, after_seq: u64, wait_ms: u32, max_events: u8, result: *DtlsPollResult) DriverError!void {
+        const poll_fn = self.poll_fn orelse return error.Unsupported;
+        const ptr = self.ptr orelse return error.Unsupported;
+        return poll_fn(ptr, session_id, after_seq, wait_ms, max_events, result);
+    }
+
+    pub fn close(self: DtlsTransport, session_id: u64, timeout_ms: u32) DriverError!void {
+        const close_fn = self.close_fn orelse return error.Unsupported;
+        const ptr = self.ptr orelse return error.Unsupported;
+        return close_fn(ptr, session_id, timeout_ms);
+    }
+
+    pub fn mintCertificate(self: DtlsTransport, certificate: *DtlsCertificate) DriverError!void {
+        const mint_certificate_fn = self.mint_certificate_fn orelse return error.Unsupported;
+        const ptr = self.ptr orelse return error.Unsupported;
+        return mint_certificate_fn(ptr, certificate);
+    }
+};
+
 pub const Transport = struct {
     ptr: ?*anyopaque = null,
     send_fn: ?*const fn (*anyopaque, TransportRequest, *TransportResponse) DriverError!void = null,
@@ -445,6 +520,7 @@ pub const Context = struct {
     cancellation: *Cancellation,
     logger: Logger,
     transport: Transport,
+    dtls: DtlsTransport = .{},
     secrets: Secrets,
     ble: BleService,
     io: ?*io.IoService = null,
@@ -659,6 +735,7 @@ pub const Flow = struct {
     /// Bounded per-step scratch. A flow without host services cannot do I/O.
     allocator: std.mem.Allocator = .failing,
     transport: Transport = .{},
+    dtls: DtlsTransport = .{},
 
     pub fn nextToken(self: *Flow) StepToken {
         return self.token_fn(self.ptr);

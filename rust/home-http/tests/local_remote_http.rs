@@ -721,6 +721,106 @@ async fn policy_allowlist_validates_targets_and_values() {
 }
 
 #[tokio::test]
+async fn capability_extension_targets_are_denied_remote_control() {
+    const WASHER: &str = "washer-1";
+    let (env, mock, _) = remote_test_env("remote-policy-capability-extension").await;
+    let mut env = env;
+    let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
+    let session = enroll_owner(&env, &authenticator).await;
+    let mut snapshot = remote_policy_snapshot();
+    let EnvelopeBody::Snapshot(body) = &mut snapshot.body else { unreachable!() };
+    body.devices.push(Device {
+        id: WASHER.to_string(),
+        instance_id: "samsung-1".to_string(),
+        name: "Washer".to_string(),
+        area_id: None,
+        available: true,
+    });
+    let base = |target: &str, kind: &str, unit: &str, access: &str| Descriptor {
+        target: target.to_string(),
+        device_id: WASHER.to_string(),
+        kind: kind.to_string(),
+        unit: unit.to_string(),
+        access: access.to_string(),
+        min: None,
+        max: None,
+        step: None,
+        precision: None,
+        enum_values: None,
+    };
+    body.descriptors.extend([
+        Descriptor {
+            enum_values: Some(
+                ["off", "ready", "delayed", "running", "paused", "finished", "error"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            ..base("washer-1/main/machine_state", "machine_state", "symbol", "read")
+        },
+        Descriptor {
+            min: Some(0),
+            max: Some(31_536_000),
+            step: Some(1),
+            precision: Some(0),
+            ..base("washer-1/main/remaining_time", "remaining_time", "seconds", "read")
+        },
+        Descriptor {
+            enum_values: Some(
+                ["start", "pause", "stop"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            ..base("washer-1/main/machine_action", "machine_action", "symbol", "action")
+        },
+        base(
+            "washer-1/main/wrinkle_prevention",
+            "wrinkle_prevention",
+            "boolean",
+            "read_write",
+        ),
+        base("washer-1/main/sanitize", "sanitize", "boolean", "read_write"),
+        base(
+            "washer-1/main/machine_remote_control",
+            "machine_remote_control",
+            "boolean",
+            "read",
+        ),
+    ]);
+    env.connect_and_snapshot(Some(snapshot)).await;
+    let calls_before = mock.call_count(|call| matches!(call, RemoteCall::SetTargets { .. }));
+
+    for (target, allowed_values) in [
+        ("washer-1/main/machine_state", json!(["running"])),
+        ("washer-1/main/remaining_time", json!([0, 31_536_000])),
+        ("washer-1/main/machine_action", json!(["start", "pause", "stop"])),
+        ("washer-1/main/wrinkle_prevention", json!([true, false])),
+        ("washer-1/main/sanitize", json!([true])),
+        ("washer-1/main/machine_remote_control", json!([true])),
+    ] {
+        let (status, _, body) = env
+            .send_json(
+                Method::PUT,
+                "/v1/remote/policy",
+                Some(&session),
+                Some(json!({
+                    "enabled": true,
+                    "targets": [{ "target": target, "allowed_values": allowed_values }]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{target}: {body}");
+        assert_eq!(body["code"], "forbidden");
+    }
+    assert_eq!(
+        mock.call_count(|call| matches!(call, RemoteCall::SetTargets { .. })),
+        calls_before,
+        "denied capability policies must not reach the board"
+    );
+}
+
+#[tokio::test]
 async fn enroll_finish_success_returns_board_grant() {
     let (env, mock, mut remote_auth) = remote_test_env("remote-enroll-success").await;
     let mut env = env;

@@ -40,9 +40,11 @@ Covered in detail by [auth-and-recovery.md](auth-and-recovery.md):
 
 ## Hardening checklist (implemented)
 
-- Rust TLS via `rustls` + `aws-lc-rs`, validated server certificate and hostname,
-  TLS 1.3 for the Space transport, no client certificate, no 0-RTT, no
-  authenticated redirects. Vendor-specific LAN TLS compatibility stays separate.
+- Rust HTTP/WSS/OIDC TLS via `rustls` + `aws-lc-rs`, validated server certificate
+  and hostname, TLS 1.3 for the Space transport, no client certificate, no 0-RTT,
+  no authenticated redirects. SmartThings LAN DTLS uses the AWS-LC `aws-lc-sys`
+  DTLS 1.2 API directly (no OpenSSL), exact cipher/P-256 policy and OCF root
+  server verification. Vendor-specific LAN TLS compatibility stays separate.
 - Separate UI origins; invalid Host/Origin rejected; CSRF tokens for state
   changes; cross-origin API access denied; restrictive CSP; framing disallowed;
   sensitive response caching disabled; assets served locally. Browser and machine
@@ -112,11 +114,13 @@ an independent vendor CA chain. A network attacker able to impersonate the
 device identity could therefore pass this check unless certificate pinning is
 added. Public/cloud requests use WebPKI validation, redirects are not followed,
 metadata destinations are rejected, and Space/connector modes remain TLS 1.3
-only.
+only. SmartThings DTLS additionally requires a locally verified OCF server chain
+and passes only the enrolled `di` identity into the driver.
 
 Additional known gaps: real HF Bucket/Xet deployment, real private Space
 OIDC/header forwarding, physical Hue button pairing/actuation, physical BLE
-battery GATT, Somfy/Daikin hardware, NPU/GenieX inference, and systemd unit
+battery GATT, Somfy/Daikin hardware, full SmartThings driver hardware writes,
+NPU/GenieX inference, and systemd unit
 installation/hardening on the board. AArch64 builds/tests, io_uring selection,
 measurement/restore runs, real Hue discovery/TLS identity transport and real
 BlueZ discovery were verified on the board. See

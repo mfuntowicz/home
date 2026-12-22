@@ -1489,7 +1489,7 @@ fn validate_descriptor_value(value: &TypedValue, descriptor: &Descriptor) -> boo
     match descriptor.unit.as_str() {
         "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "mired" | "lux" | "Wh" => match value {
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" => match value {
             TypedValue::Int(number) => {
                 descriptor.min.map(|min| *number >= min).unwrap_or(true)
                     && descriptor.max.map(|max| *number <= max).unwrap_or(true)

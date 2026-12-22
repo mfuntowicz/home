@@ -27,6 +27,12 @@ pub const Kind = enum {
     power_draw,
     power_flow,
     energy_returned,
+    machine_state,
+    remaining_time,
+    machine_action,
+    wrinkle_prevention,
+    sanitize,
+    machine_remote_control,
 };
 
 pub const Unit = enum {
@@ -38,6 +44,7 @@ pub const Unit = enum {
     watt_hour,
     watt,
     rgb,
+    seconds,
 };
 
 pub const Value = union(enum) {
@@ -127,6 +134,8 @@ pub const ValueError = error{
 const climate_mode_symbols = [_][]const u8{ "off", "heat", "cool", "auto", "dry", "fan" };
 const fan_mode_symbols = [_][]const u8{ "auto", "low", "medium", "high" };
 const cover_action_symbols = [_][]const u8{ "open", "close", "stop" };
+const machine_state_symbols = [_][]const u8{ "off", "ready", "delayed", "running", "paused", "finished", "error" };
+const machine_action_symbols = [_][]const u8{ "start", "pause", "stop" };
 
 pub fn descriptor(kind: Kind) Descriptor {
     return switch (kind) {
@@ -315,6 +324,52 @@ pub fn descriptor(kind: Kind) Descriptor {
             .precision = 0,
             .history_policy = .retained,
             .freshness_policy = .{ .max_age_ms = 300_000, .stale_on_missed_poll = true },
+        },
+        .machine_state => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .enum_symbols = &machine_state_symbols,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .remaining_time => .{
+            .kind = kind,
+            .unit = .seconds,
+            .access = .read,
+            .min = 0,
+            .max = 31_536_000,
+            .step = 1,
+            .precision = 0,
+            .freshness_policy = .{ .max_age_ms = 120_000, .stale_on_missed_poll = true },
+        },
+        .machine_action => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .action,
+            .enum_symbols = &machine_action_symbols,
+            .default_control = .button,
+            .history_policy = .none,
+            .freshness_policy = .{ .stale_on_missed_poll = true },
+        },
+        .wrinkle_prevention => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read_write,
+            .default_control = .switch_toggle,
+            .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
+        },
+        .sanitize => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read_write,
+            .default_control = .switch_toggle,
+            .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
+        },
+        .machine_remote_control => .{
+            .kind = kind,
+            .unit = .none,
+            .access = .read,
+            .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
         },
     };
 }

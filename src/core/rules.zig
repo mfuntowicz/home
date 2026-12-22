@@ -425,7 +425,7 @@ fn validateCapabilityValue(
 
 fn isOrderable(kind: home.Kind) bool {
     return switch (kind) {
-        .brightness, .color_temperature, .illuminance, .temperature, .humidity, .battery, .target_temperature, .cover_position, .energy, .power_draw, .power_flow, .energy_returned => true,
+        .brightness, .color_temperature, .illuminance, .temperature, .humidity, .battery, .target_temperature, .cover_position, .energy, .power_draw, .power_flow, .energy_returned, .remaining_time => true,
         else => false,
     };
 }
@@ -3631,4 +3631,10 @@ test "rule ids and value comparison helpers are stable" {
     try std.testing.expect(compareValues(.equals, .{ .rgb = .{ 1, 2, 3 } }, .{ .rgb = .{ 1, 2, 3 } }));
     try std.testing.expect(validId("hall-evening"));
     try std.testing.expect(!validId("bad id"));
+    try std.testing.expect(isOrderable(.remaining_time));
+    try std.testing.expect(!isOrderable(.machine_state));
+    try std.testing.expect(!isOrderable(.machine_action));
+    try std.testing.expect(!isOrderable(.wrinkle_prevention));
+    try std.testing.expect(!isOrderable(.sanitize));
+    try std.testing.expect(!isOrderable(.machine_remote_control));
 }

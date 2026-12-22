@@ -25,6 +25,17 @@ use tokio_rustls::TlsConnector;
 
 use crate::tls;
 
+// Integration tests include transport.rs directly, so give that test crate
+// the same module without changing the existing test target's structure.
+#[cfg(test)]
+#[path = "transport_dtls.rs"]
+mod transport_dtls_local;
+
+#[cfg(not(test))]
+use crate::transport_dtls;
+#[cfg(test)]
+use self::transport_dtls_local as transport_dtls;
+
 const DEFAULT_SOCKET: &str = "/run/home-http-transport/transport.sock";
 pub(crate) const MAX_CONNECTIONS: usize = 8;
 const BACKLOG: u32 = 16;
@@ -149,6 +160,7 @@ pub(crate) struct Service {
     peer_uid: u32,
     public_tls: TlsConnector,
     lookups: Arc<Semaphore>,
+    dtls: transport_dtls::DtlsService,
     // Test servers use ephemeral loopback ports. Substitute the route only
     // after the real destination has passed all pre-connect policy checks.
     #[cfg(test)]
@@ -162,6 +174,7 @@ impl Service {
             peer_uid,
             public_tls: TlsConnector::from(Arc::new(config)),
             lookups: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            dtls: transport_dtls::DtlsService::new(),
             #[cfg(test)]
             simulator: None,
         })
@@ -187,20 +200,25 @@ impl Service {
     }
 
     async fn session(&self, mut stream: UnixStream) -> io::Result<()> {
-        let request = timeout(IPC_TIMEOUT, async {
+        let bytes = timeout(IPC_TIMEOUT, async {
             let size = stream.read_u32().await? as usize;
             if !(1..=MAX_REQUEST).contains(&size) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut bytes = vec![0; size];
             stream.read_exact(&mut bytes).await?;
-            Ok::<_, io::Error>(serde_json::from_slice::<Request>(&bytes).ok())
+            Ok::<_, io::Error>(bytes)
         }).await??;
-        let response = match request {
-            Some(req) => self.dispatch(req).await,
-            None => Response::failed(0, InvalidConfig),
+        let payload = if is_dtls_v2(&bytes) {
+            self.dtls.handle(&bytes).await
+        } else {
+            let request = serde_json::from_slice::<Request>(&bytes).ok();
+            let response = match request {
+                Some(req) => self.dispatch(req).await,
+                None => Response::failed(0, InvalidConfig),
+            };
+            serde_json::to_vec(&response).map_err(io::Error::other)?
         };
-        let payload = serde_json::to_vec(&response).map_err(io::Error::other)?;
         if payload.len() > MAX_RESPONSE {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -297,6 +315,15 @@ impl Service {
         }
         Ok(tcp)
     }
+}
+
+fn is_dtls_v2(bytes: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    else {
+        return false;
+    };
+    map.get("v").and_then(serde_json::Value::as_u64) == Some(2)
+        || map.get("protocol").and_then(serde_json::Value::as_str) == Some("dtls")
 }
 
 fn handshake_failure(error: io::Error) -> Failure {

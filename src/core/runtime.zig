@@ -668,6 +668,7 @@ fn wireUnit(descriptor: h.Descriptor) []const u8 {
         .watt_hour => "Wh",
         .watt => "W",
         .rgb => "rgb",
+        .seconds => "seconds",
     };
 }
 
@@ -1435,6 +1436,7 @@ fn advertises(ad: h.Advertisement, address: []const u8) bool {
 }
 
 pub fn integrationDefaultPort(integration: []const u8) u16 {
+    if (std.mem.eql(u8, integration, "smartthings")) return 49154;
     if (std.mem.eql(u8, integration, "shelly") or std.mem.eql(u8, integration, "daikin")) return 80;
     if (std.mem.eql(u8, integration, "somfy")) return 8443;
     return 443;
@@ -1442,6 +1444,12 @@ pub fn integrationDefaultPort(integration: []const u8) u16 {
 
 fn setupPort(session: *const SetupSession) u16 {
     return session.advertisement.port orelse integrationDefaultPort(session.integration);
+}
+
+fn destinationProtocolForIntegration(integration: []const u8, port: u16, setup: bool) lan.Protocol {
+    if (std.mem.eql(u8, integration, "smartthings")) return .vendor_udp;
+    if (setup) return if (port == 80) .http else .https;
+    return if (port == 80 or port == 8080) .http else .https;
 }
 
 const SetupFlowHost = struct {
@@ -1471,6 +1479,51 @@ const SetupFlowHost = struct {
         }
         host.runtime.validateSetupDestination(session, peer.endpoint, peer.port) catch return error.InvalidConfig;
         return host.runtime.transport.send(request, response);
+    }
+
+    fn ready(host: *SetupFlowHost) h.DriverError!void {
+        host.runtime.updateClock();
+        const session = host.session;
+        if (setupSessionExpired(session.last_activity_mono_ms, host.runtime.clock_view.mono_ms)) return error.Timeout;
+        const ad = session.advertisement;
+        if (ad.transport != .manual and ad.expires_mono_ms <= host.runtime.clock_view.mono_ms) return error.Offline;
+    }
+
+    fn dtlsOpen(ptr: *anyopaque, options: h.DtlsOpenOptions, session_id: *u64) h.DriverError!void {
+        const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
+        try ready(host);
+        const session = host.session;
+        const ad = session.advertisement;
+        if (ad.transport != .manual) {
+            if (ad.addresses.len == 0) return error.Offline;
+            if (!advertises(ad, options.endpoint) or options.port != setupPort(session)) return error.Unauthorized;
+        }
+        host.runtime.validateSetupDestinationForProtocol(session, options.endpoint, options.port, .vendor_udp) catch return error.InvalidConfig;
+        return host.runtime.dtls.open(options, session_id);
+    }
+
+    fn dtlsSend(ptr: *anyopaque, session_id: u64, payload: []const u8, timeout_ms: u32) h.DriverError!void {
+        const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
+        try ready(host);
+        return host.runtime.dtls.send(session_id, payload, timeout_ms);
+    }
+
+    fn dtlsPoll(ptr: *anyopaque, session_id: u64, after_seq: u64, wait_ms: u32, max_events: u8, result: *h.DtlsPollResult) h.DriverError!void {
+        const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
+        try ready(host);
+        return host.runtime.dtls.poll(session_id, after_seq, wait_ms, max_events, result);
+    }
+
+    fn dtlsClose(ptr: *anyopaque, session_id: u64, timeout_ms: u32) h.DriverError!void {
+        const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
+        try ready(host);
+        return host.runtime.dtls.close(session_id, timeout_ms);
+    }
+
+    fn dtlsMintCertificate(ptr: *anyopaque, certificate: *h.DtlsCertificate) h.DriverError!void {
+        const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
+        try ready(host);
+        return host.runtime.dtls.mintCertificate(certificate);
     }
 
     fn token(ptr: *anyopaque) h.StepToken {
@@ -1696,6 +1749,7 @@ pub const Runtime = struct {
     simulator: ?Simulator = null,
     transport_client: ?TransportClient = null,
     transport: h.Transport = .{},
+    dtls: h.DtlsTransport = .{},
     ble: h.BleService = .{},
     ble_host: ?*ble_host.Host = null,
     ble_system_bus: ?*ble_host.SystemBus = null,
@@ -1731,6 +1785,7 @@ pub const Runtime = struct {
     discovery_index: lan.OwnedIndex = undefined,
     discovery_index_initialized: bool = false,
     discovery_interfaces: []h.Interface = &.{},
+    discovery_integration_policies: []lan.IntegrationPolicy = &.{},
     discovery_mdns: lan.backend.SocketBackend = undefined,
     discovery_ssdp: lan.backend.SocketBackend = undefined,
     discovery_errors_reported: u64 = 0,
@@ -1835,6 +1890,7 @@ pub const Runtime = struct {
             const socket = options.transport_socket orelse environ_map.get("HOME_TRANSPORT_SOCKET") orelse TransportClient.default_socket;
             self.transport_client = try TransportClient.init(allocator, socket);
             self.transport = self.transport_client.?.transport();
+            self.dtls = self.transport_client.?.dtlsTransport();
         }
         self.io_service = try h.IoService.init(allocator, .{
             .max_inflight = 64,
@@ -3025,6 +3081,7 @@ pub const Runtime = struct {
             .cancellation = &self.cancellation,
             .logger = logger,
             .transport = self.transport,
+            .dtls = self.dtls,
             .secrets = self.secret_store.asSecrets(),
             .ble = self.ble,
             .io = &self.io_service,
@@ -3234,13 +3291,20 @@ pub const Runtime = struct {
             if (std.mem.eql(u8, settings.protocol, "onecta_cloud")) return;
         }
         const port: u16 = spec.port orelse integrationDefaultPort(spec.integration);
-        if (!h.lan_address.validEndpoint(spec.endpoint)) return error.InvalidConfig;
+        self.validateConfiguredDestination(spec.integration, spec.endpoint, port) catch return error.InvalidConfig;
+    }
+
+    /// Validate a configured LAN instance using the same integration-scoped
+    /// protocol and port policy used by setup and rediscovery.
+    pub fn validateConfiguredDestination(self: *Runtime, integration: []const u8, endpoint: []const u8, port: u16) !void {
+        if (!h.lan_address.validEndpoint(endpoint)) return error.InvalidConfig;
+        const protocol = destinationProtocolForIntegration(integration, port, false);
         lan.validateManualHost(
-            spec.endpoint,
+            endpoint,
             port,
             self.discovery_interfaces[0].name,
-            if (port == 80 or port == 8080) .http else .https,
-            self.discovery_engine.policyForIntegration(spec.integration),
+            protocol,
+            self.discovery_engine.policyForIntegration(integration),
         ) catch return error.InvalidConfig;
     }
 
@@ -3256,6 +3320,11 @@ pub const Runtime = struct {
         .mdns,
         .ssdp,
     };
+    const smartthings_allowed_ports = [_]lan.PortRange{
+        .{ .first = 49152, .last = 49160 },
+        .{ .first = 5684, .last = 5684 },
+    };
+    const smartthings_allowed_protocols = [_]lan.Protocol{.vendor_udp};
 
     fn discoveryIdentifyHook(_: ?*anyopaque, driver_index: usize, ad: h.Advertisement) ?h.Hint {
         return registry.identify(driver_index, ad);
@@ -3276,6 +3345,20 @@ pub const Runtime = struct {
         for (names, 0..) |name, index| {
             self.discovery_interfaces[index] = .{ .name = name };
         }
+        self.discovery_integration_policies = self.allocator.alloc(lan.IntegrationPolicy, 1) catch return error.OutOfMemory;
+        errdefer {
+            self.allocator.free(self.discovery_integration_policies);
+            self.discovery_integration_policies = &.{};
+        }
+        self.discovery_integration_policies[0] = .{
+            .integration_id = "smartthings",
+            .policy = .{
+                .allowed_interfaces = self.discovery_interfaces,
+                .allowed_ports = &smartthings_allowed_ports,
+                .allowed_protocols = &smartthings_allowed_protocols,
+                .is_lan_protocol = true,
+            },
+        };
 
         self.discovery_index = lan.indexFromGenerated(self.allocator, registry.service_index) catch return error.OutOfMemory;
         self.discovery_index_initialized = true;
@@ -3328,6 +3411,7 @@ pub const Runtime = struct {
                 .allow_scoped_multicast_discovery = true,
                 .is_lan_protocol = true,
             },
+            .integration_policies = self.discovery_integration_policies,
             .backends = self.discovery_backends,
         });
         self.discovery_engine_initialized = true;
@@ -4927,7 +5011,7 @@ pub const Runtime = struct {
             }
             var observation = self.currentObservation(capability, reported);
             observation.batch = switch (capability.kind) {
-                .power, .motion, .contact, .button, .climate_mode, .fan_mode, .cover_action => .transition,
+                .power, .motion, .contact, .button, .climate_mode, .fan_mode, .cover_action, .machine_state, .machine_action, .wrinkle_prevention, .sanitize, .machine_remote_control => .transition,
                 else => .telemetry,
             };
             writes.at(writes.len).set(observation);
@@ -5202,7 +5286,7 @@ pub const Runtime = struct {
         if (pending.addresses.len == 0) return error.InvalidCandidate;
         const endpoint = pending.addresses[0];
         const port: u16 = pending.port orelse integrationDefaultPort(integration);
-        const protocol: lan.Protocol = if (port == 80) .http else .https;
+        const protocol = destinationProtocolForIntegration(integration, port, true);
         self.discovery_engine.validateDestinationForIntegration(integration, .{
             .protocol = protocol,
             .interface = pending.interface,
@@ -6832,7 +6916,7 @@ pub const Runtime = struct {
             const instance_id = try idString(arena, id);
             for (pending.addresses) |address| {
                 self.discovery_engine.validateDestinationForIntegration(view.integration_id, .{
-                    .protocol = if (port == 80) .http else .https,
+                    .protocol = destinationProtocolForIntegration(view.integration_id, port, true),
                     .interface = pending.interface, .address = address, .port = port,
                 }) catch continue;
                 try locators.append(arena, .{
@@ -7425,6 +7509,14 @@ pub const Runtime = struct {
             .token_fn = SetupFlowHost.token,
             .allocator = self.scratch.allocator(),
             .transport = .{ .ptr = &host, .send_fn = SetupFlowHost.send, .simulated = self.transport.simulated },
+            .dtls = .{
+                .ptr = &host,
+                .open_fn = SetupFlowHost.dtlsOpen,
+                .send_fn = SetupFlowHost.dtlsSend,
+                .poll_fn = SetupFlowHost.dtlsPoll,
+                .close_fn = SetupFlowHost.dtlsClose,
+                .mint_certificate_fn = SetupFlowHost.dtlsMintCertificate,
+            },
         };
         self.updateClock();
         self.scratch.reset();
@@ -7882,17 +7974,71 @@ pub const Runtime = struct {
         self.syncReplication();
     }
 
-    fn validateSetupDestination(self: *Runtime, session: *const SetupSession, endpoint: []const u8, port: u16) !void {
-        const ad = session.advertisement;
-        if (ad.transport != .manual and (!advertises(ad, endpoint) or setupPort(session) != port)) return error.DestinationRejected;
-        const interface = if (ad.transport == .manual) self.discovery_interfaces[0].name else ad.interface;
-        self.discovery_engine.validateDestinationForIntegration(session.integration, .{
-            .protocol = if (port == 80) .http else .https,
+    fn validateSetupPolicy(
+        self: *Runtime,
+        integration: []const u8,
+        interface: []const u8,
+        endpoint: []const u8,
+        port: u16,
+        protocol: lan.Protocol,
+        hostname_allowed: bool,
+    ) !void {
+        if (hostname_allowed) {
+            if (!h.lan_address.validEndpoint(endpoint)) return error.DestinationRejected;
+            lan.validateManualHost(
+                endpoint,
+                port,
+                interface,
+                protocol,
+                self.discovery_engine.policyForIntegration(integration),
+            ) catch return error.DestinationRejected;
+            return;
+        }
+        self.discovery_engine.validateDestinationForIntegration(integration, .{
+            .protocol = protocol,
             .interface = interface,
             .address = endpoint,
             .port = port,
             .is_discovery = false,
         }) catch return error.DestinationRejected;
+    }
+
+    /// Public setup-policy check used by host wrappers and deterministic
+    /// destination tests. SmartThings manual hostnames and literals share the
+    /// same vendor-UDP port gate as literal discovered addresses.
+    pub fn validateSetupDestinationForIntegration(
+        self: *Runtime,
+        integration: []const u8,
+        interface: []const u8,
+        endpoint: []const u8,
+        port: u16,
+    ) !void {
+        const protocol = destinationProtocolForIntegration(integration, port, true);
+        return self.validateSetupPolicy(
+            integration,
+            interface,
+            endpoint,
+            port,
+            protocol,
+            std.mem.eql(u8, integration, "smartthings"),
+        );
+    }
+
+    fn validateSetupDestinationForProtocol(self: *Runtime, session: *const SetupSession, endpoint: []const u8, port: u16, protocol: lan.Protocol) !void {
+        const ad = session.advertisement;
+        if (ad.transport != .manual and (!advertises(ad, endpoint) or setupPort(session) != port)) return error.DestinationRejected;
+        const interface = if (ad.transport == .manual) self.discovery_interfaces[0].name else ad.interface;
+        const hostname_allowed = ad.transport == .manual and std.mem.eql(u8, session.integration, "smartthings");
+        return self.validateSetupPolicy(session.integration, interface, endpoint, port, protocol, hostname_allowed);
+    }
+
+    fn validateSetupDestination(self: *Runtime, session: *const SetupSession, endpoint: []const u8, port: u16) !void {
+        return self.validateSetupDestinationForProtocol(
+            session,
+            endpoint,
+            port,
+            destinationProtocolForIntegration(session.integration, port, true),
+        );
     }
 
     fn finalizeSetup(self: *Runtime, call: *ipc.Call, session: *SetupSession) !void {
@@ -8416,6 +8562,10 @@ pub const Runtime = struct {
             if (self.discovery_interfaces.len != 0) {
                 self.allocator.free(self.discovery_interfaces);
                 self.discovery_interfaces = &.{};
+            }
+            if (self.discovery_integration_policies.len != 0) {
+                self.allocator.free(self.discovery_integration_policies);
+                self.discovery_integration_policies = &.{};
             }
         }
         for (self.drivers.items) |entry| {

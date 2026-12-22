@@ -61,7 +61,13 @@ export type DescriptorKind =
   | "energy"
   | "power_draw"
   | "power_flow"
-  | "energy_returned";
+  | "energy_returned"
+  | "machine_state"
+  | "remaining_time"
+  | "machine_action"
+  | "wrinkle_prevention"
+  | "sanitize"
+  | "machine_remote_control";
 
 export interface Area {
   id: string;

@@ -308,13 +308,19 @@
             "energy",
             "power_draw",
             "power_flow",
-            "energy_returned"
+            "energy_returned",
+            "machine_state",
+            "remaining_time",
+            "machine_action",
+            "wrinkle_prevention",
+            "sanitize",
+            "machine_remote_control"
           ]
         },
         "unit": {
           "type": "string",
           "minLength": 1,
-          "description": "Canonical unit, for example boolean, percent, tenths_c, lux, Wh, rgb or symbol."
+          "description": "Canonical unit, for example boolean, percent, tenths_c, lux, Wh, rgb, seconds or symbol."
         },
         "access": {
           "$ref": "#/$defs/access"

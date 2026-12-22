@@ -699,3 +699,44 @@ describe("remote admin display helpers", () => {
     });
   });
 });
+
+describe("extended machine kinds stay local-only", () => {
+  const extendedKinds = [
+    "machine_state",
+    "remaining_time",
+    "machine_action",
+    "wrinkle_prevention",
+    "sanitize",
+    "machine_remote_control",
+  ] as const;
+
+  test("remote options exclude every extended kind while preserving lights", () => {
+    const options = remoteTargetOptions([
+      ...extendedKinds.map((kind) => descriptor(`washer/main/${kind}`, kind)),
+      descriptor("lamp-1/main/power", "power"),
+    ]);
+    expect(options.map((option) => option.target)).toEqual([
+      "lamp-1/main/power",
+    ]);
+    expect(options[0]?.input.kind).toBe("boolean");
+  });
+
+  test("remote status and policy drafts reject every extended kind", () => {
+    for (const kind of extendedKinds) {
+      const target = `washer/main/${kind}`;
+      expect(() =>
+        validateRemoteStatusResponse({
+          enabled: true,
+          kill_switch: false,
+          policy_version: 1,
+          connector_connected: true,
+          targets: [{ target, kind, allowed_values: [true] }],
+          grants: [],
+        }),
+      ).toThrow(/kind/);
+      expect(() =>
+        validateRemotePolicyDraft(true, { [target]: [true] }, {}, []),
+      ).toThrow(/not currently editable/);
+    }
+  });
+});

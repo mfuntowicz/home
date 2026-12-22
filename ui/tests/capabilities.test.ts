@@ -15,6 +15,7 @@ import {
 import type { CommandGate } from "../src/lib/dashboard";
 import type { Descriptor, Device, Observation } from "../src/lib/types";
 import type { PendingLookup as CapabilityPendingLookup } from "../src/lib/capabilities";
+import { validateDescriptor } from "../src/lib/validate";
 
 const LIVE_GATE: CommandGate = { stale: false, phase: "live" };
 const STALE_GATE: CommandGate = { stale: true, phase: "stale" };
@@ -155,6 +156,82 @@ describe("capability to control mapping", () => {
       },
       control: "text",
       writable: false,
+    },
+    {
+      name: "machine state read-only enum becomes text",
+      descriptor: {
+        target: "washer/main/machine_state",
+        device_id: "washer",
+        kind: "machine_state",
+        unit: "symbol",
+        access: "read",
+        enum_values: ["idle", "running", "paused", "finished", "error"],
+      },
+      control: "text",
+      writable: false,
+    },
+    {
+      name: "remaining seconds become a duration chart",
+      descriptor: {
+        target: "washer/main/remaining_time",
+        device_id: "washer",
+        kind: "remaining_time",
+        unit: "seconds",
+        access: "read",
+        min: 0,
+        max: 86400,
+      },
+      control: "chart",
+      writable: false,
+    },
+    {
+      name: "machine action becomes explicit action buttons",
+      descriptor: {
+        target: "washer/main/machine_action",
+        device_id: "washer",
+        kind: "machine_action",
+        unit: "symbol",
+        access: "action",
+        enum_values: ["start", "pause", "stop"],
+      },
+      control: "button",
+      writable: true,
+    },
+    {
+      name: "wrinkle prevention becomes a switch",
+      descriptor: {
+        target: "washer/main/wrinkle_prevention",
+        device_id: "washer",
+        kind: "wrinkle_prevention",
+        unit: "boolean",
+        access: "read_write",
+      },
+      control: "switch",
+      writable: true,
+    },
+    {
+      name: "read-only sanitize becomes text",
+      descriptor: {
+        target: "washer/main/sanitize",
+        device_id: "washer",
+        kind: "sanitize",
+        unit: "boolean",
+        access: "read",
+      },
+      control: "text",
+      writable: false,
+    },
+    {
+      name: "machine remote control becomes a switch",
+      descriptor: {
+        target: "washer/main/machine_remote_control",
+        device_id: "washer",
+        kind: "machine_remote_control",
+        unit: "boolean",
+        access: "read_write",
+      },
+      control: "switch",
+      writable: true,
     },
   ];
 
@@ -590,5 +667,235 @@ describe("climate grouping and device views", () => {
       NO_PENDING,
     );
     expect(validRgb.safeColor).toBe("rgb(1, 2, 3)");
+  });
+});
+
+describe("extended machine capabilities", () => {
+  const machineState: Descriptor = {
+    target: "washer/main/machine_state",
+    device_id: "washer",
+    kind: "machine_state",
+    unit: "symbol",
+    access: "read",
+    enum_values: ["idle", "running", "paused", "finished", "error"],
+  };
+  const remainingTime: Descriptor = {
+    target: "washer/main/remaining_time",
+    device_id: "washer",
+    kind: "remaining_time",
+    unit: "seconds",
+    access: "read",
+    min: 0,
+    max: 86400,
+    step: 1,
+  };
+  const machineAction: Descriptor = {
+    target: "washer/main/machine_action",
+    device_id: "washer",
+    kind: "machine_action",
+    unit: "symbol",
+    access: "action",
+    enum_values: ["start", "pause", "stop"],
+  };
+  const wrinklePrevention: Descriptor = {
+    target: "washer/main/wrinkle_prevention",
+    device_id: "washer",
+    kind: "wrinkle_prevention",
+    unit: "boolean",
+    access: "read_write",
+  };
+  const sanitize: Descriptor = {
+    target: "washer/main/sanitize",
+    device_id: "washer",
+    kind: "sanitize",
+    unit: "boolean",
+    access: "read_write",
+  };
+  const remoteControl: Descriptor = {
+    target: "washer/main/machine_remote_control",
+    device_id: "washer",
+    kind: "machine_remote_control",
+    unit: "boolean",
+    access: "read_write",
+  };
+  const device: Device = {
+    id: "washer",
+    instance_id: "samsung-1",
+    name: "Washer",
+    available: true,
+  };
+
+  test("parses extended descriptor kinds and canonical seconds units strictly", () => {
+    const descriptors = [
+      machineState,
+      remainingTime,
+      machineAction,
+      wrinklePrevention,
+      sanitize,
+      remoteControl,
+    ];
+    for (const descriptor of descriptors) {
+      expect(validateDescriptor(structuredClone(descriptor))).toEqual(descriptor);
+    }
+    expect(() =>
+      validateDescriptor({
+        target: "washer/main/unknown",
+        device_id: "washer",
+        kind: "machine_unknown",
+        unit: "symbol",
+        access: "read",
+      }),
+    ).toThrow(/unknown enum value/);
+    expect(() =>
+      validateDescriptor({ ...remainingTime, unit: "" }),
+    ).toThrow(/unit/);
+    expect(() =>
+      validateDescriptor({ ...remainingTime, step: 0 }),
+    ).toThrow(/step/);
+    expect(() =>
+      validateDescriptor({ ...machineState, extra: true }),
+    ).toThrow(/unknown field/);
+  });
+
+  test("uses friendly labels for machine states and duration text for seconds", () => {
+    expect(controlLabel("machine_state")).toBe("Machine state");
+    expect(controlLabel("remaining_time")).toBe("Remaining time");
+    expect(controlLabel("machine_action")).toBe("Machine action");
+    expect(controlLabel("wrinkle_prevention")).toBe("Wrinkle prevention");
+    expect(controlLabel("sanitize")).toBe("Sanitize");
+    expect(controlLabel("machine_remote_control")).toBe("Machine remote control");
+
+    expect(formatApiValue(machineState, "running")).toBe("Running");
+    expect(formatApiValue(machineState, "not_started")).toBe("Not started");
+    expect(formatApiValue(machineState, "wrinkling_care")).toBe("Wrinkling care");
+    const readOnlyClimate: Descriptor = {
+      target: "climate/main/climate_mode",
+      device_id: "climate",
+      kind: "climate_mode",
+      unit: "symbol",
+      access: "read",
+      enum_values: ["off", "heat"],
+    };
+    expect(formatApiValue(readOnlyClimate, "heat")).toBe("Heat");
+    expect(
+      formatApiValue({ ...readOnlyClimate, access: "read_write" }, "heat"),
+    ).toBe("heat");
+
+    expect(formatApiValue(remainingTime, 0)).toBe("0 s");
+    expect(formatApiValue(remainingTime, 45)).toBe("45 s");
+    expect(formatApiValue(remainingTime, 60)).toBe("1 min");
+    expect(formatApiValue(remainingTime, 90)).toBe("1 min 30 s");
+    expect(formatApiValue(remainingTime, 3600)).toBe("1 h");
+    expect(formatApiValue(remainingTime, 3661)).toBe("1 h 1 min 1 s");
+    expect(formatApiValue(remainingTime, 90000)).toBe("25 h");
+    expect(formatApiValue(remainingTime, undefined)).toBe("No observation");
+    expect(formatApiValue(remainingTime, null)).toBe("—");
+    expect(formatApiValue(remainingTime, -5)).toBe("-5 s");
+
+    expect(formatApiValue(wrinklePrevention, true)).toBe("On");
+    expect(formatApiValue(wrinklePrevention, false)).toBe("Off");
+  });
+
+  test("exposes explicit start, pause and stop machine action buttons", () => {
+    const view = buildControlView(
+      machineAction,
+      undefined,
+      device,
+      LIVE_GATE,
+      NO_PENDING,
+    );
+    expect(view).toMatchObject({
+      target: "washer/main/machine_action",
+      control: "button",
+      writable: true,
+      enabled: true,
+      disabledReason: null,
+      isAction: true,
+      buttonLabel: "Run machine action",
+      enumValues: ["start", "pause", "stop"],
+    });
+
+    const withoutDeclaredActions: Descriptor = {
+      target: machineAction.target,
+      device_id: machineAction.device_id,
+      kind: "machine_action",
+      unit: "symbol",
+      access: "action",
+    };
+    expect(
+      buildControlView(
+        withoutDeclaredActions,
+        undefined,
+        device,
+        LIVE_GATE,
+        NO_PENDING,
+      ).enumValues,
+    ).toEqual(["start", "pause", "stop"]);
+
+    const switchView = buildControlView(
+      wrinklePrevention,
+      {
+        target: wrinklePrevention.target,
+        device_id: device.id,
+        value: false,
+        quality: "confirmed",
+        observed_utc_ms: 1,
+        revision: "1",
+      },
+      device,
+      LIVE_GATE,
+      NO_PENDING,
+    );
+    expect(switchView.control).toBe("switch");
+    expect(switchView.enabled).toBe(true);
+    expect(switchView.displayValue).toBe("Off");
+  });
+
+  test("stale snapshots and pending commands gate machine actions", () => {
+    const stale = buildControlView(
+      machineAction,
+      undefined,
+      device,
+      STALE_GATE,
+      NO_PENDING,
+    );
+    expect(stale.enabled).toBe(false);
+    expect(stale.disabledReason).toBe("View-only while the snapshot is stale");
+    expect(stale.enumValues).toEqual(["start", "pause", "stop"]);
+
+    const command: PendingCommand = {
+      commandId: "cmd-machine-action",
+      target: machineAction.target,
+      value: "start",
+      status: "unknown",
+      message: "Acknowledgement lost",
+      uncertain: true,
+      createdAtMs: 1,
+    };
+    const indicator = indicatorForCommand(command);
+    const pending = buildControlView(
+      machineAction,
+      undefined,
+      device,
+      LIVE_GATE,
+      pendingLookup(indicator, command.commandId),
+    );
+    expect(pending.enabled).toBe(false);
+    expect(pending.disabledReason).toBe(
+      "A command is already pending for this target",
+    );
+    expect(pending.statusCommandId).toBe(command.commandId);
+    expect(pending.pending).toEqual(indicator);
+    expect(pending.pending?.requiresStatusCheck).toBe(true);
+
+    const unavailable = buildControlView(
+      machineAction,
+      undefined,
+      { ...device, available: false },
+      LIVE_GATE,
+      NO_PENDING,
+    );
+    expect(unavailable.enabled).toBe(false);
+    expect(unavailable.disabledReason).toBe("Device is unavailable");
   });
 });

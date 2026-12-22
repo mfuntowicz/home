@@ -10,6 +10,7 @@ mod replication;
 mod space;
 mod tls;
 mod transport;
+mod transport_dtls;
 
 use std::fmt;
 use std::process::ExitCode;

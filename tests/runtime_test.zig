@@ -5473,3 +5473,339 @@ test "IPC refuses zero trace or parent span IDs and starts an independent trace 
     const untrusted = try h.TraceContext.parseTraceparent("00-0123456789abcdef0123456789abcdef-1234567890abcdef-01");
     try std.testing.expect(!std.mem.eql(u8, &untrusted.trace_id, &denied.trace_context.?.trace_id));
 }
+
+const DtlsScriptOperation = enum { open, send, poll, close, mint };
+
+fn dtlsScriptCall(client: *runtime.TransportClient, operation: DtlsScriptOperation) h.DriverError!void {
+    const dtls = client.dtlsTransport();
+    switch (operation) {
+        .open => {
+            var session_id: u64 = 0;
+            return dtls.open(.{
+                .endpoint = "192.168.1.50",
+                .port = 49154,
+                .certificate_chain_pem = "CERT",
+                .private_key_pem = "KEY",
+            }, &session_id);
+        },
+        .send => return dtls.send(7, "hello", 3_000),
+        .poll => {
+            var result: h.DtlsPollResult = .{};
+            return dtls.poll(7, 0, 0, 8, &result);
+        },
+        .close => return dtls.close(7, 1_000),
+        .mint => {
+            var certificate: h.DtlsCertificate = undefined;
+            return dtls.mintCertificate(&certificate);
+        },
+    }
+}
+
+const DtlsErrorCase = struct {
+    operation: DtlsScriptOperation,
+    reply: []const u8,
+    expected: h.DriverError = error.InvalidResponse,
+    frame_len: ?u32 = null,
+};
+
+const dtls_failure_prefix = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":false,\"error\":";
+
+test "dtls v2 frames cover mint open send poll close and borrowed response lifetimes" {
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    const script = [_]DeviceTransportServer.Exchange{
+        .{
+            .request =
+            \\{"v":2,"request_id":1,"protocol":"dtls","operation":"mint_certificate"}
+            ,
+            .reply =
+            \\{"v":2,"request_id":1,"protocol":"dtls","ok":true,"certificate_pem_b64":"Q0VSVA==","private_key_pem_b64":"S0VZ"}
+            ,
+        },
+        .{
+            .request =
+            \\{"v":2,"request_id":2,"protocol":"dtls","operation":"open","endpoint":"192.168.1.50","port":49154,"timeout_ms":12000,"mtu":1200,"certificate_chain_pem":"CERT","private_key_pem":"KEY"}
+            ,
+            .reply =
+            \\{"v":2,"request_id":2,"protocol":"dtls","ok":true,"session_id":7,"dtls_version":"DTLSv1.2","cipher_suite":"ECDHE-ECDSA-AES128-GCM-SHA256"}
+            ,
+        },
+        .{
+            .request =
+            \\{"v":2,"request_id":3,"protocol":"dtls","operation":"send","session_id":7,"payload_b64":"aGVsbG8=","timeout_ms":3000}
+            ,
+            .reply =
+            \\{"v":2,"request_id":3,"protocol":"dtls","ok":true,"sent":true}
+            ,
+        },
+        .{
+            .request =
+            \\{"v":2,"request_id":4,"protocol":"dtls","operation":"poll","session_id":7,"after_seq":4,"wait_ms":50,"max_events":8}
+            ,
+            .reply =
+            \\{"v":2,"request_id":4,"protocol":"dtls","ok":true,"events":[{"seq":5,"payload_b64":"b25l"},{"seq":6,"payload_b64":"dHdv"}],"latest_seq":6,"gap":{"after_seq":4,"dropped":1},"close_reason":"idle"}
+            ,
+        },
+        .{
+            .request =
+            \\{"v":2,"request_id":5,"protocol":"dtls","operation":"close","session_id":7,"timeout_ms":1000}
+            ,
+            .reply =
+            \\{"v":2,"request_id":5,"protocol":"dtls","ok":true}
+            ,
+        },
+    };
+    var server: DeviceTransportServer = undefined;
+    try server.start(socket, &script);
+    defer server.deinit();
+    var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+    defer client.deinit();
+    const dtls = client.dtlsTransport();
+
+    var certificate: h.DtlsCertificate = undefined;
+    try dtls.mintCertificate(&certificate);
+    try std.testing.expectEqualStrings("CERT", certificate.certificate_pem);
+    try std.testing.expectEqualStrings("KEY", certificate.private_key_pem);
+    try std.testing.expectEqual(@as(usize, 2), client.dtls_buffers.items.len);
+
+    var session_id: u64 = 0;
+    // Reuse the borrowed certificate as the next call's input. The client
+    // must serialize it before releasing the previous response buffers.
+    try dtls.open(.{
+        .endpoint = "192.168.1.50",
+        .port = 49154,
+        .certificate_chain_pem = certificate.certificate_pem,
+        .private_key_pem = certificate.private_key_pem,
+    }, &session_id);
+    try std.testing.expectEqual(@as(u64, 7), session_id);
+    try std.testing.expectEqual(@as(usize, 0), client.dtls_buffers.items.len);
+
+    try dtls.send(session_id, "hello", 3_000);
+    var poll: h.DtlsPollResult = .{};
+    try dtls.poll(session_id, 4, 50, 8, &poll);
+    try std.testing.expectEqual(@as(u64, 6), poll.latest_seq);
+    try std.testing.expectEqual(@as(usize, 2), poll.events.len);
+    try std.testing.expectEqual(@as(u64, 5), poll.events[0].seq);
+    try std.testing.expectEqualStrings("one", poll.events[0].payload);
+    try std.testing.expectEqual(@as(u64, 6), poll.events[1].seq);
+    try std.testing.expectEqualStrings("two", poll.events[1].payload);
+    try std.testing.expectEqual(@as(?u64, 4), poll.gap_after_seq);
+    try std.testing.expectEqual(@as(u32, 1), poll.gap_dropped);
+    try std.testing.expectEqual(h.DtlsCloseReason.idle, poll.close_reason.?);
+    try std.testing.expectEqual(@as(usize, 2), client.dtls_buffers.items.len);
+
+    try dtls.close(session_id, 1_000);
+    try std.testing.expectEqual(@as(usize, 0), client.dtls_buffers.items.len);
+    try std.testing.expectEqual(@as(usize, 0), client.dtls_events.len);
+    try server.finish();
+}
+
+test "dtls v2 rejects malformed correlated responses and maps every service error" {
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    const cases = [_]DtlsErrorCase{
+        .{ .operation = .mint, .reply = dtls_failure_prefix ++ "\"unauthorized\"}", .expected = error.Unauthorized },
+        .{ .operation = .send, .reply = dtls_failure_prefix ++ "\"timeout\"}", .expected = error.Timeout },
+        .{ .operation = .poll, .reply = dtls_failure_prefix ++ "\"transport\"}", .expected = error.Transport },
+        .{ .operation = .close, .reply = dtls_failure_prefix ++ "\"invalid_response\"}", .expected = error.InvalidResponse },
+        .{ .operation = .open, .reply = dtls_failure_prefix ++ "\"invalid_config\"}", .expected = error.InvalidConfig },
+        .{ .operation = .send, .reply = dtls_failure_prefix ++ "\"busy\"}", .expected = error.Busy },
+        .{ .operation = .poll, .reply = dtls_failure_prefix ++ "\"closed\"}", .expected = error.Offline },
+        .{ .operation = .close, .reply = dtls_failure_prefix ++ "\"other\"}", .expected = error.Transport },
+        .{ .operation = .open, .reply = dtls_failure_prefix ++ "\"unauthorized\",\"sent\":true}" },
+        .{ .operation = .open, .reply = "not json" },
+        .{ .operation = .open, .reply = "{\"v\":1,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"session_id\":7,\"dtls_version\":\"DTLSv1.2\",\"cipher_suite\":\"cipher\"}" },
+        .{ .operation = .open, .reply = "{\"v\":2,\"request_id\":2,\"protocol\":\"dtls\",\"ok\":true,\"session_id\":7,\"dtls_version\":\"DTLSv1.2\",\"cipher_suite\":\"cipher\"}" },
+        .{ .operation = .open, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"http\",\"ok\":true,\"session_id\":7,\"dtls_version\":\"DTLSv1.2\",\"cipher_suite\":\"cipher\"}" },
+        .{ .operation = .open, .reply = "{\"v\":\"2\",\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"session_id\":7,\"dtls_version\":\"DTLSv1.2\",\"cipher_suite\":\"cipher\"}" },
+        .{ .operation = .open, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"session_id\":\"7\",\"dtls_version\":\"DTLSv1.2\",\"cipher_suite\":\"cipher\"}" },
+        .{ .operation = .open, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"session_id\":7,\"cipher_suite\":\"cipher\"}" },
+        .{ .operation = .open, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"session_id\":7,\"dtls_version\":\"DTLSv1.2\",\"cipher_suite\":\"cipher\",\"sent\":true}" },
+        .{ .operation = .send, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"sent\":false}" },
+        .{ .operation = .send, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"sent\":\"true\"}" },
+        .{ .operation = .poll, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"latest_seq\":0,\"gap\":null,\"close_reason\":null}" },
+        .{ .operation = .poll, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"events\":[{\"seq\":1,\"payload_b64\":\"%%%\"}],\"latest_seq\":1,\"gap\":null,\"close_reason\":null}" },
+        .{ .operation = .poll, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"events\":[{\"seq\":1,\"payload_b64\":\"b25\"}],\"latest_seq\":1,\"gap\":null,\"close_reason\":null}" },
+        .{ .operation = .poll, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"events\":[],\"latest_seq\":0,\"gap\":null,\"close_reason\":\"bogus\"}" },
+        .{ .operation = .poll, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"events\":[],\"latest_seq\":0,\"gap\":{\"after_seq\":0,\"dropped\":4294967296},\"close_reason\":null}" },
+        .{ .operation = .poll, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"events\":[{\"seq\":1,\"payload_b64\":\"\"},{\"seq\":2,\"payload_b64\":\"\"},{\"seq\":3,\"payload_b64\":\"\"},{\"seq\":4,\"payload_b64\":\"\"},{\"seq\":5,\"payload_b64\":\"\"},{\"seq\":6,\"payload_b64\":\"\"},{\"seq\":7,\"payload_b64\":\"\"},{\"seq\":8,\"payload_b64\":\"\"},{\"seq\":9,\"payload_b64\":\"\"}],\"latest_seq\":9,\"gap\":null,\"close_reason\":null}" },
+        .{ .operation = .mint, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"certificate_pem_b64\":\"%%%\",\"private_key_pem_b64\":\"S0VZ\"}" },
+        .{ .operation = .mint, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"certificate_pem_b64\":\"Q0VSVA==\"}" },
+        .{ .operation = .close, .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"sent\":true}" },
+        .{ .operation = .open, .frame_len = 512 * 1024 + 1, .reply = "" },
+    };
+    var exchanges: [cases.len]DeviceTransportServer.Exchange = undefined;
+    for (cases, 0..) |case, index| {
+        exchanges[index] = .{ .reply = case.reply, .frame_len = case.frame_len };
+    }
+    var server: DeviceTransportServer = undefined;
+    try server.start(socket, &exchanges);
+    defer server.deinit();
+    for (cases) |case| {
+        var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+        defer client.deinit();
+        try std.testing.expectError(case.expected, dtlsScriptCall(&client, case.operation));
+    }
+    try server.finish();
+}
+
+test "dtls v2 rejects invalid requests before connecting to the service" {
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+    defer client.deinit();
+    const dtls = client.dtlsTransport();
+    var session_id: u64 = 0;
+    const valid = h.DtlsOpenOptions{
+        .endpoint = "192.168.1.50",
+        .port = 49154,
+        .certificate_chain_pem = "CERT",
+        .private_key_pem = "KEY",
+    };
+    var options = valid;
+    options.endpoint = "";
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.endpoint = "bad\nhost";
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.endpoint = "8.8.8.8";
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.port = 0;
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.timeout_ms = 0;
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.timeout_ms = 60_001;
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.mtu = 575;
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.mtu = 1501;
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.certificate_chain_pem = "";
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    options = valid;
+    options.private_key_pem = "";
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    const oversized_certificate = try home.arena.allocator().alloc(u8, 32 * 1024 + 1);
+    @memset(oversized_certificate, 'A');
+    options = valid;
+    options.certificate_chain_pem = oversized_certificate;
+    try std.testing.expectError(error.InvalidConfig, dtls.open(options, &session_id));
+    const oversized_payload = try home.arena.allocator().alloc(u8, 16 * 1024 + 1);
+    @memset(oversized_payload, 'x');
+    try std.testing.expectError(error.InvalidConfig, dtls.send(1, oversized_payload, 1_000));
+    try std.testing.expectError(error.InvalidConfig, dtls.send(1, "x", 0));
+    try std.testing.expectError(error.InvalidConfig, dtls.send(1, "x", 60_001));
+    var poll: h.DtlsPollResult = .{};
+    try std.testing.expectError(error.InvalidConfig, dtls.poll(1, 0, 51, 1, &poll));
+    try std.testing.expectError(error.InvalidConfig, dtls.poll(1, 0, 0, 0, &poll));
+    try std.testing.expectError(error.InvalidConfig, dtls.poll(1, 0, 0, 9, &poll));
+    try std.testing.expectError(error.InvalidConfig, dtls.close(1, 0));
+    try std.testing.expectError(error.InvalidConfig, dtls.close(1, 60_001));
+
+    // No listener exists at this path: valid requests fail as transport
+    // outages rather than being misreported as local configuration errors.
+    try std.testing.expectError(error.Transport, dtls.open(valid, &session_id));
+    try std.testing.expectError(error.Transport, dtls.send(1, "x", 1_000));
+    try std.testing.expectError(error.Transport, dtls.poll(1, 0, 0, 1, &poll));
+    try std.testing.expectError(error.Transport, dtls.close(1, 1_000));
+    var certificate: h.DtlsCertificate = undefined;
+    try std.testing.expectError(error.Transport, dtls.mintCertificate(&certificate));
+    try std.testing.expect(client.socket_unavailable);
+}
+
+test "dtls v2 decodes every close reason and releases live buffers on deinit" {
+    var home = TestHome.init();
+    defer home.deinit();
+    const socket = try DeviceTransportServer.path(&home);
+    const reasons = [_]struct { text: []const u8, value: h.DtlsCloseReason }{
+        .{ .text = "peer", .value = .peer },
+        .{ .text = "timeout", .value = .timeout },
+        .{ .text = "transport", .value = .transport },
+        .{ .text = "idle", .value = .idle },
+        .{ .text = "overflow", .value = .overflow },
+        .{ .text = "service_shutdown", .value = .service_shutdown },
+    };
+    var exchanges: [reasons.len + 1]DeviceTransportServer.Exchange = undefined;
+    for (reasons, 0..) |reason, index| {
+        exchanges[index] = .{ .reply = try std.fmt.allocPrint(home.arena.allocator(), "{{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"events\":[],\"latest_seq\":0,\"gap\":null,\"close_reason\":\"{s}\"}}", .{reason.text}) };
+    }
+    exchanges[reasons.len] = .{ .reply = "{\"v\":2,\"request_id\":1,\"protocol\":\"dtls\",\"ok\":true,\"certificate_pem_b64\":\"Q0VSVA==\",\"private_key_pem_b64\":\"S0VZ\"}" };
+    var server: DeviceTransportServer = undefined;
+    try server.start(socket, &exchanges);
+    defer server.deinit();
+    for (reasons) |reason| {
+        var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+        defer client.deinit();
+        var result: h.DtlsPollResult = .{};
+        try client.dtlsTransport().poll(1, 0, 0, 1, &result);
+        try std.testing.expectEqual(reason.value, result.close_reason.?);
+    }
+    {
+        var client = try runtime.TransportClient.init(std.testing.allocator, socket);
+        defer client.deinit();
+        var certificate: h.DtlsCertificate = undefined;
+        try client.dtlsTransport().mintCertificate(&certificate);
+        try std.testing.expectEqualStrings("CERT", certificate.certificate_pem);
+        try std.testing.expectEqual(@as(usize, 2), client.dtls_buffers.items.len);
+        // No subsequent DTLS call: deinit must zero and free both live buffers.
+    }
+    try server.finish();
+}
+
+test "smartthings setup and instance destinations are scoped to vendor UDP ports" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const rt = try home.start();
+    defer rt.deinit();
+    const interface = rt.discovery_interfaces[0].name;
+    try std.testing.expectEqual(@as(u16, 49154), runtime.integrationDefaultPort("smartthings"));
+
+    for ([_]u16{ 49152, 49154, 49160, 5684 }) |port| {
+        try rt.validateConfiguredDestination("smartthings", "192.0.2.50", port);
+        try rt.validateSetupDestinationForIntegration("smartthings", interface, "192.0.2.50", port);
+        try rt.discovery_engine.validateDestinationForIntegration("smartthings", .{
+            .protocol = .vendor_udp,
+            .interface = interface,
+            .address = "192.0.2.50",
+            .port = port,
+        });
+    }
+    for ([_]u16{ 80, 443, 49151, 49161 }) |port| {
+        try std.testing.expectError(error.InvalidConfig, rt.validateConfiguredDestination("smartthings", "192.0.2.50", port));
+        try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("smartthings", interface, "192.0.2.50", port));
+    }
+    try rt.validateConfiguredDestination("smartthings", "smartthings.local", 49154);
+    try rt.validateSetupDestinationForIntegration("smartthings", interface, "smartthings.local", 49154);
+    try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("smartthings", interface, "http://192.0.2.50", 49154));
+    try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("smartthings", interface, "localhost", 49154));
+    try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("smartthings", interface, "example.com", 49154));
+    try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("smartthings", interface, "8.8.8.8", 49154));
+    try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("smartthings", "wlan0", "192.0.2.50", 49154));
+
+    // Existing integrations retain their original HTTP/HTTPS policy and do
+    // not inherit the SmartThings vendor-UDP allowance.
+    try rt.validateConfiguredDestination("shelly", "192.0.2.50", 80);
+    try rt.validateConfiguredDestination("hue", "192.0.2.50", 443);
+    try rt.validateConfiguredDestination("somfy", "192.0.2.50", 8443);
+    try rt.validateSetupDestinationForIntegration("shelly", interface, "192.0.2.50", 80);
+    try std.testing.expectError(error.InvalidConfig, rt.validateConfiguredDestination("shelly", "192.0.2.50", 49154));
+    try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration("shelly", interface, "192.0.2.50", 49154));
+    try std.testing.expectError(error.ProtocolNotAllowed, rt.discovery_engine.validateDestinationForIntegration("shelly", .{
+        .protocol = .vendor_udp,
+        .interface = interface,
+        .address = "192.0.2.50",
+        .port = 49154,
+    }));
+}

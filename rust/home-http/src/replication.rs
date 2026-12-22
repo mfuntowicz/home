@@ -755,6 +755,12 @@ const DESCRIPTOR_KINDS: &[&str] = &[
     "power_draw",
     "power_flow",
     "energy_returned",
+    "machine_state",
+    "remaining_time",
+    "machine_action",
+    "wrinkle_prevention",
+    "sanitize",
+    "machine_remote_control",
 ];
 
 fn validate_descriptor(descriptor: &Descriptor) -> Result<(), ReplicationError> {

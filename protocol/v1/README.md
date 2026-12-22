@@ -16,6 +16,7 @@ There are no placeholder schemas or fixtures for undecided §7 messages. Every b
 - All v1 input schemas are strict. Consumers must reject `v != 1`, unknown envelope or frame kinds, unknown body fields, unknown command fields, unknown request fields, unknown rule fields, unknown enum values, malformed values, duplicate JSON keys, and non-UTF-8 payloads.
 - Within v1, documentation clarifications may change this README without changing wire behavior. Any change to a field name, field type, required field, enum value, unit, kind, status, endpoint shape, or size limit requires a new protocol version because strict consumers cannot ignore added or changed fields. Error `code` strings are opaque and may be extended without a version bump; the error shape and status mapping may not change without a version bump.
 - Schema and fixture changes must be accompanied by compatible Rust, Zig, and TypeScript fixture updates in the same change. A consumer that accepts a v1 fixture set the other consumers reject is incorrect.
+- **Approved v1 capability extension (2026-12-22):** the SmartThings appliance kinds `machine_state`, `remaining_time`, `machine_action`, `wrinkle_prevention`, `sanitize`, and `machine_remote_control` and the `seconds` descriptor unit are added to v1 by explicit owner decision, with Zig, Rust, TypeScript, and schema updates landed together. Remote-writable capability allowlists remain unchanged.
 
 ## Units and value encoding
 

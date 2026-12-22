@@ -39,10 +39,15 @@ path = "src/main.rs"
 #   Hyper's client feature would add an otherwise unused dependency.
 # - x509-cert: strict DER parsing of LAN device identities, instead of an
 #   ad-hoc parser. Both crates are already in the locked dependency graph.
+# - aws-lc-sys 0.48.0 with `ssl`: raw DTLS SSL/BIO FFI required for the OCF
+#   self-signed device transport, which rustls/aws-lc-rs does not expose.
+#   Alternatives: OpenSSL (forbidden by the AWS-LC-only policy) or a hand-rolled
+#   DTLS stack (worse). Shares the already locked aws-lc-sys 0.48.0 release.
 # Dev-only: jsonschema validates the shared protocol fixtures against the
 # normative schemas offline. p256 builds the test-only software WebAuthn
 # authenticator and is already in the webauthn-rs RustCrypto dependency graph.
 [dependencies]
+aws-lc-sys = { version = "0.48.0", features = ["ssl"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }

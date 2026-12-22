@@ -12,11 +12,15 @@ AI, the Space or the Internet.
 > Arduino VENTUNO Q (Ubuntu AArch64) verified the AArch64 builds/tests, io_uring
 > probe, measurement/restore runs, real Hue mDNS discovery + TLS identity
 > transport and Hue re-discovery of the reconnected bridge, real BlueZ
-> discovery, and a read-only Shelly Pro EM 50 driver boot (mDNS discovery,
+> discovery, a read-only Shelly Pro EM 50 driver boot (mDNS discovery,
 > two-channel signed power and energy observations over local HTTP port 80, no
-> writes). Physical Hue button pairing/actuation, a physical BLE battery
+> writes), and AWS-LC-only DTLS 1.2 self-signed-certificate handshakes with the
+> real Samsung dryer and washer plus authenticated `/oic/d` and `/oic/sec/acl`
+> reads (no writes), including the repo's AArch64 `home-http transport` v2
+> service. Physical Hue button pairing/actuation, a physical BLE battery
 > peripheral, Somfy/Daikin hardware, Shelly authentication/HTTPS/Pro3EM/role
-> mapping, NPU/GenieX and real HF Bucket export remain unverified. See
+> mapping, full SmartThings driver hardware actuation, NPU/GenieX and real HF
+> Bucket export remain unverified. See
 > [docs/hardware-matrix.md](docs/hardware-matrix.md) for the board evidence and
 > exact unverified items.
 
@@ -28,19 +32,21 @@ AI, the Space or the Internet.
 | `home-http local` | Rust | Axum/Tokio HTTPS dashboard, WebAuthn owner authentication, static Svelte assets, owner API and SSE live events. Binds loopback only. |
 | `home-http connect` | Rust | Separate OS identity, same binary. Outbound WSS to exactly one private Space over port 443, filtered replica, constrained command relay. Never binds an inbound listener. |
 | `home-http space` | Rust | Private Docker Space. HF OIDC login, disposable in-memory replica, command relay at `/v1/connect`. Cannot read board credentials or reach the house network. |
-| `home-http transport` | Rust | Dedicated outbound HTTP/TLS transport service for `homed` device drivers over a peer-UID-checked Unix socket. Binds no TCP listener; enforces destination/TLS identity policy. |
+| `home-http transport` | Rust | Dedicated outbound HTTP/TLS and SmartThings CoAP/DTLS transport service for `homed` device drivers over a peer-UID-checked Unix socket. Binds no TCP listener; enforces destination/TLS identity policy. |
 | UI | Svelte 5 / SvelteKit | One static build (`ui/build`) served by both Rust modes. |
 | Protocol | JSON v1 | `protocol/v1/` schemas and shared valid/invalid fixtures, normative for Zig, Rust and TypeScript. |
 | Storage | SQLite 3.55.0 | Vendored (`vendor/sqlite/`), WAL, `foreign_keys=ON`, `synchronous=FULL`, single writer thread. |
 
 Drivers live in `src/integrations/<id>/` and are discovered by directory
 membership at build time — no global registry file is edited to add a device.
-Release drivers are `hue`, `somfy`, `daikin`, `shelly` and `battery`; the
-`sample` driver under `tests/fixtures/integrations/` is a test fixture kept out
-of production builds. See [docs/add-a-driver.md](docs/add-a-driver.md).
+Release drivers are `hue`, `somfy`, `daikin`, `shelly`, `battery` and
+`smartthings`; the `sample` driver under `tests/fixtures/integrations/` is a test
+fixture kept out of production builds. See
+[docs/add-a-driver.md](docs/add-a-driver.md).
 
-Deterministic simulators for Hue (CLIP v2), Somfy TaHoma, Daikin and a
-file-driven BlueZ adapter make every test runnable without devices or network.
+Deterministic simulators/fakes for Hue (CLIP v2), Somfy TaHoma, Daikin,
+SmartThings (`src/integrations/smartthings/fixtures.zig`), Shelly and
+a file-driven BlueZ adapter make every test runnable without devices or network.
 Host performance and soak numbers are recorded separately in
 `docs/measurements.md`.
 
@@ -54,7 +60,7 @@ Host performance and soak numbers are recorded separately in
 | python3 | 3.15.3 | Stage exit scripts and the restore drill; `jsonschema` is required for the Rust fixture-validation dev tests. |
 | SQLite | 3.55.0 | Vendored amalgamation in `vendor/sqlite/` (source ID `2026-12-07 14:18:39 c63252be…`). SHA-256: `sqlite3.c` `d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a`, `sqlite3.h` `40f64c4288bb9ec835d5f8926bfcbb610e715af625d4041a4d82beaaa3945ed6`. |
 
-Rust TLS uses only `rustls` with `aws-lc-rs`; no other TLS backend is enabled.
+Rust HTTPS/WSS/OIDC TLS uses only `rustls` with `aws-lc-rs`; no OpenSSL or other TLS backend is enabled. SmartThings CoAP/DTLS uses the AWS-LC `aws-lc-sys` `ssl` (DTLS 1.2) API directly, with OCF root server verification and a self-signed client certificate. Building that feature requires bindgen/build libclang and a C++ compiler: on Ventuno set `CC=/usr/bin/gcc CXX=/usr/bin/clang++-20` and `LIBCLANG_PATH` to a directory containing `libclang.so` (the workspace links `libstdc++` via `rust/home-http/build.rs`).
 
 ## Quick start
 

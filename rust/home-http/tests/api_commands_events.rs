@@ -243,6 +243,176 @@ async fn color_temperature_requires_bounded_mired_integers_before_dispatch() {
 }
 
 #[tokio::test]
+async fn capability_extension_validates_seconds_actions_options_and_read_only_descriptors() {
+    const WASHER: &str = "washer-1";
+    const STATE: &str = "washer-1/main/machine_state";
+    const REMAINING: &str = "washer-1/main/remaining_time";
+    const ACTION: &str = "washer-1/main/machine_action";
+    const WRINKLE: &str = "washer-1/main/wrinkle_prevention";
+    const SANITIZE: &str = "washer-1/main/sanitize";
+    const REMOTE_CONTROL: &str = "washer-1/main/machine_remote_control";
+    const SECONDS: &str = "washer-1/main/seconds";
+    let base = |target: &str, kind: &str, unit: &str, access: &str| Descriptor {
+        target: target.to_string(),
+        device_id: WASHER.to_string(),
+        kind: kind.to_string(),
+        unit: unit.to_string(),
+        access: access.to_string(),
+        min: None,
+        max: None,
+        step: None,
+        precision: None,
+        enum_values: None,
+    };
+    let snapshot = snapshot_envelope(
+        "boot-6dd9",
+        "34",
+        vec![Device {
+            id: WASHER.to_string(),
+            instance_id: "samsung-1".to_string(),
+            name: "Washer".to_string(),
+            area_id: None,
+            available: true,
+        }],
+        vec![
+            Descriptor {
+                enum_values: Some(
+                    ["off", "ready", "delayed", "running", "paused", "finished", "error"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                ..base(STATE, "machine_state", "symbol", "read")
+            },
+            Descriptor {
+                min: Some(0),
+                max: Some(31_536_000),
+                step: Some(1),
+                precision: Some(0),
+                ..base(REMAINING, "remaining_time", "seconds", "read")
+            },
+            Descriptor {
+                enum_values: Some(
+                    ["start", "pause", "stop"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                ..base(ACTION, "machine_action", "symbol", "action")
+            },
+            base(WRINKLE, "wrinkle_prevention", "boolean", "read_write"),
+            base(SANITIZE, "sanitize", "boolean", "read_write"),
+            base(REMOTE_CONTROL, "machine_remote_control", "boolean", "read"),
+            // Unit validation is descriptor-driven: a writable seconds capability
+            // accepts bounded integers and rejects other JSON types before dispatch.
+            Descriptor {
+                min: Some(0),
+                max: Some(3_600),
+                step: Some(1),
+                precision: Some(0),
+                ..base(SECONDS, "brightness", "seconds", "read_write")
+            },
+        ],
+        vec![],
+    );
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let handler: FrameHandler = Arc::new(move |request, peer| {
+        if let EnvelopeBody::Command(command) = request.body {
+            peer.send(&result_envelope(&request.request_id, &command.command_id, "confirmed"));
+            tx.send(command).unwrap();
+        }
+    });
+    let mut env = TestEnv::new("api-capability-extension", handler).await;
+    env.connect_and_snapshot(Some(snapshot)).await;
+    let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
+    let post = async |id: &str, target: &str, value: Value| {
+        env.send_json(
+            Method::POST,
+            "/v1/commands",
+            Some(&session),
+            Some(command_json(id, target, value)),
+        )
+        .await
+    };
+
+    let (status, _, body) = post("seconds-valid", SECONDS, json!(120)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let command = commands.try_recv().expect("dispatched seconds command");
+    assert_eq!(command.target, SECONDS);
+    assert_eq!(command.value, TypedValue::Int(120));
+    wait_command_status(&env, &session, "seconds-valid", "confirmed").await;
+    env.clock.advance(300);
+    for (id, value) in [
+        ("seconds-low", json!(-1)),
+        ("seconds-high", json!(3_601)),
+        ("seconds-string", json!("120")),
+        ("seconds-null", json!(null)),
+    ] {
+        let (status, _, body) = post(id, SECONDS, value).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+        assert_error_shape(&body, "invalid_value");
+    }
+
+    for (id, action) in [
+        ("action-start", "start"),
+        ("action-pause", "pause"),
+        ("action-stop", "stop"),
+    ] {
+        let (status, _, body) = post(id, ACTION, json!(action)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{action}: {body}");
+        let command = commands.try_recv().expect("dispatched machine action");
+        assert_eq!(command.target, ACTION);
+        assert_eq!(command.value, TypedValue::Str(action.to_string()));
+        wait_command_status(&env, &session, id, "confirmed").await;
+        env.clock.advance(300);
+    }
+    for (id, value) in [
+        ("action-unknown", json!("spin")),
+        ("action-null", json!(null)),
+        ("action-bool", json!(true)),
+        ("action-int", json!(1)),
+    ] {
+        let (status, _, body) = post(id, ACTION, value).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+        assert_error_shape(&body, "invalid_value");
+    }
+
+    for (target, name) in [(WRINKLE, "wrinkle"), (SANITIZE, "sanitize")] {
+        for (suffix, value) in [("true", true), ("false", false)] {
+            let id = format!("{name}-{suffix}");
+            let (status, _, body) = post(&id, target, json!(value)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{id}: {body}");
+            let command = commands.try_recv().expect("dispatched boolean option");
+            assert_eq!(command.target, target);
+            assert_eq!(command.value, TypedValue::Bool(value));
+            wait_command_status(&env, &session, &id, "confirmed").await;
+            env.clock.advance(300);
+        }
+        for (suffix, value) in [
+            ("int", json!(1)),
+            ("string", json!("true")),
+            ("null", json!(null)),
+        ] {
+            let id = format!("{name}-bad-{suffix}");
+            let (status, _, body) = post(&id, target, value).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+            assert_error_shape(&body, "invalid_value");
+        }
+    }
+
+    for (id, target, value) in [
+        ("state-read-only", STATE, json!("running")),
+        ("remaining-read-only", REMAINING, json!(120)),
+        ("remote-control-read-only", REMOTE_CONTROL, json!(true)),
+    ] {
+        let (status, _, body) = post(id, target, value).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
+        assert_error_shape(&body, "forbidden");
+    }
+    assert!(commands.try_recv().is_err(), "invalid or read-only commands must not dispatch");
+}
+
+#[tokio::test]
 async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();

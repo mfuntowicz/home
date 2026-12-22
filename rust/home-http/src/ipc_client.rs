@@ -1291,6 +1291,12 @@ const DESCRIPTOR_KINDS: &[&str] = &[
     "power_draw",
     "power_flow",
     "energy_returned",
+    "machine_state",
+    "remaining_time",
+    "machine_action",
+    "wrinkle_prevention",
+    "sanitize",
+    "machine_remote_control",
 ];
 
 const ACCESS_VALUES: &[&str] = &["read", "read_write", "action"];

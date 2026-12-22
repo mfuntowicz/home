@@ -981,6 +981,136 @@ async fn remote_color_temperature_checks_mired_descriptor_before_relay() {
 }
 
 #[tokio::test]
+async fn capability_extension_kinds_are_not_remote_writable() {
+    const STATE: &str = "dev-1/main/machine_state";
+    const REMAINING: &str = "dev-1/main/remaining_time";
+    const ACTION: &str = "dev-1/main/machine_action";
+    const WRINKLE: &str = "dev-1/main/wrinkle_prevention";
+    const SANITIZE: &str = "dev-1/main/sanitize";
+    const REMOTE_CONTROL: &str = "dev-1/main/machine_remote_control";
+    let capabilities = [
+        (
+            STATE,
+            "machine_state",
+            "symbol",
+            "read",
+            Some(vec!["off", "ready", "delayed", "running", "paused", "finished", "error"]),
+            TypedValue::Str("running".to_string()),
+        ),
+        (
+            REMAINING,
+            "remaining_time",
+            "seconds",
+            "read",
+            None,
+            TypedValue::Int(120),
+        ),
+        (
+            ACTION,
+            "machine_action",
+            "symbol",
+            "action",
+            Some(vec!["start", "pause", "stop"]),
+            TypedValue::Str("start".to_string()),
+        ),
+        (
+            WRINKLE,
+            "wrinkle_prevention",
+            "boolean",
+            "read_write",
+            None,
+            TypedValue::Bool(true),
+        ),
+        (
+            SANITIZE,
+            "sanitize",
+            "boolean",
+            "read_write",
+            None,
+            TypedValue::Bool(false),
+        ),
+        (
+            REMOTE_CONTROL,
+            "machine_remote_control",
+            "boolean",
+            "read",
+            None,
+            TypedValue::Bool(true),
+        ),
+    ];
+    let env = TestEnv::with_config(|config| {
+        for (target, _, _, _, _, value) in &capabilities {
+            config.remote_targets.insert(
+                (*target).to_string(),
+                RemoteTargetPolicy::exact(vec![value.clone()]),
+            );
+        }
+    })
+    .await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    let (devices, mut descriptors, mut observations) = test_devices_and_descriptors();
+    for (target, kind, unit, access, enums, value) in capabilities {
+        let mut item = descriptor("dev-1", target, kind, unit, None, None, enums);
+        item.access = access.to_string();
+        if kind == "remaining_time" {
+            item.min = Some(0);
+            item.max = Some(31_536_000);
+        }
+        descriptors.push(item);
+        observations.push(Observation {
+            device_id: "dev-1".to_string(),
+            target: target.to_string(),
+            value,
+            quality: "confirmed".to_string(),
+            observed_utc_ms: 1_766_352_000_000,
+            revision: rev("1"),
+            desired: None,
+            pending_command_id: None,
+        });
+    }
+    send_frame(&mut board, &hello("boot-1", "1")).await;
+    send_frame(
+        &mut board,
+        &snapshot_part("capability-extension", 1, "boot-1", "1", devices, descriptors, observations),
+    )
+    .await;
+    send_frame(&mut board, &snapshot_end("capability-extension", "boot-1", "1", 1)).await;
+    assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Ack(_)));
+    let now = env.clock.now_ms() as i64;
+    send_frame(
+        &mut board,
+        &grant(
+            OWNER,
+            vec![STATE, REMAINING, ACTION, WRINKLE, SANITIZE, REMOTE_CONTROL],
+            now + 900_000,
+            now + 10_000,
+        ),
+    )
+    .await;
+
+    for (id, target, value) in [
+        ("state", STATE, serde_json::json!("running")),
+        ("remaining", REMAINING, serde_json::json!(120)),
+        ("action", ACTION, serde_json::json!("start")),
+        ("wrinkle", WRINKLE, serde_json::json!(true)),
+        ("sanitize", SANITIZE, serde_json::json!(false)),
+        ("remote-control", REMOTE_CONTROL, serde_json::json!(true)),
+    ] {
+        let mut request = lamp_command(id);
+        request["target"] = target.into();
+        request["value"] = value;
+        let (status, response) = env.post_command(&session, request, Some(ORIGIN)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{target}: {response}");
+        assert_eq!(response["code"], "forbidden");
+    }
+    match try_recv_frame(&mut board, Duration::from_millis(150)).await {
+        Some(Ok(frame)) => panic!("capability extension command must not relay: {frame:?}"),
+        _ => {}
+    }
+}
+
+#[tokio::test]
 async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live_deltas() {
     let env = TestEnv::new().await;
     let session = env.login().await;

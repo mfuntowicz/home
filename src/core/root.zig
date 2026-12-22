@@ -348,6 +348,7 @@ pub const Engine = struct {
             .power_draw,
             .power_flow,
             .energy_returned,
+            .remaining_time,
             .brightness,
             .color_temperature,
             .target_temperature,
@@ -637,6 +638,40 @@ test "observations coalesce replaceable measurements but preserve transitions an
     try testing.expectEqual(@as(bool, false), engine.state.capabilityById(motion).?.state.reported.?.boolean);
     try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(motion).?.state.revision);
     try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(button).?.state.revision);
+    try testing.expectEqual(@as(usize, 0), engine.observations.items.len);
+}
+
+test "remaining time coalesces while appliance transitions stay non-coalesced" {
+    const allocator = testing.allocator;
+    var engine = Engine.init(allocator, .{}, .{});
+    defer engine.deinit();
+    engine.clock = .{ .mono_ms = 100, .utc_ms = 1_000 };
+
+    const remaining = try addObservationFixture(&engine, .remaining_time);
+    try testing.expectEqual(EnqueueResult.queued, try engine.observe(remaining, .{ .integer = 3600 }, .confirmed, 100, .driver));
+    try testing.expectEqual(EnqueueResult.coalesced, try engine.observe(remaining, .{ .integer = 3599 }, .confirmed, 101, .driver));
+    try testing.expectEqual(EnqueueResult.coalesced, try engine.observe(remaining, .{ .integer = 3598 }, .confirmed, 102, .driver));
+    try testing.expectEqual(@as(usize, 1), engine.observations.items.len);
+    try testing.expectEqual(@as(u64, 2), engine.stats.observations_coalesced);
+
+    const transitions = [_]struct { kind: home.Kind, value: home.Value }{
+        .{ .kind = .machine_state, .value = .{ .symbol = "ready" } },
+        .{ .kind = .machine_action, .value = .{ .symbol = "start" } },
+        .{ .kind = .wrinkle_prevention, .value = .{ .boolean = true } },
+        .{ .kind = .sanitize, .value = .{ .boolean = true } },
+        .{ .kind = .machine_remote_control, .value = .{ .boolean = true } },
+    };
+    for (transitions) |entry| {
+        const capability = try addObservationFixture(&engine, entry.kind);
+        try testing.expectEqual(EnqueueResult.queued, try engine.observe(capability, entry.value, .confirmed, 103, .driver));
+        try testing.expectEqual(EnqueueResult.queued, try engine.observe(capability, entry.value, .confirmed, 104, .driver));
+    }
+    try testing.expectEqual(@as(usize, 1 + transitions.len * 2), engine.observations.items.len);
+    try testing.expectEqual(@as(u64, 2), engine.stats.observations_coalesced);
+
+    try engine.pump();
+    try testing.expectEqual(@as(i64, 3598), engine.state.capabilityById(remaining).?.state.reported.?.integer);
+    try testing.expectEqual(@as(u64, 1), engine.state.capabilityById(remaining).?.state.revision);
     try testing.expectEqual(@as(usize, 0), engine.observations.items.len);
 }
 

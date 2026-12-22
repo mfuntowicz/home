@@ -71,8 +71,8 @@ pub const MetricClass = enum { gauge, binary, cumulative, latest };
 pub fn classifyKind(kind: home.Kind) MetricClass {
     return switch (kind) {
         .energy, .energy_returned => .cumulative,
-        .power, .motion, .contact => .binary,
-        .rgb, .climate_mode, .fan_mode, .button, .cover_action => .latest,
+        .power, .motion, .contact, .wrinkle_prevention, .sanitize, .machine_remote_control => .binary,
+        .rgb, .climate_mode, .fan_mode, .button, .cover_action, .machine_state, .machine_action => .latest,
         else => .gauge,
     };
 }
@@ -1764,4 +1764,10 @@ test "metric classification matches catalog semantics" {
     try std.testing.expectEqual(MetricClass.binary, classifyKind(.contact));
     try std.testing.expectEqual(MetricClass.latest, classifyKind(.climate_mode));
     try std.testing.expectEqual(MetricClass.latest, classifyKind(.rgb));
+    try std.testing.expectEqual(MetricClass.gauge, classifyKind(.remaining_time));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.machine_state));
+    try std.testing.expectEqual(MetricClass.latest, classifyKind(.machine_action));
+    try std.testing.expectEqual(MetricClass.binary, classifyKind(.wrinkle_prevention));
+    try std.testing.expectEqual(MetricClass.binary, classifyKind(.sanitize));
+    try std.testing.expectEqual(MetricClass.binary, classifyKind(.machine_remote_control));
 }

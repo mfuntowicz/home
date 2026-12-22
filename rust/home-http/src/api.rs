@@ -2131,8 +2131,15 @@ fn is_hvac_target(target: &str, descriptor: Option<&Descriptor>) -> bool {
         || lower.contains("fan_mode")
 }
 
+const MACHINE_ACTION_VALUES: &[&str] = &["start", "pause", "stop"];
+
 fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result<(), ApiError> {
-    if descriptor.access == "read" {
+    if descriptor.access == "read"
+        || matches!(
+            descriptor.kind.as_str(),
+            "remaining_time" | "machine_state" | "machine_remote_control"
+        )
+    {
         return Err(ApiError::forbidden(
             "The principal is not allowed to perform this operation.",
         ));
@@ -2141,7 +2148,7 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
     let valid = match unit {
         "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "mired" | "lux" | "Wh" => match value {
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" => match value {
             TypedValue::Int(number) => {
                 let min_ok = descriptor.min.map(|min| *number >= min).unwrap_or(true);
                 let max_ok = descriptor.max.map(|max| *number <= max).unwrap_or(true);
@@ -2160,7 +2167,21 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
         },
         _ => false,
     };
-    if valid {
+    let kind_valid = match descriptor.kind.as_str() {
+        "machine_action" => match value {
+            TypedValue::Str(symbol) => {
+                MACHINE_ACTION_VALUES.contains(&symbol.as_str())
+                    && descriptor
+                        .enum_values
+                        .as_ref()
+                        .is_none_or(|values| values.contains(symbol))
+            }
+            _ => false,
+        },
+        "wrinkle_prevention" | "sanitize" => matches!(value, TypedValue::Bool(_)),
+        _ => true,
+    };
+    if valid && kind_valid {
         Ok(())
     } else {
         Err(ApiError::invalid_value("The capability value is invalid."))

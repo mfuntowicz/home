@@ -12,6 +12,9 @@ const expected_kind_names = [_][]const u8{
     "cover_position",    "cover_action",
     "energy",            "power_draw",
     "power_flow",        "energy_returned",
+    "machine_state",     "remaining_time",
+    "machine_action",    "wrinkle_prevention",
+    "sanitize",          "machine_remote_control",
 };
 
 test "Kind catalog exactly contains the required semantic types" {
@@ -88,6 +91,80 @@ test "descriptors carry unit access bounds precision control and policies" {
     try std.testing.expectEqualStrings("stop", cover_action.enum_symbols[2]);
 }
 
+test "appliance descriptors carry exact units symbols bounds and policies" {
+    const machine_state = h.descriptor(.machine_state);
+    try std.testing.expectEqual(h.Kind.machine_state, machine_state.kind);
+    try std.testing.expectEqual(h.Unit.none, machine_state.unit);
+    try std.testing.expectEqual(h.Access.read, machine_state.access);
+    try std.testing.expectEqual(h.Control.none, machine_state.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, machine_state.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), machine_state.freshness_policy.max_age_ms);
+    try std.testing.expect(machine_state.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(machine_state.min == null);
+    try std.testing.expect(machine_state.max == null);
+    try std.testing.expect(machine_state.step == null);
+    try std.testing.expectEqual(@as(u8, 0), machine_state.precision);
+    const machine_states = [_][]const u8{ "off", "ready", "delayed", "running", "paused", "finished", "error" };
+    try std.testing.expectEqual(machine_states.len, machine_state.enum_symbols.len);
+    for (machine_state.enum_symbols, machine_states) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const remaining_time = h.descriptor(.remaining_time);
+    try std.testing.expectEqual(h.Kind.remaining_time, remaining_time.kind);
+    try std.testing.expectEqual(h.Unit.seconds, remaining_time.unit);
+    try std.testing.expectEqual(h.Access.read, remaining_time.access);
+    try std.testing.expectEqual(@as(?i64, 0), remaining_time.min);
+    try std.testing.expectEqual(@as(?i64, 31_536_000), remaining_time.max);
+    try std.testing.expectEqual(@as(?i64, 1), remaining_time.step);
+    try std.testing.expectEqual(@as(u8, 0), remaining_time.precision);
+    try std.testing.expectEqual(h.Control.none, remaining_time.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, remaining_time.history_policy);
+    try std.testing.expectEqual(@as(?u64, 120_000), remaining_time.freshness_policy.max_age_ms);
+    try std.testing.expect(remaining_time.freshness_policy.stale_on_missed_poll);
+
+    const machine_action = h.descriptor(.machine_action);
+    try std.testing.expectEqual(h.Kind.machine_action, machine_action.kind);
+    try std.testing.expectEqual(h.Unit.none, machine_action.unit);
+    try std.testing.expectEqual(h.Access.action, machine_action.access);
+    try std.testing.expectEqual(h.Control.button, machine_action.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.none, machine_action.history_policy);
+    try std.testing.expectEqual(@as(?u64, null), machine_action.freshness_policy.max_age_ms);
+    try std.testing.expect(machine_action.freshness_policy.stale_on_missed_poll);
+    try std.testing.expect(machine_action.min == null);
+    try std.testing.expect(machine_action.max == null);
+    try std.testing.expect(machine_action.step == null);
+    const machine_actions = [_][]const u8{ "start", "pause", "stop" };
+    try std.testing.expectEqual(machine_actions.len, machine_action.enum_symbols.len);
+    for (machine_action.enum_symbols, machine_actions) |actual, expected| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const wrinkle_prevention = h.descriptor(.wrinkle_prevention);
+    try std.testing.expectEqual(h.Unit.none, wrinkle_prevention.unit);
+    try std.testing.expectEqual(h.Access.read_write, wrinkle_prevention.access);
+    try std.testing.expectEqual(h.Control.switch_toggle, wrinkle_prevention.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, wrinkle_prevention.history_policy);
+    try std.testing.expectEqual(@as(?u64, 60_000), wrinkle_prevention.freshness_policy.max_age_ms);
+    try std.testing.expect(wrinkle_prevention.freshness_policy.stale_on_missed_poll);
+
+    const sanitize = h.descriptor(.sanitize);
+    try std.testing.expectEqual(h.Unit.none, sanitize.unit);
+    try std.testing.expectEqual(h.Access.read_write, sanitize.access);
+    try std.testing.expectEqual(h.Control.switch_toggle, sanitize.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, sanitize.history_policy);
+    try std.testing.expectEqual(@as(?u64, 60_000), sanitize.freshness_policy.max_age_ms);
+    try std.testing.expect(sanitize.freshness_policy.stale_on_missed_poll);
+
+    const machine_remote_control = h.descriptor(.machine_remote_control);
+    try std.testing.expectEqual(h.Unit.none, machine_remote_control.unit);
+    try std.testing.expectEqual(h.Access.read, machine_remote_control.access);
+    try std.testing.expectEqual(h.Control.none, machine_remote_control.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, machine_remote_control.history_policy);
+    try std.testing.expectEqual(@as(?u64, 60_000), machine_remote_control.freshness_policy.max_age_ms);
+    try std.testing.expect(machine_remote_control.freshness_policy.stale_on_missed_poll);
+}
+
 test "temperature percentages and energy use explicit wire units" {
     try std.testing.expectEqual(@as(i64, 212), try h.celsiusToTenths(21.2));
     try std.testing.expectEqual(@as(i64, 50), try h.percentageFromRatio(0.5));
@@ -136,6 +213,33 @@ test "value validation enforces descriptor shape bounds symbols and steps" {
     try std.testing.expectError(error.InvalidType, h.validateValue(.button, .{ .boolean = false }));
 }
 
+test "appliance values validate symbols booleans and seconds bounds" {
+    for ([_][]const u8{ "off", "ready", "delayed", "running", "paused", "finished", "error" }) |symbol| {
+        try h.validateValue(.machine_state, .{ .symbol = symbol });
+    }
+    for ([_][]const u8{ "start", "pause", "stop" }) |symbol| {
+        try h.validateValue(.machine_action, .{ .symbol = symbol });
+    }
+    try h.validateValue(.remaining_time, .{ .integer = 0 });
+    try h.validateValue(.remaining_time, .{ .integer = 3600 });
+    try h.validateValue(.remaining_time, .{ .integer = 31_536_000 });
+    try h.validateValue(.wrinkle_prevention, .{ .boolean = true });
+    try h.validateValue(.wrinkle_prevention, .{ .boolean = false });
+    try h.validateValue(.sanitize, .{ .boolean = true });
+    try h.validateValue(.machine_remote_control, .{ .boolean = false });
+
+    try std.testing.expectError(error.UnknownSymbol, h.validateValue(.machine_state, .{ .symbol = "OFF" }));
+    try std.testing.expectError(error.UnknownSymbol, h.validateValue(.machine_action, .{ .symbol = "open" }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.machine_state, .{ .integer = 0 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.machine_action, .{ .boolean = true }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.remaining_time, .{ .integer = -1 }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.remaining_time, .{ .integer = 31_536_001 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.remaining_time, .{ .boolean = true }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.wrinkle_prevention, .{ .integer = 1 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.sanitize, .{ .symbol = "on" }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.machine_remote_control, .{ .integer = 1 }));
+}
+
 test "tampered descriptors are rejected by canonical catalog validation" {
     var desc = h.descriptor(.brightness);
     desc.max = 200;
@@ -160,6 +264,30 @@ test "tampered descriptors are rejected by canonical catalog validation" {
     desc = h.descriptor(.power);
     desc.freshness_policy.stale_on_missed_poll = false;
     try std.testing.expectError(error.InvalidFreshnessPolicy, desc.validate());
+
+    desc = h.descriptor(.remaining_time);
+    desc.unit = .none;
+    try std.testing.expectError(error.InvalidUnit, desc.validate());
+
+    desc = h.descriptor(.remaining_time);
+    desc.max = 31_536_001;
+    try std.testing.expectError(error.InvalidBounds, desc.validate());
+
+    desc = h.descriptor(.machine_state);
+    desc.enum_symbols = &[_][]const u8{ "off", "ready" };
+    try std.testing.expectError(error.InvalidSymbols, desc.validate());
+
+    desc = h.descriptor(.machine_action);
+    desc.history_policy = .changes;
+    try std.testing.expectError(error.InvalidHistoryPolicy, desc.validate());
+
+    desc = h.descriptor(.wrinkle_prevention);
+    desc.freshness_policy.max_age_ms = 120_000;
+    try std.testing.expectError(error.InvalidFreshnessPolicy, desc.validate());
+
+    desc = h.descriptor(.machine_remote_control);
+    desc.default_control = .switch_toggle;
+    try std.testing.expectError(error.InvalidDefaultControl, desc.validate());
 }
 
 test "canonical validation compares enum content rather than slice identity" {

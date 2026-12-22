@@ -48,6 +48,7 @@ const NUMERIC_KINDS: Partial<Record<DescriptorKind, true>> = {
   power_draw: true,
   power_flow: true,
   energy_returned: true,
+  remaining_time: true,
 };
 
 const NUMERIC_UNITS: Record<string, true> = {
@@ -55,13 +56,19 @@ const NUMERIC_UNITS: Record<string, true> = {
   tenths_c: true,
   lux: true,
   Wh: true,
+  seconds: true,
 };
 
 const BOOLEAN_KINDS: Partial<Record<DescriptorKind, true>> = {
   power: true,
   motion: true,
   contact: true,
+  wrinkle_prevention: true,
+  sanitize: true,
+  machine_remote_control: true,
 };
+
+const MACHINE_ACTIONS: readonly string[] = ["start", "pause", "stop"];
 
 const SLIDER_KINDS: Partial<Record<DescriptorKind, true>> = {
   brightness: true,
@@ -90,7 +97,47 @@ const KIND_LABELS: Record<DescriptorKind, string> = {
   power_draw: "Power draw",
   power_flow: "Power flow",
   energy_returned: "Returned energy",
+  machine_state: "Machine state",
+  remaining_time: "Remaining time",
+  machine_action: "Machine action",
+  wrinkle_prevention: "Wrinkle prevention",
+  sanitize: "Sanitize",
+  machine_remote_control: "Machine remote control",
 };
+
+function friendlyEnumText(value: string): string {
+  const spaced = value
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (spaced.length === 0) {
+    return value;
+  }
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function formatDurationSeconds(value: number): string {
+  if (!Number.isFinite(value) || !Number.isInteger(value)) {
+    return `${value} s`;
+  }
+  if (value < 0) {
+    return `${value} s`;
+  }
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  const seconds = value % 60;
+  const parts: string[] = [];
+  if (hours > 0) {
+    parts.push(`${hours} h`);
+  }
+  if (minutes > 0) {
+    parts.push(`${minutes} min`);
+  }
+  if (seconds > 0 || parts.length === 0) {
+    parts.push(`${seconds} s`);
+  }
+  return parts.join(" ");
+}
 
 function isNumericDescriptor(descriptor: Descriptor): boolean {
   return (
@@ -159,6 +206,15 @@ export function formatApiValue(
     }
     return value ? "On" : "Off";
   }
+  if (
+    typeof value === "string" &&
+    (descriptor.kind === "machine_state" ||
+      (descriptor.access === "read" &&
+        descriptor.enum_values !== undefined &&
+        descriptor.enum_values.length > 0))
+  ) {
+    return friendlyEnumText(value);
+  }
   if (Array.isArray(value)) {
     return `rgb(${value[0]}, ${value[1]}, ${value[2]})`;
   }
@@ -172,6 +228,8 @@ export function formatApiValue(
         return `${value} lx`;
       case "Wh":
         return `${value} Wh`;
+      case "seconds":
+        return formatDurationSeconds(value);
       default:
         return descriptor.unit === "symbol"
           ? String(value)
@@ -288,9 +346,11 @@ export function buildControlView(
     buttonLabel:
       descriptor.kind === "cover_action"
         ? "Run cover action"
-        : descriptor.kind === "button"
-          ? "Press button"
-          : "Run action",
+        : descriptor.kind === "machine_action"
+          ? "Run machine action"
+          : descriptor.kind === "button"
+            ? "Press button"
+            : "Run action",
   };
   if (descriptor.min !== undefined) {
     view.min = descriptor.min;
@@ -306,6 +366,8 @@ export function buildControlView(
   }
   if (descriptor.enum_values !== undefined) {
     view.enumValues = [...descriptor.enum_values];
+  } else if (descriptor.kind === "machine_action") {
+    view.enumValues = [...MACHINE_ACTIONS];
   }
   return view;
 }

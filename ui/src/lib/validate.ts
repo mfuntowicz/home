@@ -108,6 +108,12 @@ const DESCRIPTOR_KINDS: readonly DescriptorKind[] = [
   "power_draw",
   "power_flow",
   "energy_returned",
+  "machine_state",
+  "remaining_time",
+  "machine_action",
+  "wrinkle_prevention",
+  "sanitize",
+  "machine_remote_control",
 ];
 
 const TRANSPORTS = ["mdns", "ssdp", "ble", "vendor", "manual"] as const;
