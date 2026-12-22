@@ -229,15 +229,24 @@ The Rust service is configured entirely by environment (see
   [hardware-matrix.md](hardware-matrix.md) for the vendor-leaf trust limitation.
 - connect mode: `HOME_HTTP_SPACE_WSS_URL` (must be `wss://…/v1/connect` on port
   443), `HOME_HTTP_REMOTE_SOCKET`, `HOME_HTTP_INSTANCE_ID`,
+  `HOME_HTTP_FORWARDED_USER` (sent as `x-forwarded-user` on the WSS upgrade;
+  falls back to `HOME_HTTP_INSTANCE_ID` when unset/empty),
   `HOME_HTTP_HF_TOKEN`/`HOME_HTTP_HF_TOKEN_FILE`,
   `HOME_HTTP_DEVICE_CREDENTIAL`/`HOME_HTTP_DEVICE_CREDENTIAL_FILE`,
   `HOME_HTTP_SPACE_CA_FILE`.
 - space mode: `HOME_HTTP_SPACE_ADDR`, `HOME_HTTP_SPACE_HOST`,
   `HOME_HTTP_SPACE_ORIGIN`, `HOME_HTTP_STATIC_DIR`,
+  `HOME_HTTP_SPACE_BEHIND_INGRESS` (default `false`; `true`/`1`/`yes` skips
+  local TLS and serves plain HTTP only behind the trusted HF TLS ingress, never
+  expose the plain listener directly; unknown/empty values fail startup),
   `HOME_HTTP_DEVICE_CREDENTIAL`/`_FILE`, `HOME_HTTP_REMOTE_CONTROL_ENABLED`,
   `HOME_HTTP_REMOTE_TARGETS_FILE`, `HOME_HTTP_FORWARDED_IDENTITY_HEADER`,
-  `HOME_HTTP_TLS_CERT_FILE`, `HOME_HTTP_TLS_KEY_FILE`,
-  `HOME_HTTP_OIDC_ISSUER`, `HOME_HTTP_OIDC_CLIENT_ID`,
+  `HOME_HTTP_TLS_CERT_FILE`, `HOME_HTTP_TLS_KEY_FILE` (and inline
+  `HOME_HTTP_TLS_CERT_PEM`/`HOME_HTTP_TLS_KEY_PEM`; required by the default TLS
+  1.3 listener and skipped only when `HOME_HTTP_SPACE_BEHIND_INGRESS=true`),
+  `HOME_HTTP_OIDC_ISSUER` (falls back to HF-injected `OPENID_PROVIDER_URL`),
+  `HOME_HTTP_OIDC_CLIENT_ID` (falls back to HF-injected `OAUTH_CLIENT_ID`;
+  explicit `HOME_HTTP_OIDC_*` values take precedence),
   `HOME_HTTP_OIDC_REDIRECT_URI`, `HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT`,
   `HOME_HTTP_OIDC_TOKEN_ENDPOINT`, `HOME_HTTP_OIDC_JWKS_URI`,
   `HOME_HTTP_OIDC_ALLOWED_IDENTITIES` (comma-separated `issuer|subject|principal`
@@ -246,6 +255,15 @@ The Rust service is configured entirely by environment (see
   [Space example](space.md#environment-space)),
   `HOME_HTTP_HF_SPACE_OWNER`, `HOME_HTTP_HF_SPACE_NAME`,
   `HOME_HTTP_HF_API_BASE`.
+
+Private HF Docker Spaces use `sdk: docker`, `app_port: 7860` and
+`hf_oauth: true` (HF injects `OAUTH_CLIENT_ID` and `OPENID_PROVIDER_URL`) and
+require `HOME_HTTP_SPACE_HOST`, `HOME_HTTP_HF_SPACE_OWNER`,
+`HOME_HTTP_HF_SPACE_NAME`, the device credential, the OIDC allowed identities
+and the remaining OIDC endpoint/redirect settings. Set
+`HOME_HTTP_SPACE_BEHIND_INGRESS=true` only behind the HF TLS ingress; the
+board connector still requires TLS 1.3 to the HF edge. See
+[space.md](space.md#hugging-face-space-settings).
 
 No example file in `deploy/` contains a real credential; placeholders are
 marked `REPLACE`.

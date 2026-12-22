@@ -165,6 +165,7 @@ pub struct SpaceConfig {
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
     pub device_credential: String,
+    pub behind_ingress: bool,
     pub remote_control_enabled: bool,
     pub remote_targets: HashMap<String, RemoteTargetPolicy>,
     pub session_ttl_ms: u64,
@@ -191,6 +192,7 @@ impl SpaceConfig {
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             device_credential: String::new(),
+            behind_ingress: false,
             remote_control_enabled: false,
             remote_targets: HashMap::new(),
             session_ttl_ms: DEFAULT_SESSION_TTL_MS,
@@ -234,6 +236,7 @@ impl fmt::Debug for SpaceConfig {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
             .field("device_credential", &"[redacted]")
+            .field("behind_ingress", &self.behind_ingress)
             .field("remote_control_enabled", &self.remote_control_enabled)
             .field("remote_targets", &self.remote_targets.len())
             .finish()
@@ -2519,6 +2522,37 @@ fn env_optional(name: &'static str) -> Result<Option<String>, SpaceError> {
     }
 }
 
+fn env_exact(name: &'static str) -> Result<Option<String>, SpaceError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(SpaceError::Config("environment variable is not UTF-8")),
+    }
+}
+
+fn parse_behind_ingress(value: Option<&str>) -> Result<bool, SpaceError> {
+    match value {
+        None => Ok(false),
+        Some(raw)
+            if raw.eq_ignore_ascii_case("true")
+                || raw.eq_ignore_ascii_case("yes")
+                || raw == "1" =>
+        {
+            Ok(true)
+        }
+        Some(raw)
+            if raw.eq_ignore_ascii_case("false")
+                || raw.eq_ignore_ascii_case("no")
+                || raw == "0" =>
+        {
+            Ok(false)
+        }
+        Some(_) => Err(SpaceError::Config(
+            "HOME_HTTP_SPACE_BEHIND_INGRESS must be true, false, 1, 0, yes or no",
+        )),
+    }
+}
+
 fn env_secret(value_name: &'static str, file_name: &'static str) -> Result<String, SpaceError> {
     if let Some(value) = env_optional(value_name)? {
         return Ok(value);
@@ -2560,16 +2594,32 @@ fn space_tls_config(
     Ok(tls::server_config(&cert, &key)?)
 }
 
-fn oidc_config_from_env() -> Result<OidcConfig, SpaceError> {
+fn oidc_config_from_lookup(
+    get: impl Fn(&'static str) -> Result<Option<String>, SpaceError>,
+) -> Result<OidcConfig, SpaceError> {
+    let required = |name: &'static str| -> Result<String, SpaceError> {
+        get(name)?
+            .filter(|value| !value.is_empty())
+            .ok_or(SpaceError::MissingEnv(name))
+    };
+    let required_or_fallback =
+        |primary: &'static str, fallback: &'static str| -> Result<String, SpaceError> {
+            match get(primary)?.filter(|value| !value.is_empty()) {
+                Some(value) => Ok(value),
+                None => get(fallback)?
+                    .filter(|value| !value.is_empty())
+                    .ok_or(SpaceError::MissingEnv(primary)),
+            }
+        };
     let mut config = OidcConfig::new(
-        env_required("HOME_HTTP_OIDC_ISSUER")?,
-        env_required("HOME_HTTP_OIDC_CLIENT_ID")?,
-        env_required("HOME_HTTP_OIDC_REDIRECT_URI")?,
-        env_required("HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT")?,
-        env_required("HOME_HTTP_OIDC_TOKEN_ENDPOINT")?,
-        env_required("HOME_HTTP_OIDC_JWKS_URI")?,
+        required_or_fallback("HOME_HTTP_OIDC_ISSUER", "OPENID_PROVIDER_URL")?,
+        required_or_fallback("HOME_HTTP_OIDC_CLIENT_ID", "OAUTH_CLIENT_ID")?,
+        required("HOME_HTTP_OIDC_REDIRECT_URI")?,
+        required("HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT")?,
+        required("HOME_HTTP_OIDC_TOKEN_ENDPOINT")?,
+        required("HOME_HTTP_OIDC_JWKS_URI")?,
     );
-    let identities = env_required("HOME_HTTP_OIDC_ALLOWED_IDENTITIES")?;
+    let identities = required("HOME_HTTP_OIDC_ALLOWED_IDENTITIES")?;
     for entry in identities.split(',') {
         let mut parts = entry.split('|');
         let issuer = parts.next().map(str::trim).filter(|v| !v.is_empty());
@@ -2589,6 +2639,10 @@ fn oidc_config_from_env() -> Result<OidcConfig, SpaceError> {
     Ok(config)
 }
 
+fn oidc_config_from_env() -> Result<OidcConfig, SpaceError> {
+    oidc_config_from_lookup(env_optional)
+}
+
 fn space_config_from_env() -> Result<(SpaceConfig, String, String, String), SpaceError> {
     let static_dir = env_optional("HOME_HTTP_STATIC_DIR")?.unwrap_or_else(|| "ui/build".to_string());
     let listen = env_optional("HOME_HTTP_SPACE_ADDR")?.unwrap_or_else(|| "0.0.0.0:7860".to_string());
@@ -2603,6 +2657,9 @@ fn space_config_from_env() -> Result<(SpaceConfig, String, String, String), Spac
         .allow_host(host.clone())
         .allow_origin(origin.clone());
     config.device_credential = credential;
+    config.behind_ingress = parse_behind_ingress(
+        env_exact("HOME_HTTP_SPACE_BEHIND_INGRESS")?.as_deref(),
+    )?;
     config.remote_control_enabled = env_optional("HOME_HTTP_REMOTE_CONTROL_ENABLED")?
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
@@ -2667,8 +2724,13 @@ pub async fn run() -> Result<(), SpaceError> {
     let listen_addr: SocketAddr = listen
         .parse()
         .map_err(|_| SpaceError::InvalidListen(listen.clone()))?;
-    let tls_config = space_tls_config(env_optional)?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let behind_ingress = config.behind_ingress;
+    let acceptor = if behind_ingress {
+        None
+    } else {
+        let tls_config = space_tls_config(env_optional)?;
+        Some(TlsAcceptor::from(Arc::new(tls_config)))
+    };
     let tcp = TcpListener::bind(listen_addr).await?;
 
     let oidc_config = oidc_config_from_env()?;
@@ -2689,11 +2751,21 @@ pub async fn run() -> Result<(), SpaceError> {
     let clock: Arc<dyn Clock> = Arc::new(crate::replication::SystemClock);
     let state = SpaceState::new(config, oidc, verifier, clock);
     let router = build_router(state);
-    let listener = TlsListener::new(tcp, acceptor);
-    tracing::info!(addr = %listen_addr, "Space HTTPS listener bound");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if let Some(acceptor) = acceptor {
+        let listener = TlsListener::new(tcp, acceptor);
+        tracing::info!(addr = %listen_addr, "Space HTTPS listener bound");
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    } else {
+        tracing::warn!(
+            addr = %listen_addr,
+            "Space trusted ingress mode active: serving plain HTTP behind the TLS-terminating ingress; never expose this listener directly"
+        );
+        axum::serve(tcp, router)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
     Ok(())
 }
 
@@ -2779,5 +2851,135 @@ mod tests {
         assert!(matches!(tls_config(&[CERT, KEY, CERT_FILE, KEY_FILE]), Err(SpaceError::Config(_))));
         assert!(matches!(tls_config(&[CERT, (KEY.0, "invalid secret")]), Err(SpaceError::Tls(_))));
         assert!(matches!(tls_config(&[(CERT.0, "not a certificate"), KEY]), Err(SpaceError::Tls(_))));
+    }
+
+    #[test]
+    fn behind_ingress_parses_strictly_and_defaults_off() {
+        assert!(!parse_behind_ingress(None).unwrap());
+        for value in ["true", "TRUE", "TrUe", "1", "yes", "YES", "Yes"] {
+            assert!(parse_behind_ingress(Some(value)).unwrap(), "{value}");
+        }
+        for value in ["false", "FALSE", "False", "0", "no", "NO", "No"] {
+            assert!(!parse_behind_ingress(Some(value)).unwrap(), "{value}");
+        }
+        for value in ["", " ", "on", "off", "2", "y", "n", " true", "true "] {
+            assert!(
+                matches!(parse_behind_ingress(Some(value)), Err(SpaceError::Config(_))),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn space_config_defaults_to_tls_and_missing_tls_pair_fails_closed() {
+        let config = SpaceConfig::new("ui/build");
+        assert!(!config.behind_ingress);
+        assert!(matches!(
+            tls_config(&[]),
+            Err(SpaceError::MissingEnv("HOME_HTTP_TLS_CERT_FILE"))
+        ));
+    }
+
+    fn oidc_vars(
+        extra: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut vars = vec![
+            (
+                "HOME_HTTP_OIDC_REDIRECT_URI",
+                "https://space.test/v1/auth/callback",
+            ),
+            (
+                "HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT",
+                "https://issuer.test/oauth/authorize",
+            ),
+            (
+                "HOME_HTTP_OIDC_TOKEN_ENDPOINT",
+                "https://issuer.test/oauth/token",
+            ),
+            ("HOME_HTTP_OIDC_JWKS_URI", "https://issuer.test/oauth/jwks"),
+            (
+                "HOME_HTTP_OIDC_ALLOWED_IDENTITIES",
+                "https://issuer.test|subject-1|local-owner",
+            ),
+        ];
+        vars.extend(extra);
+        vars
+    }
+
+    fn oidc_config_from_vars(
+        vars: &[(&'static str, &'static str)],
+    ) -> Result<OidcConfig, SpaceError> {
+        oidc_config_from_lookup(|name| {
+            Ok(vars
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned()))
+        })
+    }
+
+    #[test]
+    fn oidc_uses_hf_fallbacks_and_explicit_values_take_precedence() {
+        let mut vars = oidc_vars([
+            ("OPENID_PROVIDER_URL", "https://platform-issuer.test"),
+            ("OAUTH_CLIENT_ID", "platform-client"),
+        ]);
+        let from_hf = oidc_config_from_vars(&vars).unwrap();
+        assert_eq!(from_hf.issuer, "https://platform-issuer.test");
+        assert_eq!(from_hf.client_id, "platform-client");
+
+        vars.extend([
+            ("HOME_HTTP_OIDC_ISSUER", "https://explicit-issuer.test"),
+            ("HOME_HTTP_OIDC_CLIENT_ID", "explicit-client"),
+        ]);
+        let explicit = oidc_config_from_vars(&vars).unwrap();
+        assert_eq!(explicit.issuer, "https://explicit-issuer.test");
+        assert_eq!(explicit.client_id, "explicit-client");
+    }
+
+    #[test]
+    fn oidc_missing_fallbacks_and_other_required_vars_fail_closed() {
+        let vars = oidc_vars([]);
+        assert!(matches!(
+            oidc_config_from_vars(&vars),
+            Err(SpaceError::MissingEnv("HOME_HTTP_OIDC_ISSUER"))
+        ));
+
+        let vars = oidc_vars([
+            ("HOME_HTTP_OIDC_ISSUER", ""),
+            ("OPENID_PROVIDER_URL", ""),
+        ]);
+        assert!(matches!(
+            oidc_config_from_vars(&vars),
+            Err(SpaceError::MissingEnv("HOME_HTTP_OIDC_ISSUER"))
+        ));
+
+        let vars = oidc_vars([("HOME_HTTP_OIDC_ISSUER", "https://issuer.test")]);
+        assert!(matches!(
+            oidc_config_from_vars(&vars),
+            Err(SpaceError::MissingEnv("HOME_HTTP_OIDC_CLIENT_ID"))
+        ));
+
+        for missing in [
+            "HOME_HTTP_OIDC_REDIRECT_URI",
+            "HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT",
+            "HOME_HTTP_OIDC_TOKEN_ENDPOINT",
+            "HOME_HTTP_OIDC_JWKS_URI",
+            "HOME_HTTP_OIDC_ALLOWED_IDENTITIES",
+        ] {
+            let vars: Vec<_> = oidc_vars([
+                ("OPENID_PROVIDER_URL", "https://platform-issuer.test"),
+                ("OAUTH_CLIENT_ID", "platform-client"),
+            ])
+            .into_iter()
+            .filter(|(key, _)| *key != missing)
+            .collect();
+            assert!(
+                matches!(
+                    oidc_config_from_vars(&vars),
+                    Err(SpaceError::MissingEnv(name)) if name == missing
+                ),
+                "missing {missing}"
+            );
+        }
     }
 }

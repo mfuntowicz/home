@@ -5,8 +5,11 @@
 #   docker build -f deploy/space/Dockerfile -t home-space .
 #
 # The image serves the same static Svelte build as the local UI and runs the
-# same home-http binary in `space` mode. TLS and OIDC secrets are required at
-# runtime. Do not copy secret files or declare secret build arguments.
+# same home-http binary in `space` mode. OIDC and device-credential secrets are
+# required at runtime. TLS cert/key secrets are required by the default TLS 1.3
+# listener; set HOME_HTTP_SPACE_BEHIND_INGRESS=true only behind the trusted HF
+# TLS ingress to serve plain HTTP on port 7860 (never expose it directly). Do
+# not copy secret files or declare secret build arguments.
 # NOTE: real HF ingress/TLS termination and forwarded-identity header behavior
 # are unverified in this environment (see docs/hardware-matrix.md). Verify the
 # private Space upgrade and header forwarding before enabling remote control.
@@ -43,6 +46,8 @@ EXPOSE 7860
 ENV HOME_HTTP_MODE=space \
     HOME_HTTP_STATIC_DIR=/opt/home/ui/build \
     HOME_HTTP_SPACE_ADDR=0.0.0.0:7860
-# Exec directly: home-http reads the multiline HOME_HTTP_TLS_CERT_PEM and
-# HOME_HTTP_TLS_KEY_PEM Space secrets from its environment, not image layers.
+# Exec directly: in the default TLS mode home-http reads the multiline
+# HOME_HTTP_TLS_CERT_PEM and HOME_HTTP_TLS_KEY_PEM Space secrets from its
+# environment, not image layers. With HOME_HTTP_SPACE_BEHIND_INGRESS=true it
+# skips local TLS and serves plain HTTP behind the HF ingress.
 ENTRYPOINT ["/opt/home/bin/home-http", "space"]

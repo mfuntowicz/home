@@ -287,6 +287,7 @@ fn make_config(port: u16, board_socket: PathBuf, trust_roots: Option<rustls::Roo
         endpoint: url::Url::parse(&format!("wss://localhost:{port}/v1/connect")).unwrap(),
         board_socket,
         instance_id: "home-board-1".to_string(),
+        forwarded_user: "owner".to_string(),
         hf_token: HF_TOKEN.to_string(),
         device_credential: DEVICE_CREDENTIAL.to_string(),
         trust_roots,
@@ -304,6 +305,7 @@ async fn connect_mode_wss_handshake_authenticates_with_headers_and_no_compressio
     let mut server = mock_wss_server().await;
     let board = RawBoard::new("connect-auth");
     let config = make_config(server.port, board.path.clone(), Some(tls_root_store()));
+    let expected_forwarded_user = config.forwarded_user.clone();
     let task = tokio::spawn(async move { connect::run_session(&config).await });
     let conn = server.next_conn().await;
     let auth = conn
@@ -317,6 +319,16 @@ async fn connect_mode_wss_handshake_authenticates_with_headers_and_no_compressio
             .get("x-home-device-credential")
             .and_then(|value| value.to_str().ok()),
         Some(DEVICE_CREDENTIAL)
+    );
+    let forwarded: Vec<_> = conn
+        .headers
+        .get_all("x-forwarded-user")
+        .iter()
+        .collect();
+    assert_eq!(forwarded.len(), 1, "expected exactly one x-forwarded-user header");
+    assert_eq!(
+        forwarded[0].to_str().ok(),
+        Some(expected_forwarded_user.as_str())
     );
     assert!(conn.headers.get("origin").is_none());
     assert!(!conn.headers.contains_key("sec-websocket-extensions"));
@@ -524,6 +536,7 @@ async fn connect_config_sets_tls13_no_early_data_and_production_endpoint_rules()
         endpoint: url::Url::parse("wss://space.hf.space/v1/connect").unwrap(),
         board_socket: PathBuf::from("/run/homed/remote.sock"),
         instance_id: "home-board-1".to_string(),
+        forwarded_user: "owner".to_string(),
         hf_token: HF_TOKEN.to_string(),
         device_credential: DEVICE_CREDENTIAL.to_string(),
         trust_roots: None,
@@ -552,6 +565,21 @@ async fn connect_config_sets_tls13_no_early_data_and_production_endpoint_rules()
     let mut query = config.clone();
     query.endpoint = url::Url::parse("wss://space.hf.space/v1/connect?token=secret").unwrap();
     assert!(query.validate().is_err());
+    let mut empty_user = config.clone();
+    empty_user.forwarded_user.clear();
+    assert!(empty_user.validate().is_err());
+    let mut control_user = config.clone();
+    control_user.forwarded_user = "bad\nuser".to_string();
+    assert!(control_user.validate().is_err());
+    let mut space_user = config.clone();
+    space_user.forwarded_user = "bad user".to_string();
+    assert!(space_user.validate().is_err());
+    let mut oversize_user = config.clone();
+    oversize_user.forwarded_user = "a".repeat(257);
+    assert!(oversize_user.validate().is_err());
+    let mut max_user = config.clone();
+    max_user.forwarded_user = "a".repeat(256);
+    assert!(max_user.validate().is_ok());
     let mut same = config;
     same.device_credential = same.hf_token.clone();
     assert!(same.validate().is_err());

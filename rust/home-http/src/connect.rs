@@ -26,7 +26,8 @@ use url::Url;
 
 use crate::replication::{
     Clock, Direction, SystemClock, parse_frame_for_direction, DEVICE_CREDENTIAL_HEADER,
-    HEARTBEAT_INTERVAL_MS, MAX_FRAME_BYTES, OFFLINE_AFTER_MS, RECONNECT_MAX_MS, RECONNECT_MIN_MS,
+    FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, MAX_FRAME_BYTES, OFFLINE_AFTER_MS,
+    RECONNECT_MAX_MS, RECONNECT_MIN_MS,
 };
 use crate::tls;
 
@@ -75,6 +76,8 @@ pub struct ConnectConfig {
     pub endpoint: Url,
     pub board_socket: PathBuf,
     pub instance_id: String,
+    /// Identity sent as `x-forwarded-user` on the WSS upgrade.
+    pub forwarded_user: String,
     pub hf_token: String,
     pub device_credential: String,
     /// Explicit trust anchors; `None` uses the production webpki root set.
@@ -94,6 +97,7 @@ impl fmt::Debug for ConnectConfig {
             .field("endpoint", &self.endpoint.as_str())
             .field("board_socket", &self.board_socket)
             .field("instance_id", &self.instance_id)
+            .field("forwarded_user", &self.forwarded_user)
             .field("hf_token", &"[redacted]")
             .field("device_credential", &"[redacted]")
             .field("allow_test_endpoint", &self.allow_test_endpoint)
@@ -117,6 +121,9 @@ impl ConnectConfig {
             .unwrap_or_else(|| DEFAULT_REMOTE_SOCKET.to_string());
         let instance_id = optional_env("HOME_HTTP_INSTANCE_ID")?
             .unwrap_or_else(|| DEFAULT_INSTANCE_ID.to_string());
+        let forwarded_user = optional_env("HOME_HTTP_FORWARDED_USER")?
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| instance_id.clone());
         let hf_token = secret_from_env("HOME_HTTP_HF_TOKEN", "HOME_HTTP_HF_TOKEN_FILE")?;
         let device_credential = secret_from_env(
             "HOME_HTTP_DEVICE_CREDENTIAL",
@@ -131,6 +138,7 @@ impl ConnectConfig {
             endpoint,
             board_socket: PathBuf::from(board_socket),
             instance_id,
+            forwarded_user,
             hf_token,
             device_credential,
             trust_roots: Some(roots),
@@ -181,6 +189,12 @@ impl ConnectConfig {
         if self.instance_id.is_empty() || self.instance_id.len() > 256 {
             return Err(ConnectError::Config("invalid instance id"));
         }
+        if self.forwarded_user.is_empty()
+            || self.forwarded_user.len() > 256
+            || self.forwarded_user.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
+        {
+            return Err(ConnectError::Config("invalid forwarded user"));
+        }
         if self.heartbeat_interval_ms == 0
             || self.offline_after_ms <= self.heartbeat_interval_ms
             || self.reconnect_min_ms == 0
@@ -212,6 +226,11 @@ impl ConnectConfig {
         request
             .headers_mut()
             .insert(DEVICE_CREDENTIAL_HEADER, device);
+        let forwarded = HeaderValue::from_str(&self.forwarded_user)
+            .map_err(|_| ConnectError::Config("invalid forwarded user header"))?;
+        request
+            .headers_mut()
+            .insert(FORWARDED_IDENTITY_HEADER, forwarded);
         Ok(request)
     }
 

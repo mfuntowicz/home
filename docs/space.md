@@ -15,6 +15,40 @@ router forwarding, VPN, mTLS or general reverse proxy.
 > [hardware-matrix.md](hardware-matrix.md)). Verify the private Space upgrade
 > and header forwarding before enabling remote control.
 
+## Hugging Face Space settings
+
+Configure the private Docker Space on Hugging Face with:
+
+- `sdk: docker`, building `deploy/space/Dockerfile`.
+- `app_port: 7860` (the container listens on `HOME_HTTP_SPACE_ADDR`, default
+  `0.0.0.0:7860`).
+- `hf_oauth: true`, which makes HF inject `OAUTH_CLIENT_ID` and
+  `OPENID_PROVIDER_URL` and forward the authenticated user identity for
+  browser sessions (not machine WSS upgrades; see
+  [header forwarding](#header-forwarding-and-private-upgrade-verification)).
+- Private visibility. The service verifies the private-Space API on every board
+  upgrade.
+
+Required Space variables/secrets: `HOME_HTTP_SPACE_HOST`,
+`HOME_HTTP_HF_SPACE_OWNER`, `HOME_HTTP_HF_SPACE_NAME`,
+`HOME_HTTP_DEVICE_CREDENTIAL` (or `HOME_HTTP_DEVICE_CREDENTIAL_FILE`),
+`HOME_HTTP_OIDC_ALLOWED_IDENTITIES`, and the OIDC redirect/endpoint settings
+`HOME_HTTP_OIDC_REDIRECT_URI` (for example
+`https://<host>/v1/auth/callback`), `HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT`,
+`HOME_HTTP_OIDC_TOKEN_ENDPOINT` and `HOME_HTTP_OIDC_JWKS_URI`.
+`HOME_HTTP_OIDC_ISSUER` and `HOME_HTTP_OIDC_CLIENT_ID` may be omitted when HF
+injects `OPENID_PROVIDER_URL` and `OAUTH_CLIENT_ID`; when both are present,
+the explicit `HOME_HTTP_OIDC_*` values take precedence. The other OIDC
+endpoint/redirect/identity settings remain required.
+
+Set `HOME_HTTP_SPACE_BEHIND_INGRESS=true` when running behind HF's
+TLS-terminating ingress. Use it **only** behind the trusted HF TLS ingress and
+never expose the plain HTTP listener directly. Leave it unset/false (the
+default) when the container must terminate TLS 1.3 itself with
+`HOME_HTTP_TLS_CERT_PEM`/`HOME_HTTP_TLS_KEY_PEM` or
+`HOME_HTTP_TLS_CERT_FILE`/`HOME_HTTP_TLS_KEY_FILE`; missing, partial or unknown
+values fail startup.
+
 ## Build the image
 
 `deploy/space/Dockerfile` is a multi-stage build that reuses the repository's
@@ -35,21 +69,35 @@ Build from the repository root:
 docker build -f deploy/space/Dockerfile -t home-space .
 ```
 
-The image starts `home-http space` directly. In the private Space's settings,
-add **runtime secrets** named `HOME_HTTP_TLS_CERT_PEM` and
-`HOME_HTTP_TLS_KEY_PEM`. Paste the full PEM blocks, including the BEGIN/END
-lines and real line breaks (not literal `\n`, quoted strings or filenames).
-Use the leaf certificate followed by its intermediates and the matching
-unencrypted private key. The entrypoint inherits both variables; no shell
-expansion, temporary files, Docker build arguments or keys in the image are
-needed. Never put credentials in the repository or public Space variables.
-Restart the Space after replacing the pair.
+The image starts `home-http space` directly. The listener has two modes:
 
-The listener requires TLS 1.3 (`rustls` with `aws-lc-rs`, no client certificate
-or 0-RTT). Verify that the deployment ingress supports an HTTPS backend on
-port 7860, including WSS upgrades and streaming SSE. Public HTTPS termination
-alone is insufficient if the ingress forwards plain HTTP to the container.
-Do not disable TLS or follow authenticated redirects to work around this.
+- **Default TLS 1.3 listener (`HOME_HTTP_SPACE_BEHIND_INGRESS` unset/false).**
+  In the private Space's settings, add **runtime secrets** named
+  `HOME_HTTP_TLS_CERT_PEM` and `HOME_HTTP_TLS_KEY_PEM`. Paste the full PEM
+  blocks, including the BEGIN/END lines and real line breaks (not literal
+  `\n`, quoted strings or filenames). Use the leaf certificate followed by its
+  intermediates and the matching unencrypted private key. Alternatively mount
+  the certificate and key read-only and set both `HOME_HTTP_TLS_CERT_FILE` and
+  `HOME_HTTP_TLS_KEY_FILE`. Use one complete pair only; missing, partial and
+  mixed configurations fail startup. The entrypoint inherits both variables;
+  no shell expansion, temporary files, Docker build arguments or keys in the
+  image are needed. The listener requires TLS 1.3 (`rustls` with `aws-lc-rs`,
+  no client certificate or 0-RTT).
+- **Trusted HF ingress (`HOME_HTTP_SPACE_BEHIND_INGRESS=true`).** HF ingress
+  terminates public TLS at the HF edge and forwards plain HTTP to the
+  container on port 7860. In this mode the service logs an explicit warning,
+  skips `space_tls_config`, and serves plain HTTP on the configured listener;
+  TLS cert/key secrets are not required or read. Enable this only for the HF
+  Space behind its TLS ingress and never expose the plain listener directly.
+  Host/origin, private-Space, OIDC, device-credential and forwarded-identity
+  checks remain enforced.
+
+The default TLS listener requires an HTTPS backend on port 7860, including WSS
+upgrades and streaming SSE. Public HTTPS termination alone is insufficient if
+the ingress forwards plain HTTP to the container and the trusted-ingress opt-in
+is not set. Do not follow authenticated redirects to work around ingress
+mismatches. Never put credentials in the repository or public Space variables.
+Restart the Space after changing TLS secrets or the ingress mode.
 
 ## Environment (Space)
 
@@ -59,8 +107,8 @@ Required:
 |---|---|
 | `HOME_HTTP_SPACE_HOST` | Exact Space hostname (also the default origin `https://<host>`). |
 | `HOME_HTTP_DEVICE_CREDENTIAL` or `HOME_HTTP_DEVICE_CREDENTIAL_FILE` | Distinct random device credential (≥16 printable bytes), provisioned locally and as a Space secret. |
-| `HOME_HTTP_TLS_CERT_PEM`, `HOME_HTTP_TLS_KEY_PEM` | Multiline runtime secrets for the listener. Alternatively mount the certificate and key read-only and set **both** `HOME_HTTP_TLS_CERT_FILE` and `HOME_HTTP_TLS_KEY_FILE` to paths readable by `home`. Use one complete pair only; missing, partial and mixed configurations fail startup. |
-| `HOME_HTTP_OIDC_ISSUER`, `HOME_HTTP_OIDC_CLIENT_ID`, `HOME_HTTP_OIDC_REDIRECT_URI`, `HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT`, `HOME_HTTP_OIDC_TOKEN_ENDPOINT`, `HOME_HTTP_OIDC_JWKS_URI` | HF OIDC authorization code + PKCE S256 configuration with an exact redirect URI. |
+| `HOME_HTTP_TLS_CERT_PEM`, `HOME_HTTP_TLS_KEY_PEM` | Multiline runtime secrets for the default TLS 1.3 listener. Alternatively mount the certificate and key read-only and set **both** `HOME_HTTP_TLS_CERT_FILE` and `HOME_HTTP_TLS_KEY_FILE` to paths readable by `home`. Use one complete pair only; missing, partial and mixed configurations fail startup. Not required or read when `HOME_HTTP_SPACE_BEHIND_INGRESS=true`. |
+| `HOME_HTTP_OIDC_ISSUER`, `HOME_HTTP_OIDC_CLIENT_ID`, `HOME_HTTP_OIDC_REDIRECT_URI`, `HOME_HTTP_OIDC_AUTHORIZATION_ENDPOINT`, `HOME_HTTP_OIDC_TOKEN_ENDPOINT`, `HOME_HTTP_OIDC_JWKS_URI` | HF OIDC authorization code + PKCE S256 configuration with an exact redirect URI. `HOME_HTTP_OIDC_ISSUER` falls back to HF-injected `OPENID_PROVIDER_URL`, and `HOME_HTTP_OIDC_CLIENT_ID` falls back to `OAUTH_CLIENT_ID`; explicit `HOME_HTTP_OIDC_*` values take precedence. The other endpoint/redirect variables remain required. |
 | `HOME_HTTP_OIDC_ALLOWED_IDENTITIES` | Comma-separated `issuer\|subject\|principal` entries. Use the verified OIDC `iss` and `sub`, never browser-supplied identity details. |
 | `HOME_HTTP_HF_SPACE_OWNER`, `HOME_HTTP_HF_SPACE_NAME` | Owner/Space name for private-Space verification. |
 
@@ -83,6 +131,7 @@ Optional:
 | Variable | Default | Purpose |
 |---|---|---|
 | `HOME_HTTP_SPACE_ADDR` | `0.0.0.0:7860` | Listen address inside the container. |
+| `HOME_HTTP_SPACE_BEHIND_INGRESS` | `false` | Opt-in trusted-ingress mode: `true`/`1`/`yes` serves plain HTTP for the HF TLS edge (skip local TLS); `false`/`0`/`no` requires the default TLS 1.3 listener. Unknown or empty values fail startup. Never expose the plain listener directly. |
 | `HOME_HTTP_SPACE_ORIGIN` | `https://<host>` | Public origin. |
 | `HOME_HTTP_STATIC_DIR` | `ui/build` | Static site directory. |
 | `HOME_HTTP_REMOTE_CONTROL_ENABLED` | `false` | Enable relayed commands (read-only first). |
@@ -94,26 +143,40 @@ Optional:
 
 The Space verifies both conditions and fails closed:
 
-1. **Forwarded identity.** The platform must forward exactly one authenticated
-   identity header (default `x-forwarded-user`). Zero, multiple, empty, over
-   256 bytes or control-character values are rejected.
+1. **Forwarded identity.** Exactly one non-empty forwarded identity header must
+   be present (default `x-forwarded-user`). Zero, multiple, empty, over 256
+   bytes or non-printable/control-character values are rejected.
 2. **Private Space.** Using the presented Space-access token, the service calls
    `GET <api_base>/api/spaces/<owner>/<space>` and requires HTTP 200 with
    `"private": true`. A public Space, an invalid token or an unavailable
    verifier is rejected.
 
-The board's connector (`home-http connect`) sends `Authorization: Bearer <HF
-token>` and `x-home-device-credential: <device credential>` headers on the WSS
-upgrade. The Space checks the device credential, the bearer token and the
-forwarded identity before upgrading. Verify on the real account that the
-private upgrade carries the forwarded identity header before enabling remote
-control; the offline tests exercise this with a deterministic fake verifier.
+HF injects the browser OIDC identity during browser sessions, but does **not**
+inject `x-forwarded-user` on machine WSS upgrades to `/v1/connect`. As an
+explicit platform compatibility behavior, the board's connector (`home-http
+connect`) sends all three headers over TLS on the WSS upgrade:
+
+- `Authorization: Bearer <HF token>`
+- `x-home-device-credential: <device credential>`
+- `x-forwarded-user: <HOME_HTTP_FORWARDED_USER>` (falls back to
+  `HOME_HTTP_INSTANCE_ID` when unset/empty)
+
+The Space still enforces exactly one non-empty forwarded identity header, a
+valid private Space verified with the HF token, the distinct device credential
+and the forwarded identity before upgrading. The connector-supplied identity
+header is compatibility with HF's machine-upgrade behavior, not an
+authentication substitute. Verify the private upgrade carries the forwarded
+identity header before enabling remote control; the offline tests exercise
+this with a deterministic fake verifier.
 
 ## Board connector (outbound only)
 
 Follow [systemd.md](systemd.md) to provision the board connector. Set
-`HOME_HTTP_SPACE_WSS_URL=wss://<space-host>/v1/connect` and
-`HOME_HTTP_REMOTE_SOCKET=/run/homed/remote.sock` in its environment file. The
+`HOME_HTTP_SPACE_WSS_URL=wss://<space-host>/v1/connect`,
+`HOME_HTTP_REMOTE_SOCKET=/run/homed/remote.sock` and
+`HOME_HTTP_FORWARDED_USER=<identity>` in its environment file. The identity is
+sent as `x-forwarded-user` over TLS because HF does not inject it on machine
+WSS upgrades; when unset/empty it falls back to `HOME_HTTP_INSTANCE_ID`. The
 unit sets `HOME_HTTP_HF_TOKEN_FILE` and `HOME_HTTP_DEVICE_CREDENTIAL_FILE` to
 private systemd credential copies, not the root-only sources in `/etc/home`.
 After local approval, start the dedicated outbound-only service:
@@ -124,12 +187,16 @@ sudo systemctl enable --now home-http-connect.service
 
 Validation enforces: `wss` scheme only, no userinfo, no query/fragment (secrets
 are never accepted in URLs), path exactly `/v1/connect`, port 443 in
-production, device credential distinct from the HF token, and production trust
-anchors (`webpki-roots`, optionally extended with `HOME_HTTP_SPACE_CA_FILE`).
-WebSocket compression is disabled. Reconnect uses jittered 1–60 s backoff; the
+production, a non-empty `HOME_HTTP_FORWARDED_USER` (at most 256 printable ASCII
+bytes, `0x21..=0x7e`), device credential distinct from the HF token, and
+production trust anchors (`webpki-roots`, optionally extended with
+`HOME_HTTP_SPACE_CA_FILE`). WebSocket compression is disabled. Reconnect uses jittered 1–60 s backoff; the
 connection is marked offline after 45 s without a valid frame; heartbeats every
 15 s. On disconnect, control sessions are revoked and unsubmitted requests
-discarded; the Space never queues offline device commands.
+discarded; the Space never queues offline device commands. Regardless of the
+Space's listener mode, the board connector must still connect with TLS 1.3 to
+the HF edge (`wss://` on port 443); `HOME_HTTP_SPACE_BEHIND_INGRESS` does not
+relax the connector's TLS validation.
 
 ## Deployment sequence (read-only first, then scoped grants)
 
