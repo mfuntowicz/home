@@ -37,6 +37,9 @@ const HOST: &str = "space.test:8443";
 const ORIGIN: &str = "https://space.test:8443";
 const DEVICE_CREDENTIAL: &str = "test-device-credential-123456";
 const HF_TOKEN: &str = "hf_test_space_token";
+const STATIC_INDEX: &str = r#"<!doctype html><head><title>Home</title>
+<meta http-equiv="content-security-policy" content="default-src 'self'; script-src 'self' 'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='; style-src 'self' 'unsafe-inline'">
+</head><body><script>abc</script></body>"#;
 
 fn static_dir() -> PathBuf {
     let counter = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -46,7 +49,7 @@ fn static_dir() -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("index.html"), "<!doctype html><title>Home</title>").unwrap();
+    std::fs::write(dir.join("index.html"), STATIC_INDEX).unwrap();
     dir
 }
 
@@ -318,6 +321,39 @@ async fn cross_site_top_level_ui_navigation_is_allowed_but_api_fetches_are_not()
             .unwrap();
         let (status, _, _) = env.send(request).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path} must remain protected");
+    }
+}
+
+#[tokio::test]
+async fn not_modified_static_document_keeps_the_html_csp() {
+    let env = TestEnv::new().await;
+    for path in ["/", "/index.html"] {
+        let request = env.request(Method::GET, path).body(Body::empty()).unwrap();
+        let (status, headers, _) = env.send(request).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='"), "{path}: {csp}");
+        let etag = headers
+            .get("etag")
+            .expect("static ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let request = env
+            .request(Method::GET, path)
+            .header("if-none-match", etag)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = env.send(request).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{path}");
+        assert!(body.is_empty(), "{path}");
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(
+            csp.contains("'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='"),
+            "{path} 304 must keep the HTML CSP, got {csp}"
+        );
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"), "{path}: {csp}");
     }
 }
 

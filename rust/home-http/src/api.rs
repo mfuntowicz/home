@@ -1606,8 +1606,11 @@ fn spawn_event_pump(state: &Arc<AppState>) {
 // ---------------------------------------------------------------------------
 
 fn apply_security_headers(path: &str, mut response: Response, html_csp: &HeaderValue) -> Response {
+    let html_response = static_csp::is_html(
+        response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+    ) || (response.status() == StatusCode::NOT_MODIFIED && static_csp::is_html_path(path));
     let headers = response.headers_mut();
-    let csp = if static_csp::is_html(headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok())) {
+    let csp = if html_response {
         html_csp.clone()
     } else {
         HeaderValue::from_static(static_csp::STRICT)

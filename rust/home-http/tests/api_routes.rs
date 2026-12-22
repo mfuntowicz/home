@@ -224,6 +224,33 @@ async fn host_origin_csrf_headers_and_static_serving_are_enforced() {
 }
 
 #[tokio::test]
+async fn not_modified_static_document_keeps_the_html_csp() {
+    let env = TestEnv::new("api-static-304", default_board_handler()).await;
+    for path in ["/", "/index.html"] {
+        let request = env.builder(Method::GET, path).body(Body::empty()).unwrap();
+        let (status, headers, _) = read_response(env.send(request).await).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        http_support::assert_static_csp(&headers);
+        let etag = headers
+            .get("etag")
+            .expect("static ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let request = env
+            .builder(Method::GET, path)
+            .header("if-none-match", etag)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = read_response(env.send(request).await).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(body, Value::Null, "{path}");
+        http_support::assert_static_csp(&headers);
+    }
+}
+
+#[tokio::test]
 async fn static_policy_is_cached_per_router_and_missing_meta_keeps_the_strict_header() {
     let mut env = TestEnv::new("api-static-csp", default_board_handler()).await;
     std::fs::write(env.static_dir.join("index.html"), "<head><title>Home</title></head>").unwrap();

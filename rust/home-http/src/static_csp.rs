@@ -19,6 +19,14 @@ pub(super) fn is_html(content_type: Option<&str>) -> bool {
     })
 }
 
+/// Conditional `304 Not Modified` responses from `ServeDir` carry no
+/// `Content-Type`. The request path is then the only reliable way to know
+/// whether the cached representation is an HTML document that needs the
+/// generated SvelteKit hashes (and inline styles) in its CSP.
+pub(super) fn is_html_path(path: &str) -> bool {
+    path == "/" || path.ends_with(".html")
+}
+
 // SvelteKit emits quoted attributes in the static index. This deliberately
 // recognizes just that format; an unrecognized build keeps the strict policy.
 fn meta_content(tag: &str) -> Option<&str> {
