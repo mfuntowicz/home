@@ -82,8 +82,9 @@ All readings, calendar entries, forecasts and device states are synthetic fixtur
 
 ## Remaining boundaries
 
-When served by the private Home Space at `/hearth/`, Hearth probes the
-same-origin `/v1/session` endpoint. After Hugging Face sign-in it loads the
+Hearth is the frontend codename from `Hearth-Svelte5-Plan.md`; the Space
+deploys it directly at `/` and brands the visible UI as Home. It probes the
+same-origin `/v1/session` endpoint, and after Hugging Face sign-in it loads the
 Space's filtered Ventuno replica from `/v1/snapshot` and `/v1/events` in
 read-only mode, mapping live areas, lights, covers, climate, sensors and solar
 signals into the fixed house model. Commands stay disabled while the Space

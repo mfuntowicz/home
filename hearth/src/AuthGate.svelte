@@ -4,14 +4,14 @@
     message = 'Sign in with the Hugging Face account approved for this Space.',
     href = '/v1/auth/login',
     label = 'Sign in with Hugging Face',
-    secondaryHref = '/',
-    secondaryLabel = 'Open dashboard'
+    secondaryHref = '',
+    secondaryLabel = ''
   } = $props()
 </script>
 
 <main class="gate">
   <section class="surface">
-    <p class="eyebrow">Hearth · Maison</p>
+    <p class="eyebrow">Home</p>
     <h1>{title}</h1>
     <p>{message}</p>
     <div class="actions">

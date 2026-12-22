@@ -24,7 +24,7 @@ async function boot() {
           props: {
             title: 'Ventuno relay unavailable',
             message: 'You are signed in, but the Space has not received a replica from the local Ventuno controller yet. Check home-http-connect, then retry.',
-            href: '/hearth/',
+            href: '/',
             label: 'Retry'
           }
         })

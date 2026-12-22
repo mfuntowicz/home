@@ -4,7 +4,7 @@
 </script>
 
 <header class="mast">
-  <strong><Box />Hearth <span>Maison</span></strong>
+  <strong><Box />Home</strong>
   <div class="status" role="group" aria-label="Home power and connection">
     <span><Zap />{watts} W</span>
     <span><Lightbulb />{litCount} on</span>

@@ -1,12 +1,14 @@
 # Private Space deployment
 
-The Space is a **private** Hugging Face Docker Space running the same `home-http`
-binary in `space` mode and the same static Svelte build as the local UI. It
-keeps a disposable, filtered in-memory replica, authenticates browser users via
-HF OIDC, and accepts the board's outbound authenticated WSS connection at
-`/v1/connect`. It cannot read board credentials or open connections to the
-house. The board initiates every connection; there is no home WAN listener,
-router forwarding, VPN, mTLS or general reverse proxy.
+The Space is a **private** Hugging Face Docker Space running `home-http` in
+`space` mode and serving the Hearth Svelte frontend at the root path (branded
+Home). Hearth is the frontend codename from `Hearth-Svelte5-Plan.md`; it loads
+the same-origin filtered replica read-only. The Space keeps a disposable,
+filtered in-memory replica, authenticates browser users via HF OIDC, and
+accepts the board's outbound authenticated WSS connection at `/v1/connect`. It
+cannot read board credentials or open connections to the house. The board
+initiates every connection; there is no home WAN listener, router forwarding,
+VPN, mTLS or general reverse proxy.
 
 > **Verified on a real private Docker Space (2026-12-22).** The image built and
 > started on HF `cpu-basic` hardware; public HTTPS `GET /healthz` and the static
@@ -59,19 +61,16 @@ values fail startup.
 `deploy/space/Dockerfile` is a multi-stage build that reuses the repository's
 own build steps:
 
-1. UI stage (`oven/bun:1.5.0`): `bun install --frozen-lockfile` + `bun run build`
-   from `ui/` with the sibling `protocol/` fixtures produces the same static
-   site the local service serves. Host `node_modules` are excluded.
-2. Hearth stage (`oven/bun:1.5.0`): builds `hearth/` with `--base=/hearth/` so
-   the read-only Ventuno projection is available under `/hearth/` alongside the
-   classic dashboard at `/`. Hearth fetches the same-origin `/v1/session`,
-   `/v1/snapshot` and `/v1/events` endpoints and reports commands as read-only
-   while the Space `remote_view` feature set is active.
-3. Rust stage (`rust:1.100.0-bookworm`): `cargo build --release --locked` from
+1. Hearth stage (`oven/bun:1.5.0`): `bun install --frozen-lockfile` + `vite
+   build` from `hearth/` produces the static frontend served at `/`. It probes
+   the same-origin `/v1/session`, `/v1/snapshot` and `/v1/events` endpoints and
+   reports commands as read-only while the Space `remote_view` feature set is
+   active. Host `node_modules` and build output are excluded.
+2. Rust stage (`rust:1.100.0-bookworm`): `cargo build --release --locked` from
    the workspace produces `home-http`.
-4. Runtime stage (`debian:bookworm-slim`): non-root `home` user, binary at
-   `/opt/home/bin/home-http`, static files at `/opt/home/ui/build` with Hearth
-   at `/opt/home/ui/build/hearth`, listens on port 7860.
+3. Runtime stage (`debian:bookworm-slim`): non-root `home` user, binary at
+   `/opt/home/bin/home-http`, Hearth static files at `/opt/home/ui/build`,
+   listens on port 7860.
 
 Build from the repository root:
 
