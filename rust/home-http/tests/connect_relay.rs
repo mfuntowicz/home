@@ -369,12 +369,12 @@ async fn connect_relays_resync_command_and_result_and_handles_sleep_restart_snap
     let grant = ReplicationFrame::new(
         "board-grant",
         ReplicationBody::Authorize(replication::AuthorizeBody::Grant {
-            grant_id: "grant-1".to_string(),
+            grant_id: "00000000000000000000000000000001".to_string(),
             principal_id: "local-owner".to_string(),
             policy_version: "v1".to_string(),
             scope: vec!["dev-1/main/brightness".to_string()],
             expires_utc_ms: 1_760_000_900_000,
-            freshness_token: "fresh-1".to_string(),
+            freshness_token: "00000000000000000000000000000002".to_string(),
             freshness_expires_utc_ms: 1_760_000_010_000,
         }),
     );
@@ -385,8 +385,8 @@ async fn connect_relays_resync_command_and_result_and_handles_sleep_restart_snap
     let command = ReplicationFrame::new(
         "space-command-1",
         ReplicationBody::Command(replication::CommandBody {
-            grant_id: "grant-1".to_string(),
-            freshness_token: "fresh-1".to_string(),
+            grant_id: "00000000000000000000000000000001".to_string(),
+            freshness_token: "00000000000000000000000000000002".to_string(),
             command_id: "cmd-1".to_string(),
             target: "dev-1/main/brightness".to_string(),
             value: TypedValue::Int(70),
@@ -410,7 +410,7 @@ async fn connect_relays_resync_command_and_result_and_handles_sleep_restart_snap
     let revoked = ReplicationFrame::new(
         "revoke",
         ReplicationBody::Authorize(replication::AuthorizeBody::Revoked {
-            grant_id: "grant-1".to_string(),
+            grant_id: "00000000000000000000000000000001".to_string(),
             reason: "expired".to_string(),
         }),
     );

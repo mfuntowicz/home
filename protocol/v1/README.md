@@ -358,16 +358,21 @@ Every invalid fixture violates exactly one documented rejection rule. Each is de
 | Fixture | Rejected rule |
 |---|---|
 | `protocol/v1/replication/invalid/authorize-bad-challenge-id.json` | Assertion `challenge_id` is empty. |
+| `protocol/v1/replication/invalid/authorize-bad-challenge-id-hex.json` | Assertion `challenge_id` is not 32 lowercase hexadecimal characters. |
 | `protocol/v1/replication/invalid/authorize-bad-freshness-expiry.json` | Grant `freshness_expires_utc_ms` is a string instead of an integer. |
 | `protocol/v1/replication/invalid/authorize-bad-freshness-token.json` | Grant `freshness_token` is empty. |
+| `protocol/v1/replication/invalid/authorize-bad-freshness-token-hex.json` | Grant `freshness_token` is not 32 lowercase hexadecimal characters. |
 | `protocol/v1/replication/invalid/authorize-bad-grant-expiry.json` | Grant `expires_utc_ms` is negative. |
 | `protocol/v1/replication/invalid/authorize-bad-grant-id.json` | Grant `grant_id` is empty. |
+| `protocol/v1/replication/invalid/authorize-bad-grant-id-hex.json` | Grant `grant_id` is not 32 lowercase hexadecimal characters. |
 | `protocol/v1/replication/invalid/authorize-bad-revoke-reason.json` | Revocation `reason` is not a supported reason. |
 | `protocol/v1/replication/invalid/authorize-duplicate-scope.json` | Grant `scope` contains a duplicate target. |
 | `protocol/v1/replication/invalid/authorize-empty-scope.json` | Grant `scope` contains no targets. |
 | `protocol/v1/replication/invalid/authorize-missing-scope.json` | Grant omits the required `scope` array. |
 | `protocol/v1/replication/invalid/authorize-unknown-phase.json` | Unknown authorization `phase`. |
 | `protocol/v1/replication/invalid/bad-envelope-kind.json` | Bad envelope kind: IPC-only `snapshot` is not a replication frame kind. |
+| `protocol/v1/replication/invalid/command-bad-freshness-token.json` | Command `freshness_token` is not 32 lowercase hexadecimal characters. |
+| `protocol/v1/replication/invalid/command-bad-grant-id.json` | Command `grant_id` is not 32 lowercase hexadecimal characters. |
 | `protocol/v1/replication/invalid/duplicate-json-keys.json` | Duplicate JSON keys in a frame body object. |
 | `protocol/v1/replication/invalid/empty-request-id.json` | Empty `request_id`. |
 | `protocol/v1/replication/invalid/i64-overflow.json` | 64-bit revision decimal string exceeds signed 64-bit maximum. |

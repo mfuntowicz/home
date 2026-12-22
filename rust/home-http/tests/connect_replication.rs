@@ -120,18 +120,48 @@ fn direction_rules_follow_schema_contract() {
     )
     .is_err());
 
-    let grant = br#"{"v":1,"kind":"authorize","request_id":"r","body":{"phase":"grant","grant_id":"g","principal_id":"p","policy_version":"v1","scope":["t"],"expires_utc_ms":10,"freshness_token":"f","freshness_expires_utc_ms":20}}"#;
+    let grant = br#"{"v":1,"kind":"authorize","request_id":"r","body":{"phase":"grant","grant_id":"00000000000000000000000000000001","principal_id":"p","policy_version":"v1","scope":["t"],"expires_utc_ms":10,"freshness_token":"00000000000000000000000000000002","freshness_expires_utc_ms":20}}"#;
     let grant = parse_frame(grant).expect("grant");
     assert!(grant.validate_direction(Direction::BoardToSpace).is_ok());
     assert!(grant.validate_direction(Direction::SpaceToBoard).is_err());
 
-    let revoked = br#"{"v":1,"kind":"authorize","request_id":"r","body":{"phase":"revoked","grant_id":"g","reason":"revoked"}}"#;
+    let revoked = br#"{"v":1,"kind":"authorize","request_id":"r","body":{"phase":"revoked","grant_id":"00000000000000000000000000000001","reason":"revoked"}}"#;
     let revoked = parse_frame(revoked).expect("revoked");
     assert!(revoked.validate_direction(Direction::BoardToSpace).is_ok());
     assert!(revoked.validate_direction(Direction::SpaceToBoard).is_err());
     let resync = br#"{"v":1,"kind":"resync","request_id":"r","body":{"reason":"stale_epoch","last_epoch":"old","last_revision":"3"}}"#;
     assert!(parse_frame_for_direction(resync, Direction::SpaceToBoard).is_ok());
     assert!(parse_frame_for_direction(resync, Direction::BoardToSpace).is_err());
+}
+
+#[test]
+fn remote_hex_identifiers_are_enforced_on_encode() {
+    let grant = ReplicationFrame::new(
+        "grant",
+        ReplicationBody::Authorize(replication::AuthorizeBody::Grant {
+            grant_id: "grant-1".into(),
+            principal_id: "local-owner".into(),
+            policy_version: "1".into(),
+            scope: vec!["dev-1/main/brightness".into()],
+            expires_utc_ms: 10,
+            freshness_token: "f".into(),
+            freshness_expires_utc_ms: 20,
+        }),
+    );
+    assert!(encode_frame(&grant).is_err());
+    let command = ReplicationFrame::new(
+        "command",
+        ReplicationBody::Command(replication::CommandBody {
+            grant_id: "1".repeat(32),
+            freshness_token: "F".repeat(32),
+            command_id: "cmd-1".into(),
+            target: "dev-1/main/brightness".into(),
+            value: ipc_client::TypedValue::Bool(true),
+            expected_epoch: "boot-1".into(),
+            expected_revision: ipc_client::Revision::parse("1").unwrap(),
+        }),
+    );
+    assert!(encode_frame(&command).is_err());
 }
 
 #[test]
@@ -205,7 +235,7 @@ fn size_caps_separate_command_from_snapshot_budget() {
 fn epoch_must_be_nonempty_and_values_are_typed() {
     let empty_epoch = br#"{"v":1,"kind":"ack","request_id":"r","body":{"epoch":"","revision":"1"}}"#;
     assert!(parse_frame(empty_epoch).is_err());
-    let bool_target = br#"{"v":1,"kind":"command","request_id":"r","body":{"grant_id":"g","freshness_token":"f","command_id":"c","target":"t","value":true,"expected_epoch":"e","expected_revision":"1"}}"#;
+    let bool_target = br#"{"v":1,"kind":"command","request_id":"r","body":{"grant_id":"00000000000000000000000000000001","freshness_token":"00000000000000000000000000000002","command_id":"c","target":"t","value":true,"expected_epoch":"e","expected_revision":"1"}}"#;
     let frame = parse_frame(bool_target).expect("bool value");
     match frame.body {
         ReplicationBody::Command(body) => {
@@ -223,8 +253,8 @@ fn constructed_frames_validate_and_honor_command_cap() {
     let frame = ReplicationFrame::new(
         "req-1",
         ReplicationBody::Command(CommandBody {
-            grant_id: "g".to_string(),
-            freshness_token: "f".to_string(),
+            grant_id: "00000000000000000000000000000001".to_string(),
+            freshness_token: "00000000000000000000000000000002".to_string(),
             command_id: "c".to_string(),
             target: "t".to_string(),
             value: ipc_client::TypedValue::Str("heat".to_string()),

@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "kind": "authorize",
+  "request_id": "repl-0011",
+  "body": {
+    "phase": "grant",
+    "grant_id": "grant-1",
+    "principal_id": "owner-1",
+    "policy_version": "7",
+    "scope": [
+      "living-room-climate-mode"
+    ],
+    "expires_utc_ms": 1766352900000,
+    "freshness_token": "fedcba9876543210fedcba9876543210",
+    "freshness_expires_utc_ms": 1766352010000
+  }
+}

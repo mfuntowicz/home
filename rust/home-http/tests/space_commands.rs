@@ -209,7 +209,7 @@ fn snapshot_end(snapshot_id: &str, epoch: &str, revision: &str, parts: i64) -> R
 }
 
 fn grant(principal: &str, scope: Vec<&str>, expires_utc_ms: i64, freshness_expires_utc_ms: i64) -> ReplicationFrame {
-    grant_with_token(principal, scope, expires_utc_ms, "fresh-1", freshness_expires_utc_ms)
+    grant_with_token(principal, scope, expires_utc_ms, "00000000000000000000000000000002", freshness_expires_utc_ms)
 }
 
 fn grant_with_token(
@@ -222,7 +222,7 @@ fn grant_with_token(
     ReplicationFrame::new(
         "grant",
         ReplicationBody::Authorize(AuthorizeBody::Grant {
-            grant_id: "grant-1".to_string(),
+            grant_id: "00000000000000000000000000000001".to_string(),
             principal_id: principal.to_string(),
             policy_version: "1".to_string(),
             scope: scope.into_iter().map(str::to_string).collect(),
@@ -807,8 +807,8 @@ async fn space_relays_snapshot_delta_resync_heartbeat_command_and_result() {
             expected_epoch,
             expected_revision,
         }) => {
-            assert_eq!(grant_id, "grant-1");
-            assert_eq!(freshness_token, "fresh-1");
+            assert_eq!(grant_id, "00000000000000000000000000000001");
+            assert_eq!(freshness_token, "00000000000000000000000000000002");
             assert_eq!(command_id, "cmd-lamp-1");
             assert_eq!(target, "dev-1/main/brightness");
             assert_eq!(value, TypedValue::Int(60));
@@ -1147,7 +1147,7 @@ async fn nonterminal_results_hold_the_target_and_timeout_reports_unknown_without
     env.clock.advance(9_000);
     assert_eq!(env.get_command(&session, "slow").await.1["status"], "unknown");
     assert_eq!(env.post_command(&session, first, Some(ORIGIN)).await.1["status"], "unknown");
-    send_frame(&mut board, &grant_with_token(OWNER, vec![LAMP], now + 900_000, "fresh-2", now + 20_000)).await;
+    send_frame(&mut board, &grant_with_token(OWNER, vec![LAMP], now + 900_000, "00000000000000000000000000000003", now + 20_000)).await;
     assert_eq!(env.post_command(&session, lamp_command("next"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.command_id == "next"));
     send_frame(&mut board, &result("slow", "submitted")).await;
@@ -1173,7 +1173,7 @@ async fn freshness_uses_first_local_receipt_despite_board_clock_skew() {
         env.clock.advance(9_000);
         send_frame(&mut board, &live).await;
         assert_eq!(env.post_command(&session, lamp_command(name), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
-        assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.freshness_token == "fresh-1"));
+        assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.freshness_token == "00000000000000000000000000000002"));
         send_frame(&mut board, &result(name, "confirmed")).await;
 
         // Neither the duplicate at 9s nor another at expiry can renew this generation.
@@ -1195,21 +1195,21 @@ async fn invalid_refresh_and_stale_rotation_preserve_the_live_grant() {
     let first = grant(OWNER, vec![LAMP], expires, now + 10_000);
     send_frame(&mut board, &first).await;
     env.clock.advance(5_000);
-    let rotation = grant_with_token(OWNER, vec![LAMP], expires, "fresh-2", now + 15_000);
+    let rotation = grant_with_token(OWNER, vec![LAMP], expires, "00000000000000000000000000000003", now + 15_000);
     send_frame(&mut board, &rotation).await;
     // An expired replacement must not evict grant-1, change the scope or rotate the token.
-    let invalid = grant_with_token(OWNER, vec![CLIMATE], now, "invalid", now + 16_000);
+    let invalid = grant_with_token(OWNER, vec![CLIMATE], now, "00000000000000000000000000000006", now + 16_000);
     send_frame(&mut board, &invalid).await;
     send_frame(&mut board, &first).await;
     assert_eq!(env.post_command(&session, lamp_command("live"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
     let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
-    assert_eq!(command.grant_id, "grant-1");
-    assert_eq!(command.freshness_token, "fresh-2");
+    assert_eq!(command.grant_id, "00000000000000000000000000000001");
+    assert_eq!(command.freshness_token, "00000000000000000000000000000003");
     send_frame(&mut board, &result("live", "confirmed")).await;
 
     env.clock.advance(10_000);
     send_frame(&mut board, &first).await;
-    let reused = grant_with_token(OWNER, vec![LAMP], expires, "fresh-2", now + 25_000);
+    let reused = grant_with_token(OWNER, vec![LAMP], expires, "00000000000000000000000000000003", now + 25_000);
     send_frame(&mut board, &reused).await;
     assert_eq!(env.post_command(&session, lamp_command("expired"), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
 }
@@ -1232,21 +1232,21 @@ async fn only_matching_grants_use_the_current_connection_freshness_token() {
     assert_eq!(env.post_command(&session, lamp_command("expired"), Some(ORIGIN)).await.0, StatusCode::FORBIDDEN);
     let mut rotation = grant(OWNER, vec![CLIMATE], expires, now + 20_001);
     if let ReplicationBody::Authorize(AuthorizeBody::Grant { grant_id, freshness_token, .. }) = &mut rotation.body {
-        *grant_id = "grant-2".into();
-        *freshness_token = "rotated".into();
+        *grant_id = "00000000000000000000000000000004".into();
+        *freshness_token = "00000000000000000000000000000005".into();
     }
     send_frame(&mut board, &rotation).await;
     assert_eq!(env.post_command(&session, lamp_command("fresh"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
     let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
-    assert_eq!(command.grant_id, "grant-1");
-    assert_eq!(command.freshness_token, "rotated");
+    assert_eq!(command.grant_id, "00000000000000000000000000000001");
+    assert_eq!(command.freshness_token, "00000000000000000000000000000005");
     let mut climate = lamp_command("climate");
     climate["target"] = CLIMATE.into();
     climate["value"] = "heat".into();
     assert_eq!(env.post_command(&session, climate, Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
     let ReplicationBody::Command(command) = recv_frame(&mut board).await.body else { panic!("command") };
-    assert_eq!(command.grant_id, "grant-2");
-    assert_eq!(command.freshness_token, "rotated");
+    assert_eq!(command.grant_id, "00000000000000000000000000000004");
+    assert_eq!(command.freshness_token, "00000000000000000000000000000005");
 }
 
 #[tokio::test]
@@ -1269,7 +1269,7 @@ async fn full_command_cache_preserves_retries_until_retention_expires() {
     env.clock.advance(1);
     assert_eq!(env.get_command(&session, "first").await.0, StatusCode::FORBIDDEN);
     let now = env.clock.now_ms() as i64;
-    send_frame(&mut board, &grant_with_token(OWNER, vec![LAMP], now + 900_000, "fresh-2", now + 10_000)).await;
+    send_frame(&mut board, &grant_with_token(OWNER, vec![LAMP], now + 900_000, "00000000000000000000000000000003", now + 10_000)).await;
     assert_eq!(env.post_command(&session, lamp_command("second"), Some(ORIGIN)).await.0, StatusCode::ACCEPTED);
     assert!(matches!(recv_frame(&mut board).await.body, ReplicationBody::Command(c) if c.command_id == "second"));
 }
@@ -1424,7 +1424,7 @@ async fn revoked_grant_and_revoked_credential_and_replaced_board_stop_relaying()
         &ReplicationFrame::new(
             "revoke-1",
             ReplicationBody::Authorize(AuthorizeBody::Revoked {
-                grant_id: "grant-1".to_string(),
+                grant_id: "00000000000000000000000000000001".to_string(),
                 reason: "revoked".to_string(),
             }),
         ),

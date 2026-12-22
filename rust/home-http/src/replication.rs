@@ -584,7 +584,7 @@ pub fn validate_frame_shape(frame: &ReplicationFrame) -> Result<(), ReplicationE
             } => {
                 validate_id(principal_id)?;
                 validate_id(credential_id)?;
-                validate_id(challenge_id)?;
+                validate_hex32(challenge_id)?;
                 validate_bounded_string(origin, 512)?;
                 validate_bounded_string(rp_id, 255)?;
                 validate_bounded_string(assertion, MAX_ASSERTION_LEN)?;
@@ -598,25 +598,25 @@ pub fn validate_frame_shape(frame: &ReplicationFrame) -> Result<(), ReplicationE
                 freshness_token,
                 freshness_expires_utc_ms,
             } => {
-                validate_id(grant_id)?;
+                validate_hex32(grant_id)?;
                 validate_id(principal_id)?;
                 validate_id(policy_version)?;
                 validate_unique_ids(scope, MAX_SCOPE_ITEMS)?;
                 if *expires_utc_ms < 0 || *freshness_expires_utc_ms < 0 {
                     return Err(invalid("invalid_timestamp"));
                 }
-                validate_id(freshness_token)?;
+                validate_hex32(freshness_token)?;
             }
             AuthorizeBody::Revoked { grant_id, reason } => {
-                validate_id(grant_id)?;
+                validate_hex32(grant_id)?;
                 if RevokedReason::parse(reason).is_none() {
                     return Err(invalid("invalid_revoked_reason"));
                 }
             }
         },
         ReplicationBody::Command(body) => {
-            validate_id(&body.grant_id)?;
-            validate_id(&body.freshness_token)?;
+            validate_hex32(&body.grant_id)?;
+            validate_hex32(&body.freshness_token)?;
             validate_id(&body.command_id)?;
             validate_id(&body.target)?;
             validate_value(&body.value)?;
@@ -648,6 +648,13 @@ fn validate_id(value: &str) -> Result<(), ReplicationError> {
     }
     if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
         return Err(invalid("invalid_id"));
+    }
+    Ok(())
+}
+
+fn validate_hex32(value: &str) -> Result<(), ReplicationError> {
+    if !ipc_client::valid_hex32(value) {
+        return Err(invalid("invalid_hex32"));
     }
     Ok(())
 }
@@ -1008,6 +1015,12 @@ fn parse_id(value: StrictJson) -> Result<String, ReplicationError> {
     Ok(text)
 }
 
+fn parse_hex32(value: StrictJson) -> Result<String, ReplicationError> {
+    let text = parse_string(value)?;
+    validate_hex32(&text)?;
+    Ok(text)
+}
+
 fn parse_epoch(value: StrictJson) -> Result<String, ReplicationError> {
     let text = parse_string(value)?;
     validate_epoch(&text)?;
@@ -1209,8 +1222,8 @@ fn parse_body(kind: ReplicationKind, value: StrictJson) -> Result<ReplicationBod
                 ],
             )?;
             ReplicationBody::Command(CommandBody {
-                grant_id: take(&mut map, "grant_id", parse_id)?,
-                freshness_token: take(&mut map, "freshness_token", parse_id)?,
+                grant_id: take(&mut map, "grant_id", parse_hex32)?,
+                freshness_token: take(&mut map, "freshness_token", parse_hex32)?,
                 command_id: take(&mut map, "command_id", parse_id)?,
                 target: take(&mut map, "target", parse_id)?,
                 value: take(&mut map, "value", parse_value)?,
@@ -1260,7 +1273,7 @@ fn parse_authorize(
             Ok(AuthorizeBody::Assertion {
                 principal_id: take(map, "principal_id", parse_id)?,
                 credential_id: take(map, "credential_id", parse_id)?,
-                challenge_id: take(map, "challenge_id", parse_id)?,
+                challenge_id: take(map, "challenge_id", parse_hex32)?,
                 origin: take(map, "origin", |v| parse_bounded(v, 512))?,
                 rp_id: take(map, "rp_id", |v| parse_bounded(v, 255))?,
                 assertion: take(map, "assertion", |v| parse_bounded(v, MAX_ASSERTION_LEN))?,
@@ -1287,18 +1300,18 @@ fn parse_authorize(
             }
             validate_unique_ids(&scope, MAX_SCOPE_ITEMS)?;
             Ok(AuthorizeBody::Grant {
-                grant_id: take(map, "grant_id", parse_id)?,
+                grant_id: take(map, "grant_id", parse_hex32)?,
                 principal_id: take(map, "principal_id", parse_id)?,
                 policy_version: take(map, "policy_version", parse_id)?,
                 scope,
                 expires_utc_ms: take(map, "expires_utc_ms", parse_timestamp)?,
-                freshness_token: take(map, "freshness_token", parse_id)?,
+                freshness_token: take(map, "freshness_token", parse_hex32)?,
                 freshness_expires_utc_ms: take(map, "freshness_expires_utc_ms", parse_timestamp)?,
             })
         }
         "revoked" => {
             ensure_allowed(map, &["grant_id", "reason"])?;
-            let grant_id = take(map, "grant_id", parse_id)?;
+            let grant_id = take(map, "grant_id", parse_hex32)?;
             let reason = take(map, "reason", parse_string)?;
             if RevokedReason::parse(&reason).is_none() {
                 return Err(invalid("invalid_revoked_reason"));

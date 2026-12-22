@@ -231,6 +231,45 @@ fn waitFd(fd: i32, events: i16, deadline_mono_ms: u64, wake_fd: i32) h.DriverErr
     }
 }
 
+fn waitRetryWake(wake_fd: i32, deadline_mono_ms: u64, delay_ms: u64) h.DriverError!void {
+    const now = monoMs();
+    if (deadline_mono_ms <= now) return error.Timeout;
+    const delay = @min(deadline_mono_ms - now, delay_ms);
+    var fds = [_]linux.pollfd{.{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, fds.len, @intCast(@min(delay, std.math.maxInt(i32))));
+    const err = linux.errno(rc);
+    if (err == .INTR) return;
+    if (err != .SUCCESS) return mapErrno(err);
+    if (fds[0].revents != 0) return error.Cancelled;
+}
+
+fn connectUnix(fd: i32, addr: *const linux.sockaddr.un, addr_len: linux.socklen_t, deadline_mono_ms: u64, wake_fd: i32) h.DriverError!void {
+    while (true) {
+        const connect_rc = linux.connect(fd, @ptrCast(addr), addr_len);
+        const connect_err = linux.errno(connect_rc);
+        switch (connect_err) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .INPROGRESS => {
+                try waitFd(fd, linux.POLL.OUT, deadline_mono_ms, wake_fd);
+                var socket_error: i32 = 0;
+                var opt_len: linux.socklen_t = @sizeOf(i32);
+                const opt_rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&socket_error), &opt_len);
+                const opt_err = linux.errno(opt_rc);
+                if (opt_err != .SUCCESS) return mapErrno(opt_err);
+                if (socket_error == 0) return;
+                const pending_err: linux.E = @fromBackingInt(@as(u16, @intCast(socket_error)));
+                return mapErrno(pending_err);
+            },
+            .AGAIN => {
+                if (monoMs() >= deadline_mono_ms) return error.Timeout;
+                try waitRetryWake(wake_fd, deadline_mono_ms, 5);
+            },
+            else => return mapErrno(connect_err),
+        }
+    }
+}
+
 fn socketWriteAll(fd: i32, bytes: []const u8, deadline_mono_ms: u64, wake_fd: i32) h.DriverError!void {
     var sent: usize = 0;
     while (sent < bytes.len) {
@@ -708,15 +747,9 @@ pub const SystemBus = struct {
         @memcpy(addr.path[0..path.len], path);
         addr.path[path.len] = 0;
         const addr_len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
-        var connect_rc = linux.connect(fd, &addr, addr_len);
-        var connect_err = linux.errno(connect_rc);
-        while (connect_err == .INTR) {
-            connect_rc = linux.connect(fd, &addr, addr_len);
-            connect_err = linux.errno(connect_rc);
-        }
-        if (connect_err != .SUCCESS) return mapErrno(connect_err);
-
         const deadline = monoMs() + @as(u64, timeout_ms);
+        try connectUnix(fd, &addr, addr_len, deadline, self.wake_fd);
+
         var socket_io = SocketByteIo{ .fd = fd, .wake_fd = self.wake_fd };
         const byte_io = ByteIo{
             .ptr = &socket_io,
@@ -838,6 +871,59 @@ test "system bus worker connects and reports Offline for an absent socket" {
     try std.testing.expectError(error.Offline, handle.connect(50));
     handle.close();
     try std.testing.expectError(error.Offline, handle.connect(50));
+}
+
+test "system bus connect waits for a full UNIX listen backlog" {
+    var path_buf: [128]u8 = undefined;
+    const path_slice = std.fmt.bufPrint(path_buf[0..127], "/tmp/home-ble-dbus-backlog-{d}.sock", .{linux.getpid()}) catch return error.TestUnexpectedResult;
+    path_buf[path_slice.len] = 0;
+    const path_z: [:0]const u8 = path_buf[0..path_slice.len :0];
+    const listener_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(listener_rc));
+    const listener: i32 = @intCast(listener_rc);
+    defer _ = linux.close(listener);
+    _ = linux.unlink(path_z.ptr);
+    defer _ = linux.unlink(path_z.ptr);
+
+    var addr = std.mem.zeroes(linux.sockaddr.un);
+    addr.family = linux.AF.UNIX;
+    @memcpy(addr.path[0..path_z.len], path_z[0..path_z.len]);
+    addr.path[path_z.len] = 0;
+    const addr_len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path_z.len + 1);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(listener, @ptrCast(&addr), addr_len)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(listener, 0)));
+
+    const filler_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(filler_rc));
+    const filler: i32 = @intCast(filler_rc);
+    defer _ = linux.close(filler);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(filler, @ptrCast(&addr), addr_len)));
+
+    const Acceptor = struct {
+        listener: i32,
+        fn run(self: *@This()) void {
+            const delay = linux.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&delay, null);
+            const accepted = linux.accept4(self.listener, null, null, linux.SOCK.CLOEXEC);
+            if (linux.errno(accepted) == .SUCCESS) _ = linux.close(@intCast(accepted));
+        }
+    };
+    var acceptor = Acceptor{ .listener = listener };
+    const acceptor_thread = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Acceptor.run, .{&acceptor});
+    errdefer acceptor_thread.join();
+
+    const client_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(client_rc));
+    const client: i32 = @intCast(client_rc);
+    defer _ = linux.close(client);
+
+    const wake_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(wake_rc));
+    const wake_fd: i32 = @intCast(wake_rc);
+    defer _ = linux.close(wake_fd);
+
+    try connectUnix(client, &addr, addr_len, monoMs() + 1_000, wake_fd);
+    acceptor_thread.join();
 }
 
 test "a pending wake cancels blocked socket I/O while EOF and a partial idle frame remain distinguishable" {

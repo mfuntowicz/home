@@ -4,6 +4,9 @@ const replication = @import("replication");
 const policy = replication.policy;
 
 const testing = std.testing;
+const test_challenge_id = "00000000000000000000000000000003";
+const test_grant_id = "00000000000000000000000000000001";
+const test_freshness_token = "00000000000000000000000000000002";
 
 fn loadFixture(allocator: std.mem.Allocator, rel_path: []const u8) ![]u8 {
     const cwd = std.Io.Dir.cwd();
@@ -46,6 +49,11 @@ const invalid_fixtures = [_][]const u8{
     "authorize-missing-scope.json",
     "authorize-empty-scope.json",
     "authorize-duplicate-scope.json",
+    "authorize-bad-challenge-id-hex.json",
+    "authorize-bad-grant-id-hex.json",
+    "authorize-bad-freshness-token-hex.json",
+    "command-bad-grant-id.json",
+    "command-bad-freshness-token.json",
     "authorize-bad-grant-id.json",
     "authorize-bad-grant-expiry.json",
     "authorize-bad-freshness-token.json",
@@ -114,7 +122,7 @@ fn expectDecodeError(allocator: std.mem.Allocator, bytes: []const u8) !void {
 }
 
 fn commandWithPadding(allocator: std.mem.Allocator, id_len: usize) ![]u8 {
-    const prefix = "{\"v\":1,\"kind\":\"command\",\"request_id\":\"repl-1\",\"body\":{\"grant_id\":\"g\",\"freshness_token\":\"f\",\"command_id\":\"";
+    const prefix = "{\"v\":1,\"kind\":\"command\",\"request_id\":\"repl-1\",\"body\":{\"grant_id\":\"" ++ test_grant_id ++ "\",\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"command_id\":\"";
     const suffix = "\",\"target\":\"t\",\"value\":1,\"expected_epoch\":\"boot-6dd9\",\"expected_revision\":\"0\"}}";
     const id = try allocator.alloc(u8, id_len);
     defer allocator.free(id);
@@ -217,9 +225,9 @@ test "replication codec rejects escaped duplicate keys, unknown fields, bad valu
     try expectDecodeError(arena,
         "{\"v\":1,\"kind\":\"delta\",\"request_id\":\"r\",\"body\":{\"epoch\":\"e\",\"revision\":\"1\",\"changes\":[{\"type\":\"observation\",\"target\":\"t\",\"device_id\":\"\",\"value\":true,\"quality\":\"confirmed\",\"observed_utc_ms\":1,\"revision\":\"1\"}]}}");
     try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"g\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[],\"expires_utc_ms\":0,\"freshness_token\":\"f\",\"freshness_expires_utc_ms\":0}}");
+        "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"" ++ test_grant_id ++ "\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[],\"expires_utc_ms\":0,\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"freshness_expires_utc_ms\":0}}");
     try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"g\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[\"t\",\"t\"],\"expires_utc_ms\":0,\"freshness_token\":\"f\",\"freshness_expires_utc_ms\":0}}");
+        "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"" ++ test_grant_id ++ "\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[\"t\",\"t\"],\"expires_utc_ms\":0,\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"freshness_expires_utc_ms\":0}}");
     try expectDecodeError(arena,
         "{\"v\":1,\"kind\":\"result\",\"request_id\":\"r\",\"body\":{\"command_id\":\"c\",\"status\":\"pending\"}}");
 }
@@ -234,21 +242,21 @@ fn frameWithAuthorize(
             .assertion => .{ .assertion = .{
                 .principal_id = "p",
                 .credential_id = "c",
-                .challenge_id = "ch",
+                .challenge_id = test_challenge_id,
                 .origin = "https://example.invalid",
                 .rp_id = "example.invalid",
                 .assertion = "assertion",
             } },
             .grant => .{ .grant = .{
-                .grant_id = "g",
+                .grant_id = test_grant_id,
                 .principal_id = "p",
                 .policy_version = "1",
                 .scope = &.{"t"},
                 .expires_utc_ms = 0,
-                .freshness_token = "f",
+                .freshness_token = test_freshness_token,
                 .freshness_expires_utc_ms = 0,
             } },
-            .revoked => .{ .revoked = .{ .grant_id = "g", .reason = .revoked } },
+            .revoked => .{ .revoked = .{ .grant_id = test_grant_id, .reason = .revoked } },
         } },
     };
 }
@@ -291,6 +299,45 @@ test "replication authorize phases enforce board and Space directions" {
         .body = .{ .heartbeat = .{ .sent_utc_ms = 0, .epoch = "boot-1", .revision = 0 } },
     };
     try testing.expectError(error.InvalidValue, replication.encodeFrame(arena, empty_id));
+
+    const bad_challenge = replication.Frame{
+        .request_id = "r",
+        .body = .{ .authorize = .{ .assertion = .{
+            .principal_id = "p",
+            .credential_id = "c",
+            .challenge_id = "ch",
+            .origin = "https://example.invalid",
+            .rp_id = "example.invalid",
+            .assertion = "assertion",
+        } } },
+    };
+    try testing.expectError(error.InvalidValue, replication.encodeFrame(arena, bad_challenge));
+    const bad_grant = replication.Frame{
+        .request_id = "r",
+        .body = .{ .authorize = .{ .grant = .{
+            .grant_id = "g",
+            .principal_id = "p",
+            .policy_version = "1",
+            .scope = &.{"t"},
+            .expires_utc_ms = 0,
+            .freshness_token = test_freshness_token,
+            .freshness_expires_utc_ms = 0,
+        } } },
+    };
+    try testing.expectError(error.InvalidValue, replication.encodeFrame(arena, bad_grant));
+    const bad_command = replication.Frame{
+        .request_id = "r",
+        .body = .{ .command = .{
+            .grant_id = test_grant_id,
+            .freshness_token = "f",
+            .command_id = "c",
+            .target = "t",
+            .value = .{ .boolean = true },
+            .expected_epoch = "e",
+            .expected_revision = 1,
+        } },
+    };
+    try testing.expectError(error.InvalidValue, replication.encodeFrame(arena, bad_command));
 }
 
 

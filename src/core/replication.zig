@@ -351,6 +351,20 @@ fn expectNonEmptyString(value: JsonValue) ValidateError![]const u8 {
     return text;
 }
 
+fn isLowerHex32(text: []const u8) bool {
+    if (text.len != 32) return false;
+    for (text) |ch| {
+        if ((ch < '0' or ch > '9') and (ch < 'a' or ch > 'f')) return false;
+    }
+    return true;
+}
+
+fn expectHex32(value: JsonValue) ValidateError![]const u8 {
+    const text = try expectString(value);
+    if (!isLowerHex32(text)) return error.InvalidValue;
+    return text;
+}
+
 fn expectBool(value: JsonValue) ValidateError!bool {
     return switch (value) {
         .boolean => |flag| flag,
@@ -666,7 +680,7 @@ fn parseAuthorizeBody(allocator: std.mem.Allocator, value: JsonValue) ValidateEr
         return .{ .assertion = .{
             .principal_id = try expectNonEmptyString(try requireField(fields, "principal_id")),
             .credential_id = try expectNonEmptyString(try requireField(fields, "credential_id")),
-            .challenge_id = try expectNonEmptyString(try requireField(fields, "challenge_id")),
+            .challenge_id = try expectHex32(try requireField(fields, "challenge_id")),
             .origin = try expectNonEmptyString(try requireField(fields, "origin")),
             .rp_id = try expectNonEmptyString(try requireField(fields, "rp_id")),
             .assertion = try expectNonEmptyString(try requireField(fields, "assertion")),
@@ -680,12 +694,12 @@ fn parseAuthorizeBody(allocator: std.mem.Allocator, value: JsonValue) ValidateEr
         for (scope_items, 0..) |item, index| scope[index] = try expectNonEmptyString(item);
         try ensureUniqueStrings(allocator, scope);
         return .{ .grant = .{
-            .grant_id = try expectNonEmptyString(try requireField(fields, "grant_id")),
+            .grant_id = try expectHex32(try requireField(fields, "grant_id")),
             .principal_id = try expectNonEmptyString(try requireField(fields, "principal_id")),
             .policy_version = try expectNonEmptyString(try requireField(fields, "policy_version")),
             .scope = scope,
             .expires_utc_ms = try expectTimestamp(try requireField(fields, "expires_utc_ms")),
-            .freshness_token = try expectNonEmptyString(try requireField(fields, "freshness_token")),
+            .freshness_token = try expectHex32(try requireField(fields, "freshness_token")),
             .freshness_expires_utc_ms = try expectTimestamp(try requireField(fields, "freshness_expires_utc_ms")),
         } };
     }
@@ -694,7 +708,7 @@ fn parseAuthorizeBody(allocator: std.mem.Allocator, value: JsonValue) ValidateEr
         const reason_name = try expectString(try requireField(fields, "reason"));
         const reason = std.meta.stringToEnum(RevokeReason, reason_name) orelse return error.InvalidValue;
         return .{ .revoked = .{
-            .grant_id = try expectNonEmptyString(try requireField(fields, "grant_id")),
+            .grant_id = try expectHex32(try requireField(fields, "grant_id")),
             .reason = reason,
         } };
     }
@@ -705,8 +719,8 @@ fn parseCommandBody(value: JsonValue) ValidateError!CommandBody {
     const fields = try expectObject(value);
     try allowFields(fields, &.{ "grant_id", "freshness_token", "command_id", "target", "value", "expected_epoch", "expected_revision" });
     return .{
-        .grant_id = try expectNonEmptyString(try requireField(fields, "grant_id")),
-        .freshness_token = try expectNonEmptyString(try requireField(fields, "freshness_token")),
+        .grant_id = try expectHex32(try requireField(fields, "grant_id")),
+        .freshness_token = try expectHex32(try requireField(fields, "freshness_token")),
         .command_id = try expectNonEmptyString(try requireField(fields, "command_id")),
         .target = try expectNonEmptyString(try requireField(fields, "target")),
         .value = try parseValue(try requireField(fields, "value")),
@@ -1144,6 +1158,10 @@ fn ensureNonEmpty(text: []const u8) FrameError!void {
     if (text.len == 0) return error.InvalidValue;
 }
 
+fn ensureHex32(text: []const u8) FrameError!void {
+    if (!isLowerHex32(text)) return error.InvalidValue;
+}
+
 fn validateFrameForEncode(frame: Frame) FrameError!void {
     try ensureNonEmpty(frame.request_id);
     switch (frame.body) {
@@ -1185,24 +1203,24 @@ fn validateFrameForEncode(frame: Frame) FrameError!void {
             .assertion => |assertion| {
                 try ensureNonEmpty(assertion.principal_id);
                 try ensureNonEmpty(assertion.credential_id);
-                try ensureNonEmpty(assertion.challenge_id);
+                try ensureHex32(assertion.challenge_id);
                 try ensureNonEmpty(assertion.origin);
                 try ensureNonEmpty(assertion.rp_id);
                 try ensureNonEmpty(assertion.assertion);
             },
             .grant => |grant| {
-                try ensureNonEmpty(grant.grant_id);
+                try ensureHex32(grant.grant_id);
                 try ensureNonEmpty(grant.principal_id);
                 try ensureNonEmpty(grant.policy_version);
-                try ensureNonEmpty(grant.freshness_token);
+                try ensureHex32(grant.freshness_token);
                 if (grant.scope.len == 0) return error.InvalidValue;
                 for (grant.scope) |scope| try ensureNonEmpty(scope);
             },
-            .revoked => |revoked| try ensureNonEmpty(revoked.grant_id),
+            .revoked => |revoked| try ensureHex32(revoked.grant_id),
         },
         .command => |value| {
-            try ensureNonEmpty(value.grant_id);
-            try ensureNonEmpty(value.freshness_token);
+            try ensureHex32(value.grant_id);
+            try ensureHex32(value.freshness_token);
             try ensureNonEmpty(value.command_id);
             try ensureNonEmpty(value.target);
             try ensureNonEmpty(value.expected_epoch);

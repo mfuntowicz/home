@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "kind": "authorize",
+  "request_id": "repl-0007",
+  "body": {
+    "phase": "assertion",
+    "principal_id": "owner-1",
+    "credential_id": "cred-remote-1",
+    "challenge_id": "0123456789abcdef0123456789abcdeg",
+    "origin": "https://home-space.hf.space",
+    "rp_id": "home-space.hf.space",
+    "assertion": "base64url-encoded-webauthn-assertion"
+  }
+}
