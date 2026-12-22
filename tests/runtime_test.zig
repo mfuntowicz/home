@@ -3142,6 +3142,51 @@ test "archive transport retries wait for monotonic deadlines while IPC remains r
     try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM archive_jobs WHERE status='sealed';"));
 }
 
+test "archive retry backoff starts after a slow failed upload" {
+    const archive = @import("archive");
+    const day = 86_400_000;
+    const AdvancingHub = struct {
+        calls: usize = 0,
+        clock_path: []const u8,
+        clock_mono_ms: u64,
+        clock_utc_ms: u64,
+        fn send(ctx: *anyopaque, _: *const archive.Request, sink: *archive.ByteSink) anyerror!archive.Response {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) {
+                try writeSimClock(self.clock_path, self.clock_mono_ms, self.clock_utc_ms);
+            }
+            sink.beginResponse(503);
+            return .{ .status = 503 };
+        }
+    };
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    var hub = AdvancingHub{
+        .clock_path = home.options.sim_clock_path.?,
+        .clock_mono_ms = 1_000 + day + 5_000,
+        .clock_utc_ms = stage3_utc_base + day + 5_000,
+    };
+    home.options.config_path = null;
+    home.options.archive_seal_interval_ms = 1_000;
+    home.options.archive_upload_interval_ms = 1;
+    home.options.archive_bucket = "home-fixture";
+    home.options.archive_hub_endpoint = "hub.invalid";
+    home.options.archive_tls_ca_path = "/test/ca.pem";
+    home.options.archive_injected_transport = .{ .ptr = &hub, .send_fn = AdvancingHub.send };
+    try home.env.put("HOME_ARCHIVE_TOKEN", "test-token");
+    const rt = try home.start();
+    defer rt.deinit();
+    _ = try rt.storage.?.appendEvent(.{ .utc_ms = stage3_utc_base, .kind = "test_event" });
+    try home.tick(rt, day);
+    try std.testing.expectEqual(@as(usize, 1), hub.calls);
+    try home.tick(rt, day + 5_249);
+    try std.testing.expectEqual(@as(usize, 1), hub.calls);
+    try home.tick(rt, day + 5_250);
+    try std.testing.expectEqual(@as(usize, 2), hub.calls);
+}
+
 test "boot rejects corrupt or unreadable credentials and never overwrites the original" {
     var home = TestHome.init();
     defer home.deinit();

@@ -80,6 +80,9 @@ pub const Options = struct {
     historical_channels: []const archive.Channel = &default_historical_channels,
     /// Test-only injected transport. Never accepted from CLI configuration.
     injected_transport: ?archive.Transport = null,
+    /// Samples the current monotonic clock after a synchronous upload attempt.
+    now_mono_fn: ?*const fn (*anyopaque) u64 = null,
+    now_mono_ctx: ?*anyopaque = null,
     logger: h.Logger = .{},
 };
 
@@ -821,7 +824,11 @@ pub const ArchiveRuntime = struct {
                     if (err != error.Retryable) return err;
                     self.retry_attempt +|= 1;
                     const delay = (archive.RetryPolicy{}).delayFor(self.retry_attempt);
-                    self.next_upload_ms = now_mono_ms +| delay;
+                    const retry_now_ms = if (self.options.now_mono_fn) |now_fn|
+                        if (self.options.now_mono_ctx) |ctx| now_fn(ctx) else now_mono_ms
+                    else
+                        now_mono_ms;
+                    self.next_upload_ms = retry_now_ms +| delay;
                     return;
                 };
                 self.retry_attempt = 0;

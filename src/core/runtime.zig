@@ -1891,6 +1891,8 @@ pub const Runtime = struct {
                     .dataset_config_name = options.archive_dataset_config_name,
                     .dataset_stream = dataset_stream,
                     .sim_dataset_eligible = options.archive_sim_dataset_eligible,
+                    .now_mono_fn = archiveMonoNow,
+                    .now_mono_ctx = self,
                     .ops_enabled = options.archive_ops_enabled,
                     .ops_repo = options.archive_ops_repo,
                     .ops_sampled = options.archive_ops_sampled,
@@ -3314,6 +3316,12 @@ pub const Runtime = struct {
             .backends = self.discovery_backends,
         });
         self.discovery_engine_initialized = true;
+    }
+
+    fn archiveMonoNow(ctx: *anyopaque) u64 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        self.updateClock();
+        return self.clock_view.mono_ms;
     }
 
     fn updateClock(self: *Runtime) void {
