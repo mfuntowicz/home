@@ -1434,8 +1434,14 @@ fn advertises(ad: h.Advertisement, address: []const u8) bool {
     return false;
 }
 
+pub fn integrationDefaultPort(integration: []const u8) u16 {
+    if (std.mem.eql(u8, integration, "shelly") or std.mem.eql(u8, integration, "daikin")) return 80;
+    if (std.mem.eql(u8, integration, "somfy")) return 8443;
+    return 443;
+}
+
 fn setupPort(session: *const SetupSession) u16 {
-    return session.advertisement.port orelse if (std.mem.eql(u8, session.integration, "somfy")) @as(u16, 8443) else 443;
+    return session.advertisement.port orelse integrationDefaultPort(session.integration);
 }
 
 const SetupFlowHost = struct {
@@ -1446,14 +1452,23 @@ const SetupFlowHost = struct {
         const host: *SetupFlowHost = @ptrCast(@alignCast(ptr));
         const session = host.session;
         const ad = session.advertisement;
-        const peer = request.tls_peer orelse return error.Unauthorized;
-        if (ad.addresses.len == 0 or ad.expires_mono_ms <= host.runtime.clock_view.mono_ms) return error.Offline;
-        const same_identity = if (std.mem.eql(u8, session.integration, "hue"))
-            std.ascii.eqlIgnoreCase(peer.external_id, session.identity)
-        else
-            std.mem.eql(u8, peer.external_id, session.identity);
-        if (request.http_peer != null or !advertises(ad, peer.endpoint) or peer.port != setupPort(session) or
-            !same_identity) return error.Unauthorized;
+        if (request.tls_peer) |peer| {
+            if (ad.addresses.len == 0 or ad.expires_mono_ms <= host.runtime.clock_view.mono_ms) return error.Offline;
+            const same_identity = if (std.mem.eql(u8, session.integration, "hue"))
+                std.ascii.eqlIgnoreCase(peer.external_id, session.identity)
+            else
+                std.mem.eql(u8, peer.external_id, session.identity);
+            if (request.http_peer != null or !advertises(ad, peer.endpoint) or peer.port != setupPort(session) or
+                !same_identity) return error.Unauthorized;
+            host.runtime.validateSetupDestination(session, peer.endpoint, peer.port) catch return error.InvalidConfig;
+            return host.runtime.transport.send(request, response);
+        }
+        const peer = request.http_peer orelse return error.Unauthorized;
+        if (request.headers.len != 0 or peer.port != 80) return error.Unauthorized;
+        if (ad.transport != .manual) {
+            if (ad.addresses.len == 0 or ad.expires_mono_ms <= host.runtime.clock_view.mono_ms) return error.Offline;
+            if (!advertises(ad, peer.endpoint) or peer.port != setupPort(session)) return error.Unauthorized;
+        }
         host.runtime.validateSetupDestination(session, peer.endpoint, peer.port) catch return error.InvalidConfig;
         return host.runtime.transport.send(request, response);
     }
@@ -3218,7 +3233,7 @@ pub const Runtime = struct {
             }) catch return error.InvalidConfig;
             if (std.mem.eql(u8, settings.protocol, "onecta_cloud")) return;
         }
-        const port: u16 = spec.port orelse if (daikin) @as(u16, 80) else if (std.mem.eql(u8, spec.integration, "somfy")) @as(u16, 8443) else 443;
+        const port: u16 = spec.port orelse integrationDefaultPort(spec.integration);
         if (!h.lan_address.validEndpoint(spec.endpoint)) return error.InvalidConfig;
         lan.validateManualHost(
             spec.endpoint,
@@ -5186,8 +5201,8 @@ pub const Runtime = struct {
         const allocator = self.allocator;
         if (pending.addresses.len == 0) return error.InvalidCandidate;
         const endpoint = pending.addresses[0];
-        const port: u16 = pending.port orelse 443;
-        const protocol: lan.Protocol = if (port == 443) .https else if (port == 80) .http else .https;
+        const port: u16 = pending.port orelse integrationDefaultPort(integration);
+        const protocol: lan.Protocol = if (port == 80) .http else .https;
         self.discovery_engine.validateDestinationForIntegration(integration, .{
             .protocol = protocol,
             .interface = pending.interface,

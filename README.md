@@ -11,9 +11,12 @@ AI, the Space or the Internet.
 > x86_64 development host with deterministic simulators. A validation pass on an
 > Arduino VENTUNO Q (Ubuntu AArch64) verified the AArch64 builds/tests, io_uring
 > probe, measurement/restore runs, real Hue mDNS discovery + TLS identity
-> transport, and real BlueZ discovery; physical Hue button pairing/control, a
-> physical BLE battery peripheral, Somfy/Daikin hardware, NPU/GenieX and real
-> HF Bucket export remain unverified. See
+> transport and Hue re-discovery of the reconnected bridge, real BlueZ
+> discovery, and a read-only Shelly Pro EM 50 driver boot (mDNS discovery,
+> two-channel signed power and energy observations over local HTTP port 80, no
+> writes). Physical Hue button pairing/actuation, a physical BLE battery
+> peripheral, Somfy/Daikin hardware, Shelly authentication/HTTPS/Pro3EM/role
+> mapping, NPU/GenieX and real HF Bucket export remain unverified. See
 > [docs/hardware-matrix.md](docs/hardware-matrix.md) for the board evidence and
 > exact unverified items.
 
@@ -32,9 +35,9 @@ AI, the Space or the Internet.
 
 Drivers live in `src/integrations/<id>/` and are discovered by directory
 membership at build time — no global registry file is edited to add a device.
-Release drivers are `hue`, `somfy`, `daikin` and `battery`; the `sample` driver
-under `tests/fixtures/integrations/` is a test fixture kept out of production
-builds. See [docs/add-a-driver.md](docs/add-a-driver.md).
+Release drivers are `hue`, `somfy`, `daikin`, `shelly` and `battery`; the
+`sample` driver under `tests/fixtures/integrations/` is a test fixture kept out
+of production builds. See [docs/add-a-driver.md](docs/add-a-driver.md).
 
 Deterministic simulators for Hue (CLIP v2), Somfy TaHoma, Daikin and a
 file-driven BlueZ adapter make every test runnable without devices or network.
@@ -118,10 +121,12 @@ Dependency-graph review after dependency changes: `cargo tree -e features` and
   `6.18.58.1-microsoft-standard-WSL2`, Fedora Linux 45 (WSL), Python 3.15.3,
   Zig 0.17.1, Rust 1.100.0, bun 1.5.0. The host is a simulation environment;
   no board hardware is attached.
-- **Production target (unverified):** Arduino VENTUNO Q, Ubuntu on AArch64.
-  The AArch64 production build, io_uring behavior under service restrictions,
-  BlueZ adapter behavior, NPU/GenieX inference and real device control are
-  **not verified** in this environment. See
+- **Production target:** Arduino VENTUNO Q, Ubuntu on AArch64. Board
+  validation covered AArch64 builds/tests, the io_uring probe,
+  measurement/restore runs, real Hue/BlueZ discovery, Hue re-discovery and a
+  read-only Shelly Pro EM 50 driver boot; physical pairing/actuation,
+  Somfy/Daikin hardware, NPU/GenieX, systemd hardening and real HF Bucket
+  export remain unverified. See
   [docs/hardware-matrix.md](docs/hardware-matrix.md).
 
 ## Documentation

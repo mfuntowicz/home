@@ -46,6 +46,8 @@ const NUMERIC_KINDS: Partial<Record<DescriptorKind, true>> = {
   cover_position: true,
   energy: true,
   power_draw: true,
+  power_flow: true,
+  energy_returned: true,
 };
 
 const NUMERIC_UNITS: Record<string, true> = {
@@ -86,6 +88,8 @@ const KIND_LABELS: Record<DescriptorKind, string> = {
   cover_action: "Cover action",
   energy: "Energy",
   power_draw: "Power draw",
+  power_flow: "Power flow",
+  energy_returned: "Returned energy",
 };
 
 function isNumericDescriptor(descriptor: Descriptor): boolean {

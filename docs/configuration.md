@@ -73,6 +73,37 @@ SQLite that are absent from the file keep their stored configuration:
 - `settings` is driver-specific JSON (for example `bridgeid`); it is validated
   by the driver, never by the core.
 
+A Shelly energy meter is configured without a secret reference:
+
+```json
+[
+  {
+    "integration": "shelly",
+    "external_id": "shellyproem50-001122334455",
+    "endpoint": "192.0.2.40",
+    "port": 80,
+    "settings": {
+      "local_opt_in": true,
+      "app": "ProEM",
+      "model": "SPEM-002CEBEU50"
+    }
+  }
+]
+```
+
+- Shelly setup supports `_shelly._tcp.local.` Gen2–Gen9 energy-meter discovery
+  or a manual host; both accept only local plain HTTP on port 80 and require
+  explicit `local_opt_in: true`. Persisted `settings` accept only
+  `local_opt_in`, optional `app` (an energy-meter app such as `ProEM`) and
+  optional `model`, and reject unknown or duplicate fields.
+- The Shelly driver is read-only: it sends only unauthenticated HTTP GETs for
+  `Shelly.GetDeviceInfo` and `Shelly.GetStatus`, never headers, TLS or writes,
+  and fails closed if the device reports `auth_en=true` or returns 401/403.
+- `power_flow` is signed net active power (W); `energy` is forward cumulative
+  Wh; `energy_returned` is exported/resold cumulative Wh. Channel roles
+  (solar/grid/consumption/reselling) are not auto-assigned and depend on CT
+  wiring.
+
 ## Secrets
 
 Resolution order at boot: persisted secret file first, then environment for any

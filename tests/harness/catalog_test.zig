@@ -11,6 +11,7 @@ const expected_kind_names = [_][]const u8{
     "target_temperature","fan_mode",
     "cover_position",    "cover_action",
     "energy",            "power_draw",
+    "power_flow",        "energy_returned",
 };
 
 test "Kind catalog exactly contains the required semantic types" {
@@ -54,6 +55,30 @@ test "descriptors carry unit access bounds precision control and policies" {
     try std.testing.expectEqual(h.Unit.watt_hour, energy.unit);
     try std.testing.expectEqual(h.HistoryPolicy.retained, energy.history_policy);
 
+    const power_flow = h.descriptor(.power_flow);
+    try std.testing.expectEqual(h.Unit.watt, power_flow.unit);
+    try std.testing.expectEqual(h.Access.read, power_flow.access);
+    try std.testing.expectEqual(@as(?i64, -100_000), power_flow.min);
+    try std.testing.expectEqual(@as(?i64, 100_000), power_flow.max);
+    try std.testing.expectEqual(@as(?i64, 1), power_flow.step);
+    try std.testing.expectEqual(@as(u8, 0), power_flow.precision);
+    try std.testing.expectEqual(h.Control.none, power_flow.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.changes, power_flow.history_policy);
+    try std.testing.expectEqual(@as(?u64, 60_000), power_flow.freshness_policy.max_age_ms);
+    try std.testing.expect(power_flow.freshness_policy.stale_on_missed_poll);
+
+    const energy_returned = h.descriptor(.energy_returned);
+    try std.testing.expectEqual(h.Unit.watt_hour, energy_returned.unit);
+    try std.testing.expectEqual(h.Access.read, energy_returned.access);
+    try std.testing.expectEqual(@as(?i64, 0), energy_returned.min);
+    try std.testing.expectEqual(@as(?i64, 1_000_000_000_000), energy_returned.max);
+    try std.testing.expectEqual(@as(?i64, 1), energy_returned.step);
+    try std.testing.expectEqual(@as(u8, 0), energy_returned.precision);
+    try std.testing.expectEqual(h.Control.none, energy_returned.default_control);
+    try std.testing.expectEqual(h.HistoryPolicy.retained, energy_returned.history_policy);
+    try std.testing.expectEqual(@as(?u64, 300_000), energy_returned.freshness_policy.max_age_ms);
+    try std.testing.expect(energy_returned.freshness_policy.stale_on_missed_poll);
+
     const climate = h.descriptor(.climate_mode);
     try std.testing.expectEqualStrings("heat", climate.enum_symbols[1]);
     try std.testing.expectEqualStrings("off", climate.enum_symbols[0]);
@@ -81,6 +106,11 @@ test "temperature percentages and energy use explicit wire units" {
 
 test "value validation enforces descriptor shape bounds symbols and steps" {
     try h.validateValue(.power, .{ .boolean = true });
+    try h.validateValue(.power_flow, .{ .integer = -100_000 });
+    try h.validateValue(.power_flow, .{ .integer = 0 });
+    try h.validateValue(.power_flow, .{ .integer = 100_000 });
+    try h.validateValue(.energy_returned, .{ .integer = 0 });
+    try h.validateValue(.energy_returned, .{ .integer = 1_000_000_000_000 });
     try h.validateValue(.brightness, .{ .integer = 73 });
     try h.validateValue(.temperature, .{ .integer = 215 });
     try h.validateValue(.battery, .{ .integer = 100 });
@@ -90,6 +120,12 @@ test "value validation enforces descriptor shape bounds symbols and steps" {
     try h.validateValue(.cover_action, .{ .symbol = "stop" });
 
     try std.testing.expectError(error.InvalidType, h.validateValue(.power, .{ .integer = 1 }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.power_flow, .{ .integer = -100_001 }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.power_flow, .{ .integer = 100_001 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.power_flow, .{ .boolean = true }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.energy_returned, .{ .integer = -1 }));
+    try std.testing.expectError(error.OutOfRange, h.validateValue(.energy_returned, .{ .integer = 1_000_000_000_001 }));
+    try std.testing.expectError(error.InvalidType, h.validateValue(.energy_returned, .{ .boolean = true }));
     try std.testing.expectError(error.OutOfRange, h.validateValue(.brightness, .{ .integer = 101 }));
     try std.testing.expectError(error.OutOfRange, h.validateValue(.temperature, .{ .integer = 1_251 }));
     try std.testing.expectError(error.OutOfRange, h.validateValue(.target_temperature, .{ .integer = 40 }));

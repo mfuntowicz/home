@@ -753,6 +753,8 @@ const DESCRIPTOR_KINDS: &[&str] = &[
     "cover_action",
     "energy",
     "power_draw",
+    "power_flow",
+    "energy_returned",
 ];
 
 fn validate_descriptor(descriptor: &Descriptor) -> Result<(), ReplicationError> {

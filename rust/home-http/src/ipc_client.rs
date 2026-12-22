@@ -1289,6 +1289,8 @@ const DESCRIPTOR_KINDS: &[&str] = &[
     "cover_action",
     "energy",
     "power_draw",
+    "power_flow",
+    "energy_returned",
 ];
 
 const ACCESS_VALUES: &[&str] = &["read", "read_write", "action"];

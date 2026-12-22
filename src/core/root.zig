@@ -346,6 +346,8 @@ pub const Engine = struct {
             .battery,
             .energy,
             .power_draw,
+            .power_flow,
+            .energy_returned,
             .brightness,
             .color_temperature,
             .target_temperature,

@@ -70,7 +70,7 @@ pub const MetricClass = enum { gauge, binary, cumulative, latest };
 
 pub fn classifyKind(kind: home.Kind) MetricClass {
     return switch (kind) {
-        .energy => .cumulative,
+        .energy, .energy_returned => .cumulative,
         .power, .motion, .contact => .binary,
         .rgb, .climate_mode, .fan_mode, .button, .cover_action => .latest,
         else => .gauge,
@@ -1392,7 +1392,7 @@ pub fn queryOnDb(db: *sqlite.Db, allocator: std.mem.Allocator, query: Query) Err
 
                 const class = classifyKind(kind);
                 var value = last_value;
-                if (kind == .energy) {
+                if (kind == .energy or kind == .energy_returned) {
                     if (delta_value) |delta| {
                         freeValue(allocator, last_value);
                         value = .{ .integer = delta };
@@ -1756,6 +1756,7 @@ test "resolution parsing and bucket boundaries" {
 
 test "metric classification matches catalog semantics" {
     try std.testing.expectEqual(MetricClass.cumulative, classifyKind(.energy));
+    try std.testing.expectEqual(MetricClass.cumulative, classifyKind(.energy_returned));
     try std.testing.expectEqual(MetricClass.gauge, classifyKind(.power_draw));
     try std.testing.expectEqual(MetricClass.gauge, classifyKind(.temperature));
     try std.testing.expectEqual(MetricClass.binary, classifyKind(.power));

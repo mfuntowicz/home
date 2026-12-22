@@ -425,7 +425,7 @@ fn validateCapabilityValue(
 
 fn isOrderable(kind: home.Kind) bool {
     return switch (kind) {
-        .brightness, .color_temperature, .illuminance, .temperature, .humidity, .battery, .target_temperature, .cover_position, .energy, .power_draw => true,
+        .brightness, .color_temperature, .illuminance, .temperature, .humidity, .battery, .target_temperature, .cover_position, .energy, .power_draw, .power_flow, .energy_returned => true,
         else => false,
     };
 }

@@ -25,6 +25,8 @@ pub const Kind = enum {
     cover_action,
     energy,
     power_draw,
+    power_flow,
+    energy_returned,
 };
 
 pub const Unit = enum {
@@ -291,6 +293,28 @@ pub fn descriptor(kind: Kind) Descriptor {
             .step = 1,
             .precision = 0,
             .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
+        },
+        .power_flow => .{
+            .kind = kind,
+            .unit = .watt,
+            .access = .read,
+            .min = -100_000,
+            .max = 100_000,
+            .step = 1,
+            .precision = 0,
+            .history_policy = .changes,
+            .freshness_policy = .{ .max_age_ms = 60_000, .stale_on_missed_poll = true },
+        },
+        .energy_returned => .{
+            .kind = kind,
+            .unit = .watt_hour,
+            .access = .read,
+            .min = 0,
+            .max = 1_000_000_000_000,
+            .step = 1,
+            .precision = 0,
+            .history_policy = .retained,
+            .freshness_policy = .{ .max_age_ms = 300_000, .stale_on_missed_poll = true },
         },
     };
 }

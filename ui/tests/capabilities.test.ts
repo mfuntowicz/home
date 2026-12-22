@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   buildControlView,
   buildDeviceView,
+  controlLabel,
   formatApiValue,
   mapDescriptorControl,
   type ControlKind,
@@ -165,6 +166,35 @@ describe("capability to control mapping", () => {
       });
     });
   }
+
+  test("energy flow kinds become read-only charts with labels", () => {
+    const powerFlow: Descriptor = {
+      target: "meter/main/power_flow",
+      device_id: "meter",
+      kind: "power_flow",
+      unit: "W",
+      access: "read",
+      min: -100000,
+      max: 100000,
+    };
+    const energyReturned: Descriptor = {
+      target: "meter/main/energy_returned",
+      device_id: "meter",
+      kind: "energy_returned",
+      unit: "Wh",
+      access: "read",
+    };
+    expect(mapDescriptorControl(powerFlow)).toEqual({
+      control: "chart",
+      writable: false,
+    });
+    expect(mapDescriptorControl(energyReturned)).toEqual({
+      control: "chart",
+      writable: false,
+    });
+    expect(controlLabel("power_flow")).toBe("Power flow");
+    expect(controlLabel("energy_returned")).toBe("Returned energy");
+  });
 
   test("formats wire values with explicit units", () => {
     const temp: Descriptor = {

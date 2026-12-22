@@ -59,7 +59,9 @@ export type DescriptorKind =
   | "cover_position"
   | "cover_action"
   | "energy"
-  | "power_draw";
+  | "power_draw"
+  | "power_flow"
+  | "energy_returned";
 
 export interface Area {
   id: string;

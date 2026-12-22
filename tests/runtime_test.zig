@@ -4206,6 +4206,389 @@ test "Somfy setup does not disclose or persist a developer token for a mismatchi
     try std.testing.expect(std.mem.find(u8, try readTestText(home.arena.allocator(), home.options.secret_store_path.?), token) == null);
 }
 
+const shelly_test_id = "shellyproem50-001122334455";
+const shelly_test_model = "SPEM-002CEBEU50";
+const shelly_initial_status =
+    \\{"em1:0":{"act_power":-123.6},"em1:1":{"act_power":342.4},"em1data:0":{"total_act_energy":1000.4,"total_act_ret_energy":250.6},"em1data:1":{"total_act_energy":2000.6,"total_act_ret_energy":0.4}}
+;
+const shelly_refreshed_status =
+    \\{"em1:0":{"act_power":-456.2},"em1:1":{"act_power":-12.4},"em1data:0":{"total_act_energy":1010.7,"total_act_ret_energy":400.8},"em1data:1":{"total_act_energy":2005.2,"total_act_ret_energy":95.6}}
+;
+
+const ShellyFakeTransport = struct {
+    expected_endpoint: []const u8,
+    info_id: []const u8 = shelly_test_id,
+    info_app: []const u8 = "ProEM",
+    info_model: []const u8 = shelly_test_model,
+    info_gen: u8 = 2,
+    auth_en: bool = false,
+    refreshed: bool = false,
+    info_requests: usize = 0,
+    status_requests: usize = 0,
+    tls_requests: usize = 0,
+    header_requests: usize = 0,
+    missing_peer: usize = 0,
+    wrong_endpoint: usize = 0,
+    wrong_port: usize = 0,
+    unexpected_requests: usize = 0,
+    response_buffer: [2048]u8 = undefined,
+
+    fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
+        const self: *ShellyFakeTransport = @ptrCast(@alignCast(ptr));
+        if (request.tls_peer != null) {
+            self.tls_requests += 1;
+            return error.InvalidConfig;
+        }
+        const peer = request.http_peer orelse {
+            self.missing_peer += 1;
+            return error.InvalidConfig;
+        };
+        if (!std.mem.eql(u8, peer.endpoint, self.expected_endpoint)) {
+            self.wrong_endpoint += 1;
+            return error.Unauthorized;
+        }
+        if (peer.port != 80) {
+            self.wrong_port += 1;
+            return error.InvalidConfig;
+        }
+        if (request.headers.len != 0) {
+            self.header_requests += 1;
+            return error.InvalidConfig;
+        }
+        if (std.mem.eql(u8, request.key, "GET /rpc/Shelly.GetDeviceInfo")) {
+            self.info_requests += 1;
+            const body = std.fmt.bufPrint(
+                &self.response_buffer,
+                "{{\"id\":\"{s}\",\"app\":\"{s}\",\"model\":\"{s}\",\"gen\":{d},\"auth_en\":{}}}",
+                .{ self.info_id, self.info_app, self.info_model, self.info_gen, self.auth_en },
+            ) catch return error.InvalidConfig;
+            response.* = .{ .status = 200, .body = body };
+            return;
+        }
+        if (std.mem.eql(u8, request.key, "GET /rpc/Shelly.GetStatus")) {
+            self.status_requests += 1;
+            const body: []const u8 = if (self.refreshed) shelly_refreshed_status else shelly_initial_status;
+            response.* = .{ .status = 200, .body = body };
+            return;
+        }
+        self.unexpected_requests += 1;
+        return error.InvalidConfig;
+    }
+
+    fn expectClean(self: *const ShellyFakeTransport) !void {
+        try std.testing.expectEqual(@as(usize, 0), self.tls_requests);
+        try std.testing.expectEqual(@as(usize, 0), self.header_requests);
+        try std.testing.expectEqual(@as(usize, 0), self.missing_peer);
+        try std.testing.expectEqual(@as(usize, 0), self.wrong_endpoint);
+        try std.testing.expectEqual(@as(usize, 0), self.wrong_port);
+        try std.testing.expectEqual(@as(usize, 0), self.unexpected_requests);
+        try std.testing.expect(self.info_requests > 0);
+        try std.testing.expect(self.status_requests > 0);
+    }
+};
+
+fn startShellyManual(home: *TestHome, rt: *runtime.Runtime) !ipc.SetupBody {
+    const result = try home.admin(rt, .setup, .{ .action = "start", .integration = "shelly", .candidate_id = "manual" });
+    try std.testing.expect(result == .setup and result.setup == .step and result.setup.step.step == .typed_form);
+    return result.setup;
+}
+
+fn submitShellyFields(home: *TestHome, rt: *runtime.Runtime, form: ipc.SetupBody, values: anytype) !ipc.SetupStep {
+    const result = try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = form.step.setup_id, .step_token = form.step.step.typed_form.step_token,
+        .input = .{ .type = "fields", .values = values },
+    });
+    return result.setup.step.step;
+}
+
+fn retryShellyForm(home: *TestHome, rt: *runtime.Runtime, setup_id: []const u8, token: []const u8) !ipc.SetupBody {
+    const result = try home.admin(rt, .setup, .{
+        .action = "advance", .setup_id = setup_id, .step_token = token,
+        .input = .{ .type = "retry" },
+    });
+    try std.testing.expect(result == .setup and result.setup == .step and result.setup.step.step == .typed_form);
+    return result.setup;
+}
+
+fn shellyReportedInt(capability: *const core.state.Capability) !i64 {
+    const reported = capability.state.reported orelse return error.TestUnexpectedResult;
+    return switch (reported) {
+        .integer => |value| value,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+fn shellyCapability(rt: *runtime_release.Runtime, instance_id: h.PublicId, channel: []const u8, kind: h.Kind) !*core.state.Capability {
+    const device_id = core.state.deviceId(instance_id, channel);
+    const capability_id = rt.engine.state.capabilityIdFor(device_id, channel, kind) orelse return error.TestUnexpectedResult;
+    return rt.engine.state.capabilityById(capability_id) orelse error.TestUnexpectedResult;
+}
+
+const ShellyExpectedValues = struct {
+    power_0: i64,
+    power_1: i64,
+    energy_0: i64,
+    returned_0: i64,
+    energy_1: i64,
+    returned_1: i64,
+};
+
+fn expectShellyValues(rt: *runtime_release.Runtime, instance_id: h.PublicId, expected: ShellyExpectedValues) !void {
+    try std.testing.expectEqual(expected.power_0, try shellyReportedInt(try shellyCapability(rt, instance_id, "em1:0", .power_flow)));
+    try std.testing.expectEqual(expected.power_1, try shellyReportedInt(try shellyCapability(rt, instance_id, "em1:1", .power_flow)));
+    try std.testing.expectEqual(expected.energy_0, try shellyReportedInt(try shellyCapability(rt, instance_id, "em1:0", .energy)));
+    try std.testing.expectEqual(expected.returned_0, try shellyReportedInt(try shellyCapability(rt, instance_id, "em1:0", .energy_returned)));
+    try std.testing.expectEqual(expected.energy_1, try shellyReportedInt(try shellyCapability(rt, instance_id, "em1:1", .energy)));
+    try std.testing.expectEqual(expected.returned_1, try shellyReportedInt(try shellyCapability(rt, instance_id, "em1:1", .energy_returned)));
+}
+
+test "runtime default port helper covers plain HTTP entrypoints" {
+    try std.testing.expectEqual(@as(u16, 80), runtime.integrationDefaultPort("shelly"));
+    try std.testing.expectEqual(@as(u16, 80), runtime.integrationDefaultPort("daikin"));
+    try std.testing.expectEqual(@as(u16, 8443), runtime.integrationDefaultPort("somfy"));
+    try std.testing.expectEqual(@as(u16, 443), runtime.integrationDefaultPort("hue"));
+    try std.testing.expectEqual(@as(u16, 443), runtime.integrationDefaultPort("battery"));
+}
+
+test "manual Shelly setup requires opt-in probes plain HTTP port 80 and refreshes signed energy" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    home.options.refresh_interval_ms = 1_000;
+    const alloc = home.arena.allocator();
+    const secrets_before = try readTestText(alloc, home.options.secret_store_path.?);
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        var fake = ShellyFakeTransport{ .expected_endpoint = "192.0.2.30" };
+        rt.transport = .{ .ptr = &fake, .send_fn = ShellyFakeTransport.send };
+
+        const start = try startShellyManual(&home, rt);
+        var saw_host = false;
+        var saw_port = false;
+        var saw_opt_in = false;
+        for (start.step.step.typed_form.fields) |field| {
+            if (std.mem.eql(u8, field.name, "host")) {
+                saw_host = true;
+                try std.testing.expectEqual(ipc.FieldKind.host, field.kind);
+            } else if (std.mem.eql(u8, field.name, "port")) {
+                saw_port = true;
+                try std.testing.expectEqual(ipc.FieldKind.text, field.kind);
+            } else if (std.mem.eql(u8, field.name, "local_opt_in")) {
+                saw_opt_in = true;
+                try std.testing.expectEqual(ipc.FieldKind.boolean, field.kind);
+            }
+        }
+        try std.testing.expect(saw_host and saw_port and saw_opt_in);
+
+        const missing = try submitShellyFields(&home, rt, start, .{ .host = "192.0.2.30", .port = "80" });
+        try std.testing.expect(missing == .recoverable_failure);
+        try std.testing.expect(missing.recoverable_failure.retryable);
+        try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+
+        const retry = try retryShellyForm(&home, rt, start.step.setup_id, missing.recoverable_failure.step_token);
+        const completed = try submitShellyFields(&home, rt, retry, .{
+            .host = "192.0.2.30", .port = "80", .local_opt_in = true,
+        });
+        try std.testing.expect(completed == .completion);
+        try std.testing.expect(runtime.decodePublicId(completed.completion.instance_id).?.eql(core.state.instanceId("shelly", shelly_test_id)));
+        try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM instances WHERE integration='shelly';"));
+        try std.testing.expectEqualStrings(secrets_before, try readTestText(alloc, home.options.secret_store_path.?));
+
+        const config_json = (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='shelly';")).?;
+        const config = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, config_json, .{})).object;
+        try std.testing.expectEqualStrings("shelly", config.get("integration").?.string);
+        try std.testing.expectEqualStrings(shelly_test_id, config.get("external_id").?.string);
+        try std.testing.expectEqualStrings("192.0.2.30", config.get("endpoint").?.string);
+        try std.testing.expectEqual(@as(i64, 80), config.get("port").?.integer);
+        try std.testing.expect(config.get("secret_key") == null and config.get("secret_scope") == null);
+        const settings = config.get("settings").?.object;
+        try std.testing.expect(settings.get("local_opt_in").?.bool);
+        try std.testing.expectEqualStrings("ProEM", settings.get("app").?.string);
+        try std.testing.expectEqualStrings(shelly_test_model, settings.get("model").?.string);
+
+        const instance_id = core.state.instanceId("shelly", shelly_test_id);
+        try std.testing.expect(rt.engine.state.instanceById(instance_id) != null);
+        var device_count: usize = 0;
+        for (rt.engine.state.devices.items) |*device| {
+            if (!device.tombstoned and device.instance_id.eql(instance_id)) device_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), device_count);
+        for ([_][]const u8{ "em1:0", "em1:1" }) |channel| {
+            const device_id = core.state.deviceId(instance_id, channel);
+            const device = rt.engine.state.deviceById(device_id) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(channel, device.external_id);
+            for ([_]h.Kind{ .power_flow, .energy, .energy_returned }) |kind| {
+                const capability = try shellyCapability(rt, instance_id, channel, kind);
+                try std.testing.expectEqualStrings(channel, capability.endpoint);
+                try std.testing.expectEqualStrings(channel, capability.external_device);
+                try std.testing.expect(!capability.tombstoned);
+                try std.testing.expect(std.meta.eql(h.descriptor(kind), capability.descriptor));
+            }
+        }
+        try expectShellyValues(rt, instance_id, .{
+            .power_0 = -124, .power_1 = 342, .energy_0 = 1000, .returned_0 = 251, .energy_1 = 2001, .returned_1 = 0,
+        });
+        try std.testing.expectEqual(h.Quality.confirmed, (try shellyCapability(rt, instance_id, "em1:0", .power_flow)).state.quality);
+
+        fake.refreshed = true;
+        const status_before = fake.status_requests;
+        try home.tick(rt, 1_000);
+        try std.testing.expect(fake.status_requests > status_before);
+        try expectShellyValues(rt, instance_id, .{
+            .power_0 = -456, .power_1 = -12, .energy_0 = 1011, .returned_0 = 401, .energy_1 = 2005, .returned_1 = 96,
+        });
+        try fake.expectClean();
+    }
+}
+
+test "discovered Shelly setup verifies device identity over plain HTTP" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const alloc = home.arena.allocator();
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    var fake = ShellyFakeTransport{ .expected_endpoint = "192.0.2.40" };
+    rt.transport = .{ .ptr = &fake, .send_fn = ShellyFakeTransport.send };
+
+    const ingested = try rt.discovery_engine.onAdvertisement(.{
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_shelly._tcp.local.",
+        .instance_name = shelly_test_id,
+        .addresses = &.{"192.0.2.40"},
+        .port = 80,
+        .attributes = "gen=2;app=ProEM",
+        .expires_mono_ms = 60_000,
+    });
+    try std.testing.expectEqual(@as(usize, 1), ingested.matches);
+    const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
+    const candidate = for (candidates) |item| {
+        if (std.mem.eql(u8, item.integration, "shelly") and std.mem.startsWith(u8, item.instance_name, shelly_test_id)) break item;
+    } else return error.TestUnexpectedResult;
+    const start_body = (try home.admin(rt, .setup, .{ .action = "start", .integration = "shelly", .candidate_id = candidate.id })).setup;
+    try std.testing.expect(start_body == .step and start_body.step.step == .typed_form);
+    var saw_opt_in = false;
+    for (start_body.step.step.typed_form.fields) |field| {
+        try std.testing.expect(!std.mem.eql(u8, field.name, "host") and !std.mem.eql(u8, field.name, "port"));
+        if (std.mem.eql(u8, field.name, "local_opt_in")) {
+            saw_opt_in = true;
+            try std.testing.expectEqual(ipc.FieldKind.boolean, field.kind);
+        }
+    }
+    try std.testing.expect(saw_opt_in);
+
+    const completed = try submitShellyFields(&home, rt, start_body, .{ .local_opt_in = true });
+    try std.testing.expect(completed == .completion);
+    try std.testing.expect(runtime.decodePublicId(completed.completion.instance_id).?.eql(core.state.instanceId("shelly", shelly_test_id)));
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM instances WHERE integration='shelly';"));
+
+    const config_json = (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='shelly';")).?;
+    const config = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, config_json, .{})).object;
+    try std.testing.expectEqualStrings(shelly_test_id, config.get("external_id").?.string);
+    try std.testing.expectEqualStrings("192.0.2.40", config.get("endpoint").?.string);
+    try std.testing.expectEqual(@as(i64, 80), config.get("port").?.integer);
+    try std.testing.expect(config.get("secret_key") == null and config.get("secret_scope") == null);
+    const settings = config.get("settings").?.object;
+    try std.testing.expect(settings.get("local_opt_in").?.bool);
+    try std.testing.expectEqualStrings("ProEM", settings.get("app").?.string);
+    try std.testing.expectEqualStrings(shelly_test_model, settings.get("model").?.string);
+
+    const instance_id = core.state.instanceId("shelly", shelly_test_id);
+    try std.testing.expect(rt.engine.state.instanceById(instance_id) != null);
+    try std.testing.expect(rt.engine.state.deviceById(core.state.deviceId(instance_id, "em1:0")) != null);
+    try std.testing.expect(rt.engine.state.deviceById(core.state.deviceId(instance_id, "em1:1")) != null);
+    try fake.expectClean();
+}
+
+test "discovered Shelly setup rejects mismatched device info identity" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    var fake = ShellyFakeTransport{
+        .expected_endpoint = "192.0.2.41",
+        .info_id = "shellyproem50-001122334466",
+    };
+    rt.transport = .{ .ptr = &fake, .send_fn = ShellyFakeTransport.send };
+
+    const ingested = try rt.discovery_engine.onAdvertisement(.{
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_shelly._tcp.local.",
+        .instance_name = shelly_test_id,
+        .addresses = &.{"192.0.2.41"},
+        .port = 80,
+        .attributes = "gen=2;app=ProEM",
+        .expires_mono_ms = 60_000,
+    });
+    try std.testing.expectEqual(@as(usize, 1), ingested.matches);
+    const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
+    const candidate = for (candidates) |item| {
+        if (std.mem.eql(u8, item.integration, "shelly") and std.mem.startsWith(u8, item.instance_name, shelly_test_id)) break item;
+    } else return error.TestUnexpectedResult;
+    const start_body = (try home.admin(rt, .setup, .{ .action = "start", .integration = "shelly", .candidate_id = candidate.id })).setup;
+    try std.testing.expect(start_body == .step);
+    var outcome: ipc.SetupStep = start_body.step.step;
+    if (outcome == .typed_form) {
+        outcome = try submitShellyFields(&home, rt, start_body, .{ .local_opt_in = true });
+    }
+    try std.testing.expect(outcome == .recoverable_failure);
+    try std.testing.expect(outcome.recoverable_failure.retryable);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+    try std.testing.expect(fake.info_requests > 0);
+    try std.testing.expectEqual(@as(usize, 0), fake.unexpected_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.tls_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.header_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.missing_peer);
+    try std.testing.expectEqual(@as(usize, 0), fake.wrong_endpoint);
+    try std.testing.expectEqual(@as(usize, 0), fake.wrong_port);
+}
+
+test "manual Shelly setup rejects invalid host and non-HTTP port" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    try writeTestText(home.options.config_path.?, "[]");
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    var fake = ShellyFakeTransport{ .expected_endpoint = "192.0.2.30" };
+    rt.transport = .{ .ptr = &fake, .send_fn = ShellyFakeTransport.send };
+
+    const start = try startShellyManual(&home, rt);
+    const bad_host = try submitShellyFields(&home, rt, start, .{
+        .host = "http://192.0.2.30", .port = "80", .local_opt_in = true,
+    });
+    try std.testing.expect(bad_host == .recoverable_failure);
+    try std.testing.expect(bad_host.recoverable_failure.retryable);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+
+    const retry = try retryShellyForm(&home, rt, start.step.setup_id, bad_host.recoverable_failure.step_token);
+    const bad_port = try submitShellyFields(&home, rt, retry, .{
+        .host = "192.0.2.30", .port = "443", .local_opt_in = true,
+    });
+    try std.testing.expect(bad_port == .recoverable_failure);
+    try std.testing.expect(bad_port.recoverable_failure.retryable);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
+    try std.testing.expectEqual(@as(usize, 0), fake.info_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.status_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.unexpected_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.tls_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.header_requests);
+    try std.testing.expectEqual(@as(usize, 0), fake.missing_peer);
+    try std.testing.expectEqual(@as(usize, 0), fake.wrong_endpoint);
+    try std.testing.expectEqual(@as(usize, 0), fake.wrong_port);
+}
+
 // Keep this owner socket open across simulated time and real IPC polls,
 // unlike TestHome.admin which exchanges exactly one synchronous frame.
 const SetupClient = struct {

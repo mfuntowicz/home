@@ -106,6 +106,8 @@ const DESCRIPTOR_KINDS: readonly DescriptorKind[] = [
   "cover_action",
   "energy",
   "power_draw",
+  "power_flow",
+  "energy_returned",
 ];
 
 const TRANSPORTS = ["mdns", "ssdp", "ble", "vendor", "manual"] as const;

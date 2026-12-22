@@ -86,7 +86,8 @@ Optional module-level hooks:
 Capability kinds come from the shared catalog in `src/home/catalog.zig`
 (power, brightness, color temperature, RGB, motion, illuminance, contact,
 temperature, humidity, battery, button, climate mode, target temperature, fan
-mode, cover position, cover action, energy, power draw). `h.descriptor(kind)`
+mode, cover position, cover action, energy, power draw, power flow,
+returned energy). `h.descriptor(kind)`
 is the single source of descriptors; add a new shared type only when its
 semantics cannot be expressed with the existing catalog.
 
