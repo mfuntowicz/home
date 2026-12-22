@@ -135,6 +135,16 @@ Derived from LFM3-Omni pinned config and sources: `config.json` (revision `481be
 
 **Deferred:** Silero VAD graph ops are pinned/exported at G4V; openWakeWord graph ops at G4W (`melspectrogram.onnx` + `embedding_model.onnx` + `hey_jarvis_v0.1.onnx`: convolution backbone plus fully-connected/LayerNorm/ReLU/Sigmoid conditional verifier). Neither is in the G1 mandatory operator set.
 
+## G2 device-authority audit (kit found)
+
+The companion kit exists outside the repo at `/mnt/c/Users/momo-/Documents/ChatGPT/Home Assistant Perso/omni-plan/Ventuno-Omni-Kit.zip` (it was not in `Downloads/`). Extracted to a temporary directory only for inspection; no kit binaries or recordings were added to the repository.
+
+- `home.json` revision 41: devices `k1`, `s1`, `s2` (lights), `t1`, `t2` (temperature), private `x1` (no allowed operations); endpoints `mic_k`, `mic_s`, `mic_u`.
+- `cases.fr.jsonl`: 40 cases — FR01–FR26 ordinary inputs and FR27–FR40 injected faults (`move_before_commit`, `revoke_before_commit`, `cancel_before_commit`, `deadline_before_commit`, `duplicate_request`, `ack_only`, `wrong_device_observed`, `stale_sample`, `cancel_after_dispatch`, `capture_gap`, `late_foreign_reply`, `muted`, `during_playback`, `malformed_tool`).
+- `replay.py` is a host-side scorer/contract runner, not an engine. Its own tests pass: `python3 -B -m unittest -v` → 8/8 OK.
+- Existing repository authority coverage already includes: 17 voice boundary tests (`voice_tests`), command dedup/conflict/retention, remote grant and policy revalidation, deadline/revision/persistence checks, restart reconciliation, and simulator protocol tests in `core_tests`/`runtime_tests`.
+- Remaining G2 gap: no host simulator/controller adapter yet consumes the 40 development rows with controlled model-boundary proposals and emits scored `actual.jsonl`; the reference model pair and tokenizer are still not provisioned. Existing unit tests are baseline evidence, not the 40-case replay result.
+
 ## G3 partial — Ventuno target CPU baseline
 
 - Copied `src/engine/{arena,cpu_bench,kernels,threadpool}.zig` to `/tmp` on Ventuno, built with the board's Zig 0.17.1 (`zig build-exe cpu_bench.zig -O ReleaseFast`) and ran. The temporary directory was removed afterward.
