@@ -292,6 +292,36 @@ async fn oidc_login_sets_hardened_cookie_and_session_exposes_no_local_admin_feat
 }
 
 #[tokio::test]
+async fn cross_site_top_level_ui_navigation_is_allowed_but_api_fetches_are_not() {
+    let env = TestEnv::new().await;
+
+    // Browsers keep Sec-Fetch-Site: cross-site across the OIDC redirect back
+    // to `/` and when the Space is opened from a Hugging Face page.
+    let request = env
+        .request(Method::GET, "/")
+        .header("sec-fetch-site", "cross-site")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = env.send(request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("Home"));
+
+    for path in ["/v1/session", "/v1/snapshot"] {
+        let request = env
+            .request(Method::GET, path)
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = env.send(request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} must remain protected");
+    }
+}
+
+#[tokio::test]
 async fn callback_requires_the_initiating_browser_before_redeeming_the_code() {
     let env = TestEnv::new().await;
     let start = || env.request(Method::GET, "/v1/auth/login").body(Body::empty()).unwrap();

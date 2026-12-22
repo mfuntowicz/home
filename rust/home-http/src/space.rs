@@ -2383,14 +2383,18 @@ fn validate_host_origin(state: &SpaceState, req: &Request) -> Result<(), SpaceAp
         let site = value
             .to_str()
             .map_err(|_| SpaceApiError::forbidden("Origin validation failed."))?;
-        // HF redirects the top-level browser from its own site. This one
-        // navigation is authenticated by the single-use browser binding.
-        let oidc_redirect = req.method() == Method::GET
-            && path == "/v1/auth/callback"
-            && matches!(site, "cross-site" | "same-site")
+        // Browsers keep cross-site fetch metadata across the OIDC redirect to
+        // `/` and when the Space is opened from a Hugging Face page. Static UI
+        // documents are public; all `/v1/` API requests still require
+        // same-origin/none fetch metadata (or the bound OIDC callback).
+        let is_document_navigation = req.method() == Method::GET
             && headers.get("sec-fetch-mode").is_some_and(|mode| mode == "navigate")
             && headers.get("sec-fetch-dest").is_some_and(|dest| dest == "document");
-        if !matches!(site, "same-origin" | "none") && !oidc_redirect {
+        let oidc_redirect = is_document_navigation && path == "/v1/auth/callback";
+        let static_document = is_document_navigation && !path.starts_with("/v1/");
+        let cross_site_navigation =
+            matches!(site, "cross-site" | "same-site") && (oidc_redirect || static_document);
+        if !matches!(site, "same-origin" | "none") && !cross_site_navigation {
             return Err(SpaceApiError::forbidden("Origin validation failed."));
         }
     }
