@@ -1065,6 +1065,14 @@ pub const PolicyEngine = struct {
             return conflictResult(revision, .operation_conflict);
         }
 
+        // Conflict/idempotency checks above must run before token validation so
+        // a changed operation with the same ID is reported as a conflict, not a
+        // generic field error. A new operation still cannot smuggle a token into
+        // a request class that requires no confirmation.
+        if (operation.confirm_token != null and !requiresConfirmation(operation.op)) {
+            return rejectedResult(revision, .invalid_request);
+        }
+
         var confirming = false;
         var pending_index: ?usize = null;
 

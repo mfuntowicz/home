@@ -353,7 +353,7 @@ fn parseDocument(allocator: std.mem.Allocator, text: []const u8) !LoadedDocument
     if (field(root, "public_upstream")) |value| {
         const endpoint = try parseEndpoint(value);
         const obj = try object(value);
-        const name = if (try optionalString(obj, "name")) |text| text else "P";
+        const name = if (try optionalString(obj, "name")) |upstream_name| upstream_name else "P";
         try config.routes.setPublicUpstream(name, endpoint);
         const tls_name = try stringValue(try requiredField(obj, "tls_server_name"));
         try config.setPublicTlsName(tls_name);
@@ -589,7 +589,7 @@ fn waitFd(fd: i32, events: i16, deadline_ms: u64) bool {
         if (now >= deadline_ms) return false;
         const remaining = deadline_ms - now;
         const timeout: i32 = if (remaining > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(remaining);
-        var pfd = linux.pollfd{ .fd = fd, .events = events, .revents = 0 };
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
         const rc = linux.poll(&pfd, 1, timeout);
         switch (linux.errno(rc)) {
             .SUCCESS => return rc != 0,
@@ -633,22 +633,22 @@ fn recvExact(fd: i32, bytes: []u8, deadline_ms: u64) RealIoError!void {
 
 fn realUdpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
     const rc = linux.socket(socketFamily(req.endpoint.address), linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return .{ .failure = .unreachable };
+    if (linux.errno(rc) != .SUCCESS) return .{ .failure = .@"unreachable" };
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
 
     var target: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
     const target_len = setSockaddr(req.endpoint.address, req.endpoint.port, &target);
     const send_rc = linux.sendto(fd, req.query.ptr, req.query.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, @ptrCast(&target), target_len);
-    if (linux.errno(send_rc) != .SUCCESS or send_rc != req.query.len) return .{ .failure = .unreachable };
+    if (linux.errno(send_rc) != .SUCCESS or send_rc != req.query.len) return .{ .failure = .@"unreachable" };
     const deadline = realNowMs() +| req.timeout_ms;
     if (!waitFd(fd, linux.POLL.IN, deadline)) {
-        return .{ .failure = if (realNowMs() >= deadline) .timeout else .unreachable };
+        return .{ .failure = if (realNowMs() >= deadline) .timeout else .@"unreachable" };
     }
     var source: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
     var source_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
     const received = linux.recvfrom(fd, req.response_buf.ptr, req.response_buf.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, @ptrCast(&source), &source_len);
-    if (linux.errno(received) != .SUCCESS) return .{ .failure = .unreachable };
+    if (linux.errno(received) != .SUCCESS) return .{ .failure = .@"unreachable" };
     if (received == 0 or received > req.response_buf.len) return .{ .failure = .malformed_response };
     const peer = decodeSockaddr(&source, source_len) orelse return .{ .failure = .wrong_family };
     return .{ .response = .{
@@ -663,7 +663,7 @@ fn realUdpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
 
 fn realTcpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
     const rc = linux.socket(socketFamily(req.endpoint.address), linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return .{ .failure = .unreachable };
+    if (linux.errno(rc) != .SUCCESS) return .{ .failure = .@"unreachable" };
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
     const deadline = realNowMs() +| req.timeout_ms;
@@ -671,23 +671,23 @@ fn realTcpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
     var target: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
     const target_len = setSockaddr(req.endpoint.address, req.endpoint.port, &target);
     const connect_rc = linux.connect(fd, @ptrCast(&target), target_len);
-    if (linux.errno(connect_rc) != .SUCCESS and linux.errno(connect_rc) != .INPROGRESS) return .{ .failure = .unreachable };
-    if (!waitFd(fd, linux.POLL.OUT, deadline)) return .{ .failure = if (realNowMs() >= deadline) .timeout else .unreachable };
+    if (linux.errno(connect_rc) != .SUCCESS and linux.errno(connect_rc) != .INPROGRESS) return .{ .failure = .@"unreachable" };
+    if (!waitFd(fd, linux.POLL.OUT, deadline)) return .{ .failure = if (realNowMs() >= deadline) .timeout else .@"unreachable" };
     var so_error: i32 = 0;
     var so_len: linux.socklen_t = @sizeOf(i32);
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&so_error).ptr, &so_len)) != .SUCCESS or so_error != 0) {
-        return .{ .failure = .unreachable };
+        return .{ .failure = .@"unreachable" };
     }
     if (req.query.len > std.math.maxInt(u16)) return .{ .failure = .malformed_response };
     const prefix = wire.tcpLengthPrefix(@intCast(req.query.len));
-    sendAll(fd, prefix[0..], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .unreachable };
-    sendAll(fd, req.query, deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .unreachable };
+    sendAll(fd, prefix[0..], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
+    sendAll(fd, req.query, deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
 
     var response_prefix: [2]u8 = undefined;
-    recvExact(fd, response_prefix[0..], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .unreachable };
+    recvExact(fd, response_prefix[0..], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
     const response_len = wire.tcpLengthFromPrefix(response_prefix);
     if (response_len == 0 or @as(usize, response_len) > req.response_buf.len) return .{ .failure = .malformed_response };
-    recvExact(fd, req.response_buf[0..@as(usize, response_len)], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .unreachable };
+    recvExact(fd, req.response_buf[0..@as(usize, response_len)], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
     return .{ .response = .{
         .len = @as(usize, response_len),
         .meta = .{
@@ -780,7 +780,7 @@ const RuntimeState = struct {
 
         for (selected_ids) |selected_id| {
             var found = false;
-            for (self.listeners) |*listener| {
+            for (&self.listeners) |*listener| {
                 if (listener.used and listener.id == selected_id) return error.DuplicateListener;
             }
             for (config.routes.listeners) |slot| {
@@ -1130,7 +1130,7 @@ fn buildPoll(self: *RuntimeState) usize {
 fn serveRuntime(self: *RuntimeState) !void {
     defer self.service.shutdown();
     while (!shutdown_requested.load(.acquire)) {
-        const count = self.buildPoll();
+        const count = buildPoll(self);
         const rc = linux.poll(self.poll_fds.ptr, count, 100);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
@@ -1141,20 +1141,20 @@ fn serveRuntime(self: *RuntimeState) !void {
             for (self.poll_fds[0..count], self.poll_kinds[0..count], self.poll_indices[0..count]) |pfd, kind, index| {
                 if (pfd.revents == 0) continue;
                 switch (kind) {
-                    .udp_listener => self.handleUdp(index),
-                    .tcp_listener => self.acceptTcp(index),
+                    .udp_listener => handleUdp(self, index),
+                    .tcp_listener => acceptTcp(self, index),
                     .tcp_connection => {
-                        if (pfd.revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) self.handleTcpRead(index);
-                        if (pfd.revents & linux.POLL.OUT != 0) self.flushTcp(index);
+                        if (pfd.revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) handleTcpRead(self, index);
+                        if (pfd.revents & linux.POLL.OUT != 0) flushTcp(self, index);
                     },
                 }
             }
         }
         self.service.tick();
         const now_ms = realNowMs();
-        self.closeIdleTcp(now_ms);
+        closeIdleTcp(self, now_ms);
         for (self.connections, 0..) |connection, index| {
-            if (connection.open and connection.out_sent < connection.out_len) self.flushTcp(index);
+            if (connection.open and connection.out_sent < connection.out_len) flushTcp(self, index);
         }
         if (self.service.publishStatsIfDue(self.allocator, now_ms) catch null) |snapshot_value| {
             var snapshot = snapshot_value;
@@ -1163,7 +1163,7 @@ fn serveRuntime(self: *RuntimeState) !void {
     }
     self.service.shutdown();
     for (self.connections, 0..) |connection, index| {
-        if (connection.open and connection.out_sent < connection.out_len) self.flushTcp(index);
+        if (connection.open and connection.out_sent < connection.out_len) flushTcp(self, index);
     }
 }
 

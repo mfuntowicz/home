@@ -381,7 +381,7 @@ pub const Config = struct {
         }
         if (self.routes.public_upstream_set) {
             if (self.public_tls_name_len == 0) return error.InvalidConfiguration;
-            if (self.public_tls_name().len == 0) return error.InvalidConfiguration;
+            if (self.publicTlsName().len == 0) return error.InvalidConfiguration;
         }
     }
 };
@@ -476,7 +476,7 @@ pub const RandomSource = struct {
 
 pub const TransportFailure = enum {
     timeout,
-    unreachable,
+    @"unreachable",
     connection_refused,
     malformed_response,
     wrong_peer,
@@ -548,7 +548,7 @@ pub const IdentityMode = enum {
 };
 
 pub const DecisionExplanation = struct {
-    route_reason: routes.Reason = .malformed,
+    route_reason: routes.Reason = .refused_malformed_name,
     response_code: types.ResponseCode = .servfail,
     destination_name: routes.ShortName = .{},
     endpoint: ?routes.Endpoint = null,
@@ -643,7 +643,7 @@ pub const QueryInput = struct {
     lease_epoch: u32 = 0,
     transport: types.Transport = .udp,
     udp_budget: ?u16 = null,
-    wire: []const u8,
+    wire: []const u8 = &.{},
     client_tag: u64 = 0,
     deadline_ms: ?u64 = null,
     claimed_subnet: ?routes.IpPrefix = null,
@@ -1934,15 +1934,13 @@ fn validateUpstreamMessage(
 
 fn collectCnameTargets(message: *const wire.Message, out: *[cache.hard_max_cname_names][]const u8) !usize {
     var count: usize = 0;
-    for (message.answers) |record| {
-        switch (record.data) {
-            .cname => |target| {
-                if (count >= out.len) return error.TooManyCnames;
-                out[count] = target.asSlice();
-                count += 1;
-            },
-            else => {},
-        }
+    for (message.answers) |*record| {
+        if (record.rtype != wire.type_cname) continue;
+        if (count >= out.len) return error.TooManyCnames;
+        // Keep slices into the message's record storage, not a payload copy
+        // whose backing array would go out of scope at the end of the loop.
+        out[count] = record.data.cname.asSlice();
+        count += 1;
     }
     return count;
 }
@@ -1970,7 +1968,7 @@ fn aliasesWithinRoute(
 fn failureRouteOutcome(failure: TransportFailure) routes.UpstreamOutcome {
     return switch (failure) {
         .timeout, .canceled => .timeout,
-        .unreachable, .connection_refused, .io_error, .unsupported_transport => .upstream_unreachable,
+        .@"unreachable", .connection_refused, .io_error, .unsupported_transport => .upstream_unreachable,
         else => .wrong_source,
     };
 }
@@ -3185,7 +3183,7 @@ fn processEnrichment(self: *Service, now_ms: u64) void {
     var config_ref = self.acquireConfig();
     defer config_ref.release();
     const config = &config_ref.ptr.config;
-    const decision = config.routes.decide(.{ .listener_id = entry.listener_id, .source = entry.source }, .{ .name = reverse_text, .qtype = .ptr });
+    const decision = config_ref.ptr.table.decide(.{ .listener_id = entry.listener_id, .source = entry.source }, .{ .name = reverse_text, .qtype = .ptr });
     const destination = decision.destination orelse {
         self.enrichment_counters.failed +|= 1;
         scheduleEnrichmentBackoff(self, entry, now_ms);
@@ -3320,8 +3318,8 @@ fn serviceControlStatus(self: *Service, now_ms: u64, scope: ?types.Scope) Contro
     const status = self.blocklist_manager.status();
     return .{
         .revision = snapshot.revision(),
-        .rule_count = snapshot.ruleCount(),
-        .exception_count = snapshot.exceptionCount(),
+        .rule_count = snapshot.ptr.ruleCount(),
+        .exception_count = snapshot.ptr.exceptionCount(),
         .pause_count = active_pause_count,
         .active_pause_id = if (selected) |pause| pause.id else null,
         .active_pause_deadline_ms = if (selected) |pause| pause.deadline_boottime_ms else null,

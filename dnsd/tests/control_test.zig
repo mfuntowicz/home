@@ -831,22 +831,22 @@ test "A01 authenticated peer stale session and unauthorized UID fail closed" {
     try testing.expectEqual(@as(u64, 0), unauthorized.session_id);
 
     const session = try openSession(&controller, peer_full);
-    const bound_to_other = control.handleRequest(&controller, peer_read, statusRequest(2, session));
+    const bound_to_other = control.handleRequest(&controller, peer(peer_read), statusRequest(2, session));
     try testing.expectEqual(control.Status.denied, bound_to_other.status);
     try testing.expectEqual(control.Reason.stale_session, bound_to_other.reason);
 
-    const unknown_session = control.handleRequest(&controller, peer_full, statusRequest(3, 987654));
+    const unknown_session = control.handleRequest(&controller, peer(peer_full), statusRequest(3, 987654));
     try testing.expectEqual(control.Reason.stale_session, unknown_session.reason);
 
     controller.onConfigPublished(1);
-    const stale = control.handleRequest(&controller, peer_full, statusRequest(4, session));
+    const stale = control.handleRequest(&controller, peer(peer_full), statusRequest(4, session));
     try testing.expectEqual(control.Status.denied, stale.status);
     try testing.expectEqual(control.Reason.stale_session, stale.reason);
     try testing.expectEqual(@as(u64, 0), policyRevision(&engine));
 
     const expiring_session = try openSession(&controller, peer_full);
     clock.boot_ms += testLimits().session_ttl_ms;
-    const expired_session = control.handleRequest(&controller, peer_full, statusRequest(5, expiring_session));
+    const expired_session = control.handleRequest(&controller, peer(peer_full), statusRequest(5, expiring_session));
     try testing.expectEqual(control.Reason.stale_session, expired_session.reason);
 }
 
@@ -865,7 +865,7 @@ test "A01 global pause confirmation replay conflict and old revision" {
     pause.duration_ms = 120_000;
     pause.deadline_ms = clock.boot_ms + 60_000;
 
-    const first = control.handleRequest(&controller, peer_full, pause);
+    const first = control.handleRequest(&controller, peer(peer_full), pause);
     try testing.expectEqual(control.Status.needs_confirmation, first.status);
     try testing.expectEqual(control.Reason.confirmation_required, first.reason);
     try testing.expect(first.confirmation_token != 0);
@@ -882,14 +882,14 @@ test "A01 global pause confirmation replay conflict and old revision" {
     try testing.expectEqual(@as(usize, 0), pauseCount(&engine));
 
     pause.confirmation_token = first.confirmation_token;
-    const applied = control.handleRequest(&controller, peer_full, pause);
+    const applied = control.handleRequest(&controller, peer(peer_full), pause);
     try testing.expectEqual(control.Status.ok, applied.status);
     try testing.expectEqual(@as(u64, 1), applied.revision);
     try testing.expectEqual(@as(usize, 1), pauseCount(&engine));
     try testing.expectEqual(@as(?u64, clock.boot_ms + 120_000), applied.pause_deadline_ms);
     try testing.expectEqual(@as(?u64, clock.boot_ms + 120_000), applied.active_pause_deadline_ms);
 
-    const replay = control.handleRequest(&controller, peer_full, pause);
+    const replay = control.handleRequest(&controller, peer(peer_full), pause);
     try testing.expectEqual(control.Status.duplicate, replay.status);
     try testing.expectEqual(control.Reason.duplicate_operation, replay.reason);
     try testing.expectEqual(@as(usize, 1), pauseCount(&engine));
@@ -898,7 +898,7 @@ test "A01 global pause confirmation replay conflict and old revision" {
 
     var conflicting = pause;
     conflicting.scope = types.Scope.device(42);
-    const conflict = control.handleRequest(&controller, peer_full, conflicting);
+    const conflict = control.handleRequest(&controller, peer(peer_full), conflicting);
     try testing.expectEqual(control.Status.conflict, conflict.status);
     try testing.expectEqual(control.Reason.operation_conflict, conflict.reason);
     try testing.expectEqual(@as(usize, 1), pauseCount(&engine));
@@ -907,7 +907,7 @@ test "A01 global pause confirmation replay conflict and old revision" {
     var old_revision = mutationRequest(.pause, 3, 12, session, 0);
     old_revision.scope = types.Scope.device(42);
     old_revision.duration_ms = 1000;
-    const stale = control.handleRequest(&controller, peer_full, old_revision);
+    const stale = control.handleRequest(&controller, peer(peer_full), old_revision);
     try testing.expectEqual(control.Status.stale, stale.status);
     try testing.expectEqual(control.Reason.stale_revision, stale.reason);
     try testing.expectEqual(@as(usize, 1), pauseCount(&engine));
@@ -926,11 +926,11 @@ test "A01 expired confirmation and expired command deadline never mutate" {
     var pause = mutationRequest(.pause, 2, 21, session, 0);
     pause.scope = types.Scope.globalScope();
     pause.duration_ms = 120_000;
-    const pending = control.handleRequest(&controller, peer_full, pause);
+    const pending = control.handleRequest(&controller, peer(peer_full), pause);
     try testing.expectEqual(control.Status.needs_confirmation, pending.status);
     pause.confirmation_token = pending.confirmation_token;
     clock.boot_ms = pending.confirmation_expires_at_ms;
-    const expired = control.handleRequest(&controller, peer_full, pause);
+    const expired = control.handleRequest(&controller, peer(peer_full), pause);
     try testing.expectEqual(control.Status.expired, expired.status);
     try testing.expectEqual(control.Reason.expired_confirmation, expired.reason);
     try testing.expectEqual(@as(usize, 0), pauseCount(&engine));
@@ -940,7 +940,7 @@ test "A01 expired confirmation and expired command deadline never mutate" {
     deadline.scope = types.Scope.globalScope();
     deadline.duration_ms = 1000;
     deadline.deadline_ms = clock.boot_ms;
-    const expired_deadline = control.handleRequest(&controller, peer_full, deadline);
+    const expired_deadline = control.handleRequest(&controller, peer(peer_full), deadline);
     try testing.expectEqual(control.Status.expired, expired_deadline.status);
     try testing.expectEqual(control.Reason.expired_deadline, expired_deadline.reason);
     try testing.expectEqual(@as(usize, 0), pauseCount(&engine));
@@ -1035,14 +1035,14 @@ test "A01 cache flush readback and replay do not clear later entries" {
     try testing.expectEqual(@as(usize, 1), dns_cache.entryCount());
 
     const flush = mutationRequest(.flush_cache, 2, 41, session, 0);
-    const flushed = control.handleRequest(&controller, peer_full, flush);
+    const flushed = control.handleRequest(&controller, peer(peer_full), flush);
     try testing.expectEqual(control.Status.ok, flushed.status);
     try testing.expectEqual(@as(usize, 0), dns_cache.entryCount());
     try testing.expectEqual(@as(usize, 0), dns_cache.failureCount());
 
     _ = try dns_cache.put(&key, .{ .payload = "later", .ttl_values_sec = &ttls }, 0);
     try testing.expectEqual(@as(usize, 1), dns_cache.entryCount());
-    const replay = control.handleRequest(&controller, peer_full, flush);
+    const replay = control.handleRequest(&controller, peer(peer_full), flush);
     try testing.expectEqual(control.Status.duplicate, replay.status);
     try testing.expectEqual(@as(usize, 1), dns_cache.entryCount());
 }
@@ -1060,23 +1060,23 @@ test "A01 resume cancels the identified pause idempotently and readback confirms
     var pause = mutationRequest(.pause, 2, 45, session, 0);
     pause.scope = types.Scope.globalScope();
     pause.duration_ms = 120_000;
-    const pending = control.handleRequest(&controller, peer_full, pause);
+    const pending = control.handleRequest(&controller, peer(peer_full), pause);
     pause.confirmation_token = pending.confirmation_token;
-    const paused = control.handleRequest(&controller, peer_full, pause);
+    const paused = control.handleRequest(&controller, peer(peer_full), pause);
     try testing.expectEqual(control.Status.ok, paused.status);
     try testing.expectEqual(@as(usize, 1), pauseCount(&engine));
     try testing.expectEqual(policy.Reason.paused, evaluate(&engine, 42, "other.example", clock.boot_ms).reason);
 
     var resume_req = mutationRequest(.@"resume", 3, 46, session, paused.revision);
     resume_req.pause_id = paused.pause_id;
-    const resumed = control.handleRequest(&controller, peer_full, resume_req);
+    const resumed = control.handleRequest(&controller, peer(peer_full), resume_req);
     try testing.expectEqual(control.Status.ok, resumed.status);
     try testing.expectEqual(@as(u32, 1), resumed.removed);
     try testing.expectEqual(@as(usize, 0), pauseCount(&engine));
     try testing.expect(resumed.active_pause_deadline_ms == null);
     try testing.expectEqual(policy.Reason.default_allow, evaluate(&engine, 42, "other.example", clock.boot_ms).reason);
 
-    const replay = control.handleRequest(&controller, peer_full, resume_req);
+    const replay = control.handleRequest(&controller, peer(peer_full), resume_req);
     try testing.expectEqual(control.Status.duplicate, replay.status);
     try testing.expectEqual(@as(usize, 0), pauseCount(&engine));
 }
@@ -1105,7 +1105,7 @@ test "A02 exact device allow is timed scoped and never covers other hosts or sub
     allow.scope = types.Scope.device(42);
     allow.domain = dnsName("Example.COM");
     allow.duration_ms = 300_000;
-    const allowed = control.handleRequest(&controller, peer_full, allow);
+    const allowed = control.handleRequest(&controller, peer(peer_full), allow);
     try testing.expectEqual(control.Status.ok, allowed.status);
     try testing.expect(allowed.exception_id != 0);
     try testing.expectEqual(@as(?u64, clock.boot_ms + 300_000), allowed.exception_deadline_ms);
@@ -1116,7 +1116,7 @@ test "A02 exact device allow is timed scoped and never covers other hosts or sub
     try testing.expectEqual(policy.DecisionAction.block, evaluate(&engine, 43, "example.com", clock.boot_ms).action);
     try testing.expectEqual(policy.DecisionAction.block, evaluate(&engine, 42, "sub.example.com", clock.boot_ms).action);
 
-    const replay = control.handleRequest(&controller, peer_full, allow);
+    const replay = control.handleRequest(&controller, peer(peer_full), allow);
     try testing.expectEqual(control.Status.duplicate, replay.status);
     try testing.expectEqual(@as(usize, 1), exceptionCount(&engine));
 
@@ -1138,12 +1138,12 @@ test "A02 deny confirmation readback remove rule and negation never becomes allo
     deny.scope = types.Scope.globalScope();
     deny.domain = dnsName("example.com");
     deny.persistent = true;
-    const pending = control.handleRequest(&controller, peer_full, deny);
+    const pending = control.handleRequest(&controller, peer(peer_full), deny);
     try testing.expectEqual(control.Status.needs_confirmation, pending.status);
     try testing.expectEqual(@as(usize, 0), ruleCount(&engine));
 
     deny.confirmation_token = pending.confirmation_token;
-    const denied = control.handleRequest(&controller, peer_full, deny);
+    const denied = control.handleRequest(&controller, peer(peer_full), deny);
     try testing.expectEqual(control.Status.ok, denied.status);
     try testing.expect(denied.rule_id != 0);
     try testing.expectEqual(@as(usize, 1), ruleCount(&engine));
@@ -1156,10 +1156,10 @@ test "A02 deny confirmation readback remove rule and negation never becomes allo
     allow_same.scope = types.Scope.globalScope();
     allow_same.domain = dnsName("example.com");
     allow_same.persistent = true;
-    const allow_pending = control.handleRequest(&controller, peer_full, allow_same);
+    const allow_pending = control.handleRequest(&controller, peer(peer_full), allow_same);
     try testing.expectEqual(control.Status.needs_confirmation, allow_pending.status);
     allow_same.confirmation_token = allow_pending.confirmation_token;
-    const conflict = control.handleRequest(&controller, peer_full, allow_same);
+    const conflict = control.handleRequest(&controller, peer(peer_full), allow_same);
     try testing.expectEqual(control.Status.conflict, conflict.status);
     try testing.expectEqual(control.Reason.duplicate_rule, conflict.reason);
     try testing.expectEqual(policy.DecisionAction.block, evaluate(&engine, 42, "example.com", clock.boot_ms).action);
@@ -1167,13 +1167,13 @@ test "A02 deny confirmation readback remove rule and negation never becomes allo
     var remove = mutationRequest(.remove_rule, 4, 63, session, denied.revision);
     remove.scope = types.Scope.globalScope();
     remove.domain = dnsName("example.com");
-    const removed = control.handleRequest(&controller, peer_full, remove);
+    const removed = control.handleRequest(&controller, peer(peer_full), remove);
     try testing.expectEqual(control.Status.ok, removed.status);
     try testing.expectEqual(@as(u32, 1), removed.removed);
     try testing.expectEqual(@as(usize, 0), ruleCount(&engine));
     try testing.expectEqual(policy.DecisionAction.allow, evaluate(&engine, 42, "example.com", clock.boot_ms).action);
 
-    const replay = control.handleRequest(&controller, peer_full, remove);
+    const replay = control.handleRequest(&controller, peer(peer_full), remove);
     try testing.expectEqual(control.Status.duplicate, replay.status);
     try testing.expectEqual(@as(usize, 0), ruleCount(&engine));
 }
@@ -1309,14 +1309,14 @@ test "control status summary host stats rankings use real stats APIs and typed f
     controller.stats_provider = holder.provider();
     const session = try openSession(&controller, peer_full);
 
-    const status = control.handleRequest(&controller, peer_full, statusRequest(2, session));
+    const status = control.handleRequest(&controller, peer(peer_full), statusRequest(2, session));
     try testing.expectEqual(control.Status.ok, status.status);
     try testing.expect(status.status_info.?.stats_configured);
     try testing.expect(status.status_info.?.cache_configured);
     try testing.expect(status.status_info.?.history_enabled);
 
     var summary_request = control.Request{ .kind = .summary, .request_id = 3, .session_id = session };
-    const summary = control.handleRequest(&controller, peer_full, summary_request);
+    const summary = control.handleRequest(&controller, peer(peer_full), summary_request);
     try testing.expectEqual(control.Status.ok, summary.status);
     try testing.expectEqual(@as(u64, 3), summary.summary.?.counters.queries);
     try testing.expectEqual(@as(u64, 1), summary.summary.?.counters.forwarded);
@@ -1331,7 +1331,7 @@ test "control status summary host stats rankings use real stats APIs and typed f
     try testing.expectEqual(@as(u64, 3), decoded_summary.summary.?.counters.queries);
 
     summary_request.scope = types.Scope.vlan(10);
-    const vlan_summary = control.handleRequest(&controller, peer_full, summary_request);
+    const vlan_summary = control.handleRequest(&controller, peer(peer_full), summary_request);
     try testing.expectEqual(control.Status.ok, vlan_summary.status);
     try testing.expectEqual(@as(u64, 2), vlan_summary.summary.?.counters.queries);
 
@@ -1341,7 +1341,7 @@ test "control status summary host stats rankings use real stats APIs and typed f
         .session_id = session,
         .host = .{ .registered = 42 },
     };
-    const host = control.handleRequest(&controller, peer_full, host_request);
+    const host = control.handleRequest(&controller, peer(peer_full), host_request);
     try testing.expectEqual(control.Status.ok, host.status);
     try testing.expectEqual(@as(u64, 2), host.host_stats.?.counters.queries);
     try testing.expectEqual(@as(u64, 1), host.host_stats.?.counters.blocked);
@@ -1359,7 +1359,7 @@ test "control status summary host stats rankings use real stats APIs and typed f
         .metric = .queries,
         .limit = 2,
     };
-    const rankings = control.handleRequest(&controller, peer_full, ranking_request);
+    const rankings = control.handleRequest(&controller, peer(peer_full), ranking_request);
     try testing.expectEqual(control.Status.ok, rankings.status);
     try testing.expectEqual(@as(u16, 2), rankings.rankings.?.count);
     try testing.expectEqual(@as(u64, 42), rankings.rankings.?.entries[0].host.registered);
@@ -1425,9 +1425,9 @@ test "control recent history explain disabled and expired observations are expli
     deny.scope = types.Scope.globalScope();
     deny.domain = dnsName("example.com");
     deny.persistent = true;
-    const pending = control.handleRequest(&controller, peer_full, deny);
+    const pending = control.handleRequest(&controller, peer(peer_full), deny);
     deny.confirmation_token = pending.confirmation_token;
-    const denied = control.handleRequest(&controller, peer_full, deny);
+    const denied = control.handleRequest(&controller, peer(peer_full), deny);
     try testing.expectEqual(control.Status.ok, denied.status);
     const decision = evaluate(&engine, 42, "example.com", clock.boot_ms);
     try testing.expectEqual(policy.DecisionAction.block, decision.action);
@@ -1435,7 +1435,7 @@ test "control recent history explain disabled and expired observations are expli
     try testing.expect(record_id != 0);
 
     const recent_request = control.Request{ .kind = .recent_history, .request_id = 3, .session_id = session, .limit = 4 };
-    const recent = control.handleRequest(&controller, peer_full, recent_request);
+    const recent = control.handleRequest(&controller, peer(peer_full), recent_request);
     try testing.expectEqual(control.Status.ok, recent.status);
     try testing.expectEqual(@as(u16, 1), recent.history.?.count);
     try testing.expectEqual(record_id, recent.history.?.entries[0].id);
@@ -1444,7 +1444,7 @@ test "control recent history explain disabled and expired observations are expli
     try testing.expectEqual(clock.boot_ms, recent.history.?.entries[0].recorded_boottime_ms);
 
     const explain_request = control.Request{ .kind = .explain, .request_id = 4, .session_id = session, .decision_id = record_id };
-    const explained = control.handleRequest(&controller, peer_full, explain_request);
+    const explained = control.handleRequest(&controller, peer(peer_full), explain_request);
     try testing.expectEqual(control.Status.ok, explained.status);
     try testing.expectEqual(record_id, explained.explain.?.record.id);
     try testing.expectEqual(policy.DecisionAction.block, explained.explain.?.record.action);
@@ -1533,14 +1533,14 @@ test "control refresh lists readback success failure and replay" {
     const session = try openSession(&controller, peer_full);
 
     const refresh = mutationRequest(.refresh_lists, 2, 91, session, 0);
-    const refreshed = control.handleRequest(&controller, peer_full, refresh);
+    const refreshed = control.handleRequest(&controller, peer(peer_full), refresh);
     try testing.expectEqual(control.Status.ok, refreshed.status);
     try testing.expectEqual(@as(usize, 1), fixture.calls);
     try testing.expect(manager.status().has_snapshot);
     try testing.expectEqual(@as(u64, 1), manager.status().generation);
     try testing.expect(!manager.status().degraded);
 
-    const replay = control.handleRequest(&controller, peer_full, refresh);
+    const replay = control.handleRequest(&controller, peer(peer_full), refresh);
     try testing.expectEqual(control.Status.duplicate, replay.status);
     try testing.expectEqual(@as(usize, 1), fixture.calls);
     try testing.expectEqual(@as(u64, 1), manager.status().generation);
@@ -1563,12 +1563,12 @@ test "control refresh lists readback success failure and replay" {
     const failing_session = try openSession(&failing_controller, peer_full);
     const failing_refresh = mutationRequest(.refresh_lists, 3, 92, failing_session, 0);
 
-    const failed = control.handleRequest(&failing_controller, peer_full, failing_refresh);
+    const failed = control.handleRequest(&failing_controller, peer(peer_full), failing_refresh);
     try testing.expectEqual(control.Status.unavailable, failed.status);
     try testing.expectEqual(control.Reason.refresh_failed, failed.reason);
     try testing.expect(!failing_manager.status().has_snapshot);
     try testing.expectEqual(@as(usize, 1), failing_fixture.calls);
-    const failed_replay = control.handleRequest(&failing_controller, peer_full, failing_refresh);
+    const failed_replay = control.handleRequest(&failing_controller, peer(peer_full), failing_refresh);
     try testing.expectEqual(control.Status.unavailable, failed_replay.status);
     try testing.expectEqual(control.Reason.refresh_failed, failed_replay.reason);
     try testing.expectEqual(@as(usize, 1), failing_fixture.calls);

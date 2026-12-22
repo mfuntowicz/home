@@ -704,7 +704,14 @@ fn writeFile(io: std.Io, path: []const u8, data: []const u8) !void {
 }
 
 fn readFileBytes(io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit: usize) ?[]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(limit)) catch null;
+    var file = if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null
+    else
+        std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(limit)) catch null;
 }
 
 fn hexDigest(hasher_final: [32]u8) [64]u8 {
@@ -835,11 +842,11 @@ fn readTrimmed(io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit
     return trimmed;
 }
 
-fn lineValue(text: []const u8, prefix: []const u8) ?[]const u8 {
+fn lineValue(text: []const u8, key: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, prefix)) {
-            const value = std.mem.trim(u8, line[prefix.len..], " \t\r\n:");
+        if (std.mem.startsWith(u8, line, key)) {
+            const value = std.mem.trim(u8, line[key.len..], " \t\r\n:");
             if (value.len > 0) return value;
         }
     }
@@ -871,8 +878,9 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 
 fn utcTimestamp(allocator: std.mem.Allocator, override_value: ?[]const u8) ![]const u8 {
     if (override_value) |fixed| return fixed;
-    const now = std.time.timestamp();
-    const seconds: u64 = if (now < 0) 0 else @intCast(now);
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    const seconds: u64 = if (ts.sec < 0) 0 else @intCast(ts.sec);
     const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = seconds };
     const epoch_day = epoch_seconds.getEpochDay();
     const year_day = epoch_day.calculateYearDay();
@@ -1553,7 +1561,12 @@ fn run(init: std.process.Init) !u8 {
     const toolchain_revision = options.toolchain_revision orelse
         init.environ_map.get("ZIG_REVISION") orelse
         (if (@hasDecl(builtin, "zig_commit_hash")) builtin.zig_commit_hash else "unknown");
-    const mode = @tagName(builtin.mode);
+    const mode = switch (builtin.mode) {
+        .debug => "Debug",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+        .small => "ReleaseSmall",
+    };
 
     const meta = ReportMeta{
         .timestamp_utc = timestamp_utc,

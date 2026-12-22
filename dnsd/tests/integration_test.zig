@@ -181,7 +181,9 @@ const FixtureTransport = struct {
         self.fault_count -= 1;
         switch (self.fault) {
             .none => {},
-            .wrong_id => if (len.* > 0) req.response_buf[0] ^= 0x01,
+            .wrong_id => {
+                if (len.* > 0) req.response_buf[0] ^= 0x01;
+            },
             .wrong_question => if (len.* > 14) {
                 req.response_buf[13] = if (req.response_buf[13] == 'z') 'y' else 'z';
             },
@@ -208,7 +210,7 @@ const FixtureTransport = struct {
     fn exchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
         const self: *FixtureTransport = @ptrCast(@alignCast(ptr.?));
         if (self.reentry and req.endpoint.address.eql(ip("192.168.20.1"))) {
-            const target = self.serverFor(req.endpoint) orelse return .{ .failure = .unreachable };
+            const target = self.serverFor(req.endpoint) orelse return .{ .failure = .@"unreachable" };
             var discarded: [512]u8 = undefined;
             target.injectNext(.loop);
             _ = target.sendUdp(req.query, .{ .view = req.view_id, .now_ms = req.now_ms, .source_port = req.source_port }, &discarded) catch {};
@@ -276,7 +278,7 @@ fn mapHarnessError(err: anyerror) server.TransportFailure {
         error.TlsTrustFailed => .tls_trust_failed,
         error.TlsHostnameMismatch => .tls_hostname_mismatch,
         error.MalformedResponse => .malformed_response,
-        else => .unreachable,
+        else => .@"unreachable",
     };
 }
 
@@ -576,9 +578,14 @@ fn buildCnameResponse(query: []const u8, out: []u8, target: []const u8, include_
         // question, so the fixture really contains a CNAME chain.
         const owner_len = try harness.encodeName(target, out[started.pos..]);
         const next = started.pos + owner_len;
-        try writeRecordHeader(out, next, 1, started.view.qclass, 60, 4);
-        @memcpy(out[next + 12 .. next + 16], &address);
-        started.pos = next + 16;
+        // The owner is already encoded above; write only the remaining RR
+        // header fields instead of adding a second compression pointer.
+        put16(out, next, 1);
+        put16(out, next + 2, started.view.qclass);
+        put32(out, next + 4, 60);
+        put16(out, next + 8, 4);
+        @memcpy(out[next + 10 .. next + 14], &address);
+        started.pos = next + 14;
     }
     return started.pos;
 }
@@ -624,7 +631,8 @@ fn customPtr(ctx: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !u
 
 fn customCname(ctx: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
     const cname: *const CustomCname = @ptrCast(@alignCast(ctx.?));
-    return buildCnameResponse(req.query, out, cname.target, cname.include_a, cname.address);
+    const len = try buildCnameResponse(req.query, out, cname.target, cname.include_a, cname.address);
+    return len;
 }
 
 fn customCnameWithSoa(ctx: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
@@ -1117,7 +1125,7 @@ test "N06 direct and proxy identity ignores client subnet claims and isolates re
         .op = .{ .pause = .{ .scope = .{ .kind = .device, .id = 42 }, .duration_ms = 60_000 } },
     }, paused_env.clock.nowBoottime());
     try testing.expectEqual(policy.OpStatus.applied, pause.status);
-    var allowed = try paused_env.submitWith("www.example.com.", .a, .{ .listener_id = 1, .source = ip("192.168.10.50"), .source_port = 53000, .lease_epoch = 1, .transport = .udp }, 0x9002);
+    const allowed = try paused_env.submitWith("www.example.com.", .a, .{ .listener_id = 1, .source = ip("192.168.10.50"), .source_port = 53000, .lease_epoch = 1, .transport = .udp }, 0x9002);
     try testing.expectEqual(server.SubmitStatus.replied, allowed);
     var allowed_reply = try paused_env.pop();
     defer allowed_reply.deinit();
@@ -1358,7 +1366,6 @@ test "S01 exact terminal outcome and physical-send reconciliation" {
     try testing.expectEqual(types.Outcome.cached, a_cached.meta.outcome);
     // `expectSingle` uses A's source. All following A/B operations use
     // explicit source inputs to keep attribution independent of destination.
-    _ = a_cached;
 
     const a_blocked_status = try env.submitWith("ads.example.com.", .a, .{ .listener_id = 1, .source = a, .source_port = 53001, .transport = .udp, .client_tag = 3 }, 3);
     try testing.expectEqual(server.SubmitStatus.replied, a_blocked_status);
@@ -1508,7 +1515,7 @@ test "F01 blocklist swaps and partial IPv6 failure preserve independent DNS path
     defer env.destroy();
     var before = try expectSingle(env, harness.view_home, .a, "swap.example.org.", .noerror);
     defer before.deinit();
-    var compiled = try blocklist.compile(testing.allocator, "swap.example.org\n", .{});
+    const compiled = try blocklist.compile(testing.allocator, "swap.example.org\n", .{});
     switch (compiled) {
         .err => return error.BlocklistCompileFailed,
         .ok => |snapshot_value| {

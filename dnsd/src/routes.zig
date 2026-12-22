@@ -1721,10 +1721,13 @@ pub const RouteTable = struct {
             return self.allowLocalDestination(view_index, view_name, slot.destination, slot.failover);
         }
 
+        if (self.isProtectedForwardConfigured(canonical)) {
+            return self.rejected(view_name, .nxdomain, .local_nxdomain_protected_name);
+        }
         if (endsWithSuffix(canonical, "home.arpa.")) {
             return self.rejected(view_name, .nxdomain, .local_nxdomain_home_arpa);
         }
-        if (isProtectedForwardStatic(canonical) or self.isProtectedForwardConfigured(canonical)) {
+        if (isProtectedForwardStatic(canonical)) {
             return self.rejected(view_name, .nxdomain, .local_nxdomain_protected_name);
         }
         return self.publicDecision(view_name);

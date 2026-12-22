@@ -538,7 +538,7 @@ pub const CompiledConfig = struct {
             if (routes.decodeReverseName(canonical_text)) |address| {
                 out.protected_reverse = self.route_table.isProtectedReverseAddress(address);
             } else |_| {
-                out.protected_name = self.route_table.isProtectedForwardName(canonical_text);
+                out.protected_name = decision.destination == null and self.route_table.isProtectedForwardName(canonical_text);
             }
         } else |_| {}
         return out;

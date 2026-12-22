@@ -1,0 +1,207 @@
+name: dnsd gates
+
+# All G0-G6 jobs use deterministic fixtures and in-process transports. No job
+# changes DHCP/router state, binds a production DNS listener or runs a live
+# canary. G6 retains a BLOCKED host report when target hardware is unavailable.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_g7:
+        description: Run G7 evidence validation (fails/BLOCKED when reports, soak, live-canary or rollback evidence is missing)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  g0-harness:
+    name: G0 harness / manifest / baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build gate-check
+      - name: Upload G0 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g0
+          path: |
+            dnsd/reports/g0.json
+            dnsd/reports/g0.json.summary.txt
+            dnsd/reports/initial-red.json
+          if-no-files-found: error
+
+  g1-debug:
+    name: G1 pure logic (Debug)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test -Doptimize=Debug
+      - name: Upload G1 Debug evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g1-debug
+          path: |
+            dnsd/reports/g1.json
+            dnsd/reports/g1.json.summary.txt
+          if-no-files-found: error
+
+  g1-release-safe:
+    name: G1 pure logic (ReleaseSafe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test -Doptimize=ReleaseSafe
+      - name: Upload G1 ReleaseSafe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g1-release-safe
+          path: |
+            dnsd/reports/g1.json
+            dnsd/reports/g1.json.summary.txt
+          if-no-files-found: error
+
+  g2-network:
+    name: G2 integration / upstream scenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test-integration
+      - name: Upload G2 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g2
+          path: |
+            dnsd/reports/g2.json
+            dnsd/reports/g2.json.summary.txt
+          if-no-files-found: error
+
+  g3-security:
+    name: G3 defensive checks + bounded fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test-security
+      - run: zig build fuzz-smoke
+      - name: Upload G3 and fuzz-smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g3
+          path: |
+            dnsd/reports/g3.json
+            dnsd/reports/g3.json.summary.txt
+            dnsd/reports/fuzz-smoke.json
+            dnsd/reports/fuzz-smoke.json.summary.txt
+          if-no-files-found: error
+
+  g4-recovery:
+    name: G4 recovery / restart / fault scenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test-recovery
+      - name: Upload G4 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g4
+          path: |
+            dnsd/reports/g4.json
+            dnsd/reports/g4.json.summary.txt
+          if-no-files-found: error
+
+  g5-home:
+    name: G5 home / voice product integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test-home
+      - name: Upload G5 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g5
+          path: |
+            dnsd/reports/g5.json
+            dnsd/reports/g5.json.summary.txt
+          if-no-files-found: error
+
+  g6-bench:
+    name: G6 ReleaseFast measurement (BLOCKED without target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build bench -Doptimize=ReleaseFast
+      - name: Upload G6 raw measurement evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g6-host
+          path: |
+            dnsd/reports/g6.json
+            dnsd/reports/g6.samples.jsonl
+          if-no-files-found: error
+
+  g7-release-check:
+    name: G7 release evidence validation (manual opt-in)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_g7
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      # Validates only; it never starts a rollout or live canary. Missing
+      # G0-G7 reports, soak, live VLAN canary or rollback evidence is non-zero.
+      - run: zig build release-check
+      - name: Upload G7 validation summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsd-g7-release-summary
+          path: dnsd/reports/release-summary.json
+          if-no-files-found: error

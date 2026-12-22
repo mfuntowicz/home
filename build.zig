@@ -62,10 +62,47 @@ fn createDnsdTest(
     });
 }
 
+fn addDnsdGateInputs(b: *std.Build, run: *std.Build.Step.Run) void {
+    const root = b.root.toString(b.allocator) catch @panic("out of memory");
+    const dnsd_abs = std.fs.path.join(b.allocator, &.{ root, "dnsd" }) catch @panic("out of memory");
+    addDnsdGateInputsRecursive(b, run, dnsd_abs, "dnsd");
+    run.addFileInput(b.path("dnsd/reports/initial-red.json"));
+}
+
+fn addDnsdGateInputsRecursive(
+    b: *std.Build,
+    run: *std.Build.Step.Run,
+    absolute_dir: []const u8,
+    relative_dir: []const u8,
+) void {
+    b.dependOnDirectoryContents(b.path(relative_dir));
+    var dir = Io.Dir.openDirAbsolute(b.graph.io, absolute_dir, .{ .iterate = true }) catch return;
+    defer dir.close(b.graph.io);
+    var iterator = dir.iterate();
+    while (iterator.next(b.graph.io) catch return) |child| {
+        if (std.mem.eql(u8, child.name, "reports") or
+            std.mem.eql(u8, child.name, ".zig-cache") or
+            std.mem.eql(u8, child.name, "zig-out") or
+            std.mem.eql(u8, child.name, "__pycache__"))
+        {
+            continue;
+        }
+        const stat = dir.statFile(b.graph.io, child.name, .{ .follow_symlinks = false }) catch continue;
+        const child_abs = std.fs.path.join(b.allocator, &.{ absolute_dir, child.name }) catch @panic("out of memory");
+        const child_rel = std.fs.path.join(b.allocator, &.{ relative_dir, child.name }) catch @panic("out of memory");
+        switch (stat.kind) {
+            .directory => addDnsdGateInputsRecursive(b, run, child_abs, child_rel),
+            .file => run.addFileInput(b.path(child_rel)),
+            else => {},
+        }
+    }
+}
+
 // Gate steps execute already-compiled test artifacts through run_gate.py so
 // zero tests, per-test failures, unexpected skips and timeouts are machine
 // checked and retained as JSON evidence. Artifact arguments also make each
-// test compilation an explicit dependency of the gate command.
+// test compilation an explicit dependency of the gate command; source inputs
+// refresh reports when any digest-covered dnsd file changes.
 fn addDnsdGateRun(
     b: *std.Build,
     paths: DnsdPaths,
@@ -105,6 +142,7 @@ fn addDnsdGateRun(
         run.addArgs(&.{ "--bin", binary.name });
         run.addArtifactArg2(binary.artifact, .{ .make_absolute = true });
     }
+    addDnsdGateInputs(b, run);
     run.expectExitCode(0);
     return run;
 }
@@ -510,6 +548,219 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // dnsd shares one module instance per source file across executables and
+    // tests. In particular, named `types` imports in different test roots must
+    // not become independent copies with incompatible nominal types.
+    const dnsd_types = createDnsdModule(b, "dnsd/src/types.zig", target, optimize, &.{});
+    const dnsd_wire = createDnsdModule(b, "dnsd/src/wire.zig", target, optimize, &.{});
+    const dnsd_routes = createDnsdModule(b, "dnsd/src/routes.zig", target, optimize, &.{});
+    const dnsd_cache = createDnsdModule(b, "dnsd/src/cache.zig", target, optimize, &.{});
+    const dnsd_blocklist = createDnsdModule(b, "dnsd/src/blocklist.zig", target, optimize, &.{});
+    const dnsd_policy = createDnsdModule(b, "dnsd/src/policy.zig", target, optimize, &.{
+        .{ .name = "types", .module = dnsd_types },
+    });
+    const dnsd_stats = createDnsdModule(b, "dnsd/src/stats.zig", target, optimize, &.{
+        .{ .name = "types", .module = dnsd_types },
+    });
+    const dnsd_upstream = createDnsdModule(b, "dnsd/src/upstream.zig", target, optimize, &.{
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "wire", .module = dnsd_wire },
+    });
+    const dnsd_config = createDnsdModule(b, "dnsd/src/config.zig", target, optimize, &.{
+        .{ .name = "routes", .module = dnsd_routes },
+        .{ .name = "blocklist", .module = dnsd_blocklist },
+        .{ .name = "policy", .module = dnsd_policy },
+        .{ .name = "cache", .module = dnsd_cache },
+        .{ .name = "stats", .module = dnsd_stats },
+        .{ .name = "types", .module = dnsd_types },
+    });
+    const dnsd_server = createDnsdModule(b, "dnsd/src/server.zig", target, optimize, &.{
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "wire", .module = dnsd_wire },
+        .{ .name = "routes", .module = dnsd_routes },
+        .{ .name = "policy", .module = dnsd_policy },
+        .{ .name = "cache", .module = dnsd_cache },
+        .{ .name = "blocklist", .module = dnsd_blocklist },
+        .{ .name = "stats", .module = dnsd_stats },
+    });
+    const dnsd_control = createDnsdModule(b, "dnsd/src/control.zig", target, optimize, &.{
+        .{ .name = "config", .module = dnsd_config },
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "policy", .module = dnsd_policy },
+        .{ .name = "stats", .module = dnsd_stats },
+        .{ .name = "cache", .module = dnsd_cache },
+        .{ .name = "blocklist", .module = dnsd_blocklist },
+    });
+    const dnsd_home_bridge = createDnsdModule(b, "dnsd/src/home_bridge.zig", target, optimize, &.{
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "stats", .module = dnsd_stats },
+    });
+    const dnsd_voice_contract = createDnsdModule(b, "dnsd/src/voice_contract.zig", target, optimize, &.{
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "stats", .module = dnsd_stats },
+        .{ .name = "home_bridge", .module = dnsd_home_bridge },
+    });
+
+    const dnsd_exe = b.addExecutable(.{
+        .name = "dnsd",
+        .root_module = createDnsdModule(b, "dnsd/src/main.zig", target, optimize, &.{
+            .{ .name = "server", .module = dnsd_server },
+            .{ .name = "routes", .module = dnsd_routes },
+            .{ .name = "policy", .module = dnsd_policy },
+            .{ .name = "blocklist", .module = dnsd_blocklist },
+            .{ .name = "types", .module = dnsd_types },
+            .{ .name = "wire", .module = dnsd_wire },
+        }),
+    });
+    b.installArtifact(dnsd_exe);
+
+    const blocklistc_exe = b.addExecutable(.{
+        .name = "blocklistc",
+        .root_module = createDnsdModule(b, "dnsd/tools/blocklistc.zig", target, optimize, &.{
+            .{ .name = "blocklist", .module = dnsd_blocklist },
+        }),
+    });
+    b.installArtifact(blocklistc_exe);
+
+    const dnsd_bench_exe = b.addExecutable(.{
+        .name = "dnsd-bench",
+        .root_module = createDnsdModule(b, "dnsd/tools/bench.zig", target, optimize, &.{
+            .{ .name = "wire", .module = dnsd_wire },
+            .{ .name = "routes", .module = dnsd_routes },
+            .{ .name = "cache", .module = dnsd_cache },
+            .{ .name = "policy", .module = dnsd_policy },
+            .{ .name = "blocklist", .module = dnsd_blocklist },
+        }),
+    });
+
+    const repo_root = b.root.toString(b.allocator) catch @panic("out of memory");
+    const dnsd_root = dnsdPath(b, &.{ repo_root, "dnsd" });
+    const dnsd_paths = DnsdPaths{
+        .root = dnsd_root,
+        .reports = dnsdPath(b, &.{ dnsd_root, "reports" }),
+        .manifest = dnsdPath(b, &.{ dnsd_root, "tests/suite_manifest.json" }),
+        .schema = dnsdPath(b, &.{ dnsd_root, "tests/baseline.schema.json" }),
+        .config = dnsdPath(b, &.{ dnsd_root, "tests/fixtures/gate_config.json" }),
+        .fixture = dnsdPath(b, &.{ dnsd_root, "tests/fixtures/sample_blocklist.txt" }),
+        .initial_red = dnsdPath(b, &.{ dnsd_root, "reports/initial-red.json" }),
+        .runbook = dnsdPath(b, &.{ dnsd_root, "docs/runbook.md" }),
+        .gate_tool = dnsdPath(b, &.{ dnsd_root, "tools/run_gate.py" }),
+        .release_tool = dnsdPath(b, &.{ dnsd_root, "tools/release_report.py" }),
+    };
+    const zig_version = if (@hasDecl(builtin, "zig_version_string")) builtin.zig_version_string else "unknown";
+    const zig_revision = if (@hasDecl(builtin, "zig_commit_hash")) builtin.zig_commit_hash else zig_version;
+    const dnsd_target_triple = target.query.zigTriple(b.allocator) catch @panic("out of memory");
+
+    const dnsd_wire_test_module = createDnsdModule(b, "dnsd/tests/wire_test.zig", target, optimize, &.{
+        .{ .name = "wire", .module = dnsd_wire },
+    });
+    const dnsd_test_wire = DnsdTest{
+        .name = "wire",
+        .artifact = b.addTest(.{ .name = "dnsd_wire_tests", .root_module = dnsd_wire_test_module }),
+    };
+    const dnsd_test_fuzz_smoke = DnsdTest{
+        .name = "fuzz_smoke",
+        .artifact = b.addTest(.{
+            .name = "dnsd_fuzz_smoke_tests",
+            .root_module = dnsd_wire_test_module,
+            .filters = &.{"W02"},
+        }),
+    };
+    const dnsd_test_routes = DnsdTest{
+        .name = "routes",
+        .artifact = createDnsdTest(b, "dnsd_routes_tests", "dnsd/tests/routes_test.zig", target, optimize, &.{
+            .{ .name = "routes", .module = dnsd_routes },
+        }),
+    };
+    const dnsd_test_cache = DnsdTest{
+        .name = "cache",
+        .artifact = createDnsdTest(b, "dnsd_cache_tests", "dnsd/tests/cache_test.zig", target, optimize, &.{
+            .{ .name = "cache", .module = dnsd_cache },
+        }),
+    };
+    const dnsd_test_policy = DnsdTest{
+        .name = "policy",
+        .artifact = createDnsdTest(b, "dnsd_policy_tests", "dnsd/tests/policy_test.zig", target, optimize, &.{
+            .{ .name = "policy", .module = dnsd_policy },
+        }),
+    };
+    const dnsd_test_blocklist = DnsdTest{
+        .name = "blocklist",
+        .artifact = createDnsdTest(b, "dnsd_blocklist_tests", "dnsd/tests/blocklist_test.zig", target, optimize, &.{
+            .{ .name = "blocklist", .module = dnsd_blocklist },
+        }),
+    };
+    const dnsd_test_stats = DnsdTest{
+        .name = "stats",
+        .artifact = createDnsdTest(b, "dnsd_stats_tests", "dnsd/tests/stats_test.zig", target, optimize, &.{
+            .{ .name = "stats", .module = dnsd_stats },
+        }),
+    };
+    const dnsd_test_harness = DnsdTest{
+        .name = "harness",
+        .artifact = createDnsdTest(b, "dnsd_harness_tests", "dnsd/tests/harness.zig", target, optimize, &.{
+            .{ .name = "types", .module = dnsd_types },
+        }),
+    };
+    const dnsd_test_control = DnsdTest{
+        .name = "control",
+        .artifact = createDnsdTest(b, "dnsd_control_tests", "dnsd/tests/control_test.zig", target, optimize, &.{
+            .{ .name = "config", .module = dnsd_config },
+            .{ .name = "control", .module = dnsd_control },
+            .{ .name = "routes", .module = dnsd_routes },
+            .{ .name = "types", .module = dnsd_types },
+            .{ .name = "policy", .module = dnsd_policy },
+            .{ .name = "stats", .module = dnsd_stats },
+            .{ .name = "cache", .module = dnsd_cache },
+            .{ .name = "blocklist", .module = dnsd_blocklist },
+        }),
+    };
+    const dnsd_test_upstream = DnsdTest{
+        .name = "upstream",
+        .artifact = createDnsdTest(b, "dnsd_upstream_tests", "dnsd/tests/upstream_test.zig", target, optimize, &.{
+            .{ .name = "upstream", .module = dnsd_upstream },
+            .{ .name = "wire", .module = dnsd_wire },
+            .{ .name = "types", .module = dnsd_types },
+        }),
+    };
+    const dnsd_test_home = DnsdTest{
+        .name = "home",
+        .artifact = createDnsdTest(b, "dnsd_home_tests", "dnsd/tests/home_test.zig", target, optimize, &.{
+            .{ .name = "voice_contract", .module = dnsd_voice_contract },
+        }),
+    };
+    const dnsd_test_integration = DnsdTest{
+        .name = "integration",
+        .artifact = createDnsdTest(b, "dnsd_integration_tests", "dnsd/tests/integration_test.zig", target, optimize, &.{
+            .{ .name = "types", .module = dnsd_types },
+            .{ .name = "routes", .module = dnsd_routes },
+            .{ .name = "policy", .module = dnsd_policy },
+            .{ .name = "cache", .module = dnsd_cache },
+            .{ .name = "blocklist", .module = dnsd_blocklist },
+            .{ .name = "stats", .module = dnsd_stats },
+            .{ .name = "server", .module = dnsd_server },
+        }),
+    };
+
+    const dnsd_g1_binaries = [_]DnsdTest{
+        dnsd_test_wire,
+        dnsd_test_routes,
+        dnsd_test_cache,
+        dnsd_test_policy,
+        dnsd_test_blocklist,
+        dnsd_test_stats,
+        dnsd_test_harness,
+        dnsd_test_control,
+        dnsd_test_upstream,
+        dnsd_test_home,
+    };
+    const dnsd_g0_binaries = [_]DnsdTest{dnsd_test_harness};
+    const dnsd_g2_binaries = [_]DnsdTest{ dnsd_test_integration, dnsd_test_upstream, dnsd_test_wire, dnsd_test_routes };
+    const dnsd_g3_binaries = [_]DnsdTest{ dnsd_test_control, dnsd_test_upstream, dnsd_test_wire };
+    const dnsd_g4_binaries = [_]DnsdTest{ dnsd_test_policy, dnsd_test_stats, dnsd_test_upstream, dnsd_test_integration, dnsd_test_routes };
+    const dnsd_g5_binaries = [_]DnsdTest{ dnsd_test_home, dnsd_test_routes, dnsd_test_integration };
+    const dnsd_fuzz_binaries = [_]DnsdTest{dnsd_test_fuzz_smoke};
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "repo_root", b.root.toString(b.allocator) catch @panic("out of memory"));
     build_options.addOption([]const u8, "invalid_fixtures_root", "tests/fixtures/invalid");
@@ -690,6 +941,70 @@ pub fn build(b: *std.Build) void {
     addInvalidRegistryBuild(b, home_mod, target, optimize, write_files, "invalid_match", "[integration 'invalid_match', field 'matches']", test_step);
     addInvalidRegistryBuild(b, home_mod, target, optimize, write_files, "cloud_local_match", "[integration 'cloud_local_match', field 'matches']", test_step);
     addInvalidRegistryBuild(b, home_mod, target, optimize, write_files, "wrong_signature", "[integration 'wrong_signature', field 'refresh']", test_step);
+
+    const dnsd_mode = switch (optimize) {
+        .debug => "Debug",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+        .small => "ReleaseSmall",
+    };
+    const dnsd_g1_run = addDnsdGateRun(b, dnsd_paths, "G1", null, "g1.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g1_binaries[0..]);
+    test_step.dependOn(&dnsd_g1_run.step);
+
+    const dnsd_g0_run = addDnsdGateRun(b, dnsd_paths, "G0", null, "g0.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g0_binaries[0..]);
+    const gate_check_step = b.step("gate-check", "Run dnsd G0 harness, manifest, negative-control and baseline checks");
+    gate_check_step.dependOn(&dnsd_g0_run.step);
+
+    const dnsd_g2_run = addDnsdGateRun(b, dnsd_paths, "G2", null, "g2.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g2_binaries[0..]);
+    const integration_step = b.step("test-integration", "Run dnsd G2 in-process network and upstream scenarios");
+    integration_step.dependOn(&dnsd_g2_run.step);
+
+    const dnsd_g3_run = addDnsdGateRun(b, dnsd_paths, "G3", null, "g3.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g3_binaries[0..]);
+    const security_step = b.step("test-security", "Run dnsd G3 defensive control, upstream and wire tests");
+    security_step.dependOn(&dnsd_g3_run.step);
+
+    const dnsd_fuzz_run = addDnsdGateRun(b, dnsd_paths, null, "fuzz-smoke", "fuzz-smoke.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_fuzz_binaries[0..]);
+    const fuzz_step = b.step("fuzz-smoke", "Run bounded dnsd wire parser fuzz/security smoke");
+    fuzz_step.dependOn(&dnsd_fuzz_run.step);
+
+    const dnsd_g4_run = addDnsdGateRun(b, dnsd_paths, "G4", null, "g4.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g4_binaries[0..]);
+    const recovery_step = b.step("test-recovery", "Run dnsd G4 recovery, restart and failure-injection scenarios");
+    recovery_step.dependOn(&dnsd_g4_run.step);
+
+    const dnsd_g5_run = addDnsdGateRun(b, dnsd_paths, "G5", null, "g5.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g5_binaries[0..]);
+    const home_step = b.step("test-home", "Run dnsd G5 deterministic home and voice contract scenarios");
+    home_step.dependOn(&dnsd_g5_run.step);
+
+    const bench_run = b.addRunArtifact(dnsd_bench_exe);
+    bench_run.addArgs(&.{
+        b.fmt("--output={s}", .{dnsdPath(b, &.{ dnsd_paths.reports, "g6.json" })}),
+        b.fmt("--samples={s}", .{dnsdPath(b, &.{ dnsd_paths.reports, "g6.samples.jsonl" })}),
+        b.fmt("--source-root={s}", .{dnsd_paths.root}),
+        b.fmt("--config={s}", .{dnsd_paths.config}),
+        b.fmt("--fixture={s}", .{dnsd_paths.fixture}),
+        b.fmt("--seed={d}", .{dnsd_seed}),
+        b.fmt("--toolchain-version={s}", .{zig_version}),
+        b.fmt("--toolchain-revision={s}", .{zig_revision}),
+    });
+    bench_run.addPassthruArgs();
+    bench_run.stdio = .inherit;
+    const bench_step = b.step("bench", "Run dnsd G6 benchmark; without target hardware the report is BLOCKED");
+    bench_step.dependOn(&bench_run.step);
+
+    const release_run = b.addSystemCommand(&.{"python3"});
+    release_run.setName("dnsd G7 release evidence");
+    release_run.addArg(dnsd_paths.release_tool);
+    release_run.addArgs(&.{
+        "--reports", dnsd_paths.reports,
+        "--source-root", dnsd_paths.root,
+        "--runbook", dnsd_paths.runbook,
+        "--artifact-root", dnsd_paths.reports,
+        "--format", "both",
+        "--json-output", dnsdPath(b, &.{ dnsd_paths.reports, "release-summary.json" }),
+    });
+    release_run.expectExitCode(0);
+    const release_step = b.step("release-check", "Validate dnsd G0-G7 reports and release evidence without live changes");
+    release_step.dependOn(&release_run.step);
 
     const run_step = b.step("run", "Run homed");
     const run_cmd = b.addRunArtifact(exe);

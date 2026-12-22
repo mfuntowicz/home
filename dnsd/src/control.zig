@@ -681,7 +681,7 @@ pub fn decodeRequest(bytes: []const u8, max_frame_bytes: usize) FrameError!Reque
     if (payload[3] != 0 or !allZero(payload[12..16])) return error.NonZeroReserved;
     const scope_kind = try decodeScopeKind(payload[0]);
     const metric = try decodeHostMetric(payload[1]);
-    if (payload[2] != @intFromEnum(ReportWindow.current)) return error.UnknownField;
+    if (payload[2] != @intFromEnum(ReportWindow.current)) return error.InvalidField;
     const domain_len: usize = getU16(payload, 6);
     if (domain_len > types.max_wire_name - 1) return error.InvalidDomain;
     if (payload_len != request_payload_prefix_size + domain_len) return error.InvalidPayloadLength;
@@ -1059,7 +1059,7 @@ pub fn decodeResponse(bytes: []const u8, max_frame_bytes: usize) FrameError!Resp
             if (payload_len < pos + rankings_header_size) return error.InvalidResponsePayload;
             const header = payload[pos .. pos + rankings_header_size];
             if (!allZero(header[4..8])) return error.NonZeroReserved;
-            if (header[1] != @intFromEnum(ReportWindow.current)) return error.UnknownField;
+            if (header[1] != @intFromEnum(ReportWindow.current)) return error.InvalidField;
             const metric = (try decodeHostMetric(header[0])) orelse return error.InvalidField;
             const count: usize = getU16(header, 2);
             if (count > max_rankings) return error.InvalidResponsePayload;
@@ -1719,9 +1719,6 @@ pub const Controller = struct {
     fn executeMutation(self: *Controller, request: Request, session_id: u64, now_ms: u64) Response {
         if (request.kind == .flush_cache and self.cache == null) return self.fail(request, .cache_unavailable);
         if (request.kind == .refresh_lists and self.refresh_lists == null) return self.fail(request, .refresh_unavailable);
-        if (request.confirmation_token != null and !mayRequireConfirmation(request)) {
-            return self.fail(request, .unknown_field);
-        }
         if (request.confirmation_token != null and self.confirmationBindingMismatch(request.op_id, session_id)) {
             return self.fail(request, .confirmation_invalid);
         }
@@ -1731,13 +1728,18 @@ pub const Controller = struct {
             return self.fail(request, .capacity_exceeded);
         }
 
-        const operation = toPolicyOperation(request);
+        const operation = toPolicyOperation(&request);
         const result = self.policy_engine.apply(operation, .{
             .boottime_ms = now_ms,
             .wall_unix_ms = self.clock.wallMs(),
         }) catch {
             return self.fail(request, .out_of_memory);
         };
+        if (result.status == .rejected and result.reason == .invalid_request and
+            request.confirmation_token != null and !mayRequireConfirmation(request))
+        {
+            return self.fail(request, .unknown_field);
+        }
 
         if (result.status != .applied) {
             if (result.status == .needs_confirmation) {
@@ -1980,7 +1982,14 @@ fn hasPermission(kind: RequestKind, permissions: config.Permission) bool {
     };
 }
 
-fn toPolicyOperation(request: Request) policy.Operation {
+fn requestDomain(request: *const Request) []const u8 {
+    // Keep the slice pointing into the caller's request storage for the
+    // duration of PolicyEngine.apply(); slicing a by-value copy here would
+    // leave a dangling slice in optimized builds.
+    return if (request.domain) |*value| value.slice() else unreachable;
+}
+
+fn toPolicyOperation(request: *const Request) policy.Operation {
     const op: policy.Op = switch (request.kind) {
         .pause => .{ .pause = .{ .scope = request.scope, .duration_ms = request.duration_ms } },
         .@"resume" => .{ .@"resume" = .{
@@ -1990,20 +1999,20 @@ fn toPolicyOperation(request: Request) policy.Operation {
         .allow_exact => .{ .allow = .{
             .scope = request.scope,
             .subtree = false,
-            .domain = request.domain.?.slice(),
+            .domain = requestDomain(request),
             .duration_ms = if (request.persistent) null else request.duration_ms,
         } },
         .deny_exact => .{ .deny = .{
             .scope = request.scope,
             .subtree = false,
-            .domain = request.domain.?.slice(),
+            .domain = requestDomain(request),
             .duration_ms = if (request.persistent) null else request.duration_ms,
         } },
         .remove_rule => .{ .remove = .{ .rule_key = .{
             .scope = request.scope,
             .source = null,
             .subtree = false,
-            .domain = request.domain.?.slice(),
+            .domain = requestDomain(request),
         } } },
         .flush_cache => .flush,
         .refresh_lists => .refresh,
