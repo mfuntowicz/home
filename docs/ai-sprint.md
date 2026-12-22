@@ -100,9 +100,28 @@ The optimizer added bounded 512-iteration spin, sleeper-aware futex wakes, cache
 - No Q8/Q4 GGUF files are provisioned in the repository; runtime must never download them.
 - G0 is therefore **not** marked complete; engine foundation is ready for G1 reference work and G2 hardening once the input choices are made.
 
+## G3 partial — Ventuno target CPU baseline
+
+- Copied `src/engine/{arena,cpu_bench,kernels,threadpool}.zig` to `/tmp` on Ventuno, built with the board's Zig 0.17.1 (`zig build-exe cpu_bench.zig -O ReleaseFast`) and ran. The temporary directory was removed afterward.
+- Median release results (warmup 3, 15 iterations):
+
+| Case | 1T | 2T | 3T | 4T | 6T | 8T |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `q8_0_matvec` ns | 1,511,403 | 775,467 | 461,301 | 361,406 | **239,583** | 262,551 |
+| `f32_matmul` ns | 1,410,049 | 1,084,165 | 642,655 | 429,270 | 406,093 | **377,968** |
+| `pool_fill` ns | 7,812 | 19,010 | 60,625 | 25,573 | 66,250 | 50,677 |
+
+- Target throughput is much lower than the host baseline and not yet optimized for AArch64. 6 threads is best for Q8_0 matvec; 8 threads is marginally best for the synthetic F32 matmul. Pool-fill overhead is still significant; profile CPU topology/power/clock/codegen before changing defaults. This is synthetic engine evidence only, not a model latency claim.
+- Blocking G3 completion: no provisioned model pair/reference replay, no wake/VAD fixtures, no microphone/acoustic capture run, and no disconnected-boot run. GPU/NPU package probes are already recorded in the source plan; QAIRT is not installed and Adreno Vulkan requires scoped `render` access.
+
 ## Next sprint actions
 
 1. Choose and license-pin the wake-word model/phrase and Silero VAD weights/graph; export offline to the engine format with reference vectors.
 2. Extend zztok for the pinned LFM3 tokenizer fixture and resolve its license before vendoring; verify bit-identical IDs/decode against Hugging Face reference and llama.cpp.
 3. Provision the Q8_0/Q4_0 GGUF pair and a pinned llama.cpp reference runner for G1; record build flags and per-layer reference fixtures.
-4. Run G1 direct speech feasibility (30 development commands) and G2 device-authority hardening; then proceed to G3 board measurements and G4 native text.
+4. Run G1 direct speech feasibility (30 development commands) and G2 device-authority hardening; then complete G3 board/acoustics and G4 native text.
+
+## Commit log
+
+- `f380deb` `feat: add native inference engine foundation` — G0 engine/tensor/GGUF, CPU arena/pool/kernels/bench, voice boundary and manifest, dual-review fixes, sprint evidence.
+- Pending next commit: Ventuno target microbenchmark evidence above (documentation only).
