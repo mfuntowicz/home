@@ -146,6 +146,12 @@ Optional:
 
 ## Header forwarding and private upgrade verification
 
+Top-level `GET` document navigations to static UI paths accept
+`cross-site`/`same-site` fetch metadata because browsers retain it across the
+OIDC redirect back to `/` and when the direct Space URL is opened from Hugging
+Face. All `/v1/*` API requests still require `same-origin`/`none` fetch
+metadata, except the bound OIDC callback.
+
 The Space verifies both conditions and fails closed:
 
 1. **Forwarded identity.** Exactly one non-empty forwarded identity header must
