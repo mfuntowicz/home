@@ -104,10 +104,17 @@
   })
 </script>
 
-<canvas
-  bind:this={canvas}
-  role="img"
-  aria-label="House model. Use the room pins or selected zone list to inspect a room."
-  class={cameraPose.plan ? 'fixedview' : 'orbit'}
-  style={'transform:scale(' + zoom + ');transform-origin:50% 50%'}
-></canvas>
+<div class="viewport" role="img" aria-label="House model. Use the room pins or selected zone list to inspect a room.">
+  <canvas
+    bind:this={canvas}
+    class={cameraPose.plan ? 'fixedview' : 'orbit'}
+    style={'transform:scale(' + zoom + ');transform-origin:50% 50%'}
+  ></canvas>
+</div>
+
+<style>
+  .viewport {
+    position: absolute;
+    inset: 0;
+  }
+</style>

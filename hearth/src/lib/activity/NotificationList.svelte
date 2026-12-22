@@ -1,15 +1,13 @@
 <script>
-  import {tick} from 'svelte'
   import {Bell, X} from '@lucide/svelte'
   let {notices = [], onDismiss} = $props()
   let section = $state(null)
 
-  async function dismiss(id, index) {
-    onDismiss?.(id)
-    await tick()
-    const buttons = section?.querySelectorAll('button')
-    const next = buttons?.[index] ?? buttons?.[0] ?? section?.querySelector('h2')
+  function dismiss(id, index) {
+    const buttons = section ? Array.from(section.querySelectorAll('button')) : []
+    const next = buttons[index + 1] ?? buttons[index - 1] ?? section?.querySelector('h2')
     next?.focus()
+    onDismiss?.(id)
   }
 </script>
 
