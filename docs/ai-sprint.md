@@ -15,12 +15,14 @@ Source plan: `/mnt/c/Users/momo-/Downloads/Ventuno-Omni-Plan.md`
 
 | Gate | Status | Notes |
 | --- | --- | --- |
-| G0 — Reproducible inputs | in progress; engine foundation green, input selection blocked | Engine loader/CPU/voice/manifest landed. zztok license/LFM3 support, wake word and Silero conversion remain blockers |
-| G1 — Direct speech feasibility | pending | Requires provisioned model pair, reference runner and selected wake/VAD inputs |
+| G0 — Reproducible inputs | in progress; engine foundation green, input selection partially blocked | Engine loader/CPU/voice/manifest landed. zztok license is author-owned (no blocker); LFM3 tokenizer support, redistribution review, llama.cpp flags and platform pins remain open. Wake word and Silero VAD are deferred to late G4W/G4V |
+| G1 — Direct speech feasibility | pending | Requires provisioned model pair, reference runner and frozen LFM3-Omni operator inventory; push-to-talk without wake/VAD |
 | G2 — Device authority | pending | Existing homed policy/resolver tests are baseline; voice submit boundary is now present |
-| G3 — Board and acoustics | pending | Ventuno probe facts recorded in source plan; CPU engine not yet run on board acoustics |
+| G3 — Board and acoustics | pending | Ventuno probe facts recorded in source plan; CPU engine not yet run on board acoustics; PTT/recorded fixtures only |
 | G4 — Native text inference | pending | Requires G0/G1 and LFM3 tokenizer/template implementation |
-| G5 — Native speech input | pending | Silero VAD + Omni audio encoder |
+| G4W — Wake-word model (late gate) | pending | Deferred from G0/G1; candidate openWakeWord `hey_jarvis_v0.1.onnx` + shared mel/embedding models; offline export only and CC BY-NC-SA weight review required |
+| G4V — Silero VAD model (late gate) | pending | Deferred from G0/G5; pin official Silero version/weights and native offline import |
+| G5 — Native speech input | pending | G4V Silero VAD + Omni preprocessing/audio encoder |
 | G6 — Native speech output | pending | Depth model + LiquidCodec |
 | G7 — Production backend selection | pending | CPU/Vulkan/NPU comparison |
 | G8 — Shadow operation | pending | Locked corpus + 72-hour soak |
@@ -95,10 +97,35 @@ The optimizer added bounded 512-iteration spin, sleeper-aware futex wakes, cache
   - Q8_0 projector `506,842,528` bytes, SHA-256 `8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1`.
 - Base model `LiquidAI/LFM3-Omni-2B` revision `481be81f08f3a8f6bec402b3f413a8f07fa9f660`; six config/tokenizer/template/processor files are pinned in the manifest.
 - Reference llama.cpp v0.8.0 commit `8642541b255bfb5dc39cd351a178be09013a55d6`; build flags remain unrecorded because no runner is provisioned yet.
-- zztok revision `df6e55008d4ca884879000f22ab406d0ef80c022788f50e40bfa6543502a1e50`: license `not yet selected`; pinned compiler targets a different tokenizer pipeline. LFM3 `tokenizer.json` is byte-level BPE with 124,893 base vocab entries, 293,320 merges, 140 added tokens, null normalizer, Split+ByteLevel pre-tokenizer, ByteLevel post-processor/decoder; upstream zztok compiler/fixture support and license decision are required.
-- Wake-word model/phrase selection and Silero VAD offline graph/weight conversion remain pending. Silero VAD is MIT-licensed (v6.3 release observed); no weight hashes are invented. Wake phrase/weight licenses must be chosen by the owner.
+- zztok revision `df6e55008d4ca884879000f22ab406d0ef80c022788f50e40bfa6543502a1e50`: **author-owned by the project owner; license accepted, no longer a blocker.** Pinned compiler still targets a different tokenizer pipeline. LFM3 `tokenizer.json` is byte-level BPE with 124,893 base vocab entries, 293,320 merges, 140 added tokens, null normalizer, Split+ByteLevel pre-tokenizer, ByteLevel post-processor/decoder; upstream zztok LFM3 compiler/fixture support remains pending.
+- **G4W wake-word candidate (found):** openWakeWord release `v0.5.1` assets:
+  - `https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx` — `1,271,370` bytes, SHA-256 `94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb`.
+  - Shared `melspectrogram.onnx` — `1,087,958` bytes, SHA-256 `ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f`.
+  - Shared `embedding_model.onnx` — `1,326,578` bytes, SHA-256 `70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f`.
+  - The docs page `docs/models/hey_jarvis.md` describes the classifier but omits a download link; the official release assets and `openwakeword/__init__.py` `MODELS` table provide the model. `hey_jarvis.md` says the classifier is a two-stage 3-layer MLP (1,536 -> 64 -> 64 -> 1) with LayerNorm/ReLU/Sigmoid and conditional verifier. The release also has `.tflite` siblings. **License:** code Apache-2.0; included pretrained weights are CC BY-NC-SA 4.0 (non-commercial), so owner must accept or replace before redistribution.
+- **G4V Silero candidate:** official upstream Silero VAD version/weights still need pinning; openWakeWord v0.5.1 ships `silero_vad.onnx` (`1,807,522` bytes, SHA-256 `a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28`) as a comparison fixture. Silero VAD is MIT-licensed; verify the exact upstream version before pinning.
+- Wake-word and Silero VAD offline conversion are deferred to **late G4W/G4V gates**; they no longer block G0/G1 or push-to-talk G2/G3/G4.
 - No Q8/Q4 GGUF files are provisioned in the repository; runtime must never download them.
-- G0 is therefore **not** marked complete; engine foundation is ready for G1 reference work and G2 hardening once the input choices are made.
+- G0 is therefore **not** marked complete: remaining blockers are LFM3 tokenizer support, LFM redistrib review, llama.cpp build flags and platform pins. Wake/VAD blockers were intentionally moved to G4W/G4V, and zztok's license blocker was removed.
+
+## G1 operator inventory investigation
+
+Derived from LFM3-Omni pinned config and sources: `config.json` (revision `481be81f...`), HF `modeling_lfm3.py`, `modeling_lfm3_omni.py`, `modeling_liquid_codec.py`, `feature_extraction_lfm3_omni.py`, `configuration_liquid_codec.py`, and llama.cpp commit `8642541b...` (`src/models/lfm3.cpp`, `src/models/lfm-base.cpp`, `tools/mtmd/models/lfm3a.cpp`, `lfm3a-gen.cpp`, `conversion/lfm3.py`).
+
+### Required operators (LFM3-Omni only; vision excluded)
+
+- **Tensor/layout:** shape/view/reshape, transpose, contiguous copy, concat, slice, pad, repeat/broadcast, cast, select/where, arange/positions, gather-by-index.
+- **Linear/quantization:** Q4_0 and Q8_0 block dequantization; quantized matvec/matmul; F32/BF16/F16 matmul with bias; tied embedding matmul.
+- **Norms/activations:** RMSNorm (including per-head and per-codebook), LayerNorm with affine/bias, softmax with FP32 accumulation, SiLU/SwiGLU, GELU-erf, sigmoid, exp, log1p/log10, clamp, rsqrt, division.
+- **Attention/state:** Q/K/V/O projections, GQA head repetition, Q/K RMSNorm, RoPE (partial rotary 0.5 + theta 1e6 on full text attention; full rotary + theta 1e4 on sliding text attention; NEOX + theta 1e6 on audio; full rotary 1.0 + theta 1e6 on depth/codec), causal/sliding-window/bidirectional masks, KV append/roll/window, attention scale, per-head sigmoid gate. Text: 24 layers, 16 heads/4 KV, head 128, 5 sliding (window 256) + 6 full; audio: 8 heads/4 KV, window 32; depth: 32 heads/8 KV, head 32, bidirectional; codec: 8 heads/2 KV, head 64, window 30.
+- **Short convolution/sequence:** causal depthwise Conv1d with persistent state (kernel 3 audio encoder, kernel 7 text/codec), linear in-proj producing `b,c,x`, elementwise `b*x` / `c*conv`, out-proj, conv-state rollback/reset with KV state. Text 13 conv layers; audio encoder 10 conv layers; codec decoder 5 conv layers.
+- **Audio front end:** Hann window, real FFT (400 samples, 16 kHz), power spectrum, 128-band Slaney mel matmul, log10/clamp/scale, streaming overlap/right-pad and frame accounting (hop 160, floor -12, offset 4, divisor 4; 99 frames/s, `ceil(F/8)` encoder positions).
+- **Audio encoder/projector:** stride-2 Conv2d (3x3, pad 1) full and depthwise, 1x1 Conv2d/Conv1d, SiLU, flatten+transpose, linear projection; 17-layer LFM2 hybrid (10 conv + 7 sliding attention); projector LayerNorm -> linear 768->2048 -> GELU-erf -> linear 2048.
+- **Depth decoder/sampling:** linear 2048 -> 12*1024; codebook embeddings (12 x 2017 x 1024) and feedback table (12 x 2017 x 2048); mask select/add; 3 bidirectional full-attention LFM3 layers; per-codebook RMSNorm + tied logits; MaskGIT 3 passes of 4 codebooks; temperature/top-k/repetition-penalty sampling; EOS detection; codebook feedback sum.
+- **LiquidCodec decoder:** FSQ code lookup (`[8,7,6,6]` levels, 12 codebooks), linear projections (quantizer dim 256, decoder width 512), nearest-exact upsample by 6, 8-layer LFM3 decoder (5 conv + 3 sliding attention, sandwich norm, window 30), output linear 512 -> 1282, exp/log-magnitude and cos/sin polar, IRFFT 1280, Hann synthesis window, overlap-add/fold, envelope fold/divide, trim/tail, 24 kHz PCM output at 1,920 samples per 80 ms frame.
+- **Runtime/front end:** zztok BPE tokenize/detokenize and LFM3 chat template; strict tool-call parser; top-k sampling/output loop; read-only mmap validation; cancellation/deadline; backend placement and explicit CPU fallback.
+
+**Deferred:** Silero VAD graph ops are pinned/exported at G4V; openWakeWord graph ops at G4W (`melspectrogram.onnx` + `embedding_model.onnx` + `hey_jarvis_v0.1.onnx`: convolution backbone plus fully-connected/LayerNorm/ReLU/Sigmoid conditional verifier). Neither is in the G1 mandatory operator set.
 
 ## G3 partial — Ventuno target CPU baseline
 
@@ -116,12 +143,13 @@ The optimizer added bounded 512-iteration spin, sleeper-aware futex wakes, cache
 
 ## Next sprint actions
 
-1. Choose and license-pin the wake-word model/phrase and Silero VAD weights/graph; export offline to the engine format with reference vectors.
-2. Extend zztok for the pinned LFM3 tokenizer fixture and resolve its license before vendoring; verify bit-identical IDs/decode against Hugging Face reference and llama.cpp.
-3. Provision the Q8_0/Q4_0 GGUF pair and a pinned llama.cpp reference runner for G1; record build flags and per-layer reference fixtures.
-4. Run G1 direct speech feasibility (30 development commands) and G2 device-authority hardening; then complete G3 board/acoustics and G4 native text.
+1. Provision the Q8_0/Q4_0 GGUF pair and a pinned llama.cpp reference runner for G1; record build flags and per-layer reference fixtures.
+2. Audit the G1 operator inventory above against actual GGUF tensor names/shapes and add scalar operator fixtures before any kernel implementation; freeze the minimum set.
+3. Extend zztok for the pinned LFM3 tokenizer fixture (author-owned, no license blocker); verify bit-identical IDs/decode against Hugging Face reference and llama.cpp.
+4. Run G1 direct speech feasibility (30 development commands) with push-to-talk/recorded fixtures, then G2 device-authority hardening and G3 board/acoustics.
+5. After G4, implement late G4W wake word using the found `hey_jarvis_v0.1` assets (subject to owner review of CC BY-NC-SA 4.0 weights) and G4V Silero VAD conversion; only then enable always-on wake/VAD gating.
 
 ## Commit log
 
 - `f380deb` `feat: add native inference engine foundation` — G0 engine/tensor/GGUF, CPU arena/pool/kernels/bench, voice boundary and manifest, dual-review fixes, sprint evidence.
-- Pending next commit: Ventuno target microbenchmark evidence above (documentation only).
+- Next commit: G0/G1 plan refresh — defer wake/Silero to late G4W/G4V, remove zztok license blocker, pin `hey_jarvis_v0.1` candidate, freeze LFM3-Omni operator inventory, update manifest/tests.

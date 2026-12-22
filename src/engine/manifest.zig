@@ -20,9 +20,6 @@ pub const Error = error{
 };
 
 pub const Blocker = enum {
-    wake_word,
-    silero_vad,
-    zztok_license,
     lfm3_tokenizer_support,
     lfm3_redistribution_review,
     llama_cpp_build_flags,
@@ -91,6 +88,10 @@ const Text = struct {
 
     fn is(self: Text, expected: []const u8) bool {
         return std.mem.eql(u8, self.value, expected);
+    }
+
+    fn require(self: Text, expected: []const u8) Error!void {
+        if (!self.is(expected)) return error.InvalidStatus;
     }
 
     fn pending(self: Text, expected: []const u8, blockers: *Blockers, blocker: Blocker) Error!void {
@@ -201,11 +202,15 @@ const Document = struct {
 
     fn requiredBlockers(self: *const Document) Error!Blockers {
         var blockers: Blockers = .empty;
-        try self.wake_word.status.pending("pending-selection", &blockers, .wake_word);
-        try self.silero_vad.status.pending("pending-selection", &blockers, .silero_vad);
-        if (!self.wake_word.reason.is("Wake model, weights, phrase, thresholds, negative corpus and licenses are unresolved.") or
-            !self.silero_vad.reason.is("Silero reference graph and weights, weight license, offline export and reference vectors are unverified.")) return error.InvalidStatus;
-        try self.zztok.license.pending("not-yet-selected", &blockers, .zztok_license);
+        // Activation is deliberately late: G4W wake word and G4V Silero VAD
+        // do not gate G0-G4 or the push-to-talk feasibility work.
+        try self.wake_word.status.require("deferred-to-g4w");
+        try self.silero_vad.status.require("deferred-to-g4v");
+        try self.wake_word.reason.require("Deferred to late G4W; candidate hey_jarvis_v0.1.onnx from openWakeWord v0.5.1; phrase, negative corpus and CC BY-NC-SA weights need owner review.");
+        try self.silero_vad.reason.require("Deferred to late G4V; pin official Silero VAD version/weights, offline conversion and reference vectors before activation.");
+        // zztok is authored and owned by the project owner; its license is
+        // accepted by the owner and is not a G0 blocker.
+        try self.zztok.license.require("author-owned");
         try self.zztok.lfm3_tokenizer_support.pending("pending", &blockers, .lfm3_tokenizer_support);
         try self.lfm3_omni.redistribution_review.pending("pending", &blockers, .lfm3_redistribution_review);
         try self.llama_cpp.build_flags.pending("pending", &blockers, .llama_cpp_build_flags);
@@ -311,17 +316,16 @@ test "G0 manifest supplies matched GGUF pairs and exact base model pins" {
     try std.testing.expectEqualStrings("41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44", &std.fmt.bytesToHex(report.base.tokenizer.sha256, .lower));
 }
 
-test "G0 manifest cannot promote unresolved wake, VAD or tokenizer inputs" {
+test "G0 manifest defers activation and retains unresolved tokenizer and platform inputs" {
     const input = try fixture();
     defer std.testing.allocator.free(input);
     const report = try validate(input);
     try std.testing.expect(!report.allRequiredPinned());
-    try std.testing.expect(report.blockers.contains(.wake_word));
-    try std.testing.expect(report.blockers.contains(.silero_vad));
-    try std.testing.expect(report.blockers.contains(.zztok_license));
+    try std.testing.expectEqual(@as(usize, 6), report.blockers.count());
     try std.testing.expect(report.blockers.contains(.lfm3_tokenizer_support));
-    try expectChange(input, "pending-selection", "pinned", error.InvalidStatus);
-    try expectChange(input, "not-yet-selected", "MIT", error.InvalidStatus);
+    try expectChange(input, "deferred-to-g4w", "pinned", error.InvalidStatus);
+    try expectChange(input, "deferred-to-g4v", "pinned", error.InvalidStatus);
+    try expectChange(input, "author-owned", "not-yet-selected", error.InvalidStatus);
     try expectChange(input, "blocked", "all-required-pinned", error.InvalidStatus);
 }
 

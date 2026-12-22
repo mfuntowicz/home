@@ -89,19 +89,19 @@
   "zztok": {
     "source_url": "https://github.com/mfuntowicz/zztok",
     "revision": "df6e55008d4ca884879000f22ab406d0ef80c022788f50e40bfa6543502a1e50",
-    "license": "not-yet-selected",
+    "license": "author-owned",
     "lfm3_tokenizer_support": "pending"
   },
   "wake_word": {
-    "status": "pending-selection",
-    "reason": "Wake model, weights, phrase, thresholds, negative corpus and licenses are unresolved."
+    "status": "deferred-to-g4w",
+    "reason": "Deferred to late G4W; candidate hey_jarvis_v0.1.onnx from openWakeWord v0.5.1; phrase, negative corpus and CC BY-NC-SA weights need owner review."
   },
   "silero_vad": {
     "family": "Silero VAD",
     "source_url": "https://github.com/snakers4/silero-vad",
     "repository_license": "MIT",
-    "status": "pending-selection",
-    "reason": "Silero reference graph and weights, weight license, offline export and reference vectors are unverified."
+    "status": "deferred-to-g4v",
+    "reason": "Deferred to late G4V; pin official Silero VAD version/weights, offline conversion and reference vectors before activation."
   },
   "platform": {
     "linux_image": "pending",
