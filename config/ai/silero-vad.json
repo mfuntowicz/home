@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "family": "Silero VAD",
+  "source_url": "https://github.com/snakers4/silero-vad",
+  "version": "v6.3",
+  "revision": "63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01",
+  "license": "MIT",
+  "license_url": "https://github.com/snakers4/silero-vad/blob/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/LICENSE",
+  "onnx": {
+    "name": "silero_vad.onnx",
+    "source_url": "https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx",
+    "size_bytes": 2204103,
+    "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+  },
+  "gguf": {
+    "name": "silero_vad_v6.3_16k.gguf",
+    "size_bytes": 1239744,
+    "sha256": "39f76372c7077d7eb31ed8ef67eb0cded625744643e3dfbbbcbbb29d0c81bfd9",
+    "converter": "tools/ai/convert_silero_vad.py",
+    "architecture": "silero_vad",
+    "version": 3,
+    "dtype": "F32",
+    "sample_rate": 16000,
+    "chunk_samples": 512,
+    "state_size": 128
+  },
+  "reference": {
+    "path": "tests/fixtures/silero-vad-ref.json",
+    "size_bytes": 54971,
+    "sha256": "ea7df7e26e392cdfdbf05c3e9bdfe9253de3ac7b3af9f48b0962c4e7e681c25c",
+    "absolute_tolerance": 0.0001
+  }
+}

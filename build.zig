@@ -1034,11 +1034,12 @@ pub fn build(b: *std.Build) void {
     engine_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
     engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-tokenizer-cases.json"));
     engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-audio-ref.json"));
-    for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ" }) |key| {
+    engine_test_run.addFileInput(b.path("tests/fixtures/silero-vad-ref.json"));
+    for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ", "HOME_SILERO_VAD" }) |key| {
         const path = b.graph.environ_map.get(key) orelse continue;
         engine_test_run.addFileInput(if (std.fs.path.isAbsolute(path)) b.graph.cwdRelativePath(path) else b.path(path));
     }
-    const engine_test_step = b.step("test-engine", "Run engine and LFM3 text and audio tests");
+    const engine_test_step = b.step("test-engine", "Run engine, LFM3 text and audio, and Silero VAD tests");
     engine_test_step.dependOn(&engine_test_run.step);
     test_step.dependOn(engine_test_step);
 
