@@ -4,10 +4,12 @@
 const std = @import("std");
 const DataType = @import("tensor.zig").DataType;
 
-// Bound simultaneous row streams on x86. On VENTUNO Q, strict ordered
-// dots are faster with scalar decoding than with grouped NEON loads.
-const simd_width = switch (@import("builtin").cpu.arch) {
+// Bound simultaneous row streams to one vector of independent sums.
+const cpu = @import("builtin").cpu;
+const neon = cpu.arch == .aarch64 and cpu.has(.aarch64, .neon);
+const simd_width = switch (cpu.arch) {
     .x86_64 => @min(8, std.simd.suggestVectorLength(i32) orelse 1),
+    .aarch64 => if (neon) 4 else 1,
     else => 1,
 };
 
@@ -89,13 +91,74 @@ pub fn Layout(comptime dtype: DataType) type {
         /// The product kernel checks the complete shapes and output finiteness.
         /// `column` starts at the selected RHS column and `stride` is its width.
         pub fn dotColumnUnchecked(row: []const u8, column: []const f32, stride: usize) f32 {
-            if (dot_rows > 1 and stride == 1) return dotContiguous(row, column);
+            if (dot_rows > 1 and stride == 1) {
+                if (neon) return dotNeon(1, row, column, row.len)[0];
+                return dotContiguous(row, column);
+            }
             var acc: Dot = .{ .column = column, .stride = stride };
             for (0..row.len / block_bytes) |i| {
                 const block = row[i * block_bytes ..][0..block_bytes];
                 decode(block, scale(block), &acc);
             }
             return acc.sum;
+        }
+
+        const Bytes = @Vector(16, u8);
+        const Codes = @Vector(16, i8);
+
+        // Two stages of NEON byte zips turn four contiguous loads into
+        // four chunks of four columns each, in row order within a column.
+        inline fn interleave(v: [4]Bytes) [4]Bytes {
+            const lo = @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 };
+            const hi = @Vector(16, i32){ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 };
+            const ac0 = @shuffle(u8, v[0], v[2], lo);
+            const ac1 = @shuffle(u8, v[0], v[2], hi);
+            const bd0 = @shuffle(u8, v[1], v[3], lo);
+            const bd1 = @shuffle(u8, v[1], v[3], hi);
+            return .{
+                @shuffle(u8, ac0, bd0, lo), @shuffle(u8, ac0, bd0, hi),
+                @shuffle(u8, ac1, bd1, lo), @shuffle(u8, ac1, bd1, hi),
+            };
+        }
+
+        // Four rows share each RHS value. For a single row, vectorize just
+        // the products. Both paths add one column at a time, never horizontally.
+        fn dotNeon(comptime n: usize, rows: []const u8, column: []const f32, row_stride: usize) [n]f32 {
+            @setFloatMode(.strict);
+            const Vec = @Vector(n, f32);
+            var sums: Vec = @splat(0);
+            for (0..row_stride / block_bytes) |i| {
+                const base = i * block_bytes;
+                var d: Vec = undefined;
+                inline for (0..n) |r| d[r] = scale(rows[r * row_stride + base ..][0..block_bytes]);
+                inline for (0..2) |half| {
+                    // Q4 reuses the same 16 bytes for the high nibbles.
+                    const offset = base + 2 + half * 16 % (block_bytes - 2);
+                    var data: [n]Bytes = undefined;
+                    inline for (0..n) |r| data[r] = rows[r * row_stride + offset ..][0..16].*;
+                    const chunks = if (n == 4) interleave(data) else data;
+                    inline for (chunks, 0..) |bytes, group| {
+                        const col = i * block_len + half * 16 + group * (16 / n);
+                        const codes: Codes = switch (dtype) {
+                            .Q8_0 => @bitCast(bytes),
+                            .Q4_0 => @as(Codes, @intCast((bytes >> @splat(half * 4)) & @as(Bytes, @splat(15)))) - @as(Codes, @splat(8)),
+                            else => unreachable,
+                        };
+                        if (n == 1) {
+                            const Wide = @Vector(16, f32);
+                            const x: Wide = column[col..][0..16].*;
+                            const products = @as(Wide, @splat(d[0])) * @as(Wide, @floatFromInt(codes)) * x;
+                            inline for (0..16) |j| sums[0] += products[j];
+                        } else {
+                            inline for (0..4) |j| {
+                                const vals: Vec = @floatFromInt(std.simd.extract(codes, j * 4, 4));
+                                sums += d * vals * @as(Vec, @splat(column[col + j]));
+                            }
+                        }
+                    }
+                }
+            }
+            return sums;
         }
 
         // A byte in each lane holds either a signed Q8 code or a pair
@@ -137,6 +200,7 @@ pub fn Layout(comptime dtype: DataType) type {
         /// Each lane owns one row, so the addition chain is identical to Dot.
         pub fn dotRowsUnchecked(rows: []const u8, column: []const f32, row_stride: usize) [dot_rows]f32 {
             @setFloatMode(.strict);
+            if (neon and dot_rows == 4) return dotNeon(4, rows, column, row_stride);
             var sums: Floats = @splat(0);
             for (0..row_stride / block_bytes) |i| {
                 const base = i * block_bytes;

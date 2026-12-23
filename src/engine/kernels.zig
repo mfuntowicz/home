@@ -125,9 +125,16 @@ fn Product(comptime dtype: DataType) type {
             }
 
             var job = Self{ .lhs = lhs, .rhs = rhs, .output = output, .bias = bias, .stride = stride, .n = shape.n };
-            // Tile contiguous matvecs in whole SIMD groups. Only the last
-            // tile may have leftover rows; strided matrices keep cell tiles.
-            const group = if (shape.n == 1 and shape.m >= dot_rows) dot_rows else 1;
+            // Tile contiguous matvecs in whole SIMD groups. On heterogeneous
+            // ARM cores, forcing wide rows into four-row tiles can leave too
+            // few batches to steal. Keep single-row tiles in that case.
+            var group = if (shape.n == 1 and shape.m >= dot_rows) dot_rows else 1;
+            if (@import("builtin").cpu.arch == .aarch64 and dot_rows > 1 and shape.k > target_tile_macs / dot_rows) {
+                if (exec.pool) |pool| {
+                    const min_groups_per_thread = 32;
+                    if (pool.spawned != 0 and shape.m / dot_rows < min_groups_per_thread * (pool.spawned + 1)) group = 1;
+                }
+            }
             const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / shape.k / group) * group;
             if (exec.pool) |pool| {
                 try pool.run(count, grain, &job, tile, exec.cancel);
@@ -396,8 +403,18 @@ test "unaligned quantized rows preserve block scales and strided RHS columns" {
 }
 
 test "contiguous Q4_0 and Q8_0 rows match strict strided dots through the final partial tile" {
-    const m = 9;
-    const k = 3 * 32;
+    try checkContiguousRows(9, 3);
+    // Wide rows cross the parallel threshold with only a few groups.
+    try checkContiguousRows(17, 65);
+}
+
+test "four-worker Q4_0 and Q8_0 row groups match serial and scalar dots bit for bit" {
+    // Enough wide rows for 32 four-row groups per worker plus a tail.
+    try checkContiguousRows(513, 64);
+}
+
+fn checkContiguousRows(comptime m: usize, comptime blocks: usize) !void {
+    const k = blocks * 32;
     var prng = std.Random.DefaultPrng.init(0xad4f);
     const random = prng.random();
     var input: [1 + k]f32 align(32) = undefined;
@@ -410,11 +427,12 @@ test "contiguous Q4_0 and Q8_0 rows match strict strided dots through the final 
     inline for (quantized_cases) |case| {
         if (case.dtype == .Q6_K) continue;
         const layout = quant.Layout(case.dtype);
-        const stride = 3 * layout.block_bytes;
-        var storage: [1 + m * stride]u8 align(4) = undefined;
+        const stride = blocks * layout.block_bytes;
+        const storage = try std.testing.allocator.alignedAlloc(u8, .@"4", 1 + m * stride);
+        defer std.testing.allocator.free(storage);
         const weights = storage[1..];
         random.bytes(weights);
-        for (0..m * 3) |i| {
+        for (0..m * blocks) |i| {
             const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x7bff };
             std.mem.writeInt(u16, weights[i * layout.block_bytes ..][0..2], scales[i % scales.len], .little);
         }
@@ -423,8 +441,17 @@ test "contiguous Q4_0 and Q8_0 rows match strict strided dots through the final 
         for (output, 0..) |value, i| {
             const row = weights[i * stride ..][0..stride];
             const expected = layout.dotColumnUnchecked(row, &strided, 2);
-            try std.testing.expectEqual(expected, try case.dot(row, input[1..]));
-            try std.testing.expectEqual(expected, value);
+            const bits: u32 = @bitCast(expected);
+            try std.testing.expectEqual(bits, @as(u32, @bitCast(try case.dot(row, input[1..]))));
+            try std.testing.expectEqual(bits, @as(u32, @bitCast(value)));
+        }
+        if (m * k >= parallel_min_macs) {
+            var pool: workers.Pool = undefined;
+            try pool.init(std.testing.io, 4);
+            defer pool.deinit();
+            var pooled: [m]f32 = undefined;
+            try case.matvec(.{ .pool = &pool }, weights, input[1..], &pooled);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&output), std.mem.asBytes(&pooled));
         }
         weights[2 * stride + 1] = 0x7c;
         output[2] = 42;
