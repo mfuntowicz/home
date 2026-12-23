@@ -289,4 +289,4 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `298a1b9` `feat: optimize x86_64 quantized matvec kernels` — x86_64-only strict-order SIMD with AArch64 scalar fallback and before/after benchmarks.
 - `fc63e41` `feat: add native Silero VAD model package` — pinned Silero v6.3 ONNX/GGUF, offline converter, native allocation-free 16 kHz inference, ONNX reference fixture and dual review sign-off.
 - `953c743` `feat: add streaming Silero VAD endpoint iterator` — official VADIterator hysteresis, min-silence and padded start/end coordinates with reset/overflow tests and Ventuno 116/116 verification.
-- Next: `feat: add LFM3 audio embedding prefill bridge` — shared token/embedding backbone path with bit-exact parity, rejection/cancellation tests and ARM64 filtered verification.
+- `8174c0c` `feat: add LFM3 audio embedding prefill bridge` — shared token/embedding backbone path with bit-exact parity, rejection/cancellation tests and ARM64 filtered verification.
