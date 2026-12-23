@@ -18,8 +18,8 @@ Source plan: `/mnt/c/Users/momo-/Downloads/Ventuno-Omni-Plan.md`
 | G0 — Reproducible inputs | in progress; engine and tokenizer green, manifest metadata pending | Engine loader/CPU/voice/manifest plus vendored zztok LFM3 tokenizer support landed. License accepted as author-owned. Redistribution review, llama.cpp build flags/platform pins in `config/ai/g0-manifest.json` remain pending. Wake word and Silero VAD are deferred to late G4W/G4V |
 | G1 — Direct speech feasibility | partial (French text and TTS reference) | Q4_0 llama-server text proposals: guarded 26/26, raw 11/26, p50 3.4 s / p95 5.0 s host. Q4_0 llama-tts generated 1.92 s non-silent 24 kHz French WAV at 1.76× real-time host. No audio→tool run; recordings absent |
 | G2 — Device authority | complete for simulator/kit contract | 40/40 companion-kit rows replayed with exact decisions, dispatches and replies; `voice-sim` CLI and 11 simulator tests; no physical adapter |
-| G3 — Board and acoustics | partial; ARM64 engine and per-stage baseline green | Host 97/97 and Ventuno AArch64 97/97 Q4_0 suite passed; Q4_0 stage benchmark recorded on both; board capability probe recorded; no microphone/acoustic capture or disconnected-boot run (audio ACL blocks current identity) |
-| G4 — Native text inference | complete (host + ARM64) | Exact zztok tokenizer/template, Q4_0/Q8_0 LFM3 text prefill/decode, logits/token goldens, 1/2/4-thread parity and allocation-free session tests; Q4_0 suite 97/97 on host and Ventuno |
+| G3 — Board and acoustics | partial; ARM64 engine and per-stage baseline green | Host Q4 107/107 and Ventuno AArch64 Q4 107/107 suites passed; Q4_0 stage benchmark recorded on both; board capability probe recorded; no microphone/acoustic capture or disconnected-boot run (audio ACL blocks current identity) |
+| G4 — Native text inference | complete (host + ARM64) | Exact zztok tokenizer/template, Q4_0/Q8_0 LFM3 text prefill/decode, logits/token goldens, 1/2/4-thread parity and allocation-free session tests; Q4_0 full engine suite 107/107 on host and Ventuno |
 | G4W — Wake-word model (late gate) | pending | Deferred from G0/G1; candidate openWakeWord `hey_jarvis_v0.1.onnx` + shared mel/embedding models; offline export only and CC BY-NC-SA weight review required |
 | G4V — Silero VAD model (late gate) | pending | Deferred from G0/G5; pin official Silero version/weights and native offline import |
 | G5 — Native speech input | partial; preprocessing/encoder green | Omni mel + causal audio encoder/projector pass Q8_0/Q4_0 pinned oracles; waits G4V VAD, real recordings and 40-case end-to-end replay |
@@ -217,44 +217,46 @@ Command used the pinned `/tmp/llama-pinned/build/bin/llama-server` (llama.cpp `8
 - Vulkan ctypes probe (loader 1.3.275, API 1.1 instance): freedreno emits `Opening /dev/dri/renderD128 failed: Permission denied`; enumeration returns only one software device, `llvmpipe (LLVM 20.1.2, 128 bits)`, type CPU. Hardware Adreno Vulkan remains blocked by `render` group access.
 - Audio probe: `/dev/snd/pcmC0D1c` and `pcmC0D0p` are group `audio` with ACL entry only for `gdm`; `mfuntowicz` is not in `audio`, and `aplay -l`/`arecord -l` report no accessible soundcards. Acoustic capture/playback are blocked until an explicitly scoped audio identity/ACL is provisioned; no microphone recording was attempted.
 - Q4_0 backbone/mmproj and tokenizer were copied out-of-band to the board's `~/.local/share/home/ai-models/lfm3-omni` for target verification; the model store is immutable and never downloaded at runtime.
-- The ARM64 engine test binary was cross-compiled with the project build graph and run on the board with the Q4_0 pair/tokenizer: **97/97 tests passed, RC=0** (`All 97 tests passed`, 374.27 s). This included LFM3 text goldens/thread parity, tokenizer goldens, mel/audio parity, depth/codec tests and manifest/GGUF checks. No microphone/acoustic capture or disconnected-boot run has been performed.
+- The ARM64 engine test binary was cross-compiled with the project build graph and run on the board with the Q4_0 pair/tokenizer: first **97/97 tests passed** (374.27 s), after speech orchestration **106/106**, and final after kernel optimization/scalar fallback **107/107 tests passed, RC=0** (388.19 s). This included LFM3 text goldens/thread parity, tokenizer goldens, mel/audio parity, depth/codec tests, speech orchestration, SIMD equivalence and manifest/GGUF checks. No microphone/acoustic capture or disconnected-boot run has been performed.
 
 ## G6 speech-output orchestration (code slice)
 
 - Added `src/engine/lfm3_speech.zig` + `root.zig` export. Implements the pinned LFM3 MaskGIT frame schedule `{4,4,4}` with shuffled codebook order, repetition penalty over the last 64 frames, top-k/temperature sampling (defaults temp 0.4 / top-k 0 / repeat 1.2 / last_n 64), EOS collapse to code 2016, EOS feedback behavior for TTS vs continued responses, and depth→codec frame orchestration.
 - `Playback` is a caller-owned bounded 2 s (48,000-sample at 24 kHz) ring buffer with `enqueue`/`pop`/`pending`/`clear`/`cancel`; overflow returns `PlaybackFull` before consuming RNG/history/codec state, and cancellation is sticky and wipes queued PCM. No audio device or thread is owned by this module.
 - `Session` allocates only at init; hot paths are allocation-free and test cancellation/aliasing/nonfinite/backpressure with `FailingAllocator`.
-- Host verification with Q8_0 mmproj + tokenizer (no backbone so text tests skipped): **104 passed, 2 skipped, RC=0** after the playback cancellation fixes. New speech tests include pure sampler/playback tests and a pinned mmproj test for reproducible frames, feedback, queued PCM, EOS tail, reset, backpressure and cancellation (including wrapped-copy cancellation).
-- Review trail: DeepSeek-1214 initially PASS; Kimi-K3.1 found two priority-1 cancellation races (unbound queue after initial `PlaybackFull`; cancellation during wrapped `pop` copy). Both were fixed with regressions; **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS** on re-review. ARM64 speech test and real-time measurements remain in progress.
+- Host verification final with Q8_0 mmproj + tokenizer (no backbone so text tests skipped): **105 passed, 2 skipped, RC=0** after playback fixes and the SIMD equivalence test. New speech tests include pure sampler/playback tests and a pinned mmproj test for reproducible frames, feedback, queued PCM, EOS tail, reset, backpressure and cancellation (including wrapped-copy cancellation).
+- Review trail: DeepSeek-1214 initially PASS; Kimi-K3.1 found two priority-1 cancellation races (unbound queue after initial `PlaybackFull`; cancellation during wrapped `pop` copy). Both were fixed with regressions; **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS** on re-review.
+- Ventuno AArch64 Q4_0 full suite including speech and the SIMD equivalence test after restoring scalar AArch64 fallback: **107/107 tests passed, RC=0** (388.19 s). Host Q4 final suite also passed **107/107**; host Q8 mmproj run passed **105/107 with 2 skipped text tests**.
 
 ## G3 per-stage CPU baseline
 
-Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module import, Linux LLVM/LLD). Command: `zig build bench-omni -Doptimize=ReleaseFast -- --warmup 0 --iterations 1 --threads 4` with the Q4_0 backbone/mmproj/tokenizer environment. Stage measurements exclude loading; RSS from `/proc/self/statm`.
+Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module import, Linux LLVM/LLD). Latest medians use `zig build bench-omni -Doptimize=ReleaseFast -- --warmup 1 --iterations 3 --threads 4` with the Q4_0 backbone/mmproj/tokenizer environment; stage measurements exclude loading and RSS comes from `/proc/self/statm`.
 
-| Stage | Host x86_64 4T | Ventuno AArch64 4T | Ratio (board/host) |
-| --- | ---: | ---: | ---: |
-| tokenizer encode+decode (8 tokens) | 17.6 µs | 53.6 µs | 3.05× |
-| LFM3 text prefill (9 tokens) | 2,008.3 ms | 5,174.9 ms | 2.58× |
-| LFM3 text decode (1 token) | 264.3 ms | 697.6 ms | 2.64× |
-| mel (1 s, 99 frames) | 5.63 ms | 11.36 ms | 2.02× |
-| LFM3 audio encoder (13 positions) | 247.0 ms | 747.5 ms | 3.03× |
-| LFM3 depth pass (12 codebooks) | 69.0 ms | 175.5 ms | 2.54× |
-| LFM3 depth feedback | 21.3 µs | 45.1 µs | 2.12× |
-| LiquidCodec (2 frames + flush) | 69.1 ms | 184.6 ms | 2.67× |
-| Q8_0 matvec (256×2048) | 91.4 µs | 364.9 µs | 3.99× |
-| Q4_0 matvec (256×2048) | 111.4 µs | 380.8 µs | 3.42× |
+| Stage | Host before SIMD | Host after SIMD | Speedup | Ventuno final 4T |
+| --- | ---: | ---: | ---: | ---: |
+| LFM3 text prefill (9 tokens) | 2,001.8 ms | 385.1 ms | 5.20× | 5,040.8 ms |
+| LFM3 text decode (1 token) | 265.1 ms | 84.3 ms | 3.14× | 701.5 ms |
+| mel (1 s, 99 frames) | 5.60 ms | 5.59 ms | 1.00× | 11.04 ms |
+| LFM3 audio encoder (13 positions) | 242.4 ms | 59.9 ms | 4.05× | 627.5 ms |
+| LFM3 depth pass (12 codebooks) | 68.7 ms | 13.0 ms | 5.29× | 172.1 ms |
+| LFM3 depth feedback | 15.1 µs | 15.1 µs | 1.00× | 36.8 µs |
+| LiquidCodec (2 frames + flush) | 69.0 ms | 16.0 ms | 4.32× | 181.1 ms |
+| Q8_0 matvec (256×2048) | 55.6 µs | 16.7 µs | 3.34× | 187.6 µs |
+| Q4_0 matvec (256×2048) | 74.4 µs | 11.4 µs | 6.54× | 187.1 µs |
 
-- Host measurements: text prefill RSS ≈ 1.064 GB, audio ≈ 76 MB, depth ≈ 85 MB, codec ≈ 30 MB; board RSS is similar (text ≈ 1.064 GB). Model load times are reported separately by the harness (`load=... ns=...`).
-- Rough synthetic synthesis estimate from medians (not end-to-end): 3 depth passes + 1 codec frame ≈ 241 ms per 80 ms frame on host and ≈ 618 ms on Ventuno, so native output is currently ~0.33× / ~0.13× real-time before optimization; the upstream llama-tts Q4_0 reference ran at 1.76× real-time on host.
+- The optimizer added x86_64-only strict-order SIMD row dots/grouped matvecs (`@Vector`, lanes accumulate independent rows so each row keeps left-to-right f32 reduction), while AArch64 stays on the original scalar ordered path. Initial AArch64 SIMD experiments regressed audio/depth/codec by 1.6–2.3× and were reverted from AArch64 to preserve the 187 µs matvec and 172 ms depth baseline.
+- Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS** on the final x86_64-only change; added scalar-equivalence test covers unaligned rows, mixed scales, partial row groups and nonfinite fail-closed behavior. AArch64 SIMD remains future work; current board numbers are baseline-only.
+- Host RSS: text prefill ≈ 1.064 GB, audio ≈ 76 MB, depth ≈ 85 MB, codec ≈ 30 MB; board RSS is similar (text ≈ 1.064 GB). Model load times are reported separately by the harness (`load=... ns=...`).
+- Synthetic synthesis estimate from medians (not end-to-end): 3 depth passes + ~1 codec frame ≈ 47 ms per 80 ms frame on host (~1.7× real-time after optimization, up from ~0.33×), and ≈ 606 ms on Ventuno (~0.13× real-time). The upstream llama-tts Q4_0 reference ran at 1.76× real-time on host.
 - No-model run verified: skips model stages, still measures mel and Q4/Q8 matvecs, `SUMMARY measured=3 skipped=7`, RC=0. `--help` exits 0; unknown option prints `ERROR options (UnknownOption)` and exits 1. Configured Q4_0 runs passed on host and Ventuno.
 - Still blocked for G3 exit: microphone/acoustic capture and disconnected-boot run; current board user lacks `audio` group access.
 
 ## Next sprint actions
 
-1. Complete ARM64 engine parity and per-stage CPU baselines on Ventuno; rerun the Q4_0 suite to 97/97 on target and record it before closing G4/G3 CPU evidence.
-2. Provide real matched recordings/speech output fixtures; add G6 playback wiring and signed waveform/SNR/intelligibility and cancellation-under-playback checks.
+1. Complete the final Ventuno AArch64 107-test rerun after speech/SIMD changes and record it; keep G4/G3 CPU evidence current. Optimize AArch64 Q4/Q8 kernels separately (current scalar fallback preserves baseline; NEON experiment regressed and was reverted).
+2. Provide real matched recordings/speech fixtures; add playback device integration/ACL and signed waveform/SNR/intelligibility/cancellation-under-playback checks. Host synthetic synthesis estimate is now ~1.7× real-time after SIMD; Ventuno is ~0.13× and needs target SIMD/GPU/NPU work.
 3. Pin and offline-convert late G4V Silero VAD and G4W wake word weights after owner review; run G5 40-case end-to-end with recordings/event injection and separate raw model errors from guard interventions.
-4. Request scoped `render`/FastRPC permissions only for G7 probes; compare scalar/NEON/SVE CPU, Adreno Vulkan compute and Hexagon HMX/HVX/QNN routes with explicit fallback and resource measurements.
+4. Request scoped `audio`, `render` and `fastrpc` permissions/identities only for the corresponding G3/G7 probes; compare scalar/NEON/SVE CPU, Adreno Vulkan compute and Hexagon HMX/HVX/QNN routes with explicit fallback and resource measurements.
 5. After G5–G7, connect read-only registry/sensors for G8 shadow operation and 72-hour soak, then obtain owner approval for the single bench-light G9 supervised pilot.
 
 ## Commit log
@@ -263,3 +265,6 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `578b946` `docs: defer wake/VAD gates and inventory LFM3 operators` — defer wake/Silero to late G4W/G4V, remove zztok license blocker, pin `hey_jarvis_v0.1` candidate, freeze LFM3-Omni operator inventory, update manifest/tests.
 - `f4097af` `feat: add native LFM3 engine paths and G2 simulator` — tokenizer/ops/quant, LFM3 text/audio/depth/LiquidCodec, Q4/Q8 fixtures and thread parity, G1 text runner/guard, G2 40-case simulator, vendored zztok.
 - `30f32fd` `chore: include zztok golden corpus fixture` — upstream differential corpus fixture for the vendored tokenizer.
+- `4a332e0` `docs: record G1-G6 evidence and ARM64 engine verification` — gate status, review trail, Ventuno probe and test evidence.
+- `5d5bd2c` `feat: add LFM3 speech output orchestration and stage benchmark` — MaskGIT sampler/EOS/feedback, bounded Playback queue/cancellation, omni-bench, Ventuno probes/PCM evidence.
+- Next commit: `feat: optimize x86_64 quantized matvec kernels` — x86_64-only strict-order SIMD with AArch64 scalar fallback and before/after benchmarks.

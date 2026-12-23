@@ -99,6 +99,7 @@ fn Product(comptime dtype: DataType) type {
     return struct {
         const Self = @This();
         const Weight = if (dtype == .F32) f32 else u8;
+        const dot_rows: usize = if (dtype == .F32) 1 else quant.Layout(dtype).dot_rows;
 
         lhs: []const Weight,
         rhs: []const f32,
@@ -124,7 +125,10 @@ fn Product(comptime dtype: DataType) type {
             }
 
             var job = Self{ .lhs = lhs, .rhs = rhs, .output = output, .bias = bias, .stride = stride, .n = shape.n };
-            const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / shape.k);
+            // Tile contiguous matvecs in whole SIMD groups. Only the last
+            // tile may have leftover rows; strided matrices keep cell tiles.
+            const group = if (shape.n == 1 and shape.m >= dot_rows) dot_rows else 1;
+            const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / shape.k / group) * group;
             if (exec.pool) |pool| {
                 try pool.run(count, grain, &job, tile, exec.cancel);
             } else {
@@ -148,18 +152,32 @@ fn Product(comptime dtype: DataType) type {
             return sum;
         }
 
+        fn store(self: *Self, index: usize, value: f32) bool {
+            // Strict arithmetic propagates an invalid operand through
+            // the dot, so the final check covers inputs and overflow.
+            if (!std.math.isFinite(value)) {
+                self.invalid.store(true, .monotonic);
+                return false;
+            }
+            self.output[index] = value;
+            return true;
+        }
+
         fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
             const self: *Self = @ptrCast(@alignCast(raw));
             if (self.invalid.load(.monotonic)) return;
-            for (begin..end) |i| {
-                const value = self.cell(i);
-                // Strict arithmetic propagates an invalid operand through
-                // the dot, so the final check covers inputs and overflow.
-                if (!std.math.isFinite(value)) {
-                    self.invalid.store(true, .monotonic);
-                    return;
+            var i = begin;
+            if (dot_rows > 1 and self.n == 1 and self.bias == null) {
+                while (end - i >= dot_rows) : (i += dot_rows) {
+                    const rows = self.lhs[i * self.stride ..];
+                    const values = quant.Layout(dtype).dotRowsUnchecked(rows, self.rhs, self.stride);
+                    for (values, 0..) |value, lane| {
+                        if (!self.store(i + lane, value)) return;
+                    }
                 }
-                self.output[i] = value;
+            }
+            while (i < end) : (i += 1) {
+                if (!self.store(i, self.cell(i))) return;
             }
         }
     };
@@ -374,6 +392,44 @@ test "unaligned quantized rows preserve block scales and strided RHS columns" {
         try std.testing.expectEqualSlices(f32, &.{ 8, -4 }, output[0..2]);
         try case.matmul(.{}, weights, &rhs, &output, .{ .m = 2, .k = k, .n = 2 });
         try std.testing.expectEqualSlices(f32, &.{ 8, 19, -4, -6 }, &output);
+    }
+}
+
+test "contiguous Q4_0 and Q8_0 rows match strict strided dots through the final partial tile" {
+    const m = 9;
+    const k = 3 * 32;
+    var prng = std.Random.DefaultPrng.init(0xad4f);
+    const random = prng.random();
+    var input: [1 + k]f32 align(32) = undefined;
+    var strided: [2 * k]f32 = @splat(std.math.nan(f32));
+    for (input[1..], 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(random.int(i16))) / 997;
+        strided[2 * i] = x.*;
+    }
+
+    inline for (quantized_cases) |case| {
+        if (case.dtype == .Q6_K) continue;
+        const layout = quant.Layout(case.dtype);
+        const stride = 3 * layout.block_bytes;
+        var storage: [1 + m * stride]u8 align(4) = undefined;
+        const weights = storage[1..];
+        random.bytes(weights);
+        for (0..m * 3) |i| {
+            const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x7bff };
+            std.mem.writeInt(u16, weights[i * layout.block_bytes ..][0..2], scales[i % scales.len], .little);
+        }
+        var output: [m]f32 = undefined;
+        try case.matvec(.{}, weights, input[1..], &output);
+        for (output, 0..) |value, i| {
+            const row = weights[i * stride ..][0..stride];
+            const expected = layout.dotColumnUnchecked(row, &strided, 2);
+            try std.testing.expectEqual(expected, try case.dot(row, input[1..]));
+            try std.testing.expectEqual(expected, value);
+        }
+        weights[2 * stride + 1] = 0x7c;
+        output[2] = 42;
+        try std.testing.expectError(error.NonFinite, case.matvec(.{}, weights, input[1..], &output));
+        try std.testing.expectEqual(42.0, output[2]);
     }
 }
 

@@ -1,8 +1,15 @@
-//! Scalar GGML row codecs. Read directly from borrowed, possibly unaligned
+//! GGML row codecs. Read directly from borrowed, possibly unaligned
 //! GGUF bytes. Both consumers see weights in logical column order, not the
 //! order of the packed codes, so a dot needs no dequantized row buffer.
 const std = @import("std");
 const DataType = @import("tensor.zig").DataType;
+
+// Bound simultaneous row streams on x86. On VENTUNO Q, strict ordered
+// dots are faster with scalar decoding than with grouped NEON loads.
+const simd_width = switch (@import("builtin").cpu.arch) {
+    .x86_64 => @min(8, std.simd.suggestVectorLength(i32) orelse 1),
+    else => 1,
+};
 
 pub const Error = error{ InvalidShape, Overflow, AliasedOutput, NonFinite };
 
@@ -50,6 +57,9 @@ pub fn Layout(comptime dtype: DataType) type {
             .Q6_K => 208,
             else => @compileError("unsupported GGML row codec"),
         };
+        pub const dot_rows: usize = if (dtype == .Q6_K or simd_width < 4) 1 else simd_width;
+        const Floats = @Vector(dot_rows, f32);
+        const Words = @Vector(dot_rows, u32);
 
         pub fn rowBytes(elements: usize) Error!usize {
             if (elements == 0 or elements % block_len != 0) return error.InvalidShape;
@@ -79,12 +89,78 @@ pub fn Layout(comptime dtype: DataType) type {
         /// The product kernel checks the complete shapes and output finiteness.
         /// `column` starts at the selected RHS column and `stride` is its width.
         pub fn dotColumnUnchecked(row: []const u8, column: []const f32, stride: usize) f32 {
+            if (dot_rows > 1 and stride == 1) return dotContiguous(row, column);
             var acc: Dot = .{ .column = column, .stride = stride };
             for (0..row.len / block_bytes) |i| {
                 const block = row[i * block_bytes ..][0..block_bytes];
                 decode(block, scale(block), &acc);
             }
             return acc.sum;
+        }
+
+        // A byte in each lane holds either a signed Q8 code or a pair
+        // of Q4 codes from columns 16 apart. Sign-extend before converting.
+        inline fn unpack(words: Words, comptime byte: usize, comptime col: usize) Floats {
+            const Ints = @Vector(dot_rows, i32);
+            const codes: Ints = switch (dtype) {
+                .Q8_0 => @as(Ints, @bitCast(words << @splat(24 - 8 * byte))) >> @splat(24),
+                .Q4_0 => blk: {
+                    const shift = 8 * byte + 4 * (col / 16);
+                    const nibbles = (words >> @splat(shift)) & @as(Words, @splat(15));
+                    break :blk @as(Ints, @intCast(nibbles)) - @as(Ints, @splat(8));
+                },
+                else => unreachable,
+            };
+            return @floatFromInt(codes);
+        }
+
+        // For a single row, vectorize the products but add in column order.
+        fn dotContiguous(row: []const u8, column: []const f32) f32 {
+            @setFloatMode(.strict);
+            var sum: f32 = 0;
+            for (0..row.len / block_bytes) |i| {
+                const block = row[i * block_bytes ..][0..block_bytes];
+                const d: Floats = @splat(scale(block));
+                inline for (0..block_len / dot_rows) |group| {
+                    const col = group * dot_rows;
+                    const offset = 2 + col % (block_bytes - 2);
+                    const bytes: @Vector(dot_rows, u8) = block[offset..][0..dot_rows].*;
+                    const x: Floats = column[i * block_len + col ..][0..dot_rows].*;
+                    const products = d * unpack(@intCast(bytes), 0, col) * x;
+                    inline for (0..dot_rows) |lane| sum += products[lane];
+                }
+            }
+            return sum;
+        }
+
+        /// Internal matvec kernel for dot_rows complete, consecutive rows.
+        /// Each lane owns one row, so the addition chain is identical to Dot.
+        pub fn dotRowsUnchecked(rows: []const u8, column: []const f32, row_stride: usize) [dot_rows]f32 {
+            @setFloatMode(.strict);
+            var sums: Floats = @splat(0);
+            for (0..row_stride / block_bytes) |i| {
+                const base = i * block_bytes;
+                var d: Floats = undefined;
+                inline for (0..dot_rows) |lane| {
+                    d[lane] = scale(rows[lane * row_stride + base ..][0..block_bytes]);
+                }
+                // Gather four adjacent bytes per row at a time, never an
+                // aligned word or a read past the end of the packed codes.
+                inline for (0..block_len / 4) |group| {
+                    const col = group * 4;
+                    const offset = 2 + col % (block_bytes - 2);
+                    var words: Words = undefined;
+                    inline for (0..dot_rows) |lane| {
+                        const start = lane * row_stride + base + offset;
+                        words[lane] = std.mem.readInt(u32, rows[start..][0..4], .little);
+                    }
+                    inline for (0..4) |byte| {
+                        const x: Floats = @splat(column[i * block_len + col + byte]);
+                        sums += d * unpack(words, byte, col) * x;
+                    }
+                }
+            }
+            return sums;
         }
 
         fn scale(block: *const Block) f32 {
