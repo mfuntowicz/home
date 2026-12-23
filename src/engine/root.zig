@@ -11,6 +11,7 @@ pub const mel = @import("mel.zig");
 pub const lfm3_audio = @import("lfm3_audio.zig");
 pub const lfm3_depth = @import("lfm3_depth.zig");
 pub const liquid_codec = @import("liquid_codec.zig");
+pub const lfm3_speech = @import("lfm3_speech.zig");
 pub const manifest = @import("manifest.zig");
 
 test {
@@ -27,5 +28,6 @@ test {
     _ = lfm3_audio;
     _ = lfm3_depth;
     _ = liquid_codec;
+    _ = lfm3_speech;
     _ = manifest;
 }
