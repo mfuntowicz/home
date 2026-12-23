@@ -2,6 +2,8 @@
 //! One Model owns the immutable mmproj mapping. Each Session owns one stream,
 //! including all recurrent state, transformer scratch and synthesis buffers.
 const std = @import("std");
+const omni = @import("lfm3_omni_config.zig");
+const spec = omni.graph.codec;
 const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
@@ -87,22 +89,23 @@ test "LiquidCodec loader rejects missing, transposed, mixed, nonfinite and unbou
     var loader: Loader = .{ .file = &file, .dtype = try validateMetadata(&file) };
     try file.fields.put(allocator, "clip.gen.audio.projector_type", .{ .string = "lfm3a" });
     try testing.expectError(error.InvalidMetadata, validateMetadata(&file));
-    try testing.expectError(error.MissingTensor, loader.matrix("tfm.in_proj", 1, 32));
+    const matrix = comptime omni.tensor("tfm.in_proj.weight", &.{ 32, 1 }, .preset);
+    try testing.expectError(error.MissingTensor, loader.matrix(matrix));
     try file.tensors.put(allocator, "a.gen.wav.tfm.in_proj.weight", .{ .dims = &.{ 32, 1 }, .dtype = .Q8_0, .offset = 0, .byte_len = 34 });
-    try testing.expectError(error.TensorMismatch, loader.matrix("tfm.in_proj", 32, 1));
+    try testing.expectError(error.TensorMismatch, loader.matrix(.{ .name = matrix.name, .dims = &.{ 1, 32 }, .storage = .preset }));
     loader.dtype = .Q4_0;
-    try testing.expectError(error.TensorMismatch, loader.matrix("tfm.in_proj", 1, 32));
+    try testing.expectError(error.TensorMismatch, loader.matrix(matrix));
     loader.dtype = .Q8_0;
     bytes[1] = 0x7c;
-    try testing.expectError(error.NonFinite, loader.matrix("tfm.in_proj", 1, 32));
+    try testing.expectError(error.NonFinite, loader.matrix(matrix));
     bytes[1] = 0x3c;
-    _ = try loader.matrix("tfm.in_proj", 1, 32);
+    _ = try loader.matrix(matrix);
     try file.tensors.put(allocator, "a.gen.code.embd.weight", .{ .dims = &.{1}, .dtype = .F32, .offset = 64, .byte_len = 4 });
     try loader.checkComplete();
     try file.tensors.put(allocator, "a.gen.wav.tfm.in_proj.bias", .{ .dims = &.{1}, .dtype = .F32, .offset = 96, .byte_len = 4 });
     try testing.expectError(error.TensorMismatch, loader.checkComplete());
     std.mem.writeInt(u32, bytes[96..100], 0x7fc00000, .little);
-    try testing.expectError(error.NonFinite, loader.fixed("tfm.in_proj.bias", &.{1}));
+    try testing.expectError(error.NonFinite, loader.fixed(omni.tensor("tfm.in_proj.bias", &.{1}, .fixed)));
 }
 
 const CodecReference = struct {
@@ -289,35 +292,34 @@ test "LiquidCodec pinned mmproj: resume after rejected input, deterministic rese
     try testing.expectEqual(0, counter.deallocations);
 }
 
-pub const sample_rate_hz = 24_000;
-pub const n_fft = 1280;
-pub const hop_size = 320;
-pub const frame_stack = 6;
-pub const samples_per_frame = frame_stack * hop_size;
-pub const tail_samples = (n_fft - hop_size) / 2;
-pub const first_frame_samples = samples_per_frame - tail_samples;
-pub const codebooks = 12;
-pub const eos_code = 2016;
+pub const sample_rate_hz = spec.sample_rate_hz;
+pub const n_fft = spec.n_fft;
+pub const hop_size = spec.hop_size;
+pub const frame_stack = spec.frame_stack;
+pub const samples_per_frame = spec.samples_per_frame;
+pub const tail_samples = spec.tail_samples;
+pub const first_frame_samples = spec.first_frame_samples;
+pub const codebooks = spec.codebooks;
+pub const eos_code = spec.eos_code;
 pub const Codes12 = [codebooks]u16;
 /// One audio frame at most per position of the local language context.
-pub const max_frames = 2048;
+pub const max_frames = spec.max_frames;
 
-const levels = 4;
-const fsq_width = levels * codebooks;
-const quant_width = 256;
-const width = 512;
-const ffn_width = 2304;
-const block_count = 8;
-const heads = 8;
-const kv_heads = 2;
-const head_dim = width / heads;
-const kv_width = kv_heads * head_dim;
-const window = 30;
-const taps = 7;
-const bins = n_fft / 2 + 1;
-const polar_width = 2 * bins;
-// LiquidCodecConfig, not the clip.gen.audio.* depth transformer dimensions.
-const rope: ops.Rope = .{ .n_rot = head_dim, .theta = 1e6, .layout = .rotate_half };
+const levels = spec.fsq_levels.len;
+const fsq_width = spec.fsq_width;
+const quant_width = spec.quant_width;
+const width = spec.width;
+const ffn_width = spec.ffn_width;
+const block_count = spec.layers.len;
+const heads = spec.heads;
+const kv_heads = spec.kv_heads;
+const head_dim = spec.head_dim;
+const kv_width = spec.kv_width;
+const window = spec.window;
+const taps = spec.taps;
+const bins = spec.bins;
+const polar_width = spec.polar_width;
+const rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
 
 pub const Error = gguf.Error || kernels.Error || ops.Error || error{
     InvalidMetadata,
@@ -334,25 +336,7 @@ const required_metadata = [_]gguf.Entry{
 };
 
 fn validateMetadata(file: *const gguf.Model) Error!tensor.DataType {
-    for (required_metadata) |entry| {
-        const value = file.metadata(entry.key) orelse return error.InvalidMetadata;
-        const matches = switch (entry.value) {
-            .string => |s| value == .string and std.mem.eql(u8, value.string, s),
-            .boolean => |b| value == .boolean and value.boolean == b,
-            else => unreachable,
-        };
-        if (!matches) return error.InvalidMetadata;
-    }
-    const preset = file.metadata("general.file_type") orelse return error.InvalidMetadata;
-    if (preset != .uint32) return error.InvalidMetadata;
-    if (preset.uint32 == 0) return .F32;
-    const version = file.metadata("general.quantization_version") orelse return error.InvalidMetadata;
-    if (version != .uint32 or version.uint32 != 2) return error.InvalidMetadata;
-    return switch (preset.uint32) {
-        2 => .Q4_0,
-        7 => .Q8_0,
-        else => error.InvalidMetadata,
-    };
+    return omni.validateHeader(file, &required_metadata);
 }
 
 fn floats(bytes: []const u8) []const f32 {
@@ -421,14 +405,15 @@ const Loader = struct {
     block: ?usize = null,
     bound: usize = 0,
 
-    fn bind(self: *Loader, comptime name: []const u8, dims: []const u64, dtype: tensor.DataType) Error![]const u8 {
+    fn bind(self: *Loader, comptime recipe: omni.Tensor) Error![]const u8 {
+        const dtype = recipe.dtype(self.dtype);
         var buffer: [64]u8 = undefined;
         const key = if (self.block) |i|
-            std.fmt.bufPrint(&buffer, "a.gen.wav.tfm.blk.{d}." ++ name, .{i}) catch unreachable
+            std.fmt.bufPrint(&buffer, spec.prefix ++ spec.block_prefix ++ "{d}." ++ recipe.name, .{i}) catch unreachable
         else
-            "a.gen.wav." ++ name;
+            spec.prefix ++ recipe.name;
         const view = self.file.findTensor(key) orelse return error.MissingTensor;
-        if (view.dtype != dtype or !std.mem.eql(u64, view.dims, dims)) return error.TensorMismatch;
+        if (view.dtype != dtype or !std.mem.eql(u64, view.dims, recipe.dims)) return error.TensorMismatch;
         if (dtype == .F32) {
             for (floats(view.data)) |x| if (!std.math.isFinite(x)) return error.NonFinite;
         } else {
@@ -444,45 +429,47 @@ const Loader = struct {
         return view.data;
     }
 
-    fn fixed(self: *Loader, comptime name: []const u8, dims: []const u64) Error![]const f32 {
-        return floats(try self.bind(name, dims, .F32));
+    fn fixed(self: *Loader, comptime recipe: omni.Tensor) Error![]const f32 {
+        if (recipe.storage != .fixed) @compileError("expected F32 tensor");
+        return floats(try self.bind(recipe));
     }
 
-    fn matrix(self: *Loader, comptime name: []const u8, rows: usize, columns: usize) Error!Matrix {
-        // GGUF ne[0] is the contiguous input dimension, not the output count.
-        return .{ .dtype = self.dtype, .data = try self.bind(name ++ ".weight", &.{ columns, rows }, self.dtype) };
+    fn matrix(self: *Loader, comptime recipe: omni.Tensor) Error!Matrix {
+        return .{ .dtype = recipe.dtype(self.dtype), .data = try self.bind(recipe) };
     }
 
-    fn linear(self: *Loader, comptime name: []const u8, rows: usize, columns: usize) Error!Linear {
-        return .{ .weight = try self.matrix(name, rows, columns), .bias = try self.fixed(name ++ ".bias", &.{rows}) };
+    fn linear(self: *Loader, comptime recipe: omni.Affine) Error!Linear {
+        return .{ .weight = try self.matrix(recipe.weight), .bias = try self.fixed(recipe.bias) };
     }
 
     fn layer(self: *Loader, index: usize) Error!Layer {
         self.block = index;
         defer self.block = null;
+        const weights = spec.block;
         return .{
-            .ln1 = try self.fixed("ln1.weight", &.{width}),
-            .post_attention = try self.fixed("attn_post_norm.weight", &.{width}),
-            .ln2 = try self.fixed("ln2.weight", &.{width}),
-            .post_ffn = try self.fixed("ffn_post_norm.weight", &.{width}),
-            .up = try self.matrix("ffn_up", ffn_width, width),
-            .gate = try self.matrix("ffn_gate", ffn_width, width),
-            .down = try self.matrix("ffn_down", width, ffn_width),
-            .op = switch (index) {
-                2, 4, 6 => .{ .attention = .{
-                    .q = try self.matrix("attn_q", width, width),
-                    .k = try self.matrix("attn_k", kv_width, width),
-                    .v = try self.matrix("attn_v", kv_width, width),
-                    .gate = try self.matrix("attn_gate", heads, width),
-                    .output = try self.matrix("attn_out", width, width),
-                    .q_norm = try self.fixed("attn_q_norm.weight", &.{head_dim}),
-                    .k_norm = try self.fixed("attn_k_norm.weight", &.{head_dim}),
+            .ln1 = try self.fixed(weights.ln1),
+            .post_attention = try self.fixed(weights.attn_post_norm),
+            .ln2 = try self.fixed(weights.ln2),
+            .post_ffn = try self.fixed(weights.ffn_post_norm),
+            .up = try self.matrix(weights.ffn_up),
+            .gate = try self.matrix(weights.ffn_gate),
+            .down = try self.matrix(weights.ffn_down),
+            .op = switch (spec.layers[index]) {
+                .sliding => .{ .attention = .{
+                    .q = try self.matrix(weights.attn_q),
+                    .k = try self.matrix(weights.attn_k),
+                    .v = try self.matrix(weights.attn_v),
+                    .gate = try self.matrix(weights.attn_gate),
+                    .output = try self.matrix(weights.attn_out),
+                    .q_norm = try self.fixed(weights.attn_q_norm),
+                    .k_norm = try self.fixed(weights.attn_k_norm),
                 } },
-                else => .{ .conv = .{
-                    .input = try self.matrix("conv_pw1", 3 * width, width),
-                    .kernel = try self.fixed("conv_dw.weight", &.{ taps, width }),
-                    .output = try self.matrix("conv_pw2", width, width),
+                .conv => .{ .conv = .{
+                    .input = try self.matrix(weights.conv_pw1),
+                    .kernel = try self.fixed(weights.conv_dw),
+                    .output = try self.matrix(weights.conv_pw2),
                 } },
+                else => unreachable,
             },
         };
     }
@@ -490,7 +477,7 @@ const Loader = struct {
     fn checkComplete(self: *const Loader) Error!void {
         var count: usize = 0;
         for (self.file.tensors.keys()) |key| {
-            if (std.mem.startsWith(u8, key, "a.gen.wav.")) count += 1;
+            if (std.mem.startsWith(u8, key, spec.prefix)) count += 1;
         }
         if (count != self.bound) return error.TensorMismatch;
     }
@@ -516,16 +503,14 @@ pub const Model = struct {
         var model: Model = undefined;
         model.file = try gguf.Model.load(allocator, io, path, checked);
         errdefer model.file.deinit();
-        const dtype = try validateMetadata(&model.file);
-        // The shared FSQ table and 48-wide projection stay F32 in both presets.
-        var loader: Loader = .{ .file = &model.file, .dtype = .F32 };
-        model.codebook = try loader.fixed("quant.first.codebook.weight", &.{ levels, eos_code });
-        model.quant_proj = try loader.linear("quant.first.out_proj", quant_width, fsq_width);
-        loader.dtype = dtype;
-        model.input = try loader.linear("tfm.in_proj", width, quant_width);
+        var loader: Loader = .{ .file = &model.file, .dtype = try validateMetadata(&model.file) };
+        const weights = spec.weights;
+        model.codebook = try loader.fixed(weights.quant_first_codebook);
+        model.quant_proj = try loader.linear(weights.quant_first_out_proj);
+        model.input = try loader.linear(weights.tfm_in_proj);
         for (&model.layers, 0..) |*layer, i| layer.* = try loader.layer(i);
-        model.output_norm = try loader.fixed("tfm.output_norm.weight", &.{width});
-        model.output = try loader.linear("tfm.out_proj", polar_width, width);
+        model.output_norm = try loader.fixed(weights.tfm_output_norm);
+        model.output = try loader.linear(weights.tfm_out_proj);
         try loader.checkComplete();
         model.tables = Tables.init();
         return model;
@@ -554,7 +539,7 @@ const Scratch = struct {
     polar: [polar_width]f32,
     work: union {
         quant: struct { codes: [fsq_width]f32, projected: [quant_width]f32 },
-        conv: struct { bcx: [3 * width]f32, y: [width]f32 },
+        conv: struct { bcx: [spec.conv_width]f32, y: [width]f32 },
         attention: struct {
             q: [width]f32,
             k: [kv_width]f32,
@@ -574,8 +559,8 @@ const Scratch = struct {
 };
 
 const Storage = struct {
-    history: [5][(taps - 1) * width]f32,
-    kv: [3][2][window * kv_width]f32,
+    history: [spec.conv_count][(taps - 1) * width]f32,
+    kv: [spec.attention_count][2][window * kv_width]f32,
     scratch: Scratch,
     synthesis: Synthesis,
 };

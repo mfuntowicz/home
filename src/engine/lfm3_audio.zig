@@ -2,6 +2,8 @@
 //! The model owns a read-only mmproj mapping; a session owns one stream and
 //! all its working storage. Only the encoder and audio projector are bound.
 const std = @import("std");
+const omni = @import("lfm3_omni_config.zig");
+const spec = omni.graph.audio;
 const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
@@ -90,22 +92,23 @@ test "audio directory rejects missing, transposed, mixed, nonfinite and unbound 
     file.tensors = .empty;
     defer file.tensors.deinit(allocator);
     var loader: Loader = .{ .file = &file, .dtype = .Q8_0 };
-    try testing.expectError(error.MissingTensor, loader.matrix("a.pre_encode.out", 1, 32));
+    const matrix = comptime omni.tensor("a.pre_encode.out.weight", &.{ 32, 1 }, .preset);
+    try testing.expectError(error.MissingTensor, loader.matrix(matrix));
     try file.tensors.put(allocator, "a.pre_encode.out.weight", .{ .dims = &.{ 32, 1 }, .dtype = .Q8_0, .offset = 0, .byte_len = 34 });
-    try testing.expectError(error.TensorMismatch, loader.matrix("a.pre_encode.out", 32, 1));
+    try testing.expectError(error.TensorMismatch, loader.matrix(.{ .name = matrix.name, .dims = &.{ 1, 32 }, .storage = .preset }));
     loader.dtype = .Q4_0;
-    try testing.expectError(error.TensorMismatch, loader.matrix("a.pre_encode.out", 1, 32));
+    try testing.expectError(error.TensorMismatch, loader.matrix(matrix));
     loader.dtype = .Q8_0;
     bytes[1] = 0x7c;
-    try testing.expectError(error.NonFinite, loader.matrix("a.pre_encode.out", 1, 32));
+    try testing.expectError(error.NonFinite, loader.matrix(matrix));
     bytes[1] = 0x3c;
-    _ = try loader.matrix("a.pre_encode.out", 1, 32);
+    _ = try loader.matrix(matrix);
     try file.tensors.put(allocator, "a.gen.code.embd", .{ .dims = &.{1}, .dtype = .F32, .offset = 64, .byte_len = 4 });
     try loader.checkComplete();
     try file.tensors.put(allocator, "mm.a.mlp.2.bias", .{ .dims = &.{1}, .dtype = .F32, .offset = 96, .byte_len = 4 });
     try testing.expectError(error.TensorMismatch, loader.checkComplete());
     std.mem.writeInt(u32, bytes[96..100], 0x7fc00000, .little);
-    try testing.expectError(error.NonFinite, loader.fixed("mm.a.mlp.2.bias", &.{1}));
+    try testing.expectError(error.NonFinite, loader.fixed(omni.tensor("mm.a.mlp.2.bias", &.{1}, .fixed)));
 }
 
 const AudioReference = struct {
@@ -309,23 +312,28 @@ test "LFM3 pinned mmproj: irregular chunks, final padding, reset, invalid reques
     try testing.expectEqual(0, counter.deallocations);
 }
 
-pub const mel_bins = mel.mel_bins;
-pub const embedding_length = 2048;
-/// At most one local 2048-position language context, before media markers.
-pub const max_frames = 2048 * 8;
-const channels = 256;
-const flat_size = channels * (mel_bins / 8);
-const width = 768;
-const ffn_width = 1792;
-const heads = 8;
-const kv_heads = 4;
-const head_dim = width / heads;
-const kv_width = kv_heads * head_dim;
-const window = 32;
-const taps = 3;
-const block_count = 17;
-// The converter checks this constant; clip.cpp supplies it, not a GGUF key.
-const rope: ops.Rope = .{ .n_rot = head_dim, .theta = 1e6, .layout = .rotate_half };
+pub const mel_bins = spec.mel_bins;
+pub const embedding_length = spec.embedding_length;
+/// At most one local language context, before media markers.
+pub const max_frames = spec.max_frames;
+const channels = spec.channels;
+const flat_size = spec.flat_size;
+const kernel_size = spec.kernel_size;
+const strides = spec.strides;
+const width = spec.width;
+const ffn_width = spec.ffn_width;
+const heads = spec.heads;
+const kv_heads = spec.kv_heads;
+const head_dim = spec.head_dim;
+const kv_width = spec.kv_width;
+const window = spec.window;
+const taps = spec.taps;
+const block_count = spec.layers.len;
+const rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
+
+comptime {
+    if (mel.mel_bins != mel_bins) @compileError("mel frontend and speech encoder disagree");
+}
 
 pub const Error = gguf.Error || kernels.Error || ops.Error || error{
     InvalidMetadata,
@@ -348,7 +356,7 @@ fn ceilDiv(n: usize, comptime divisor: usize) usize {
 
 /// Number of embeddings after final padding, excluding media markers.
 pub fn positionCount(frames: usize) usize {
-    return ceilDiv(frames, 8);
+    return ceilDiv(frames, spec.downsample);
 }
 
 const required_metadata = [_]gguf.Entry{
@@ -363,33 +371,12 @@ const required_metadata = [_]gguf.Entry{
     .{ .key = "clip.audio.projection_dim", .value = .{ .uint32 = embedding_length } },
     .{ .key = "clip.audio.attention.head_count", .value = .{ .uint32 = heads } },
     .{ .key = "clip.audio.attention.head_count_kv", .value = .{ .uint32 = kv_heads } },
-    .{ .key = "clip.audio.attention.layer_norm_epsilon", .value = .{ .float32 = 1e-5 } },
+    .{ .key = "clip.audio.attention.layer_norm_epsilon", .value = .{ .float32 = spec.norm_eps } },
     .{ .key = "clip.audio.window_size", .value = .{ .uint32 = window } },
 };
 
 fn validateMetadata(file: *const gguf.Model) Error!tensor.DataType {
-    for (required_metadata) |entry| {
-        const value = file.metadata(entry.key) orelse return error.InvalidMetadata;
-        const matches = switch (entry.value) {
-            .string => |s| value == .string and std.mem.eql(u8, value.string, s),
-            .boolean => |b| value == .boolean and value.boolean == b,
-            .uint32 => |n| value == .uint32 and value.uint32 == n,
-            .float32 => |x| value == .float32 and value.float32 == x,
-            else => unreachable,
-        };
-        if (!matches) return error.InvalidMetadata;
-    }
-    const preset = file.metadata("general.file_type") orelse return error.InvalidMetadata;
-    if (preset != .uint32) return error.InvalidMetadata;
-    if (preset.uint32 == 0) return .F32;
-    const version = file.metadata("general.quantization_version") orelse return error.InvalidMetadata;
-    if (version != .uint32 or version.uint32 != 2) return error.InvalidMetadata;
-    // File presets and GGML tensor type IDs are different namespaces.
-    return switch (preset.uint32) {
-        2 => .Q4_0,
-        7 => .Q8_0,
-        else => error.InvalidMetadata,
-    };
+    return omni.validateHeader(file, &required_metadata);
 }
 
 fn floats(bytes: []const u8) []const f32 {
@@ -434,7 +421,7 @@ const Linear = struct {
 };
 
 const Affine = struct { weight: []const f32, bias: []const f32 };
-const Triplet = [3]?[]const f32;
+const Triplet = [kernel_size]?[]const f32;
 
 const Stage = struct {
     spatial: Affine,
@@ -448,15 +435,16 @@ const Stage = struct {
         const bins = output.len / count;
         const spatial = if (self.pointwise != null) scratch[0..output.len] else output;
         for (self.spatial.bias, 0..) |bias, channel| {
-            const kernel = self.spatial.weight[channel * 9 ..][0..9];
-            const base = if (self.pointwise != null) channel * 2 * bins else 0;
+            const area = kernel_size * kernel_size;
+            const kernel = self.spatial.weight[channel * area ..][0..area];
+            const base = if (self.pointwise != null) channel * spec.stride * bins else 0;
             for (0..bins) |bin| {
                 var sum: f32 = 0;
-                for (0..3) |kf| {
-                    const shifted = 2 * bin + kf;
+                for (0..kernel_size) |kf| {
+                    const shifted = spec.stride * bin + kf;
                     if (shifted == 0) continue; // left frequency pad; input has 2*bins rows
                     for (input, 0..) |column, kt| {
-                        if (column) |x| sum += x[base + shifted - 1] * kernel[3 * kf + kt];
+                        if (column) |x| sum += x[base + shifted - 1] * kernel[kernel_size * kf + kt];
                     }
                 }
                 const value = sum + bias;
@@ -498,14 +486,15 @@ const Loader = struct {
     block: ?usize = null,
     bound: usize = 0,
 
-    fn bind(self: *Loader, comptime name: []const u8, dims: []const u64, dtype: tensor.DataType) Error![]const u8 {
+    fn bind(self: *Loader, comptime recipe: omni.Tensor) Error![]const u8 {
+        const dtype = recipe.dtype(self.dtype);
         var buffer: [64]u8 = undefined;
         const key = if (self.block) |i|
-            std.fmt.bufPrint(&buffer, "a.blk.{d}." ++ name, .{i}) catch unreachable
+            std.fmt.bufPrint(&buffer, spec.block_prefix ++ "{d}." ++ recipe.name, .{i}) catch unreachable
         else
-            name;
+            recipe.name;
         const view = self.file.findTensor(key) orelse return error.MissingTensor;
-        if (view.dtype != dtype or !std.mem.eql(u64, view.dims, dims)) return error.TensorMismatch;
+        if (view.dtype != dtype or !std.mem.eql(u64, view.dims, recipe.dims)) return error.TensorMismatch;
         if (dtype == .F32) {
             try checkFinite(floats(view.data));
         } else {
@@ -521,49 +510,48 @@ const Loader = struct {
         return view.data;
     }
 
-    fn fixed(self: *Loader, comptime name: []const u8, dims: []const u64) Error![]const f32 {
-        return floats(try self.bind(name, dims, .F32));
+    fn fixed(self: *Loader, comptime recipe: omni.Tensor) Error![]const f32 {
+        if (recipe.storage != .fixed) @compileError("expected F32 tensor");
+        return floats(try self.bind(recipe));
     }
 
-    fn matrix(self: *Loader, comptime name: []const u8, rows: usize, columns: usize) Error!Matrix {
-        return .{ .dtype = self.dtype, .data = try self.bind(name ++ ".weight", &.{ columns, rows }, self.dtype) };
+    fn matrix(self: *Loader, comptime recipe: omni.Tensor) Error!Matrix {
+        return .{ .dtype = recipe.dtype(self.dtype), .data = try self.bind(recipe) };
     }
 
-    fn linear(self: *Loader, comptime name: []const u8, rows: usize, columns: usize) Error!Linear {
-        return .{ .weight = try self.matrix(name, rows, columns), .bias = try self.fixed(name ++ ".bias", &.{rows}) };
+    fn linear(self: *Loader, comptime recipe: omni.Affine) Error!Linear {
+        return .{ .weight = try self.matrix(recipe.weight), .bias = try self.fixed(recipe.bias) };
     }
 
-    fn conv2d(self: *Loader, comptime name: []const u8, comptime pointwise: bool) Error!Affine {
-        const dims: []const u64 = if (pointwise) &.{ 1, 1, channels, channels } else &.{ 3, 3, 1, channels };
-        return .{
-            .weight = try self.fixed("a.conv1d." ++ name ++ ".weight", dims),
-            .bias = try self.fixed("a.conv1d." ++ name ++ ".bias", &.{ 1, 1, channels }),
-        };
+    fn affine(self: *Loader, comptime recipe: omni.Affine) Error!Affine {
+        return .{ .weight = try self.fixed(recipe.weight), .bias = try self.fixed(recipe.bias) };
     }
 
     fn layer(self: *Loader, index: usize) Error!Layer {
         self.block = index;
         defer self.block = null;
+        const weights = spec.block;
         return .{
-            .ln1 = try self.fixed("ln1.weight", &.{width}),
-            .ln2 = try self.fixed("ln2.weight", &.{width}),
-            .up = try self.matrix("ffn_up", ffn_width, width),
-            .gate = try self.matrix("ffn_gate", ffn_width, width),
-            .down = try self.matrix("ffn_down", width, ffn_width),
-            .op = switch (index) {
-                2, 5, 8, 11, 14, 15, 16 => .{ .attention = .{
-                    .q = try self.matrix("attn_q", width, width),
-                    .k = try self.matrix("attn_k", kv_width, width),
-                    .v = try self.matrix("attn_v", kv_width, width),
-                    .output = try self.matrix("attn_out", width, width),
-                    .q_norm = try self.fixed("attn_q_norm.weight", &.{head_dim}),
-                    .k_norm = try self.fixed("attn_k_norm.weight", &.{head_dim}),
+            .ln1 = try self.fixed(weights.ln1),
+            .ln2 = try self.fixed(weights.ln2),
+            .up = try self.matrix(weights.ffn_up),
+            .gate = try self.matrix(weights.ffn_gate),
+            .down = try self.matrix(weights.ffn_down),
+            .op = switch (spec.layers[index]) {
+                .sliding => .{ .attention = .{
+                    .q = try self.matrix(weights.attn_q),
+                    .k = try self.matrix(weights.attn_k),
+                    .v = try self.matrix(weights.attn_v),
+                    .output = try self.matrix(weights.attn_out),
+                    .q_norm = try self.fixed(weights.attn_q_norm),
+                    .k_norm = try self.fixed(weights.attn_k_norm),
                 } },
-                else => .{ .conv = .{
-                    .input = try self.matrix("conv_pw1", 3 * width, width),
-                    .kernel = try self.fixed("conv_dw.weight", &.{ taps, width }),
-                    .output = try self.matrix("conv_pw2", width, width),
+                .conv => .{ .conv = .{
+                    .input = try self.matrix(weights.conv_pw1),
+                    .kernel = try self.fixed(weights.conv_dw),
+                    .output = try self.matrix(weights.conv_pw2),
                 } },
+                else => unreachable,
             },
         };
     }
@@ -574,7 +562,7 @@ const Loader = struct {
         var count: usize = 0;
         for (0..self.file.tensorCount()) |i| {
             const name = self.file.tensorAt(i).?.name;
-            if (std.mem.startsWith(u8, name, "a.gen.code.") or std.mem.startsWith(u8, name, "a.gen.wav.")) continue;
+            if (std.mem.startsWith(u8, name, omni.graph.depth.prefix) or std.mem.startsWith(u8, name, omni.graph.codec.prefix)) continue;
             if (std.mem.startsWith(u8, name, "a.") or std.mem.startsWith(u8, name, "mm.a.")) count += 1;
         }
         if (count != self.bound) return error.TensorMismatch;
@@ -583,7 +571,7 @@ const Loader = struct {
 
 pub const Model = struct {
     file: gguf.Model,
-    stages: [3]Stage,
+    stages: [strides.len]Stage,
     pre_encode: Linear,
     layers: [block_count]Layer,
     post_ln: []const f32,
@@ -602,20 +590,18 @@ pub const Model = struct {
         model.file = try gguf.Model.load(allocator, io, path, checked);
         errdefer model.file.deinit();
         var loader: Loader = .{ .file = &model.file, .dtype = try validateMetadata(&model.file) };
+        const weights = spec.weights;
         model.stages = .{
-            .{ .spatial = try loader.conv2d("0", false) },
-            .{ .spatial = try loader.conv2d("2", false), .pointwise = try loader.conv2d("3", true) },
-            .{ .spatial = try loader.conv2d("5", false), .pointwise = try loader.conv2d("6", true) },
+            .{ .spatial = try loader.affine(weights.a_conv1d_0) },
+            .{ .spatial = try loader.affine(weights.a_conv1d_2), .pointwise = try loader.affine(weights.a_conv1d_3) },
+            .{ .spatial = try loader.affine(weights.a_conv1d_5), .pointwise = try loader.affine(weights.a_conv1d_6) },
         };
-        model.pre_encode = try loader.linear("a.pre_encode.out", width, flat_size);
+        model.pre_encode = try loader.linear(weights.a_pre_encode_out);
         for (&model.layers, 0..) |*layer, i| layer.* = try loader.layer(i);
-        model.post_ln = try loader.fixed("a.post_ln.weight", &.{width});
-        model.projector_norm = .{
-            .weight = try loader.fixed("mm.a.mlp.0.weight", &.{width}),
-            .bias = try loader.fixed("mm.a.mlp.0.bias", &.{width}),
-        };
-        model.projector_in = try loader.linear("mm.a.mlp.1", embedding_length, width);
-        model.projector_out = try loader.linear("mm.a.mlp.3", embedding_length, embedding_length);
+        model.post_ln = try loader.fixed(weights.a_post_ln);
+        model.projector_norm = try loader.affine(weights.mm_a_mlp_0);
+        model.projector_in = try loader.linear(weights.mm_a_mlp_1);
+        model.projector_out = try loader.linear(weights.mm_a_mlp_3);
         try loader.checkComplete();
         return model;
     }
@@ -631,14 +617,14 @@ pub const Model = struct {
 /// would acquire biases and produce spurious nonzero columns at deeper stages.
 fn Columns(comptime size: usize) type {
     return struct {
-        data: [3][size]f32,
+        data: [kernel_size][size]f32,
 
         fn at(self: *@This(), index: usize) *[size]f32 {
-            return &self.data[index % 3];
+            return &self.data[index % kernel_size];
         }
 
         fn tail(self: *@This(), count: usize) Triplet {
-            const center = (count - 1) & ~@as(usize, 1);
+            const center = (count - 1) / spec.stride * spec.stride;
             return .{
                 if (center == 0) null else self.at(center - 1),
                 self.at(center),
@@ -655,22 +641,22 @@ fn emit(frames: usize, comptime stride: usize, flush: bool) bool {
 
 const Downsampler = struct {
     input: Columns(mel_bins),
-    first: Columns(channels * (mel_bins / 2)),
-    second: Columns(channels * (mel_bins / 4)),
-    depth: [channels * (mel_bins / 4)]f32,
+    first: Columns(channels * (mel_bins / strides[0])),
+    second: Columns(channels * (mel_bins / strides[1])),
+    depth: [channels * (mel_bins / strides[1])]f32,
     flat: [flat_size]f32,
 
-    fn advance(self: *Downsampler, exec: kernels.Execution, stages: *const [3]Stage, frames: usize, flush: bool) Error!bool {
-        if (emit(frames, 2, flush)) {
-            try stages[0].forward(exec, self.input.tail(frames), &.{}, self.first.at((frames - 1) / 2));
+    fn advance(self: *Downsampler, exec: kernels.Execution, stages: *const [strides.len]Stage, frames: usize, flush: bool) Error!bool {
+        if (emit(frames, strides[0], flush)) {
+            try stages[0].forward(exec, self.input.tail(frames), &.{}, self.first.at((frames - 1) / strides[0]));
         }
-        if (emit(frames, 4, flush)) {
-            try stages[1].forward(exec, self.first.tail(ceilDiv(frames, 2)), &self.depth, self.second.at((frames - 1) / 4));
+        if (emit(frames, strides[1], flush)) {
+            try stages[1].forward(exec, self.first.tail(ceilDiv(frames, strides[0])), &self.depth, self.second.at((frames - 1) / strides[1]));
         }
-        if (!emit(frames, 8, flush)) return false;
+        if (!emit(frames, strides[2], flush)) return false;
         // Processing a single time column already gives the transpose of
         // GGML's [time, frequency * channel], with frequency fastest here.
-        try stages[2].forward(exec, self.second.tail(ceilDiv(frames, 4)), &self.depth, &self.flat);
+        try stages[2].forward(exec, self.second.tail(ceilDiv(frames, strides[1])), &self.depth, &self.flat);
         return true;
     }
 };
@@ -681,7 +667,7 @@ const Scratch = struct {
     branch: [width]f32,
     phases: [head_dim / 2]ops.Rope.Phase,
     work: union {
-        conv: struct { bcx: [3 * width]f32, y: [width]f32 },
+        conv: struct { bcx: [spec.conv_width]f32, y: [width]f32 },
         attention: struct {
             q: [width]f32,
             k: [kv_width]f32,
@@ -696,8 +682,8 @@ const Scratch = struct {
 
 const Storage = struct {
     down: Downsampler,
-    history: [10][(taps - 1) * width]f32,
-    kv: [7][2][window * kv_width]f32,
+    history: [spec.conv_count][(taps - 1) * width]f32,
+    kv: [spec.attention_count][2][window * kv_width]f32,
     scratch: Scratch,
 };
 
@@ -790,7 +776,7 @@ pub const Session = struct {
         const total = try std.math.add(usize, self.num_frames, additional_frames);
         if (total > self.capacity) return error.SequenceTooLong;
         if (final and total == 0) return error.InvalidShape;
-        const end = if (final) positionCount(total) else total / 8;
+        const end = if (final) positionCount(total) else total / spec.downsample;
         return end - self.num_positions;
     }
 
@@ -881,7 +867,7 @@ pub const Session = struct {
         }
         try ops.rmsNorm(&s.hidden, &s.hidden, width, self.model.post_ln);
         const norm = self.model.projector_norm;
-        try ops.layerNorm(&s.hidden, &s.branch, width, norm.weight, norm.bias, 1e-5);
+        try ops.layerNorm(&s.hidden, &s.branch, width, norm.weight, norm.bias, spec.projector_eps);
         s.work = .{ .projected = undefined };
         try self.model.projector_in.forward(self.exec, &s.branch, &s.work.projected);
         for (&s.work.projected) |*value| value.* = try ops.geluErf(value.*);

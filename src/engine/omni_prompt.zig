@@ -2,6 +2,7 @@
 //! vision markers, not the markers themselves. No audio placeholder token.
 const std = @import("std");
 const tokenizer = @import("tokenizer.zig");
+const templates = @import("chat_templates.zig");
 const audio = @import("lfm3_audio.zig");
 const text = @import("lfm3_text.zig");
 const testing = std.testing;
@@ -42,6 +43,24 @@ test "Omni ChatML inserts only the adjacent vision markers before text after the
     try testing.expectEqualStrings(before ++ "<|vision_start|><|vision_end|>" ++ after, try tokenizer.renderPrompt(&buffer, prompt));
     prompt.user = "<|audio|>";
     try testing.expectError(error.InvalidPrompt, tokenizer.renderPrompt(&buffer, prompt));
+}
+
+test "Omni template distinguishes literal media from the single projected audio gap" {
+    var buffer: [512]u8 = undefined;
+    const messages = [_]tokenizer.Message{
+        .{ .user = &.{ .{ .text = "Écoute " }, .audio, .{ .text = " !" } } },
+        .{ .assistant = .{ .content = &.{ .{ .text = "Oui." }, .audio_out } } },
+    };
+    var chat: tokenizer.Chat = .{ .messages = &messages, .add_generation_prompt = false };
+    const before = "<|startoftext|><|im_start|>user\nÉcoute <|vision_start|>";
+    const after = "<|vision_end|> !<|im_end|>\n<|im_start|>assistant\n<think></think>Oui.<|audio_out|><|im_end|>\n";
+    try testing.expectEqualStrings(before ++ "<|audio|>" ++ after, try tokenizer.renderChat(&buffer, chat));
+    chat.project_audio = true;
+    try testing.expectEqualStrings(before ++ after, try tokenizer.renderChat(&buffer, chat));
+    chat.messages = &.{.{ .user = &.{ .audio, .audio } }};
+    try testing.expectError(error.InvalidPrompt, tokenizer.renderChat(&buffer, chat));
+    chat.messages = &.{.{ .user = &.{.audio_out} }};
+    try testing.expectError(error.InvalidPrompt, tokenizer.renderChat(&buffer, chat));
 }
 
 test "Omni plan requires exactly one adjacent ordered pair, valid tokens and complete finite audio rows" {
@@ -177,11 +196,12 @@ const Markers = struct {
     end: u32,
     vocab_size: usize,
 
-    fn init(tok: *const tokenizer.Tokenizer) Error!Markers {
-        // Exclude the backbone's padding rows, which are not tokenizer IDs.
+    fn init(tok: *const tokenizer.Tokenizer) Markers {
+        // Tokenizer.init and backbone load both bind these IDs to the pinned
+        // markers. Exclude the backbone's padding rows, not tokenizer IDs.
         return .{
-            .start = tok.tokenId(tokenizer.vision_start) orelse return error.InvalidMarkers,
-            .end = tok.tokenId(tokenizer.vision_end) orelse return error.InvalidMarkers,
+            .start = templates.vision_start.id,
+            .end = templates.vision_end.id,
             .vocab_size = @min(text.vocab_size, tok.model.vocab_len + tok.model.added_len),
         };
     }
@@ -213,14 +233,14 @@ const Markers = struct {
 
 /// Validate the entire request against the available (not total) positions.
 pub fn plan(tok: *const tokenizer.Tokenizer, ids: []const u32, projected: audio.Embeddings, capacity: usize) Error!Plan {
-    const markers = try Markers.init(tok);
+    const markers = Markers.init(tok);
     return markers.split(ids, projected, capacity);
 }
 
 /// Append the turn with one final projection. Session checks all aliases and
 /// scans the embedding values for finiteness before consuming the prefix.
 pub fn prefill(session: *text.Session, tok: *const tokenizer.Tokenizer, ids: []const u32, projected: audio.Embeddings, logits_out: []f32) Error!void {
-    const markers = try Markers.init(tok);
+    const markers = Markers.init(tok);
     const spans = try markers.locate(ids, projected, session.max_seq - session.next_position);
     return session.prefillAudio(spans.prefix, projected.values, spans.suffix, logits_out);
 }

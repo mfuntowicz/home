@@ -1,8 +1,12 @@
 //! CPU stage benchmark: --warmup 1 --iterations 3 --threads 4.
+//! Opt into Q8_0 cDSP products with --q8-npu. Set DSP_LIBRARY_PATH to
+//! the trusted directory containing libhome_q8_skel.so before launch.
 //! Set HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and/or HOME_LFM3_TOKENIZER
 //! to local model files. Unset paths skip only the dependent stages.
+//! Use --json for a single record consumable by tools/ai/bench_compare.py.
 const std = @import("std");
 const engine = @import("engine");
+const hexagon = engine.kernels.hexagon;
 const tokenizer = engine.tokenizer;
 const text = engine.lfm3_text;
 const mel = engine.mel;
@@ -10,6 +14,9 @@ const audio = engine.lfm3_audio;
 const depth = engine.lfm3_depth;
 const codec = engine.liquid_codec;
 const allocator = std.heap.smp_allocator;
+// Leave room for the 128000 x 2048 Q8_0 output projection (265.625 MiB).
+const default_cache_mb = 512;
+const max_cache_mb = hexagon.max_cache_bytes >> 20;
 
 // Pinned no-BOS tokenizer fixture. The backbone can run without a tokenizer.
 const prompt = "Éteins la lumière de la cuisine.";
@@ -27,9 +34,20 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
+const ModelStage = enum { tokenizer, lfm3_text, lfm3_audio, lfm3_depth, liquid_codec };
+const ModelInfo = struct { load_ns: u64, dtype: ?[]const u8 };
+
+fn writeFields(json: *std.json.Stringify, fields: anytype) !void {
+    inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |key| {
+        try json.objectField(key);
+        try json.write(@field(fields, key));
+    }
+}
+
 const Bench = struct {
     io: std.Io,
     pool: engine.threadpool.Pool = undefined,
+    exec: engine.kernels.Execution = .{},
     warmup: usize = 1,
     iterations: usize = 3,
     threads: usize = 4,
@@ -37,19 +55,50 @@ const Bench = struct {
     current: []const u8 = "options",
     measured: usize = 0,
     skipped: usize = 0,
+    json: ?*std.json.Stringify = null,
+    models: struct {
+        tokenizer: ?ModelInfo = null,
+        lfm3_text: ?ModelInfo = null,
+        lfm3_audio: ?ModelInfo = null,
+        lfm3_depth: ?ModelInfo = null,
+        liquid_codec: ?ModelInfo = null,
+    } = .{},
 
     fn run(self: *Bench, init: std.process.Init) !void {
         var args = try init.minimal.args.iterateAllocator(allocator);
         defer args.deinit();
         _ = args.next();
         var placement: engine.threadpool.Pool.Placement = .highest_capacity;
+        var q8_npu = false;
+        var cache_mb: ?usize = null;
+        // All fields are fixed benchmark metadata, never file paths or prompts.
+        // Keep the entire object private until all measurements succeed.
+        var buffer: [4096]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        var json: std.json.Stringify = .{ .writer = &out, .options = .{ .emit_null_optional_fields = false } };
+        var help = false;
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--help")) return self.line(
-                \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement
-                \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
-            , .{});
+            if (std.mem.eql(u8, arg, "--help")) {
+                help = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--json")) {
+                self.json = &json;
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--no-placement")) {
                 placement = .default;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--q8-npu")) {
+                q8_npu = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--q8-cache-mb")) {
+                const value = args.next() orelse return error.MissingValue;
+                const mb = std.fmt.parseInt(usize, value, 10) catch return error.InvalidQ8CacheMB;
+                if (mb == 0 or mb > max_cache_mb) return error.InvalidQ8CacheMB;
+                cache_mb = mb;
                 continue;
             }
             const option = if (std.mem.eql(u8, arg, "--warmup"))
@@ -63,44 +112,120 @@ const Bench = struct {
             const value = args.next() orelse return error.MissingValue;
             option.* = try std.fmt.parseInt(u16, value, 10);
         }
+        if (help) {
+            const usage = std.fmt.comptimePrint(
+                \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
+                \\         --q8-npu [--q8-cache-mb N] (1..{d} MiB, default {d})
+                \\For Q8_0 cDSP: set DSP_LIBRARY_PATH to the directory containing libhome_q8_skel.so
+                \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
+            , .{ max_cache_mb, default_cache_mb });
+            if (self.json == null) return self.line("{s}", .{usage});
+            try json.write(.{ .schema_version = 1, .help = usage });
+            try out.writeByte('\n');
+            return std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
+        }
         if (self.iterations == 0) return error.InvalidIterations;
+        if (cache_mb != null and !q8_npu) return error.Q8CacheRequiresQ8Npu;
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
+        self.exec.pool = &self.pool;
+        const config: hexagon.Config = .{
+            .mode = .hvx128,
+            .cache_bytes = (cache_mb orelse default_cache_mb) << 20,
+            .timeout_ms = 30_000,
+        };
+        var backend: hexagon.Backend = undefined;
+        if (q8_npu) {
+            self.current = "--q8-npu open cDSP (check libcdsprpc.so.1 and DSP_LIBRARY_PATH for libhome_q8_skel.so)";
+            backend = try hexagon.Backend.open(config);
+            self.exec.q8_backend = &backend;
+        }
+        errdefer if (self.exec.q8_backend) |q8| q8.close() catch {};
+        const backend_name: []const u8 = if (q8_npu) "cpu+q8-cdsp" else "cpu";
+        const caps = if (q8_npu) backend.capabilities() else null;
+        self.current = "benchmark setup";
         self.times = try allocator.alloc(u64, self.warmup + self.iterations);
         defer allocator.free(self.times);
-        try self.line("LFM3-Omni backend=cpu threads={d} warmup={d} iterations={d} placement={s}", .{
-            self.threads,                                                                                                   self.warmup, self.iterations,
-            if (self.pool.placementApplied()) "highest_capacity" else if (placement == .default) "default" else "fallback",
-        });
+        if (self.json != null) {
+            try json.beginObject();
+            try writeFields(&json, .{
+                .schema_version = 1,
+                .engine = "native",
+                .backend = backend_name,
+                .threads = self.threads,
+                .placement_requested = placement,
+                .placement_applied = if (self.pool.placementApplied()) "highest_capacity" else "default",
+                .warmup = self.warmup,
+                .iterations = self.iterations,
+            });
+            if (caps) |capabilities| try writeFields(&json, .{
+                .q8_npu = .{
+                    .mode = config.mode,
+                    .cache_bytes = config.cache_bytes,
+                    .timeout_ms = config.timeout_ms,
+                    .capabilities = capabilities,
+                },
+            });
+            try json.objectField("stages");
+            try json.beginArray();
+        } else {
+            try self.line("LFM3-Omni backend={s} threads={d} warmup={d} iterations={d} placement={s}", .{
+                backend_name,                                                                                                   self.threads, self.warmup, self.iterations,
+                if (self.pool.placementApplied()) "highest_capacity" else if (placement == .default) "default" else "fallback",
+            });
+            if (caps) |capabilities| try self.line("q8_mode={s} cache_bytes={d} timeout_ms={d} unsigned_pd={} hvx128_units={d} async_invoke_supported={} static_mapping_supported={}", .{
+                @tagName(config.mode),     config.cache_bytes,        config.timeout_ms,           capabilities.unsigned_pd,
+                capabilities.hvx128_units, capabilities.async_invoke, capabilities.static_mapping,
+            });
+        }
 
         // Each stage releases its own mapping before opening the next one.
         if (modelPath(init, "HOME_LFM3_TOKENIZER")) |path| {
             try benchTokenizer(self, path);
         } else try self.skip("HOME_LFM3_TOKENIZER", &.{"tokenizer"});
         if (modelPath(init, "HOME_LFM3_BACKBONE")) |path| {
-            try benchText(self, path);
+            try self.benchModel(text.Model, .lfm3_text, path, benchText, .{});
         } else try self.skip("HOME_LFM3_BACKBONE", &.{ "lfm3_text_prefill", "lfm3_text_decode" });
 
         var features_buffer: [frames * mel.mel_bins]f32 = undefined;
         const features = try benchMel(self, &features_buffer);
         if (modelPath(init, "HOME_LFM3_MMPROJ")) |path| {
-            try benchAudio(self, path, features);
-            try benchDepth(self, path);
-            try benchCodec(self, path);
+            try self.benchModel(audio.Model, .lfm3_audio, path, benchAudio, .{features});
+            try self.benchModel(depth.Model, .lfm3_depth, path, benchDepth, .{});
+            try self.benchModel(codec.Model, .liquid_codec, path, benchCodec, .{});
         } else try self.skip("HOME_LFM3_MMPROJ", &.{ "lfm3_audio", "lfm3_depth_pass", "lfm3_depth_feedback", "liquid_codec" });
         try benchMatvec(self, .Q8_0);
         try benchMatvec(self, .Q4_0);
-        try self.line("SUMMARY measured={d} skipped={d} statistic=median iterations={d}", .{ self.measured, self.skipped, self.iterations });
+        if (self.exec.q8_backend) |q8| {
+            self.current = "q8_npu_close";
+            self.exec.q8_backend = null;
+            try q8.close();
+        }
+        if (self.json != null) {
+            self.current = "json";
+            try json.endArray();
+            try writeFields(&json, .{
+                .models = self.models,
+                .summary = .{ .measured = self.measured, .skipped = self.skipped, .statistic = "median" },
+            });
+            try json.endObject();
+            try out.writeByte('\n');
+            try std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
+        } else try self.line("SUMMARY measured={d} skipped={d} statistic=median iterations={d}", .{ self.measured, self.skipped, self.iterations });
     }
 
     fn line(self: *const Bench, comptime fmt: []const u8, args: anytype) !void {
-        var buffer: [256]u8 = undefined;
+        var buffer: [512]u8 = undefined;
         const message = try std.fmt.bufPrint(&buffer, fmt ++ "\n", args);
         try std.Io.File.stdout().writeStreamingAll(self.io, message);
     }
 
-    fn skip(self: *Bench, key: []const u8, stages: []const []const u8) !void {
-        for (stages) |stage| try self.line("SKIP {s} ({s} not set)", .{ stage, key });
+    fn skip(self: *Bench, comptime key: []const u8, stages: []const []const u8) !void {
+        for (stages) |stage| {
+            if (self.json) |json| {
+                try json.write(.{ .name = stage, .status = "skipped", .reason = key ++ " not set" });
+            } else try self.line("SKIP {s} ({s} not set)", .{ stage, key });
+        }
         self.skipped += stages.len;
     }
 
@@ -114,7 +239,8 @@ const Bench = struct {
         return std.math.cast(u64, ns) orelse error.InvalidClock;
     }
 
-    fn load(self: *Bench, comptime T: type, comptime name: []const u8, path: []const u8) !T {
+    fn load(self: *Bench, comptime T: type, comptime stage: ModelStage, path: []const u8) !T {
+        const name = @tagName(stage);
         const begin = self.start(name ++ "_load");
         var model = if (T == tokenizer.Tokenizer) blk: {
             const source = try std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .limited(tokenizer.max_model_bytes));
@@ -122,25 +248,73 @@ const Bench = struct {
             break :blk try T.init(allocator, source);
         } else try T.init(allocator, self.io, path, .{});
         errdefer model.deinit();
-        try self.line("load={s} ns={d}", .{ name, try self.elapsed(begin) });
+        const ns = try self.elapsed(begin);
+        @field(self.models, name) = .{
+            .load_ns = ns,
+            .dtype = switch (stage) {
+                .tokenizer => null,
+                .lfm3_text => @tagName(model.layers[0].ffn_up.dtype),
+                .lfm3_audio => @tagName(model.pre_encode.weight.dtype),
+                .lfm3_depth => @tagName(model.out_embd.dtype),
+                .liquid_codec => @tagName(model.input.weight.dtype),
+            },
+        };
+        if (self.json == null) try self.line("load={s} ns={d}", .{ name, ns });
         self.current = name;
         return model;
     }
 
-    fn report(self: *Bench, name: []const u8, times: []u64, comptime fmt: []const u8, args: anytype) !void {
+    fn benchModel(self: *Bench, comptime T: type, comptime stage: ModelStage, path: []const u8, comptime measure: anytype, args: anytype) !void {
+        var model = try self.load(T, stage, path);
+        defer model.deinit();
+        try self.finishWeights(@call(.auto, measure, .{ self, &model } ++ args));
+    }
+
+    // Clear on success and on failure, before the owning defer releases the
+    // mapping. Preserve the measurement error if it also disabled the backend.
+    fn finishWeights(self: *Bench, result: anytype) !void {
+        const cleared = if (self.exec.q8_backend) |q8| q8.clearWeights() else {};
+        try result;
+        cleared catch |err| {
+            self.current = "q8_npu_clear_weights";
+            return err;
+        };
+    }
+
+    fn report(self: *Bench, name: []const u8, times: []u64, comptime model: ?ModelStage, metrics: anytype) !void {
         const samples = times[self.warmup..];
         std.mem.sort(u64, samples, {}, std.sort.asc(u64));
         const lo = samples[(samples.len - 1) / 2];
         const hi = samples[samples.len / 2];
         const median = lo + (hi - lo) / 2;
         if (median == 0) return error.InsufficientClockResolution;
-        var buffer: [256]u8 = undefined;
-        var out = std.Io.Writer.fixed(&buffer);
-        try out.print("bench={s} ns={d} statistic=median ", .{ name, median });
-        try out.print(fmt, args);
-        if (rssBytes(self.io)) |rss| try out.print(" rss_bytes={d}", .{rss});
-        try out.writeByte('\n');
-        try std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
+        const rss = rssBytes(self.io);
+        if (self.json) |json| {
+            try json.write(.{
+                .name = name,
+                .status = "measured",
+                .model = model,
+                .median_ns = median,
+                .metrics = metrics,
+                .rss_bytes = rss,
+            });
+        } else {
+            var buffer: [256]u8 = undefined;
+            var out = std.Io.Writer.fixed(&buffer);
+            try out.print("bench={s} ns={d} statistic=median", .{ name, median });
+            if (model == .lfm3_text) {
+                try out.print(" tokens={d} ffn_dtype={s}", .{ metrics.tokens, self.models.lfm3_text.?.dtype.? });
+            } else {
+                inline for (@typeInfo(@TypeOf(metrics)).@"struct".field_names) |key| {
+                    const value = @field(metrics, key);
+                    const fmt = if (@typeInfo(@TypeOf(value)) == .pointer) "{s}" else "{}";
+                    try out.print(" " ++ key ++ "=" ++ fmt, .{value});
+                }
+            }
+            if (rss) |bytes| try out.print(" rss_bytes={d}", .{bytes});
+            try out.writeByte('\n');
+            try std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
+        }
         self.measured += 1;
     }
 };
@@ -165,7 +339,7 @@ fn checkFinite(values: []const f32) !void {
 }
 
 fn benchTokenizer(b: *Bench, path: []const u8) !void {
-    var tok = try b.load(tokenizer.Tokenizer, "tokenizer", path);
+    var tok = try b.load(tokenizer.Tokenizer, .tokenizer, path);
     defer tok.deinit();
     var buffer: [prompt.len]u8 = undefined;
     for (b.times) |*ns| {
@@ -175,16 +349,14 @@ fn benchTokenizer(b: *Bench, path: []const u8) !void {
         ns.* = try b.elapsed(begin);
         if (!std.mem.eql(u32, ids, &prompt_ids) or !std.mem.eql(u8, decoded, prompt)) return error.TokenizerMismatch;
     }
-    try b.report("tokenizer", b.times, "operation=encode_decode tokens={d}", .{prompt_ids.len});
+    try b.report("tokenizer", b.times, .tokenizer, .{ .operation = "encode_decode", .tokens = prompt_ids.len });
 }
 
-fn benchText(b: *Bench, path: []const u8) !void {
+fn benchText(b: *Bench, model: *const text.Model) !void {
     const tokens = [_]u32{124894} ++ prompt_ids;
-    var model = try b.load(text.Model, "lfm3_text", path);
-    defer model.deinit();
-    var session = try text.Session.init(allocator, &model, tokens.len + 1);
+    var session = try text.Session.init(allocator, model, tokens.len + 1);
     defer session.deinit();
-    session.exec.pool = &b.pool;
+    session.exec = b.exec;
     const logits = try allocator.alloc(f32, model.config.vocab_size);
     defer allocator.free(logits);
     const decode_times = try allocator.alloc(u64, b.times.len);
@@ -205,9 +377,8 @@ fn benchText(b: *Bench, path: []const u8) !void {
         decode_ns.* = try b.elapsed(decode_start);
         try checkFinite(logits);
     }
-    const dtype = @tagName(model.layers[0].ffn_up.dtype);
-    try b.report("lfm3_text_prefill", b.times, "tokens={d} ffn_dtype={s}", .{ tokens.len, dtype });
-    try b.report("lfm3_text_decode", decode_times, "tokens=1 ffn_dtype={s}", .{dtype});
+    try b.report("lfm3_text_prefill", b.times, .lfm3_text, .{ .tokens = tokens.len });
+    try b.report("lfm3_text_decode", decode_times, .lfm3_text, .{ .tokens = 1, .context_tokens = tokens.len });
 }
 
 fn benchMel(b: *Bench, output: []f32) !mel.Features {
@@ -223,16 +394,14 @@ fn benchMel(b: *Bench, output: []f32) !mel.Features {
         if (features.frames != frames) return error.UnexpectedFrameCount;
         try checkFinite(features.values);
     }
-    try b.report("mel", b.times, "samples={d} frames={d}", .{ pcm.len, frames });
+    try b.report("mel", b.times, null, .{ .samples = pcm.len, .frames = frames });
     return features;
 }
 
-fn benchAudio(b: *Bench, path: []const u8, features: mel.Features) !void {
-    var model = try b.load(audio.Model, "lfm3_audio", path);
-    defer model.deinit();
-    var session = try audio.Session.init(allocator, &model, features.frames);
+fn benchAudio(b: *Bench, model: *const audio.Model, features: mel.Features) !void {
+    var session = try audio.Session.init(allocator, model, features.frames);
     defer session.deinit();
-    session.exec.pool = &b.pool;
+    session.exec = b.exec;
     var output: [positions * audio.embedding_length]f32 = undefined;
     for (b.times) |*ns| {
         const begin = b.start("lfm3_audio");
@@ -241,15 +410,13 @@ fn benchAudio(b: *Bench, path: []const u8, features: mel.Features) !void {
         if (encoded.positions != positions) return error.UnexpectedPositionCount;
         try checkFinite(encoded.values);
     }
-    try b.report("lfm3_audio", b.times, "frames={d} positions={d}", .{ features.frames, positions });
+    try b.report("lfm3_audio", b.times, .lfm3_audio, .{ .frames = features.frames, .positions = positions });
 }
 
-fn benchDepth(b: *Bench, path: []const u8) !void {
-    var model = try b.load(depth.Model, "lfm3_depth", path);
-    defer model.deinit();
-    var session = try depth.Session.init(allocator, &model);
+fn benchDepth(b: *Bench, model: *const depth.Model) !void {
+    var session = try depth.Session.init(allocator, model);
     defer session.deinit();
-    session.exec.pool = &b.pool;
+    session.exec = b.exec;
     var hidden: [depth.embedding_length]f32 = undefined;
     fillInput(&hidden);
     const codes: depth.Codes = @splat(0);
@@ -261,7 +428,7 @@ fn benchDepth(b: *Bench, path: []const u8) !void {
         ns.* = try b.elapsed(begin);
         for (&logits) |*row| try checkFinite(row);
     }
-    try b.report("lfm3_depth_pass", b.times, "codebooks={d} revealed=0", .{depth.codebooks});
+    try b.report("lfm3_depth_pass", b.times, .lfm3_depth, .{ .codebooks = depth.codebooks, .revealed = 0 });
 
     const revealed: depth.Codes = frame;
     for (b.times) |*ns| {
@@ -270,15 +437,13 @@ fn benchDepth(b: *Bench, path: []const u8) !void {
         ns.* = try b.elapsed(begin);
         try checkFinite(&hidden);
     }
-    try b.report("lfm3_depth_feedback", b.times, "codebooks={d}", .{depth.codebooks});
+    try b.report("lfm3_depth_feedback", b.times, .lfm3_depth, .{ .codebooks = depth.codebooks });
 }
 
-fn benchCodec(b: *Bench, path: []const u8) !void {
-    var model = try b.load(codec.Model, "liquid_codec", path);
-    defer model.deinit();
-    var session = try codec.Session.init(allocator, &model);
+fn benchCodec(b: *Bench, model: *const codec.Model) !void {
+    var session = try codec.Session.init(allocator, model);
     defer session.deinit();
-    session.exec.pool = &b.pool;
+    session.exec = b.exec;
     const codes: codec.Codes12 = frame;
     var pcm: [2 * codec.samples_per_frame]f32 = undefined;
     for (b.times) |*ns| {
@@ -290,7 +455,7 @@ fn benchCodec(b: *Bench, path: []const u8) !void {
         if (first != codec.first_frame_samples or second != codec.samples_per_frame or tail != codec.tail_samples) return error.UnexpectedSampleCount;
         try checkFinite(&pcm);
     }
-    try b.report("liquid_codec", b.times, "frames=2 flush=true samples={d}", .{pcm.len});
+    try b.report("liquid_codec", b.times, .liquid_codec, .{ .frames = 2, .flush = true, .samples = pcm.len });
 }
 
 fn fillInput(values: []f32) void {
@@ -300,7 +465,6 @@ fn fillInput(values: []f32) void {
 fn benchMatvec(b: *Bench, comptime dtype: engine.tensor.DataType) !void {
     const layout = engine.quant.Layout(dtype);
     const name = if (dtype == .Q8_0) "q8_0_matvec" else "q4_0_matvec";
-    const matvec = if (dtype == .Q8_0) engine.kernels.matvecQ8_0 else engine.kernels.matvecQ4_0;
     b.current = name;
     var input: [2048]f32 = undefined;
     var output: [256]f32 = undefined;
@@ -312,11 +476,18 @@ fn benchMatvec(b: *Bench, comptime dtype: engine.tensor.DataType) !void {
         else => @truncate(i),
     };
     fillInput(&input);
+    const result = measureMatvec(b, dtype, name, weights, &input, &output);
+    if (dtype == .Q8_0) return b.finishWeights(result);
+    return result;
+}
+
+fn measureMatvec(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: []const u8, input: []const f32, output: []f32) !void {
+    const matvec = if (dtype == .Q8_0) engine.kernels.matvecQ8_0 else engine.kernels.matvecQ4_0;
     for (b.times) |*ns| {
         const begin = b.start(name);
-        try matvec(.{ .pool = &b.pool }, weights, &input, &output);
+        try matvec(b.exec, weights, input, output);
         ns.* = try b.elapsed(begin);
-        try checkFinite(&output);
+        try checkFinite(output);
     }
-    try b.report(name, b.times, "m={d} k={d} n=1", .{ output.len, input.len });
+    try b.report(name, b.times, null, .{ .m = output.len, .k = input.len, .n = 1 });
 }

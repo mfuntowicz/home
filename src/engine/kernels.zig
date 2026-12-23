@@ -1,4 +1,5 @@
-//! Allocation-free CPU reference products. All matrices are row-major.
+//! Allocation-free CPU reference products and opt-in Q8 cDSP dispatch.
+//! All matrices are row-major.
 //! Products use weights[m,k] (one row per output feature), input[k,n]
 //! (one column per example) and output[m,n]. A matvec is the n=1 case.
 //! GGUF rows are contiguous whole blocks, with no row padding or alignment
@@ -13,12 +14,24 @@ const Q4 = quant.Layout(.Q4_0);
 const Q6 = quant.Layout(.Q6_K);
 const Q8 = quant.Layout(.Q8_0);
 
-pub const Error = workers.RunError || quant.Error;
+pub const hexagon = @import("hexagon/fastrpc.zig");
+pub const Error = workers.RunError || hexagon.Error;
+pub const Shape = hexagon.Shape;
+
+pub const Q8Fallback = union(enum) {
+    fail,
+    /// Record the reason for using the strict CPU kernel. The caller owns
+    /// this slot; each configured Q8 product resets it before dispatch.
+    cpu: *?hexagon.Error,
+};
+
 pub const Execution = struct {
     pool: ?*workers.Pool = null,
     cancel: ?*const workers.CancelToken = null,
+    /// Cached weights must stay immutable until clearWeights() or close().
+    q8_backend: ?*hexagon.Backend = null,
+    q8_fallback: Q8Fallback = .fail,
 };
-pub const Shape = struct { m: usize, k: usize, n: usize };
 
 // Initial scheduling policy in multiply-accumulates, not target measurements.
 pub const parallel_min_macs = 32 * 1024;
@@ -54,7 +67,7 @@ pub fn matvecQ6_K(exec: Execution, weights: []const u8, input: []const f32, outp
 }
 
 /// GGUF Q8_0 weights are borrowed bytes, including the little-endian f16
-/// scale before each group of 32 signed codes. No aligned cast or row copy.
+/// scale before each group of 32 signed codes. CPU execution needs no copy.
 pub fn matvecQ8_0(exec: Execution, weights: []const u8, input: []const f32, output: []f32) Error!void {
     return matmulQ8_0(exec, weights, input, output, .{ .m = output.len, .k = input.len, .n = 1 });
 }
@@ -68,6 +81,18 @@ pub fn matmulQ6_K(exec: Execution, weights: []const u8, rhs: []const f32, output
 }
 
 pub fn matmulQ8_0(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
+    if (exec.q8_backend) |backend| {
+        if (exec.q8_fallback == .cpu) exec.q8_fallback.cpu.* = null;
+        if (backend.matmulCancelable(weights, rhs, output, shape, exec.cancel)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (exec.q8_fallback) {
+                .fail => return err,
+                .cpu => |reason| reason.* = err,
+            },
+            else => return err,
+        }
+    }
     return Product(.Q8_0).run(exec, weights, rhs, output, shape, null);
 }
 
@@ -188,6 +213,33 @@ fn Product(comptime dtype: DataType) type {
             }
         }
     };
+}
+
+test "Q8 offload requires explicit CPU fallback and reports placement failures" {
+    var backend: hexagon.Backend = .{};
+    var exec: Execution = .{ .q8_backend = &backend };
+    var weights: [q8_block_bytes]u8 = @splat(0);
+    weights[1] = 0xbc;
+    weights[2] = 0x80;
+    const input: [32]f32 = @splat(2);
+    var output = [_]f32{17};
+    try std.testing.expectError(error.Unavailable, matvecQ8_0(exec, &weights, &input, &output));
+    try std.testing.expectEqual(17.0, output[0]);
+    var reason: ?hexagon.Error = null;
+    exec.q8_fallback = .{ .cpu = &reason };
+    try matvecQ8_0(exec, &weights, &input, &output);
+    try std.testing.expectEqual(error.Unavailable, reason.?);
+    try std.testing.expectEqual(256.0, output[0]);
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    exec.cancel = &cancel;
+    try std.testing.expectError(error.Cancelled, matvecQ8_0(exec, &weights, &input, &output));
+    try std.testing.expect(reason == null);
+    exec.cancel = null;
+    weights[1] = 0x7c;
+    try std.testing.expectError(error.NonFinite, matvecQ8_0(exec, &weights, &input, &output));
+    try std.testing.expect(reason == null);
+    try std.testing.expectEqual(256.0, output[0]);
 }
 
 test "row-major F32 products preserve sign, zero and column order" {

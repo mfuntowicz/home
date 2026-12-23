@@ -1,6 +1,9 @@
 //! Causal LFM3-Omni text graph over read-only GGUF weights. A Model owns the
 //! mapping; a Session borrows it and owns one sequence, its caches and scratch.
 const std = @import("std");
+const omni = @import("lfm3_omni_config.zig");
+const spec = omni.graph.text;
+const chat_templates = @import("chat_templates.zig");
 const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
@@ -281,23 +284,23 @@ test "LFM3 rejects misplaced sliding layers, KV head counts and truncated patter
     try testing.expectError(error.InvalidMetadata, validatePattern(&counts, &sliding));
 }
 
-pub const vocab_size = 128_000;
+pub const vocab_size = spec.vocab_size;
 /// Local turn budget, deliberately smaller than the model's training context.
-pub const max_seq = 2048;
-const context_length = 128_000;
-const block_count = 24;
-const width = 2048;
-const ffn_width = 7680;
-const heads = 16;
-const kv_heads = 4;
-const head_dim = 128;
-const kv_width = kv_heads * head_dim;
-const sliding_window = 256;
-const taps = 7;
-const pairs = head_dim / 2;
-const active_pairs = pairs / 2;
-const full_rope: ops.Rope = .{ .n_rot = head_dim, .theta = 1e6, .layout = .rotate_half };
-const sliding_rope: ops.Rope = .{ .n_rot = head_dim, .theta = 1e4, .layout = .rotate_half };
+pub const max_seq = spec.max_seq;
+const context_length = spec.context_length;
+const block_count = spec.layers.len;
+const width = spec.width;
+const ffn_width = spec.ffn_width;
+const heads = spec.heads;
+const kv_heads = spec.kv_heads;
+const head_dim = spec.head_dim;
+const kv_width = spec.kv_width;
+const sliding_window = spec.window;
+const taps = spec.taps;
+const pairs = spec.pairs;
+const active_pairs = spec.active_pairs;
+const full_rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
+const sliding_rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.sliding_theta, .layout = omni.rope_layout };
 
 pub const Config = struct {
     vocab_size: usize,
@@ -315,17 +318,9 @@ pub const Error = gguf.Error || kernels.Error || ops.Error || error{
     InvalidToken,
 };
 
-const LayerKind = enum { conv, full, sliding };
-
-fn layerKind(index: usize) LayerKind {
-    if (index == 0 or index % 2 == 1) return .conv;
-    return if (index % 4 == 0) .sliding else .full;
-}
-
 fn validatePattern(counts: []const i32, sliding: []const u8) Error!void {
     if (counts.len != block_count or sliding.len != block_count) return error.InvalidMetadata;
-    for (counts, sliding, 0..) |count, flag, i| {
-        const kind = layerKind(i);
+    for (counts, sliding, spec.layers) |count, flag, kind| {
         const expected: i32 = if (kind == .conv) 0 else kv_heads;
         if (count != expected or flag != @intFromBool(kind == .sliding)) return error.InvalidMetadata;
     }
@@ -347,7 +342,7 @@ fn requireArray(file: *const gguf.Model, key: []const u8) Error!gguf.Array {
     return value.array;
 }
 
-fn validateMetadata(file: *const gguf.Model) Error!void {
+fn validateMetadata(file: *const gguf.Model) Error!tensor.DataType {
     try requireU32(file, "lfm3.block_count", block_count);
     try requireU32(file, "lfm3.context_length", context_length);
     try requireU32(file, "lfm3.embedding_length", width);
@@ -360,7 +355,7 @@ fn validateMetadata(file: *const gguf.Model) Error!void {
     try requireU32(file, "lfm3.rope.dimension_count", head_dim);
     try requireF32(file, "lfm3.rope.freq_base", full_rope.theta);
     try requireF32(file, "lfm3.rope.freq_base_swa", sliding_rope.theta);
-    try requireF32(file, "lfm3.attention.layer_norm_rms_epsilon", 1e-5);
+    try requireF32(file, "lfm3.attention.layer_norm_rms_epsilon", spec.norm_eps);
     if (file.metadata("lfm3.attention.causal")) |causal| {
         if (causal != .boolean or !causal.boolean) return error.InvalidMetadata;
     }
@@ -370,6 +365,8 @@ fn validateMetadata(file: *const gguf.Model) Error!void {
     const sliding = try requireArray(file, "lfm3.attention.sliding_window_pattern");
     if (counts != .int32 or sliding != .boolean) return error.InvalidMetadata;
     try validatePattern(counts.int32, sliding.boolean);
+    try chat_templates.validateBackbone(file);
+    return omni.validateHeader(file, &.{});
 }
 
 // The loader requires little-endian data and at least 8-byte tensor alignment.
@@ -439,33 +436,30 @@ const Layer = struct {
 
 const Loader = struct {
     file: *const gguf.Model,
+    dtype: tensor.DataType,
     block: ?usize = null,
     bound: usize = 0,
 
-    fn weight(self: *Loader, comptime name: []const u8, dims: []const u64) Error!tensor.TensorView {
+    fn weight(self: *Loader, comptime recipe: omni.Tensor) Error!tensor.TensorView {
         var buffer: [64]u8 = undefined;
         const key = if (self.block) |i|
-            std.fmt.bufPrint(&buffer, "blk.{d}." ++ name ++ ".weight", .{i}) catch unreachable
+            std.fmt.bufPrint(&buffer, spec.block_prefix ++ "{d}." ++ recipe.name, .{i}) catch unreachable
         else
-            name ++ ".weight";
+            recipe.name;
         const view = self.file.findTensor(key) orelse return error.MissingTensor;
-        if (!std.mem.eql(u64, view.dims, dims)) return error.TensorMismatch;
+        if (view.dtype != recipe.dtype(self.dtype) or !std.mem.eql(u64, view.dims, recipe.dims)) return error.TensorMismatch;
         self.bound += 1;
         return view;
     }
 
-    fn matrix(self: *Loader, comptime name: []const u8, rows: usize, columns: usize) Error!Matrix {
-        // GGML's first dimension is the contiguous (input) dimension.
-        const view = try self.weight(name, &.{ columns, rows });
-        switch (view.dtype) {
-            .F32, .Q4_0, .Q6_K, .Q8_0 => return .{ .dtype = view.dtype, .data = view.data },
-            else => return error.TensorMismatch,
-        }
+    fn matrix(self: *Loader, comptime recipe: omni.Tensor) Error!Matrix {
+        const view = try self.weight(recipe);
+        return .{ .dtype = view.dtype, .data = view.data };
     }
 
-    fn fixed(self: *Loader, comptime name: []const u8, dims: []const u64) Error![]const f32 {
-        const view = try self.weight(name, dims);
-        if (view.dtype != .F32) return error.TensorMismatch;
+    fn fixed(self: *Loader, comptime recipe: omni.Tensor) Error![]const f32 {
+        if (recipe.storage != .fixed) @compileError("expected F32 tensor");
+        const view = try self.weight(recipe);
         const values = floats(view.data);
         for (values) |value| if (!std.math.isFinite(value)) return error.NonFinite;
         return values;
@@ -473,27 +467,28 @@ const Loader = struct {
 
     fn layer(self: *Loader, index: usize) Error!Layer {
         self.block = index;
-        const kind = layerKind(index);
+        const kind = spec.layers[index];
+        const weights = spec.block;
         return .{
-            .attn_norm = try self.fixed("attn_norm", &.{width}),
-            .post_attention_norm = try self.fixed("post_attention_norm", &.{width}),
-            .ffn_norm = try self.fixed("ffn_norm", &.{width}),
-            .post_ffw_norm = try self.fixed("post_ffw_norm", &.{width}),
-            .ffn_gate = try self.matrix("ffn_gate", ffn_width, width),
-            .ffn_up = try self.matrix("ffn_up", ffn_width, width),
-            .ffn_down = try self.matrix("ffn_down", width, ffn_width),
+            .attn_norm = try self.fixed(weights.attn_norm),
+            .post_attention_norm = try self.fixed(weights.post_attention_norm),
+            .ffn_norm = try self.fixed(weights.ffn_norm),
+            .post_ffw_norm = try self.fixed(weights.post_ffw_norm),
+            .ffn_gate = try self.matrix(weights.ffn_gate),
+            .ffn_up = try self.matrix(weights.ffn_up),
+            .ffn_down = try self.matrix(weights.ffn_down),
             .op = if (kind == .conv) .{ .conv = .{
-                .input = try self.matrix("shortconv.in_proj", 3 * width, width),
-                .kernel = try self.fixed("shortconv.conv", &.{ taps, width }),
-                .output = try self.matrix("shortconv.out_proj", width, width),
+                .input = try self.matrix(weights.shortconv_in_proj),
+                .kernel = try self.fixed(weights.shortconv_conv),
+                .output = try self.matrix(weights.shortconv_out_proj),
             } } else .{ .attention = .{
-                .q = try self.matrix("attn_q", heads * head_dim, width),
-                .k = try self.matrix("attn_k", kv_width, width),
-                .v = try self.matrix("attn_v", kv_width, width),
-                .gate = try self.matrix("attn_gate", heads, width),
-                .output = try self.matrix("attn_output", width, heads * head_dim),
-                .q_norm = try self.fixed("attn_q_norm", &.{head_dim}),
-                .k_norm = try self.fixed("attn_k_norm", &.{head_dim}),
+                .q = try self.matrix(weights.attn_q),
+                .k = try self.matrix(weights.attn_k),
+                .v = try self.matrix(weights.attn_v),
+                .gate = try self.matrix(weights.attn_gate),
+                .output = try self.matrix(weights.attn_output),
+                .q_norm = try self.fixed(weights.attn_q_norm),
+                .k_norm = try self.fixed(weights.attn_k_norm),
                 .window = if (kind == .sliding) sliding_window else null,
             } },
         };
@@ -518,13 +513,12 @@ pub const Model = struct {
         var model: Model = undefined;
         model.file = try gguf.Model.load(allocator, io, path, checked);
         errdefer model.file.deinit();
-        try validateMetadata(&model.file);
-        var loader: Loader = .{ .file = &model.file };
-        model.token_embd = try loader.matrix("token_embd", vocab_size, width);
-        model.output_norm = try loader.fixed("output_norm", &.{width});
-        const factors = try loader.fixed("rope_freqs", &.{pairs});
+        var loader: Loader = .{ .file = &model.file, .dtype = try validateMetadata(&model.file) };
+        model.token_embd = try loader.matrix(spec.weights.token_embd);
+        model.output_norm = try loader.fixed(spec.weights.output_norm);
+        const factors = try loader.fixed(spec.weights.rope_freqs);
         for (factors, 0..) |factor, i| {
-            const expected: f32 = if (i < active_pairs) 1 else 1e30;
+            const expected: f32 = if (i < active_pairs) 1 else spec.masked_rope_factor;
             if (factor != expected) return error.TensorMismatch;
         }
         for (&model.layers, 0..) |*layer, i| layer.* = try loader.layer(i);
@@ -562,14 +556,14 @@ const Scratch = struct {
     full: [pairs]ops.Rope.Phase,
     sliding: [pairs]ops.Rope.Phase,
     work: union {
-        conv: struct { bcx: [3 * width]f32, y: [width]f32 },
+        conv: struct { bcx: [spec.conv_width]f32, y: [width]f32 },
         attention: struct {
-            q: [heads * head_dim]f32,
+            q: [width]f32,
             k: [kv_width]f32,
             v: [kv_width]f32,
             gate: [heads]f32,
             scores: [max_seq]f32,
-            attended: [heads * head_dim]f32,
+            attended: [width]f32,
         },
         ffn: struct { up: [ffn_width]f32, gate: [ffn_width]f32 },
     },

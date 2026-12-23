@@ -640,22 +640,26 @@ pub fn build(b: *std.Build) void {
     const engine_bench_step = b.step("bench-engine", "Run engine CPU microbenchmarks");
     engine_bench_step.dependOn(&engine_bench_run.step);
 
+    // Linux FastRPC is loaded at runtime through libc, only for --q8-npu.
+    const omni_dynamic_libc = target.result.os.tag == .linux;
     const omni_bench_mod = b.createModule(.{
         .root_source_file = b.path("src/engine/omni_bench.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = if (omni_dynamic_libc) true else null,
     });
     omni_bench_mod.addImport("engine", engine_mod);
     const omni_bench_exe = b.addExecutable(.{
         .name = "omni-bench",
         .root_module = omni_bench_mod,
+        .linkage = if (omni_dynamic_libc) .dynamic else null,
         .use_llvm = engine_llvm,
         .use_lld = engine_llvm,
     });
     const omni_bench_run = b.addRunArtifact(omni_bench_exe);
     omni_bench_run.addPassthruArgs();
     omni_bench_run.stdio = .inherit;
-    const omni_bench_step = b.step("bench-omni", "Run LFM3-Omni CPU stage benchmarks (env: HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ, HOME_LFM3_TOKENIZER)");
+    const omni_bench_step = b.step("bench-omni", "Run LFM3-Omni CPU or --q8-npu benchmarks (env: HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ, HOME_LFM3_TOKENIZER)");
     omni_bench_step.dependOn(&omni_bench_run.step);
 
     // dnsd shares one module instance per source file across executables and

@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Offline LFM3-Omni stage comparisons (Python 3.11+).
+
+Export HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and HOME_LFM3_TOKENIZER as
+absolute local paths. Run the first command on each revision, changing the
+output filename to after.json for the second run. Keep hardware, CPU affinity,
+model files and build options fixed. Omit --no-placement to test placement.
+
+    zig build bench-omni -Doptimize=ReleaseFast -- --json --no-placement --threads 4 --warmup 1 --iterations 3 > before.json
+    python3 tools/ai/bench_compare.py record-llama --llama-bench /path/to/llama-bench --backbone "$HOME_LFM3_BACKBONE" -o llama.json
+    python3 tools/ai/bench_compare.py compare before.json after.json --llama llama.json --markdown report.md --json report.json
+
+The reference uses llama-bench's synthetic token IDs, matching the native
+prefill length and decode context length, not token contents. Optional mtmd
+and TTS measurements include process startup and loading. They are NOT
+compared to isolated encoder, depth or codec stages. See record-llama -h.
+
+Offline checks: python3 -B -m doctest tools/ai/bench_compare.py
+
+>>> def run(ns, engine='native'):
+...     return dict(schema_version=1, engine=engine, backend='cpu', threads=4,
+...                 placement_requested='default', placement_applied='default',
+...                 iterations=3, warmup=1, models={'lfm3_text': {'dtype': 'Q4_0'}},
+...                 stages=[dict(name='lfm3_text_prefill', status='measured',
+...                              median_ns=ns, model='lfm3_text', metrics={'tokens': 9})],
+...                 summary=dict(measured=1, skipped=0, statistic='median'))
+>>> base, new, ref = run(120), run(60), run(90, 'llama.cpp')
+>>> row = compare(base, new, ref)['stages'][0]
+>>> row['baseline_speedup'], row['llama_speedup'], row['change_pct'], row['regression']
+(2.0, 1.5, -50.0, False)
+>>> compare(new, base)['summary']['regressions']
+['lfm3_text_prefill']
+>>> ref['stages'].append(dict(name='llama_tts_process', status='skipped', reason='no TTS'))
+>>> ref['summary']['skipped'] = 1
+>>> ref['stages'][0]['metrics']['tokens'] = 512
+>>> result = compare(base, new, ref)
+>>> result['stages'][0]['llama_speedup'] is None
+True
+>>> result['stages'][1]['missing']
+{'baseline': 'absent', 'candidate': 'absent', 'llama': 'skipped: no TTS'}
+>>> 'metrics differ' in markdown(result) and 'skipped: no TTS' in markdown(result)
+True
+>>> new['models']['lfm3_text']['dtype'] = 'Q8_0'
+>>> compare(base, new)['stages'][0]['baseline_speedup'] is None
+True
+>>> compare(base, run(0))
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid lfm3_text_prefill.median_ns
+>>> compare(base, dict(new, schema_version=True))
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid schema_version
+>>> compare(base, dict(new, stages=new['stages'] * 2))
+Traceback (most recent call last):
+...
+ValueError: candidate: duplicate stage lfm3_text_prefill
+>>> compare(base, dict(new, summary=dict(measured=2, skipped=0, statistic='median')))
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid summary
+>>> raw = [dict(n_prompt=0, n_gen=1, n_depth=9, n_threads=4, n_gpu_layers=0,
+...             samples_ns=[900, 12, 15], model_type='lfm3 2B Q8_0')]
+>>> llama_sample(raw, (0, 1, 9), threads=4, warmup=1, iterations=2)
+(13, 'lfm3 2B Q8_0')
+>>> llama_sample(raw, (0, 1, 0), threads=4, warmup=1, iterations=2)
+Traceback (most recent call last):
+...
+ValueError: llama-bench: unexpected n_depth
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def integer(value, minimum=0):
+    return type(value) is int and minimum <= value < 2**64
+
+
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate(run, label):
+    """Validate schema v1 and index unique stages, retaining explicit skips."""
+    def require(ok, field):
+        if not ok:
+            raise ValueError(f"{label}: invalid {field}")
+
+    require(isinstance(run, dict), "record")
+    require(integer(run.get("schema_version")) and run["schema_version"] == 1, "schema_version")
+    require(run.get("engine") == ("llama.cpp" if label == "llama" else "native"), "engine")
+    for key in ("backend", "placement_requested", "placement_applied"):
+        require(text(run.get(key)), key)
+    for key in ("threads", "iterations", "warmup"):
+        require(integer(run.get(key), 0 if key == "warmup" else 1), key)
+    require(isinstance(run.get("models"), dict), "models")
+    for name, info in run["models"].items():
+        require(text(name) and isinstance(info, dict), "models")
+        require(integer(info.get("load_ns", 0)), f"{name}.load_ns")
+        if name != "tokenizer":
+            require(text(info.get("dtype")), f"{name}.dtype")
+
+    require(isinstance(run.get("stages"), list) and run["stages"], "stages")
+    stages = {}
+    measured = 0
+    for stage in run["stages"]:
+        require(isinstance(stage, dict) and text(stage.get("name")), "stage name")
+        name = stage["name"]
+        if name in stages:
+            raise ValueError(f"{label}: duplicate stage {name}")
+        stages[name] = stage
+        if stage.get("status") == "skipped":
+            require(text(stage.get("reason")) and "median_ns" not in stage, f"{name}.skip")
+            continue
+        require(stage.get("status") == "measured", f"{name}.status")
+        require(integer(stage.get("median_ns"), 1), f"{name}.median_ns")
+        require(integer(stage.get("rss_bytes", 0)), f"{name}.rss_bytes")
+        if "model" in stage:
+            require(text(stage["model"]) and stage["model"] in run["models"], f"{name}.model")
+        metrics = stage.get("metrics")
+        require(isinstance(metrics, dict) and metrics, f"{name}.metrics")
+        for key, value in metrics.items():
+            require(text(key) and (integer(value) or text(value) or
+                                   (key == "flush" and type(value) is bool)), f"{name}.{key}")
+        if name in ("lfm3_text_prefill", "lfm3_text_decode"):
+            require(stage.get("model") == "lfm3_text", f"{name}.model")
+            require(integer(metrics.get("tokens"), 1), f"{name}.tokens")
+            if name == "lfm3_text_decode":
+                require(integer(metrics.get("context_tokens")), f"{name}.context_tokens")
+        measured += 1
+    summary = run.get("summary")
+    require(isinstance(summary, dict) and summary.get("statistic") == "median" and
+            integer(summary.get("measured")) and summary["measured"] == measured and
+            integer(summary.get("skipped")) and summary["skipped"] == len(stages) - measured,
+            "summary")
+    return stages
+
+
+def compare(baseline, candidate, llama=None):
+    """Speedups are reference time / candidate time; never divide unmatched work."""
+    runs = {"baseline": baseline, "candidate": candidate}
+    if llama is not None:
+        runs["llama"] = llama
+    indices = {label: validate(run, label) for label, run in runs.items()}
+    names = dict.fromkeys(name for stages in indices.values() for name in stages)
+    rows = []
+    for name in names:
+        times, workloads, missing, unmatched = {}, {}, {}, {}
+        for label, stages in indices.items():
+            stage = stages.get(name)
+            if stage is None:
+                missing[label] = "absent"
+            elif stage["status"] == "skipped":
+                missing[label] = "skipped: " + stage["reason"]
+            else:
+                times[label] = stage["median_ns"]
+                model = stage.get("model")
+                workloads[label] = dict(metrics=stage["metrics"], model=model,
+                                        dtype=runs[label]["models"].get(model, {}).get("dtype"))
+
+        speedups = {}
+        if "candidate" in times:
+            for label in ("baseline", "llama"):
+                if label not in times:
+                    continue
+                differences = [key for key, value in workloads[label].items()
+                               if value != workloads["candidate"][key]]
+                if differences:
+                    unmatched[label] = ", ".join(differences) + " differ from candidate"
+                else:
+                    speedups[label] = times[label] / times["candidate"]
+        change = None
+        if "baseline" in speedups:
+            change = 100 * (times["candidate"] - times["baseline"]) / times["baseline"]
+        rows.append(dict(name=name, baseline_ns=times.get("baseline"),
+                         candidate_ns=times.get("candidate"), llama_ns=times.get("llama"),
+                         baseline_speedup=speedups.get("baseline"), llama_speedup=speedups.get("llama"),
+                         change_pct=change, regression=None if change is None else change > 0,
+                         workloads=workloads, missing=missing, unmatched=unmatched))
+
+    return dict(schema_version=1,
+                runs={label: {k: v for k, v in run.items() if k != "stages"} for label, run in runs.items()},
+                stages=rows,
+                summary=dict(regressions=[row["name"] for row in rows if row["regression"]],
+                             unmatched=[row["name"] for row in rows if row["missing"] or row["unmatched"]]))
+
+
+def markdown(report):
+    def cell(value):
+        return " ".join(str(value).splitlines()).replace("|", r"\|")
+
+    def number(value, spec="", unit=""):
+        return "—" if value is None else format(value, spec) + unit
+
+    lines = ["# Omni stage benchmark", "",
+             "Median nanoseconds; speedup = reference / candidate (>1 is faster). "
+             "Change is candidate latency relative to baseline. Any increase is a regression.", ""]
+    for label, run in report["runs"].items():
+        models = ", ".join(f"{key}={info['dtype']}" for key, info in run["models"].items() if "dtype" in info)
+        lines.append(cell(f"- {label}: {run['engine']} {run['backend']}, {run['threads']} threads, "
+                          f"placement {run['placement_requested']} → {run['placement_applied']}, "
+                          f"warmup {run['warmup']}, iterations {run['iterations']}"
+                          + (f", {models}" if models else "")))
+    if "llama" in report["runs"]:
+        lines.extend(["", "llama-bench uses synthetic token IDs. Process timings include startup and model loading."])
+    lines.extend(["", "| Stage | Baseline ns | Candidate ns | llama.cpp ns | Baseline / candidate | Change | llama.cpp / candidate | Notes |",
+                  "|---|---:|---:|---:|---:|---:|---:|---|"])
+    for row in report["stages"]:
+        notes = ["**regression**"] if row["regression"] else []
+        for group in ("missing", "unmatched"):
+            notes.extend(f"{label}: {reason}" for label, reason in row[group].items())
+        cells = [row["name"], number(row["baseline_ns"]), number(row["candidate_ns"]),
+                 number(row["llama_ns"]), number(row["baseline_speedup"], ".3f", "x"),
+                 number(row["change_pct"], "+.2f", "%"), number(row["llama_speedup"], ".3f", "x"),
+                 "; ".join(notes)]
+        lines.append("| " + " | ".join(map(cell, cells)) + " |")
+    summary = report["summary"]
+    lines.extend(["", f"Regressions: {len(summary['regressions'])}. "
+                  f"Stages with missing or unmatched measurements: {len(summary['unmatched'])}."])
+    return "\n".join(lines) + "\n"
+
+
+def median_ns(samples, warmup, iterations):
+    """Match the native integer midpoint, without converting nanoseconds to float."""
+    if (not isinstance(samples, list) or len(samples) != warmup + iterations or
+            not all(integer(ns, 1) for ns in samples)):
+        raise ValueError("invalid or incomplete timing samples")
+    measured = sorted(samples[warmup:])
+    return (measured[(iterations - 1) // 2] + measured[iterations // 2]) // 2
+
+
+def llama_sample(raw, shape, threads, warmup, iterations):
+    if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict):
+        raise ValueError("llama-bench: expected one JSON result")
+    row = raw[0]
+    for key, expected in zip(("n_prompt", "n_gen", "n_depth", "n_threads", "n_gpu_layers"),
+                             (*shape, threads, 0), strict=True):
+        if not integer(row.get(key)) or row[key] != expected:
+            raise ValueError(f"llama-bench: unexpected {key}")
+    model = row.get("model_type")
+    if not text(model) or not model.lower().startswith("lfm3 "):
+        raise ValueError("llama-bench: expected LFM3 model_type")
+    return median_ns(row.get("samples_ns"), warmup, iterations), model
+
+
+def record_llama(args):
+    """Execute local binaries directly. Never relay CLI model output or prompts."""
+    if not (1 <= args.iterations <= 65535 and 0 <= args.warmup <= 65535 and
+            1 <= args.threads <= 65535 and args.timeout > 0):
+        raise ValueError("invalid threads, warmup, iterations or timeout")
+    if bool(args.llama_mtmd_cli) != bool(args.audio):
+        raise ValueError("--llama-mtmd-cli and --audio must be supplied together")
+    if (args.llama_mtmd_cli or args.llama_tts) and not args.mmproj:
+        raise ValueError("--mmproj required for audio or speech")
+
+    # Ignore ambient llama.cpp download, server, device and model options.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("LLAMA_ARG_") and k != "MTMD_BACKEND_DEVICE"}
+
+    def invoke(command, capture=False):
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env, timeout=args.timeout,
+                                    stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"{command[0].name} timed out") from None
+        if result.returncode:
+            raise ValueError(f"{command[0].name} exited with status {result.returncode}")
+        return result.stdout
+
+    threads = args.threads
+    count = args.warmup + args.iterations
+    common = ["-m", args.backbone, "-t", str(threads), "-ngl", "0", "-dev", "none"]
+    stages = []
+    model_type = None
+    # Separate invocations: -d populates the KV cache outside the decode timer.
+    # Discard full repetitions rather than llama-bench's partial warmup.
+    for name, shape in (("lfm3_text_prefill", (9, 0, 0)), ("lfm3_text_decode", (0, 1, 9))):
+        prompt, generated, depth = shape
+        command = [args.llama_bench, *common, "--no-warmup", "-o", "json", "-r", str(count),
+                   "-p", str(prompt), "-n", str(generated), "-d", str(depth)]
+        raw = json.loads(invoke(command, capture=True))
+        ns, model = llama_sample(raw, shape, threads, args.warmup, args.iterations)
+        if model_type is not None and model_type != model:
+            raise ValueError("llama-bench: model_type changed between measurements")
+        model_type = model
+        metrics = dict(tokens=prompt) if prompt else dict(tokens=generated, context_tokens=depth)
+        stages.append(dict(name=name, status="measured", model="lfm3_text", median_ns=ns, metrics=metrics))
+
+    def process(name, command, metrics, output=None):
+        samples = []
+        for _ in range(count):
+            start = time.perf_counter_ns()
+            invoke(command)
+            samples.append(time.perf_counter_ns() - start)
+            if output is not None:
+                if not output.is_file() or output.stat().st_size <= 44:
+                    raise ValueError("llama-tts: no audio output")
+                output.unlink()
+        stages.append(dict(name=name, status="measured", metrics=metrics,
+                           median_ns=median_ns(samples, args.warmup, args.iterations)))
+
+    media = [*common, "--offline", "--mmproj", args.mmproj, "--no-mmproj-offload", "--seed", "1"]
+    if args.llama_mtmd_cli:
+        process("llama_mtmd_process", [args.llama_mtmd_cli, *media, "--audio", args.audio,
+                                       "-p", "Transcris cet audio.", "-n", "1"],
+                dict(scope="process", max_tokens=1))
+    else:
+        stages.append(dict(name="llama_mtmd_process", status="skipped", reason="--llama-mtmd-cli not set"))
+    if args.llama_tts:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "speech.wav"
+            process("llama_tts_process", [args.llama_tts, *media, "--tts-lang", "fr",
+                                          "-p", "Allume la liseuse du salon.", "-n", "24", "--output", output],
+                    dict(scope="process", max_frames=24), output)
+    else:
+        stages.append(dict(name="llama_tts_process", status="skipped", reason="--llama-tts not set"))
+    measured = sum(stage["status"] == "measured" for stage in stages)
+    run = dict(schema_version=1, engine="llama.cpp", backend="cpu", threads=threads,
+               placement_requested="default", placement_applied="default",
+               warmup=args.warmup, iterations=args.iterations,
+               models={"lfm3_text": dict(dtype=model_type.split()[-1], model_type=model_type)},
+               stages=stages, summary=dict(statistic="median", measured=measured, skipped=len(stages) - measured))
+    validate(run, "llama")
+    return run
+
+
+def local_file(value):
+    path = Path(value).absolute()
+    if not path.is_file() or "," in str(path):
+        raise argparse.ArgumentTypeError("expected one local file (no commas)")
+    return path
+
+
+def emit(path, content):
+    if path == "-":
+        sys.stdout.write(content)
+    else:
+        Path(path).write_text(content, encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare offline Omni stage benchmarks. See the module docstring for native commands.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    cmp = commands.add_parser("compare", help="compare two native records and optionally a llama.cpp record")
+    cmp.add_argument("baseline", type=Path)
+    cmp.add_argument("candidate", type=Path)
+    cmp.add_argument("--llama", type=Path, help="record-llama JSON, not raw llama-bench output")
+    cmp.add_argument("--markdown", metavar="PATH", help="Markdown output (- for stdout, default if no outputs given)")
+    cmp.add_argument("--json", metavar="PATH", help="JSON comparison output (- for stdout)")
+    rec = commands.add_parser("record-llama", help="record CPU timings with local llama.cpp binaries")
+    rec.add_argument("--llama-bench", type=local_file, required=True)
+    rec.add_argument("--backbone", type=local_file, required=True)
+    rec.add_argument("--mmproj", type=local_file, help="required for either optional CLI")
+    rec.add_argument("--llama-mtmd-cli", type=local_file, help="also measure audio CLI process time")
+    rec.add_argument("--audio", type=local_file, help="synthetic audio fixture for --llama-mtmd-cli")
+    rec.add_argument("--llama-tts", type=local_file, help="also measure French TTS CLI process time")
+    rec.add_argument("--threads", type=int, default=4)
+    rec.add_argument("--warmup", type=int, default=1)
+    rec.add_argument("--iterations", type=int, default=3)
+    rec.add_argument("--timeout", type=int, default=300, help="per-process timeout in seconds (default: 300)")
+    rec.add_argument("-o", "--output", default="-", help="record JSON path (default: stdout)")
+    args = parser.parse_args()
+    try:
+        if args.command == "record-llama":
+            emit(args.output, json.dumps(record_llama(args), indent=2, allow_nan=False) + "\n")
+        else:
+            if args.json is None and args.markdown is None:
+                args.markdown = "-"
+            elif args.json == args.markdown:
+                raise ValueError("use distinct JSON and Markdown destinations")
+            paths = [args.baseline, args.candidate]
+            if args.llama is not None:
+                paths.append(args.llama)
+            report = compare(*(json.loads(path.read_text(encoding="utf-8")) for path in paths))
+            if args.json is not None:
+                emit(args.json, json.dumps(report, indent=2, allow_nan=False) + "\n")
+            if args.markdown is not None:
+                emit(args.markdown, markdown(report))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

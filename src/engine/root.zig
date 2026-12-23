@@ -7,6 +7,8 @@ pub const quant = @import("quant.zig");
 pub const kernels = @import("kernels.zig");
 pub const ops = @import("ops.zig");
 pub const tokenizer = @import("tokenizer.zig");
+pub const chat_templates = @import("chat_templates.zig");
+pub const lfm3_omni_config = @import("lfm3_omni_config.zig");
 pub const lfm3_text = @import("lfm3_text.zig");
 pub const mel = @import("mel.zig");
 pub const lfm3_audio = @import("lfm3_audio.zig");
@@ -29,6 +31,8 @@ test {
     _ = kernels;
     _ = ops;
     _ = tokenizer;
+    _ = chat_templates;
+    _ = lfm3_omni_config;
     _ = lfm3_text;
     _ = mel;
     _ = lfm3_audio;

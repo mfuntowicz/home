@@ -3,6 +3,7 @@
 //! interruption, cancel the borrowed turn token; both model jobs and playback
 //! observe it. No model, pool, token or audio device is owned by this module.
 const std = @import("std");
+const spec = @import("lfm3_omni_config.zig").graph.depth;
 const depth = @import("lfm3_depth.zig");
 const codec = @import("liquid_codec.zig");
 const kernels = @import("kernels.zig");
@@ -252,10 +253,10 @@ pub const Error = depth.Error || codec.Error || error{ InvalidConfig, InvalidPla
 
 pub const Sampling = struct {
     /// Nonpositive temperatures are greedy. Zero top_k keeps the full vocabulary.
-    temperature: f32 = 0.4,
+    temperature: f32 = spec.temperature,
     top_k: usize = 0,
-    repeat_penalty: f32 = 1.2,
-    repeat_window: usize = 64,
+    repeat_penalty: f32 = spec.repeat_penalty,
+    repeat_window: usize = spec.repeat_window,
     max_frames: usize = codec.max_frames,
     seed: u64 = 0,
     /// A continued response needs the all-EOS embedding to resume in text.
@@ -579,9 +580,10 @@ pub const Session = struct {
             codes.* = @splat(-1);
             var mask: depth.Mask = @splat(0);
             // A pass sees all earlier groups, never its own partial reveals.
-            for (0..3) |pass| {
+            var offset: usize = 0;
+            for (spec.maskgit_schedule) |count| {
                 try self.depth_session.pass(h_state, codes, &mask, &self.storage.logits);
-                for (order[4 * pass ..][0..4]) |cb| {
+                for (order[offset..][0..count]) |cb| {
                     const row = &self.storage.logits[cb];
                     try self.history.penalize(cb, row, self.config.repeat_penalty);
                     const temp = self.config.temperature;
@@ -589,6 +591,7 @@ pub const Session = struct {
                     codes[cb] = choose(row, temp, self.config.top_k, draw, &self.storage.cdf);
                     mask[cb] = 1;
                 }
+                offset += count;
             }
             self.ended = normalizeEos(codes);
         }
