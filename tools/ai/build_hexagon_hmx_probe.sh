@@ -9,8 +9,9 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 out=${1:-"$root/zig-out/hexagon"}
 clang=${CLANG:-"$HOME/.local/llvm-hexagon/bin/clang"}
 zig=${ZIG:-"$HOME/.zig/latest/zig"}
-# The default build imports only QuRT's HVX lock pair. An HVX grant is
-# never a substitute for the separate, trusted HMX provider in hmx_probe.h.
+# The default build imports QuRT's HVX lock pair plus weak HAP/CRM runtime
+# symbols used by the DSP-side HMX probe. Missing HAP symbols fail closed.
+# HMX_CONTEXT_OBJ still links the legacy explicit provider for comparison.
 context=${HMX_CONTEXT_OBJ:-}
 if [ -n "$context" ] && { [ "${context#/}" = "$context" ] || [ ! -f "$context" ] || [ ! -r "$context" ]; }; then
     printf 'HMX_CONTEXT_OBJ must name a readable, absolute Hexagon PIC object\n' >&2
