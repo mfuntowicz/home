@@ -131,7 +131,7 @@ pub fn main(init: std.process.Init) !void {
     defer fixture.arena.deinit();
     for ([_]usize{ 1, 2, 3, 4, 6, 8 }) |threads| {
         var pool: Pool = undefined;
-        try pool.init(init.io, threads);
+        try pool.initConfig(init.io, .{ .threads = threads, .placement = .highest_capacity });
         defer pool.deinit();
         if (threads == 1) try measure(init.io, fixture, &pool, threads, .arena_fill);
         try measure(init.io, fixture, &pool, threads, .pool_fill);

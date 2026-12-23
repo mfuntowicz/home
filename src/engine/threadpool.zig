@@ -2,6 +2,7 @@
 //! other IDs are stable for the pool lifetime. Kernels own disjoint output
 //! ranges and may index caller-provided scratch by ID, never by tile order.
 const std = @import("std");
+const topology = @import("cpu_topology.zig");
 const Atomic = std.atomic.Value;
 
 pub const CancelError = error{ Cancelled, DeadlineExceeded };
@@ -48,6 +49,12 @@ pub fn runSerial(total: usize, grain: usize, ctx: *anyopaque, kernel: Kernel, ca
 
 pub const Pool = struct {
     pub const max_threads = 8;
+    pub const Placement = enum { default, highest_capacity };
+    pub const Config = struct {
+        threads: usize,
+        placement: Placement = .default,
+    };
+    const InitError = std.Thread.SpawnError || error{InvalidThreadCount};
 
     // Both futex words reserve their high bit for a possible sleeper.
     // Registering on the word itself closes the check-to-sleep race.
@@ -72,6 +79,7 @@ pub const Pool = struct {
     gate: std.Io.Mutex = .init,
     threads: [max_threads - 1]std.Thread = undefined,
     spawned: u32 = 0,
+    original_affinity: ?topology.Mask = null,
     stopping: bool = false,
     job: Job align(std.atomic.cache_line) = undefined,
     next: Atomic(usize) align(std.atomic.cache_line) = .init(0),
@@ -80,14 +88,26 @@ pub const Pool = struct {
 
     /// Keep this object at a stable address and io alive through deinit.
     /// thread_count includes the caller. A one-thread pool spawns nothing.
-    pub fn init(self: *Pool, io: std.Io, thread_count: usize) (std.Thread.SpawnError || error{InvalidThreadCount})!void {
-        if (thread_count == 0 or thread_count > max_threads) return error.InvalidThreadCount;
+    pub fn init(self: *Pool, io: std.Io, thread_count: usize) InitError!void {
+        return self.initConfig(io, .{ .threads = thread_count });
+    }
+
+    /// With placement, init, run and deinit must use the same caller thread.
+    /// Linux workers inherit that thread's affinity at creation.
+    pub fn initConfig(self: *Pool, io: std.Io, config: Config) InitError!void {
+        if (config.threads == 0 or config.threads > max_threads) return error.InvalidThreadCount;
         self.* = .{ .io = io };
         errdefer self.deinit();
-        for (1..thread_count) |id| {
+        if (config.placement == .highest_capacity)
+            self.original_affinity = topology.pinHighest(io, config.threads);
+        for (1..config.threads) |id| {
             self.threads[id - 1] = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ self, id });
             self.spawned += 1;
         }
+    }
+
+    pub fn placementApplied(self: *const Pool) bool {
+        return self.original_affinity != null;
     }
 
     /// Called by the owner, never from a kernel. Wait for any active job's
@@ -99,6 +119,10 @@ pub const Pool = struct {
         self.stopping = true;
         self.publish();
         for (self.threads[0..self.spawned]) |thread| thread.join();
+        if (self.original_affinity) |original| {
+            _ = topology.setAffinity(original);
+            self.original_affinity = null;
+        }
     }
 
     /// The caller reserves the first tile. All other tiles have the same
@@ -202,6 +226,38 @@ pub const Pool = struct {
         }
     }
 };
+
+test "Linux placement stays within the caller mask, is inherited by workers and restores on shutdown" {
+    const Probe = struct {
+        ready: std.Io.Event = .unset,
+        masks: [2]?topology.Mask = .{ null, null },
+
+        fn tile(raw: *anyopaque, id: usize, _: usize, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.masks[id] = topology.currentAffinity();
+            // Hold worker 0 on its reserved tile until worker 1 takes the other.
+            if (id == 0) self.ready.waitUncancelable(std.testing.io) else self.ready.set(std.testing.io);
+        }
+    };
+    const original = topology.currentAffinity() orelse return error.SkipZigTest;
+    const selected = topology.highestCapacity(std.testing.io, original, 2) orelse return error.SkipZigTest;
+    try std.testing.expect(selected.subsetOf(original));
+    try std.testing.expect(selected.count() > 0 and selected.count() <= 2);
+
+    var pool: Pool = undefined;
+    try pool.initConfig(std.testing.io, .{ .threads = 2, .placement = .highest_capacity });
+    {
+        defer pool.deinit();
+        if (!pool.placementApplied()) {
+            try std.testing.expectEqual(original, topology.currentAffinity().?);
+            return error.SkipZigTest;
+        }
+        var probe: Probe = .{};
+        try pool.run(2, 1, &probe, Probe.tile, null);
+        for (probe.masks) |mask| try std.testing.expectEqual(selected, mask.?);
+    }
+    try std.testing.expectEqual(original, topology.currentAffinity().?);
+}
 
 test "fixed tile boundaries and exactly-once writes survive repeated generations" {
     const Coverage = struct {

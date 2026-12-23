@@ -1,6 +1,7 @@
 pub const tensor = @import("tensor.zig");
 pub const gguf = @import("gguf.zig");
 pub const arena = @import("arena.zig");
+pub const cpu_topology = @import("cpu_topology.zig");
 pub const threadpool = @import("threadpool.zig");
 pub const quant = @import("quant.zig");
 pub const kernels = @import("kernels.zig");
@@ -22,6 +23,7 @@ test {
     _ = tensor;
     _ = gguf; // Registers gguf_tests.zig.
     _ = arena;
+    _ = cpu_topology;
     _ = threadpool;
     _ = quant;
     _ = kernels;

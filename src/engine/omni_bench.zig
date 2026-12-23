@@ -42,11 +42,16 @@ const Bench = struct {
         var args = try init.minimal.args.iterateAllocator(allocator);
         defer args.deinit();
         _ = args.next();
+        var placement: engine.threadpool.Pool.Placement = .highest_capacity;
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--help")) return self.line(
-                \\Options: --warmup N (1) --iterations N (3) --threads N (4)
+                \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement
                 \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
             , .{});
+            if (std.mem.eql(u8, arg, "--no-placement")) {
+                placement = .default;
+                continue;
+            }
             const option = if (std.mem.eql(u8, arg, "--warmup"))
                 &self.warmup
             else if (std.mem.eql(u8, arg, "--iterations"))
@@ -59,11 +64,14 @@ const Bench = struct {
             option.* = try std.fmt.parseInt(u16, value, 10);
         }
         if (self.iterations == 0) return error.InvalidIterations;
-        try self.pool.init(self.io, self.threads);
+        try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
         self.times = try allocator.alloc(u64, self.warmup + self.iterations);
         defer allocator.free(self.times);
-        try self.line("LFM3-Omni backend=cpu threads={d} warmup={d} iterations={d}", .{ self.threads, self.warmup, self.iterations });
+        try self.line("LFM3-Omni backend=cpu threads={d} warmup={d} iterations={d} placement={s}", .{
+            self.threads,                                                                                                   self.warmup, self.iterations,
+            if (self.pool.placementApplied()) "highest_capacity" else if (placement == .default) "default" else "fallback",
+        });
 
         // Each stage releases its own mapping before opening the next one.
         if (modelPath(init, "HOME_LFM3_TOKENIZER")) |path| {
