@@ -38,7 +38,23 @@ pub const Config = struct {
     pre_map: bool = false,
     /// Use native callback jobs only on drivers advertising async support.
     async_invoke: bool = false,
+    /// cDSP threads including the RPC thread. Auto (0) uses the advertised
+    /// HVX128 unit count clamped to 1..4. Explicit counts over the device
+    /// limit return UnsupportedShape; counts above 4 return InvalidShape
+    /// before opening. Scalar mode always uses one thread.
+    threads: u8 = 0,
 };
+
+const max_threads = 4;
+
+fn resolveThreads(requested: u8, mode: Mode, hvx_units: u32) Error!u8 {
+    if (requested > max_threads) return error.InvalidShape;
+    if (mode == .scalar) return 1;
+    if (requested == 0) return @intCast(std.math.clamp(hvx_units, 1, max_threads));
+    if (requested > hvx_units) return error.UnsupportedShape;
+    return requested;
+}
+
 pub const Capabilities = struct {
     unsigned_pd: bool,
     hvx128_units: u32,
@@ -52,7 +68,7 @@ const supported = builtin.os.tag == .linux and !builtin.single_threaded and
 const domain = 3;
 const uri = "file:///libhome_q8_skel.so?home_q8_skel_handle_invoke&_modver=1.0&_dom=cdsp";
 const product_sc = 0x02030100;
-const version = 3;
+const version = 4;
 const max_weights = 512 << 20;
 const max_floats = 16 << 20;
 const max_macs = 1 << 32;
@@ -69,6 +85,7 @@ const Request = extern struct {
     m: u32,
     k: u32,
     n: u32,
+    threads: u32,
 };
 const Reply = extern struct { version: u32, flags: u32, sequence: u32, status: u32 };
 const Unsigned = extern struct { domain: i32, enable: i32 };
@@ -83,7 +100,7 @@ const Descriptor = extern struct {
 };
 
 comptime {
-    if (@sizeOf(Request) != 24 or @sizeOf(Reply) != 16 or
+    if (@sizeOf(Request) != 28 or @sizeOf(Reply) != 16 or
         (supported and (@sizeOf(RemoteArg) != 16 or @sizeOf(Descriptor) != 32)))
         @compileError("invalid Q8 FastRPC ABI");
 }
@@ -375,6 +392,7 @@ const Worker = struct {
     mapping: ?Mapping = null,
     callbacks: ?Async = null,
     caps: Capabilities = undefined,
+    effective_threads: u8 = undefined,
     handle: u64 = 0,
     cache: Cache = .{},
     input: Buffer = .{},
@@ -422,9 +440,12 @@ const Worker = struct {
             .async_invoke = self.callbacks != null and self.api.query(9) != 0,
             .static_mapping = self.mapping != null,
         };
-        if (!self.caps.unsigned_pd or (self.config.mode == .hvx128 and self.caps.hvx128_units == 0) or
-            (self.config.async_invoke and !self.caps.async_invoke) or (self.config.pre_map and !self.caps.static_mapping))
-            return error.Unavailable;
+        if (!self.caps.unsigned_pd or (self.config.async_invoke and !self.caps.async_invoke) or
+            (self.config.pre_map and !self.caps.static_mapping)) return error.Unavailable;
+        self.effective_threads = try resolveThreads(self.config.threads, self.config.mode, self.caps.hvx128_units);
+        // An explicit over-cap request fails above, even for zero units.
+        // Auto cannot enable HVX on a device with no advertised support.
+        if (self.config.mode == .hvx128 and self.caps.hvx128_units == 0) return error.Unavailable;
         if (self.api.remote_handle64_open(uri, &self.handle) != 0) return error.Unavailable;
     }
 
@@ -533,6 +554,7 @@ pub const Backend = struct {
     busy: Atomic(bool) = .init(false),
 
     pub fn open(config: Config) Error!Backend {
+        if (config.threads > max_threads) return error.InvalidShape;
         if (!supported) return error.Unavailable;
         if (config.cache_bytes < page or config.cache_bytes > max_cache_bytes or
             config.timeout_ms == 0 or config.timeout_ms > 120_000) return error.InvalidShape;
@@ -552,6 +574,14 @@ pub const Backend = struct {
 
     pub fn supportsNative(self: *const Backend) bool {
         return if (self.worker) |w| w.config.mode != .scalar else true;
+    }
+
+    /// Effective cDSP HVX worker count resolved from Config.threads once
+    /// capabilities loaded: 1..4 for an open backend (scalar resolves to 1),
+    /// or 0 when no backend is open. The DSP clamps this further to the
+    /// number of 32-row tiles present in each request.
+    pub fn effectiveThreads(self: *const Backend) u8 {
+        return if (self.worker) |w| w.effective_threads else 0;
     }
 
     pub fn close(self: *Backend) Error!void {
@@ -655,6 +685,7 @@ pub const Backend = struct {
             .m = @intCast(shape.m),
             .k = @intCast(shape.k),
             .n = @intCast(shape.n),
+            .threads = w.effective_threads,
         };
         try self.submit(.invoke, timeout, cancel);
         if (cancel) |token| try token.check();
@@ -700,6 +731,7 @@ pub const Backend = struct {
             .m = @intCast(shape.m),
             .k = @intCast(shape.k),
             .n = @intCast(shape.n),
+            .threads = w.effective_threads,
         };
         try self.submit(.invoke, timeout, cancel);
         if (cancel) |token| try token.check();
@@ -893,4 +925,96 @@ test "weight identity includes both matrix axes but not batch width" {
     try std.testing.expect(key.eql(WeightKey.init(&data, .{ .m = 2, .k = 32, .n = 7 })));
     try std.testing.expect(!key.eql(WeightKey.init(&data, .{ .m = 1, .k = 64, .n = 1 })));
     try std.testing.expect(!key.eql(WeightKey.init(&other, s)));
+}
+
+test "Q8 thread resolution clamps auto, rejects over-cap and invalid counts" {
+    try std.testing.expectError(error.InvalidShape, Backend.open(.{ .threads = 5 }));
+    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(0, .scalar, 0));
+    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(4, .scalar, 1));
+    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(0, .hvx128, 1));
+    try std.testing.expectEqual(@as(u8, 2), try resolveThreads(0, .hvx128, 2));
+    try std.testing.expectEqual(@as(u8, 4), try resolveThreads(0, .hvx128, 8));
+    try std.testing.expectEqual(@as(u8, 2), try resolveThreads(2, .hvx128, 4));
+    try std.testing.expectEqual(@as(u8, 4), try resolveThreads(4, .hvx128, 4));
+    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(0, .hvx128, 0));
+    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(1, .hvx128, 4));
+    try std.testing.expectEqual(@as(u8, 3), try resolveThreads(3, .hvx128, 4));
+    try std.testing.expectError(error.UnsupportedShape, resolveThreads(1, .hvx128, 0));
+    try std.testing.expectError(error.UnsupportedShape, resolveThreads(3, .hvx128, 2));
+    try std.testing.expectError(error.UnsupportedShape, resolveThreads(4, .hvx128, 1));
+    try std.testing.expectError(error.InvalidShape, resolveThreads(5, .hvx128, 4));
+    try std.testing.expectError(error.InvalidShape, resolveThreads(255, .scalar, 4));
+}
+
+fn runThreadedShape(backend: *Backend, w: []const u8, shape: Shape, strict_out: []f32, native_out: []f32) !void {
+    var tokens: [native_max_tokens * 96]f32 = undefined;
+    const input = tokens[0 .. shape.n * shape.k];
+    for (input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
+    // Each mode compares only against its single-thread counterpart. Use
+    // the same fixture as [K,N] for strict and as [N,K] for native.
+    try backend.matmul(w, input, strict_out, shape);
+    var blocks: [3 * native_max_tokens * native_block_bytes]u8 align(4) = undefined;
+    const native_input = blocks[0..try nativeInputBytes(shape.k, shape.n)];
+    try packNativeInput(input, shape.n, native_input);
+    try backend.matmulNativeCancelable(w, native_input, native_out, shape, null);
+}
+
+fn checkThreadedParity(w: []const u8, k: usize, pre_map: bool) !void {
+    const m = 101;
+    const ns = [_]usize{ 1, 5, 16 };
+    var single_strict: [ns.len][m * 16]f32 = undefined;
+    var single_native: [ns.len][m * 16]f32 = undefined;
+    var backend = try Backend.open(.{ .pre_map = pre_map, .threads = 1 });
+    errdefer backend.close() catch {};
+    errdefer backend.clearWeights() catch {};
+    try std.testing.expectEqual(@as(u8, 1), backend.effectiveThreads());
+    const units = backend.capabilities().?.hvx128_units;
+    for (ns, 0..) |n, slot| {
+        const shape: Shape = .{ .m = m, .k = k, .n = n };
+        try runThreadedShape(&backend, w, shape, single_strict[slot][0 .. m * n], single_native[slot][0 .. m * n]);
+    }
+    try backend.clearWeights();
+    try backend.close();
+
+    // Also cover the non-power-of-two split when the device supports it.
+    for ([_]u8{ 3, 4 }) |threads| {
+        if (threads == 3 and units < 3) continue;
+        const config: Config = .{ .pre_map = pre_map, .threads = threads };
+        if (threads > units) {
+            backend = Backend.open(config) catch |err| {
+                try std.testing.expectEqual(error.UnsupportedShape, err);
+                return error.SkipZigTest;
+            };
+            return error.TestExpectedError;
+        }
+        backend = try Backend.open(config);
+        try std.testing.expectEqual(threads, backend.effectiveThreads());
+        var multi_strict: [m * 16]f32 = undefined;
+        var multi_native: [m * 16]f32 = undefined;
+        for (ns, 0..) |n, slot| {
+            const shape: Shape = .{ .m = m, .k = k, .n = n };
+            const strict = multi_strict[0 .. m * n];
+            const native = multi_native[0 .. m * n];
+            try runThreadedShape(&backend, w, shape, strict, native);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_strict[slot][0 .. m * n]), std.mem.sliceAsBytes(strict));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_native[slot][0 .. m * n]), std.mem.sliceAsBytes(native));
+        }
+        try backend.clearWeights();
+        try backend.close();
+    }
+}
+
+test "optional cDSP HVX threads=1 and threads=4 match bitwise on partial tiles" {
+    if (!supported) return error.SkipZigTest;
+    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
+    const pre_map = std.mem.eql(u8, mapping, "static");
+    var w: [101 * 3 * 34]u8 = undefined;
+    for (0..101 * 3) |b| {
+        const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
+        std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
+        for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
+    }
+    for ([_]usize{ 64, 96 }) |k| {
+        try checkThreadedParity(w[0 .. 101 * (k / 32) * 34], k, pre_map);
+    }
 }

@@ -13,9 +13,10 @@ typedef union {
 #define HOME_Q8_OPEN     0x00020001u
 #define HOME_Q8_CLOSE    0x01000010u
 #define HOME_Q8_PRODUCT  0x02030100u
-#define HOME_Q8_VERSION  3u
+#define HOME_Q8_VERSION  4u
 #define HOME_Q8_HVX128   1u
 #define HOME_Q8_NATIVE   2u
+#define HOME_Q8_MAX_THREADS 4u
 #define HOME_Q8_NATIVE_BLOCK_BYTES 36u
 #define HOME_Q8_MAX_WEIGHTS (512u << 20)
 #define HOME_Q8_MAX_FLOATS  (16u << 20)
@@ -32,9 +33,11 @@ typedef union {
  * consists of a 128-byte vector of binary32 scales and eight 128-byte
  * code vectors. Word j of vector 1+i/4 contains four consecutive signed
  * codes starting at K offset (i & ~3) for row j. Zero-pad partial tiles.
- * The v3 tag prevents older DSP images interpreting these as v1/v2 weights. */
+ * threads includes the RPC thread. HVX/native require 1..4 and use at most
+ * one worker per 32-row tile; scalar ignores this field. The v4 request is
+ * 28 bytes (not compatible with v3); the reply remains 16 bytes. */
 typedef struct {
-    uint32_t version, flags, sequence, m, k, n;
+    uint32_t version, flags, sequence, m, k, n, threads;
 } home_q8_request;
 
 typedef struct {

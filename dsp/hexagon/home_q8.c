@@ -8,15 +8,32 @@
 #endif
 extern int qurt_hvx_lock(int mode);
 extern int qurt_hvx_unlock(void);
+typedef unsigned int qurt_thread_t;
+typedef struct {
+    char name[16];
+    unsigned char tcb_partition;
+    unsigned char affinity;
+    unsigned short priority;
+    unsigned char asid;
+    unsigned char bus_priority;
+    unsigned short timetest_id;
+    unsigned int stack_size;
+    void *stack_addr;
+} qurt_thread_attr_t;
 _Static_assert(sizeof(remote_arg) == 8, "DSP remote_arg");
+_Static_assert(sizeof(qurt_thread_t) == 4, "QuRT thread id");
+_Static_assert(sizeof(qurt_thread_attr_t) == 32, "QuRT thread attributes");
+extern int qurt_thread_create(qurt_thread_t *tid, qurt_thread_attr_t *attr,
+                              void (*entry)(void *), void *arg);
+extern int qurt_thread_join(qurt_thread_t tid, int *status);
+#define QURT_ENOTHREAD 30
 #endif
 
-_Static_assert(sizeof(home_q8_request) == 24, "request ABI");
+_Static_assert(sizeof(home_q8_request) == 28, "request ABI");
 _Static_assert(sizeof(home_q8_reply) == 16, "reply ABI");
 _Static_assert(sizeof(float) == 4, "binary32");
 
-/* The service is stateless. No address from one invocation survives into
- * another, even when the host reuses the underlying DMA allocation. */
+/* Products do not cache any host buffer or DSP mapping between calls. */
 #define HOME_Q8_HANDLE 0x38514d48u
 #define INVALID 1
 
@@ -29,6 +46,19 @@ static int valid_buffer(remote_arg a, size_t size, size_t align) {
 static int overlaps(remote_arg a, remote_arg b) {
     uintptr_t x = (uintptr_t)a.buf.pv, y = (uintptr_t)b.buf.pv;
     return x <= y ? y - x < a.buf.nLen : x - y < b.buf.nLen;
+}
+
+/* Take each word once, before validation. In particular, a shared request
+ * must not be able to change the bounds or dispatch after the size checks.
+ * Scalar loads also avoid an out-of-line memcpy in the freestanding image. */
+static void snapshot_request(home_q8_request *dst, const volatile home_q8_request *src) {
+    dst->version = src->version;
+    dst->flags = src->flags;
+    dst->sequence = src->sequence;
+    dst->m = src->m;
+    dst->k = src->k;
+    dst->n = src->n;
+    dst->threads = src->threads;
 }
 
 static uint16_t read_scale(const uint8_t *p) {
@@ -52,7 +82,7 @@ static float read_f32_le(const uint8_t *p) {
 
 /* Independent scalar reference: strict (d * code) * X, ordered by K. */
 static int scalar(const home_q8_request *r, const uint8_t *w, const float *x, float *y) {
-    uint32_t blocks = r->k / 32;
+    uint32_t blocks = r->k >> 5;
     for (uint32_t row = 0; row < r->m; ++row) {
         for (uint32_t col = 0; col < r->n; ++col) {
             float sum = 0;
@@ -81,9 +111,11 @@ static inline HVX_Vector broadcast(float x) {
 
 static inline __attribute__((always_inline))
 int hvx_tile(const home_q8_request *r, const HVX_Vector *tiles,
-             const float *x, float *y, unsigned width) {
-    const uint32_t blocks = r->k / 32;
-    for (uint32_t row = 0; row < r->m; row += 32, tiles += blocks * 9) {
+             const float *x, float *y, unsigned width,
+             uint32_t row_begin, uint32_t row_end) {
+    const uint32_t blocks = r->k >> 5;
+    tiles += (size_t)(row_begin >> 5) * blocks * 9;
+    for (uint32_t row = row_begin; row < row_end; row += 32, tiles += blocks * 9) {
         const unsigned rows = r->m - row < 32 ? r->m - row : 32;
         /* Any non-finite scale has a larger absolute bit pattern than
          * every finite one. Check all lanes in the first RHS tile. */
@@ -133,9 +165,10 @@ int hvx_tile(const home_q8_request *r, const HVX_Vector *tiles,
 
 /* Keep all vector instructions (including spills) between lock and unlock. */
 static __attribute__((noinline))
-int hvx(const home_q8_request *r, const void *tiles, const float *x, float *y) {
-    if (r->n == 1) return hvx_tile(r, tiles, x, y, 1);
-    return hvx_tile(r, tiles, x, y, 4);
+int hvx(const home_q8_request *r, const void *tiles, const float *x, float *y,
+        uint32_t row_begin, uint32_t row_end) {
+    if (r->n == 1) return hvx_tile(r, tiles, x, y, 1, row_begin, row_end);
+    return hvx_tile(r, tiles, x, y, 4, row_begin, row_end);
 }
 
 /* Model-native integer dot: one signed int32 dot of 32 codes per row lane,
@@ -145,9 +178,11 @@ int hvx(const home_q8_request *r, const void *tiles, const float *x, float *y) {
 #define DEFINE_HVX_NATIVE(N)                                                   \
 static __attribute__((noinline))                                               \
 int hvx_native_##N(const home_q8_request *r, const HVX_Vector *tiles,         \
-                   const uint8_t *a, float *y) {                              \
-    const uint32_t blocks = r->k / 32;                                        \
-    for (uint32_t row = 0; row < r->m; row += 32, tiles += blocks * 9) {      \
+                   const uint8_t *a, float *y, uint32_t row_begin,            \
+                   uint32_t row_end) {                                        \
+    const uint32_t blocks = r->k >> 5;                                        \
+    tiles += (size_t)(row_begin >> 5) * blocks * 9;                           \
+    for (uint32_t row = row_begin; row < row_end; row += 32, tiles += blocks * 9) { \
         const unsigned rows = r->m - row < 32 ? r->m - row : 32;              \
         HVX_Vector sum[N];                                                    \
         _Pragma("clang loop unroll(full)")                                    \
@@ -200,45 +235,236 @@ DEFINE_HVX_NATIVE(15)
 DEFINE_HVX_NATIVE(16)
 
 static __attribute__((noinline))
-int hvx_native(const home_q8_request *r, const void *tiles, const uint8_t *a, float *y) {
+int hvx_native(const home_q8_request *r, const void *tiles, const uint8_t *a, float *y,
+               uint32_t row_begin, uint32_t row_end) {
     switch (r->n) {
-    case 1: return hvx_native_1(r, (const HVX_Vector *)tiles, a, y);
-    case 2: return hvx_native_2(r, (const HVX_Vector *)tiles, a, y);
-    case 3: return hvx_native_3(r, (const HVX_Vector *)tiles, a, y);
-    case 4: return hvx_native_4(r, (const HVX_Vector *)tiles, a, y);
-    case 5: return hvx_native_5(r, (const HVX_Vector *)tiles, a, y);
-    case 6: return hvx_native_6(r, (const HVX_Vector *)tiles, a, y);
-    case 7: return hvx_native_7(r, (const HVX_Vector *)tiles, a, y);
-    case 8: return hvx_native_8(r, (const HVX_Vector *)tiles, a, y);
-    case 9: return hvx_native_9(r, (const HVX_Vector *)tiles, a, y);
-    case 10: return hvx_native_10(r, (const HVX_Vector *)tiles, a, y);
-    case 11: return hvx_native_11(r, (const HVX_Vector *)tiles, a, y);
-    case 12: return hvx_native_12(r, (const HVX_Vector *)tiles, a, y);
-    case 13: return hvx_native_13(r, (const HVX_Vector *)tiles, a, y);
-    case 14: return hvx_native_14(r, (const HVX_Vector *)tiles, a, y);
-    case 15: return hvx_native_15(r, (const HVX_Vector *)tiles, a, y);
-    case 16: return hvx_native_16(r, (const HVX_Vector *)tiles, a, y);
+    case 1: return hvx_native_1(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 2: return hvx_native_2(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 3: return hvx_native_3(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 4: return hvx_native_4(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 5: return hvx_native_5(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 6: return hvx_native_6(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 7: return hvx_native_7(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 8: return hvx_native_8(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 9: return hvx_native_9(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 10: return hvx_native_10(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 11: return hvx_native_11(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 12: return hvx_native_12(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 13: return hvx_native_13(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 14: return hvx_native_14(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 15: return hvx_native_15(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
+    case 16: return hvx_native_16(r, (const HVX_Vector *)tiles, a, y, row_begin, row_end);
     default: return HOME_Q8_UNAVAILABLE;
     }
+}
+
+/* The RPC thread owns the last range. Each helper has a private stack and
+ * completion record; none borrows a descriptor on the RPC thread's stack. */
+#define HELPER_COUNT (HOME_Q8_MAX_THREADS - 1u)
+#define STACK_WORDS ((32u * 1024u) / sizeof(uint64_t))
+
+typedef struct {
+    uint32_t row_begin, row_end;
+    volatile int status, fatal, done;
+} home_q8_worker;
+
+static uint64_t worker_stacks[HELPER_COUNT][STACK_WORDS] __attribute__((aligned(128)));
+static struct {
+    home_q8_request request;
+    const void *volatile tiles;
+    const void *volatile input;
+    float *volatile output;
+    home_q8_worker workers[HELPER_COUNT];
+} pool;
+static volatile unsigned pool_busy __attribute__((aligned(128)));
+/* Only the RPC thread owning pool_busy can set this process-wide latch. */
+static volatile unsigned pool_poisoned __attribute__((aligned(128)));
+
+static inline void memory_barrier(void) {
+    __asm__ __volatile__("barrier" ::: "memory");
+}
+
+/* The host serializes products. Also guard the static stacks against a
+ * second RPC entry in the same PD. Attempt one atomic exchange with 1:
+ * either contention or a lost reservation fails closed, without spinning.
+ * A store of 1 over 1 cannot undo a concurrent release (it breaks the
+ * reservation). Materialize the store predicate before leaving the asm. */
+static int claim_pool(void) {
+    unsigned old, stored;
+    __asm__ __volatile__(
+        "%0 = memw_locked(%2)\n"
+        "memw_locked(%2,p0) = %3\n"
+        "%1 = mux(p0,#1,#0)\n"
+        : "=&r"(old), "=&r"(stored)
+        : "r"(&pool_busy), "r"(1u)
+        : "memory", "p0");
+    memory_barrier();
+    return stored && !old;
+}
+
+/* Keep both noinline HVX kernels and their spills inside the lock. Only a
+ * lock refusal is recoverable; an unlock or protocol failure fails the RPC. */
+static int run_range(const home_q8_request *r, const void *tiles,
+                     const void *input, float *y, uint32_t begin, uint32_t end,
+                     int *status) {
+    *status = HOME_Q8_UNAVAILABLE;
+    if (qurt_hvx_lock(1) != 0) return 0;
+    const int result = r->flags == HOME_Q8_HVX128
+        ? hvx(r, tiles, input, y, begin, end)
+        : hvx_native(r, tiles, input, y, begin, end);
+    if (qurt_hvx_unlock() != 0 || (unsigned)result > HOME_Q8_UNAVAILABLE) return INVALID;
+    *status = result;
+    return 0;
+}
+
+static void worker_main(void *arg) {
+    home_q8_worker *w = arg;
+    memory_barrier();
+    int status;
+    const int fatal = run_range(&pool.request, pool.tiles, pool.input, pool.output,
+                                w->row_begin, w->row_end, &status);
+    w->status = status;
+    w->fatal = fatal;
+    memory_barrier();
+    w->done = 1;
+    memory_barrier(); /* Publish done before QuRT retires the thread ID. */
+}
+
+static void init_worker_attr(qurt_thread_attr_t *attr, unsigned index) {
+    attr->name[0] = 'q';
+    attr->name[1] = '8';
+    attr->name[2] = '_';
+    attr->name[3] = 'w';
+    attr->name[4] = 'o';
+    attr->name[5] = 'r';
+    attr->name[6] = 'k';
+    attr->name[7] = 'e';
+    attr->name[8] = 'r';
+    attr->name[9] = '_';
+    attr->name[10] = (char)('0' + index);
+    attr->name[11] = 0;
+    attr->name[12] = 0;
+    attr->name[13] = 0;
+    attr->name[14] = 0;
+    attr->name[15] = 0;
+    attr->tcb_partition = 0;
+    attr->affinity = 0xff;
+    /* Ventuno's unsigned cDSP PD watchdog-resets at 255; 100 is known-good. */
+    attr->priority = 100;
+    attr->asid = 0;
+    attr->bus_priority = 255;
+    attr->timetest_id = 0xfffe;
+    attr->stack_size = sizeof worker_stacks[index];
+    attr->stack_addr = worker_stacks[index];
+}
+
+/* Internal boundary i is floor(i * tiles / workers). Adjacent ranges
+ * share that boundary, and tiles >= workers makes every range nonempty.
+ * The product fits in 32 bits (m <= HOME_Q8_MAX_FLOATS). For thirds use
+ * ceil(2^33 / 3), exact for uint32_t, without a runtime division helper. */
+static uint32_t tile_boundary(uint32_t tiles, unsigned workers, unsigned i) {
+    const uint32_t n = i * tiles;
+    if (workers == 2) return n >> 1;
+    if (workers == 3) return (uint32_t)(((uint64_t)n * 0xaaaaaaabu) >> 33);
+    return n >> 2;
+}
+
+static int hvx_parallel(const home_q8_request *r, const void *tiles,
+                        const void *input, float *y, uint32_t tile_count,
+                        unsigned workers, int *status_out) {
+    if (!claim_pool()) return INVALID;
+    snapshot_request(&pool.request, r);
+    pool.tiles = tiles;
+    pool.input = input;
+    pool.output = y;
+
+    qurt_thread_t tids[HELPER_COUNT];
+    unsigned spawned = 0;
+    uint32_t begin = 0;
+    int fatal = 0;
+    int status = HOME_Q8_UNAVAILABLE;
+    for (unsigned i = 0; i + 1 < workers; ++i) {
+        home_q8_worker *w = &pool.workers[i];
+        w->row_begin = begin;
+        begin = tile_boundary(tile_count, workers, i + 1) << 5;
+        w->row_end = begin;
+        w->done = 0;
+        memory_barrier();
+        qurt_thread_attr_t attr;
+        init_worker_attr(&attr, i);
+        if (qurt_thread_create(&tids[i], &attr, worker_main, w) != 0) {
+            fatal = 1;
+            break;
+        }
+        ++spawned;
+    }
+    if (!fatal) fatal = run_range(r, tiles, input, y, begin, r->m, &status);
+
+    int poisoned = 0;
+    for (unsigned i = 0; i < spawned; ++i) {
+        int exit_status;
+        /* Ventuno: 0 reaps a live helper, 30 means already exited, and
+         * 4 interrupts the wait. Retry even anomalous errors: done cannot
+         * rule out a live epilogue, and returning would let the host unmap
+         * DMA buffers. FastRPC timeout/abandon is the only deadline. */
+        int anomalous = 0;
+        for (;;) {
+            const int joined = qurt_thread_join(tids[i], &exit_status);
+            if (joined == 0 || joined == QURT_ENOTHREAD) break;
+            if (joined != 4) anomalous = 1;
+        }
+        home_q8_worker *w = &pool.workers[i];
+        memory_barrier();
+        if (anomalous || w->done != 1) {
+            poisoned = 1;
+            continue;
+        }
+        memory_barrier();
+        const int result = w->status;
+        if (w->fatal || (unsigned)result > HOME_Q8_UNAVAILABLE) fatal = 1;
+        /* Wire values are ordered OK < NONFINITE < UNAVAILABLE. */
+        else if (result > status) status = result;
+        /* Remove any spilled DMA addresses without emitting memset or
+         * using HVX on the now-unlocked RPC thread. */
+        volatile uint64_t *stack = worker_stacks[i];
+        for (size_t j = 0; j < STACK_WORDS; ++j) stack[j] = 0;
+    }
+    pool.tiles = 0;
+    pool.input = 0;
+    pool.output = 0;
+    if (poisoned) pool_poisoned = 1;
+    memory_barrier();
+    if (poisoned) return INVALID; /* Never release the quarantined stacks. */
+    pool_busy = 0;
+    if (fatal) return INVALID;
+    *status_out = status;
+    return 0;
 }
 #endif
 
 static int product(remote_arg *a) {
     if (!valid_buffer(a[0], sizeof(home_q8_request), 4)) return INVALID;
-    const home_q8_request req = *(const home_q8_request *)a[0].buf.pv;
-    if (req.version != HOME_Q8_VERSION || req.flags > HOME_Q8_NATIVE ||
-        !req.m || !req.n || !req.k || req.k % 32) return INVALID;
-    uint64_t blocks = (uint64_t)req.m * (req.k / 32);
-    uint64_t inputs = (uint64_t)req.k * req.n, outputs = (uint64_t)req.m * req.n;
-    uint64_t native_bytes = (uint64_t)(req.k / 32) * req.n * HOME_Q8_NATIVE_BLOCK_BYTES;
-    if (req.flags == HOME_Q8_NATIVE &&
-        (req.n > 16 || native_bytes > HOME_Q8_MAX_NATIVE_INPUT)) return INVALID;
+    home_q8_request request;
+    snapshot_request(&request, a[0].buf.pv);
+    const home_q8_request *req = &request;
+    if (req->version != HOME_Q8_VERSION || req->flags > HOME_Q8_NATIVE ||
+        !req->m || !req->n || !req->k || (req->k & 31u) ||
+        (req->flags && (!req->threads || req->threads > HOME_Q8_MAX_THREADS))) return INVALID;
+#ifdef __hexagon__
+    /* Reject even single-tile HVX/native calls before touching payloads. */
+    if (req->flags && pool_poisoned) return INVALID;
+#endif
+    uint64_t blocks = (uint64_t)req->m * (req->k >> 5);
+    uint64_t inputs = (uint64_t)req->k * req->n, outputs = (uint64_t)req->m * req->n;
+    uint64_t native_bytes = (uint64_t)(req->k >> 5) * req->n * HOME_Q8_NATIVE_BLOCK_BYTES;
+    if (req->flags == HOME_Q8_NATIVE &&
+        (req->n > 16 || native_bytes > HOME_Q8_MAX_NATIVE_INPUT)) return INVALID;
     if (blocks > HOME_Q8_MAX_WEIGHTS / 34 || inputs > HOME_Q8_MAX_FLOATS ||
-        outputs > HOME_Q8_MAX_FLOATS || blocks * 32 * req.n > HOME_Q8_MAX_MACS) return INVALID;
-    uint64_t padded_rows = (req.m + 31u) & ~31u;
-    uint64_t w_bytes = req.flags ? padded_rows * (req.k / 32) * 36 : 34 * blocks;
-    if (w_bytes > HOME_Q8_MAX_WEIGHTS || !valid_buffer(a[1], (size_t)w_bytes, req.flags ? 128 : 1) ||
-        !(req.flags == HOME_Q8_NATIVE
+        outputs > HOME_Q8_MAX_FLOATS || blocks * 32 * req->n > HOME_Q8_MAX_MACS) return INVALID;
+    uint64_t padded_rows = ((uint64_t)req->m + 31u) & ~(uint64_t)31u;
+    uint64_t w_bytes = req->flags ? padded_rows * (req->k >> 5) * 36 : 34 * blocks;
+    if (w_bytes > HOME_Q8_MAX_WEIGHTS || !valid_buffer(a[1], (size_t)w_bytes, req->flags ? 128 : 1) ||
+        !(req->flags == HOME_Q8_NATIVE
             ? valid_buffer(a[2], (size_t)native_bytes, 4)
             : valid_buffer(a[2], 4 * (uint32_t)inputs, 4)) ||
         !valid_buffer(a[3], sizeof(home_q8_reply) + 4 * (uint32_t)outputs, 4)) return INVALID;
@@ -249,12 +475,15 @@ static int product(remote_arg *a) {
     const float *x = (const float *)a[2].buf.pv;
     home_q8_reply *reply = a[3].buf.pv;
     float *y = (float *)(reply + 1);
-    *reply = (home_q8_reply){ HOME_Q8_VERSION, req.flags, req.sequence, HOME_Q8_NONFINITE };
-    if (req.flags == HOME_Q8_NATIVE) {
-        for (uint32_t b = 0; b < req.k / 32; ++b) {
-            for (uint32_t t = 0; t < req.n; ++t) {
+    reply->version = HOME_Q8_VERSION;
+    reply->flags = req->flags;
+    reply->sequence = req->sequence;
+    reply->status = HOME_Q8_NONFINITE;
+    if (req->flags == HOME_Q8_NATIVE) {
+        for (uint32_t b = 0; b < (req->k >> 5); ++b) {
+            for (uint32_t t = 0; t < req->n; ++t) {
                 const uint8_t *block = native_input +
-                    ((size_t)b * req.n + t) * HOME_Q8_NATIVE_BLOCK_BYTES;
+                    ((size_t)b * req->n + t) * HOME_Q8_NATIVE_BLOCK_BYTES;
                 if (!__builtin_isfinite(read_f32_le(block + 32))) return 0;
             }
         }
@@ -262,27 +491,21 @@ static int product(remote_arg *a) {
         for (uint32_t i = 0; i < inputs; ++i) if (!__builtin_isfinite(x[i])) return 0;
     }
 
-    if (!req.flags) {
+    if (!req->flags) {
         for (uint32_t i = 0; i < blocks; ++i)
             if ((w[i * 34 + 1] & 0x7c) == 0x7c) return 0;
-        reply->status = scalar(&req, w, x, y);
-    } else if (req.flags == HOME_Q8_HVX128) {
-        reply->status = HOME_Q8_UNAVAILABLE;
-#ifdef __hexagon__
-        if (qurt_hvx_lock(1) == 0) {
-            int status = hvx(&req, w, x, y);
-            if (qurt_hvx_unlock() != 0) return INVALID;
-            reply->status = status;
-        }
-#endif
+        reply->status = scalar(req, w, x, y);
     } else {
         reply->status = HOME_Q8_UNAVAILABLE;
 #ifdef __hexagon__
-        if (qurt_hvx_lock(1) == 0) {
-            int status = hvx_native(&req, w, native_input, y);
-            if (qurt_hvx_unlock() != 0) return INVALID;
-            reply->status = status;
-        }
+        const uint32_t tile_count = (req->m + 31u) >> 5;
+        const unsigned workers = req->threads < tile_count ? req->threads : tile_count;
+        int status;
+        const int rc = workers <= 1
+            ? run_range(req, w, native_input, y, 0, req->m, &status)
+            : hvx_parallel(req, w, native_input, y, tile_count, workers, &status);
+        if (rc != 0) return INVALID;
+        reply->status = status;
 #endif
     }
     return 0;

@@ -80,6 +80,7 @@ const Bench = struct {
         var gpu_options = false;
         var matmul = false;
         var cache_mb: ?usize = null;
+        var q8_threads: ?u8 = null;
         // All fields are fixed benchmark metadata, never file paths or prompts.
         // Keep the entire object private until all measurements succeed.
         var buffer: [8192]u8 = undefined;
@@ -139,6 +140,13 @@ const Bench = struct {
                 cache_mb = mb;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--q8-threads")) {
+                const value = args.next() orelse return error.MissingValue;
+                const threads = std.fmt.parseInt(u8, value, 10) catch return error.InvalidQ8Threads;
+                if (threads > 4) return error.InvalidQ8Threads;
+                q8_threads = threads;
+                continue;
+            }
             const option = if (std.mem.eql(u8, arg, "--warmup"))
                 &self.warmup
             else if (std.mem.eql(u8, arg, "--iterations"))
@@ -153,7 +161,8 @@ const Bench = struct {
         if (help) {
             const usage = std.fmt.comptimePrint(
                 \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
-                \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] (1..{d} MiB, default {d}; adds q8_0_native_matvec/matmul)
+                \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] [--q8-threads N]
+                \\           (q8 cache 1..{d} MiB, default {d}; q8 threads 0..4, default 0 auto; adds q8_0_native_matvec/matmul)
                 \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
                 \\         --gpu-software permits a software ICD when no GPU is visible
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
@@ -168,6 +177,7 @@ const Bench = struct {
         if (self.iterations == 0) return error.InvalidIterations;
         if (cache_mb != null and !q8_npu) return error.Q8CacheRequiresQ8Npu;
         if (pre_map and !q8_npu) return error.PreMapRequiresQ8Npu;
+        if (q8_threads != null and !q8_npu) return error.Q8ThreadsRequiresQ8Npu;
         if (gpu_options and !gpu) return error.GpuOptionRequiresGpu;
         if (gpu and q8_npu) return error.ConflictingAccelerators;
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
@@ -178,8 +188,9 @@ const Bench = struct {
             .cache_bytes = (cache_mb orelse default_cache_mb) << 20,
             .timeout_ms = 30_000,
             .pre_map = pre_map,
+            .threads = q8_threads orelse 0,
         };
-        var backend: hexagon.Backend = undefined;
+        var backend: hexagon.Backend = .{};
         if (q8_npu) {
             self.current = "--q8-npu open cDSP (check libcdsprpc.so.1 and DSP_LIBRARY_PATH for libhome_q8_skel.so)";
             backend = try hexagon.Backend.open(config);
@@ -197,7 +208,8 @@ const Bench = struct {
         const backend_name: []const u8 = if (gpu_caps) |info|
             (if (info.software) "cpu+vulkan-software" else "cpu+vulkan")
         else if (q8_npu) "cpu+q8-cdsp" else "cpu";
-        const caps = if (q8_npu) backend.capabilities() else null;
+        const caps = backend.capabilities();
+        const q8_effective_threads = backend.effectiveThreads();
         self.current = "benchmark setup";
         self.times = try allocator.alloc(u64, self.warmup + self.iterations);
         defer allocator.free(self.times);
@@ -216,6 +228,8 @@ const Bench = struct {
             if (caps) |capabilities| try writeFields(&json, .{
                 .q8_npu = .{
                     .mode = config.mode,
+                    .threads = config.threads,
+                    .effective_threads = q8_effective_threads,
                     .cache_bytes = config.cache_bytes,
                     .timeout_ms = config.timeout_ms,
                     .pre_map = config.pre_map,
@@ -232,8 +246,8 @@ const Bench = struct {
                 backend_name,                                                                                                   self.threads, self.warmup, self.iterations,
                 if (self.pool.placementApplied()) "highest_capacity" else if (placement == .default) "default" else "fallback",
             });
-            if (caps) |capabilities| try self.line("q8_mode={s} cache_bytes={d} timeout_ms={d} pre_map={} unsigned_pd={} hvx128_units={d} async_invoke_supported={} static_mapping_supported={}", .{
-                @tagName(config.mode),     config.cache_bytes,        config.timeout_ms,           config.pre_map, capabilities.unsigned_pd,
+            if (caps) |capabilities| try self.line("q8_mode={s} q8_threads={d} q8_effective_threads={d} cache_bytes={d} timeout_ms={d} pre_map={} unsigned_pd={} hvx128_units={d} async_invoke_supported={} static_mapping_supported={}", .{
+                @tagName(config.mode),     config.threads,            q8_effective_threads,        config.cache_bytes, config.timeout_ms, config.pre_map, capabilities.unsigned_pd,
                 capabilities.hvx128_units, capabilities.async_invoke, capabilities.static_mapping,
             });
             if (gpu_caps) |info| try self.line("vulkan_device={s} software={} vendor={x} device={x} api={x} driver={x} queue={d} cache_bytes={d} timeout_ms={d}", .{
