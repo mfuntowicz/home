@@ -133,23 +133,27 @@ Give `dnsd` a stable address per intended listener. On the host/firewall:
 ### Encrypted public upstream selection (FDN example)
 
 Use exactly one encrypted public transport per deployment. The checked-in
-[`fdn-dot.config.json`](fdn-dot.config.json) selects DoT to `ns0.fdn.fr`
-(`80.67.169.12:853`); `ns1.fdn.fr` (`80.67.169.40:853`) is the documented
-alternate address/SNI. Validate the selected configuration and route offline
-before binding any listener:
+[`fdn-doh.config.json`](fdn-doh.config.json) selects DoH over HTTP/2 to
+`ns0.fdn.fr` (`80.67.169.12:443`, path `/dns-query`); `ns1.fdn.fr` and FDN DoT
+are documented alternates. Validate the selected configuration and route
+offline before binding any listener:
 
 ```sh
-dnsd validate-config --config dnsd/docs/fdn-dot.config.json
-dnsd explain-route --config dnsd/docs/fdn-dot.config.json \
+dnsd validate-config --config dnsd/docs/fdn-doh.config.json
+dnsd explain-route --config dnsd/docs/fdn-doh.config.json \
   --source 127.0.0.1 --listener-id 1 --qname example.org --qtype A
 ```
 
-DoH is implemented over HTTP/1.1 POST over TLS with a bounded response parser;
-FDN's DoH endpoint requires HTTP/2 with ALPN `h2`, which the standard-library
-TLS client does not offer, so FDN deployments must use DoT. DoQ has contract
-and validation support only and fails closed at runtime because no QUIC stack
-is present. Never configure a cleartext fallback for an encrypted public
-upstream.
+DoH uses the vendored `httpx.zig` native TLS 1.3 client with ALPN `h2` and
+HTTP/2; the local patch in `vendor/httpx` adds ECDSA P-384 CertificateVerify
+verification required by FDN's certificate. If ALPN does not negotiate `h2`,
+the client retries once with the bounded HTTP/1.1 DoH path over authenticated
+std TLS; it never falls back after sending an HTTP/2 request or downgrades to
+cleartext. DoQ has contract and validation support only and fails closed at
+runtime because no QUIC stack is present. Raw UDP/TCP upstream I/O and TCP
+connects use the shared `home_io.IoService` (`io_uring` when probed and
+supported; bounded fallback otherwise); TLS record I/O remains library-managed.
+Never configure a cleartext fallback for an encrypted public upstream.
 
 ## 5. Direct router and dnsd validation
 

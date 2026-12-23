@@ -1052,6 +1052,7 @@ test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute t
     defer bundle.deinit(testing.allocator);
     var lock: std.Io.RwLock = .init;
     var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
     const sent = &rig.scripted.recorded[0];
     var info: upstream.ResponseInfo = .{};
     try testing.expectError(error.UnsupportedTransport, system.exchange(&.{
@@ -1064,6 +1065,331 @@ test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute t
         .deadline_ms = sent.deadline_ms,
         .timeout_ms = sent.timeout_ms,
     }, &rig.out, &info));
+}
+
+// Deterministic loopback peers for raw SystemTransport exchanges. The worker
+// threads use raw Linux sockets only; the client side uses `testing.io` and
+// the shared IoService backend selected at runtime.
+const LoopbackUdpServer = struct {
+    const linux = std.os.linux;
+
+    socket: std.Io.net.Socket,
+    port: u16,
+    expected_query: []const u8,
+    reply: []const u8,
+    thread: ?std.Thread = null,
+    failure: ?anyerror = null,
+
+    fn init(expected_query: []const u8, reply: []const u8) !LoopbackUdpServer {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .{
+            .bytes = .{ 127, 0, 0, 1 },
+            .port = 0,
+        } };
+        const socket = try address.bind(testing.io, .{ .mode = .dgram });
+        return .{
+            .socket = socket,
+            .port = socket.address.getPort(),
+            .expected_query = expected_query,
+            .reply = reply,
+        };
+    }
+
+    fn start(self: *LoopbackUdpServer) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn join(self: *LoopbackUdpServer) !void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        if (self.failure) |err| return err;
+    }
+
+    fn deinit(self: *LoopbackUdpServer) void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        self.socket.close(testing.io);
+    }
+
+    fn run(self: *LoopbackUdpServer) void {
+        self.serve() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn serve(self: *LoopbackUdpServer) !void {
+        const fd = self.socket.handle;
+        if (!waitRaw(fd, linux.POLL.IN, 2_000)) return error.TestTimeout;
+        var source: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
+        var source_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+        var buffer: [256]u8 = undefined;
+        const received = linux.recvfrom(fd, &buffer, buffer.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, @ptrCast(&source), &source_len);
+        if (linux.errno(received) != .SUCCESS) return error.ReadFailed;
+        if (received > buffer.len) return error.UnexpectedQuery;
+        if (!std.mem.eql(u8, buffer[0..received], self.expected_query)) return error.UnexpectedQuery;
+        const sent = linux.sendto(fd, self.reply.ptr, self.reply.len, linux.MSG.NOSIGNAL, @ptrCast(&source), source_len);
+        if (linux.errno(sent) != .SUCCESS or sent != self.reply.len) return error.WriteFailed;
+    }
+};
+
+const LoopbackTcpServer = struct {
+    const linux = std.os.linux;
+
+    listener: std.Io.net.Server,
+    port: u16,
+    expected_query: []const u8,
+    reply: []const u8,
+    thread: ?std.Thread = null,
+    failure: ?anyerror = null,
+
+    fn init(expected_query: []const u8, reply: []const u8) !LoopbackTcpServer {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .{
+            .bytes = .{ 127, 0, 0, 1 },
+            .port = 0,
+        } };
+        const listener = try address.listen(testing.io, .{});
+        return .{
+            .listener = listener,
+            .port = listener.socket.address.getPort(),
+            .expected_query = expected_query,
+            .reply = reply,
+        };
+    }
+
+    fn start(self: *LoopbackTcpServer) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn join(self: *LoopbackTcpServer) !void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        if (self.failure) |err| return err;
+    }
+
+    fn deinit(self: *LoopbackTcpServer) void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        self.listener.deinit(testing.io);
+    }
+
+    fn run(self: *LoopbackTcpServer) void {
+        self.serve() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn serve(self: *LoopbackTcpServer) !void {
+        const fd = self.listener.socket.handle;
+        if (!waitRaw(fd, linux.POLL.IN, 2_000)) return error.TestTimeout;
+        const rc = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return error.AcceptFailed;
+        const conn: i32 = @intCast(rc);
+        defer _ = linux.close(conn);
+
+        var prefix: [2]u8 = undefined;
+        try readExactRaw(conn, prefix[0..]);
+        const body_len = wire.tcpLengthFromPrefix(prefix);
+        const body_len_usize: usize = @intCast(body_len);
+        if (body_len_usize != self.expected_query.len) return error.UnexpectedQuery;
+        var body: [128]u8 = undefined;
+        if (body_len_usize > body.len) return error.UnexpectedQuery;
+        try readExactRaw(conn, body[0..body_len_usize]);
+        if (!std.mem.eql(u8, body[0..body_len_usize], self.expected_query)) return error.UnexpectedQuery;
+        if (self.reply.len > std.math.maxInt(u16)) return error.UnexpectedReply;
+        const reply_prefix = wire.tcpLengthPrefix(@intCast(self.reply.len));
+        try writeAllRaw(conn, reply_prefix[0..]);
+        try writeAllRaw(conn, self.reply);
+    }
+};
+
+fn waitRaw(fd: i32, events: i16, timeout_ms: i32) bool {
+    const linux = std.os.linux;
+    while (true) {
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                const ready = (pfd[0].revents & (events | linux.POLL.ERR | linux.POLL.HUP)) != 0;
+                return rc != 0 and ready;
+            },
+            .INTR => continue,
+            else => return false,
+        }
+    }
+}
+
+fn readExactRaw(fd: i32, dest: []u8) !void {
+    const linux = std.os.linux;
+    var got: usize = 0;
+    while (got < dest.len) {
+        if (!waitRaw(fd, linux.POLL.IN, 2_000)) return error.TestTimeout;
+        const rc = linux.recvfrom(fd, dest[got..].ptr, dest.len - got, linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.EndOfStream;
+                got += rc;
+            },
+            .AGAIN, .INTR => continue,
+            else => return error.ReadFailed,
+        }
+    }
+}
+
+fn writeAllRaw(fd: i32, bytes: []const u8) !void {
+    const linux = std.os.linux;
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        if (!waitRaw(fd, linux.POLL.OUT, 2_000)) return error.TestTimeout;
+        const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.WriteFailed;
+                sent += rc;
+            },
+            .AGAIN, .INTR => continue,
+            else => return error.WriteFailed,
+        }
+    }
+}
+
+test "SystemTransport raw UDP exchange uses shared IoService on loopback" {
+    const query = "dns-query-udp";
+    const reply = "dns-reply-udp";
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+
+    var server = try LoopbackUdpServer.init(query, reply);
+    defer server.deinit();
+    try server.start();
+
+    const address = v4(127, 0, 0, 1);
+    var out: [64]u8 = undefined;
+    var info: upstream.ResponseInfo = .{};
+    const received = try system.exchange(&.{
+        .endpoint = .{
+            .id = 1,
+            .scope = .public_recursive,
+            .transport = .udp,
+            .bootstrap = .{ .address = address, .port = server.port },
+            .allow_public_plaintext = true,
+        },
+        .transport = .udp,
+        .payload = query,
+        .txid = 1,
+        .source_port = 0,
+        .started_at_ms = 0,
+        .deadline_ms = 2_000,
+        .timeout_ms = 2_000,
+        .cancel = null,
+    }, &out, &info);
+    try server.join();
+    try testing.expectEqual(reply.len, received);
+    try testing.expectEqualSlices(u8, reply, out[0..received]);
+    try testing.expect(info.from.eql(address));
+    try testing.expectEqual(server.port, info.port);
+    try testing.expect(!info.truncated_by_buffer);
+    const probe = system.ioProbe() orelse return error.MissingIoProbe;
+    switch (probe.backend) {
+        .linux_io_uring, .fallback => {},
+        else => return error.UnexpectedIoBackend,
+    }
+}
+
+test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
+    const query = "dns-query-tcp";
+    const reply = "dns-reply-tcp";
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+
+    var server = try LoopbackTcpServer.init(query, reply);
+    defer server.deinit();
+    try server.start();
+
+    const address = v4(127, 0, 0, 1);
+    var query_frame: [wire.tcp_length_prefix_len + query.len]u8 = undefined;
+    const frame_len = wire.writeTcpFrame(query, &query_frame) catch return error.TestUnexpectedResult;
+    var out: [64]u8 = undefined;
+    var info: upstream.ResponseInfo = .{};
+    const received = try system.exchange(&.{
+        .endpoint = .{
+            .id = 1,
+            .scope = .public_recursive,
+            .transport = .tcp,
+            .bootstrap = .{ .address = address, .port = server.port },
+            .allow_public_plaintext = true,
+            .http_path = upstream.default_doh_path,
+        },
+        .transport = .tcp,
+        .payload = query_frame[0..frame_len],
+        .txid = 1,
+        .source_port = 0,
+        .started_at_ms = 0,
+        .deadline_ms = 2_000,
+        .timeout_ms = 2_000,
+        .cancel = null,
+    }, &out, &info);
+    try server.join();
+    try testing.expectEqual(wire.tcp_length_prefix_len + reply.len, received);
+    const reply_prefix = wire.tcpLengthPrefix(@intCast(reply.len));
+    try testing.expectEqualSlices(u8, reply_prefix[0..], out[0..wire.tcp_length_prefix_len]);
+    try testing.expectEqualSlices(u8, reply, out[wire.tcp_length_prefix_len..received]);
+    try testing.expect(info.from.eql(address));
+    try testing.expectEqual(server.port, info.port);
+    try testing.expect(!info.truncated_by_buffer);
+    const probe = system.ioProbe() orelse return error.MissingIoProbe;
+    switch (probe.backend) {
+        .linux_io_uring, .fallback => {},
+        else => return error.UnexpectedIoBackend,
+    }
+}
+
+test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to Timeout" {
+    const query = "dns-query-timeout";
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+
+    // The kernel completes the loopback handshake and holds the query, but
+    // this listener never accepts, so the client deadline is the only exit.
+    const listener_address: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try listener_address.listen(testing.io, .{});
+    defer listener.deinit(testing.io);
+
+    const address = v4(127, 0, 0, 1);
+    var query_frame: [wire.tcp_length_prefix_len + query.len]u8 = undefined;
+    const frame_len = wire.writeTcpFrame(query, &query_frame) catch return error.TestUnexpectedResult;
+    var out: [64]u8 = undefined;
+    var info: upstream.ResponseInfo = .{};
+    try testing.expectError(error.Timeout, system.exchange(&.{
+        .endpoint = .{
+            .id = 1,
+            .scope = .public_recursive,
+            .transport = .tcp,
+            .bootstrap = .{ .address = address, .port = listener.socket.address.getPort() },
+            .allow_public_plaintext = true,
+            .http_path = upstream.default_doh_path,
+        },
+        .transport = .tcp,
+        .payload = query_frame[0..frame_len],
+        .txid = 1,
+        .source_port = 0,
+        .started_at_ms = 0,
+        .deadline_ms = 100,
+        .timeout_ms = 100,
+        .cancel = null,
+    }, &out, &info));
+    const probe = system.ioProbe() orelse return error.MissingIoProbe;
+    switch (probe.backend) {
+        .linux_io_uring, .fallback => {},
+        else => return error.UnexpectedIoBackend,
+    }
 }
 
 const doh_head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n";
@@ -1142,6 +1468,116 @@ test "F01 close-delimited DoH never exceeds the DNS wire limit even with spare o
     try testing.expectEqual(wire.max_message_len, try upstream.readDohResponse(&exact, &out));
     var over = std.Io.Reader.fixed(response[0..]);
     try testing.expectError(error.ResponseTooLarge, upstream.readDohResponse(&over, &out));
+}
+
+test "N08 HTTP/2 DoH validation accepts DNS bodies and valid metadata" {
+    const content_types = [_][]const u8{
+        "application/dns-message",
+        "Application/DNS-Message; charset=\"binary\"",
+        " \tapplication/dns-message ; charset=binary\t ",
+    };
+    var out: [doh_body.len + 4]u8 = undefined;
+    for (content_types) |content_type| {
+        @memset(out[0..], 0xa5);
+        const headers = [_]upstream.DohHeader{
+            .{ .name = "content-type", .value = content_type },
+            .{ .name = "Content-Length", .value = " 12 " },
+            .{ .name = "Content-Encoding", .value = " identity " },
+            .{ .name = "X-Trace", .value = "ok" },
+        };
+        const n = try upstream.validateDohResponse(200, &headers, doh_body, &out);
+        try testing.expectEqual(@as(usize, doh_body.len), n);
+        try testing.expectEqualSlices(u8, doh_body, out[0..n]);
+        try testing.expectEqual(@as(u8, 0xa5), out[n]);
+    }
+}
+
+test "N08 HTTP/2 DoH validation rejects status, content-type and unsafe header metadata" {
+    var out: [64]u8 = undefined;
+    const ok_type = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+    };
+    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(302, &ok_type, doh_body, &out));
+
+    const duplicate_type = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "CONTENT-TYPE", .value = "application/dns-message" },
+    };
+    const wrong_type = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message-bad" },
+    };
+    const bad_parameters = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message; p=\"bad" },
+    };
+    const invalid_encoding = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Encoding", .value = "gzip" },
+    };
+    const duplicate_encoding = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Encoding", .value = "identity" },
+        .{ .name = "Content-Encoding", .value = "identity" },
+    };
+    const content_range = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Range", .value = "bytes 0-11/12" },
+    };
+    const transfer_encoding = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Transfer-Encoding", .value = "chunked" },
+    };
+    const invalid = [_][]const upstream.DohHeader{
+        &[_]upstream.DohHeader{},
+        &duplicate_type,
+        &wrong_type,
+        &bad_parameters,
+        &invalid_encoding,
+        &duplicate_encoding,
+        &content_range,
+        &transfer_encoding,
+    };
+    for (invalid) |headers| {
+        try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, headers, doh_body, &out));
+    }
+}
+
+test "N08 HTTP/2 DoH validation enforces content-length and bounded body sizes" {
+    var small_out: [64]u8 = undefined;
+    const ok_type = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+    };
+    const duplicate_length = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Length", .value = "12" },
+        .{ .name = "content-length", .value = "12" },
+    };
+    const invalid_length = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Length", .value = "1_2" },
+    };
+    const mismatch = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Length", .value = "13" },
+    };
+    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &ok_type, doh_body[0 .. wire.header_len - 1], &small_out));
+    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &duplicate_length, doh_body, &small_out));
+    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &invalid_length, doh_body, &small_out));
+    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &mismatch, doh_body, &small_out));
+    try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &ok_type, doh_body, small_out[0 .. doh_body.len - 1]));
+
+    const maximum: [wire.max_message_len]u8 = @splat(0x5a);
+    var out: [wire.max_message_len + 1]u8 = undefined;
+    var cl_buf: [16]u8 = undefined;
+    const cl = try std.fmt.bufPrint(&cl_buf, "{d}", .{wire.max_message_len});
+    const max_headers = [_]upstream.DohHeader{
+        .{ .name = "Content-Type", .value = "application/dns-message" },
+        .{ .name = "Content-Length", .value = cl },
+    };
+    try testing.expectEqual(wire.max_message_len, try upstream.validateDohResponse(200, &max_headers, &maximum, &out));
+    try testing.expectEqualSlices(u8, &maximum, out[0..wire.max_message_len]);
+
+    const over_body: [wire.max_message_len + 1]u8 = @splat(0);
+    try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &ok_type, &over_body, &out));
 }
 
 test "N08 explicit public TCP uses length-prefixed framing" {

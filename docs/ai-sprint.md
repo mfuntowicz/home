@@ -424,6 +424,31 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
   - CA bundle/`SystemTransport` initialized lazily when a config swap activates public upstream use.
   - Retained limitations: DoH is HTTP/1.1-only (FDN requires HTTP/2+ALPN; use DoT); DoQ has no QUIC implementation; deterministic tests do not exercise fragmented TLS-record reads or live CA failure paths; pre-existing compiled-config `pinned_sha256` metadata is not enforced by `SystemTransport` and is not exposed by the JSON runtime config.
 
+## DNS DoH over HTTP/2, patched httpx.zig, and shared io_uring
+
+- Added a trimmed vendored copy of `httpx.zig` 0.2.6 (`vendor/httpx`, MIT) with a documented patch set in `vendor/httpx/PATCHES.md`:
+  - native TLS 1.3 P-384 and RSA-PSS (`rsa_pss_rsae_sha256/384/512`) server `CertificateVerify` verification, with exact key/signature binding;
+  - ordered, exactly-once full-handshake flight enforcement (`EE -> optional CR -> Certificate -> verified CertificateVerify -> Finished`) and rejection of Certificate/CV on PSK-resumed handshakes;
+  - only SHA-256 cipher suites and verifiable signature schemes offered; unoffered SHA-384 suites rejected;
+  - structural X.509 BasicConstraints parsing for `isCa`; malformed/duplicate ALPN extension rejection;
+  - wall-clock `.real` trust-bundle rescans; strict absolute socket deadlines (no unbounded `ConcurrencyUnavailable` fallback) and caller cancellation checks.
+  - The vendored module keeps only `zigantic`/`tint` dependency wiring and the reachable TLS/HTTP2/socket source subset; unused assets and examples are not vendored.
+- `dnsd/src/upstream.zig`: `.doh` uses httpx native TLS 1.3 + HTTP/2 ALPN `h2` with explicit bootstrap IP, system CA trust, hostname/SNI verification, bounded connect and deadline propagation, strict HTTP/2 response validation (`status=200`, single `Content-Type: application/dns-message`, identity encoding only, forbidden `Content-Range`/`Transfer-Encoding`, duplicate/mismatched `Content-Length`, body bounds). Authenticated HTTP/1.1 fallback occurs only when ALPN does not negotiate `h2` and before an HTTP/2 request is sent; DoQ remains fail-closed.
+- Integrated shared `home_io.IoService` for dnsd raw UDP/TCP exchanges and raw TCP connects (`connectStream`/`connectRawStream`): automatic `io_uring` probe with fallback backend; deadlines start before lazy service initialization; buffers and slots are drained through final completion; fallback connect uses single-attempt nonblocking POSIX + poll/SO_ERROR bounded by the same deadline; TLS record I/O remains library-managed. `main.zig` now routes all upstream transports through `SystemTransport`, keeps plaintext router exchanges in `.lan_router` scope, lazily loads CA roots, frees runtime allocations with `init.gpa`, frees policy rules on all cleanup paths, guards response frame sizes, and ignores `SIGPIPE` in serve mode.
+- Added `dnsd/docs/fdn-doh.config.json` selecting **DoH over HTTP/2 to `ns0.fdn.fr` (`80.67.169.12:443`, `/dns-query`)**; DoT remains available as `fdn-dot.config.json`. README and runbook updated.
+- Verification:
+  - Host `zig build dnsd test-security test-integration gate-check fuzz-smoke test-recovery test-home`: **26/26 steps succeeded, RC=0** (G3 80 tests passed; upstream loopback raw UDP/TCP tests included).
+  - Host `zig build dnsd -Doptimize=ReleaseFast`: passed; live `dnsd` queries to FDN DoH and DoT returned `NOERROR` for `example.org A`.
+  - Ventuno AArch64 final sync: ReleaseFast build passed; live FDN DoH and DoT both returned `NOERROR`; `zig build test-security test-integration gate-check` **12/12 steps succeeded, RC=0**; shared `io_uring` probe test passed (`linux_io_uring` selected on the board).
+  - Vendored `httpx` full test suite in a temporary full-source copy: `zig build test` passed after all patches (including RSA-PSS and CV-order hardening).
+  - `zig fmt --check` and `git diff --check`: clean.
+  - Live FDN evidence: host and Ventuno DoH/DoT answered `NOERROR`; P-384 native-TLS probe returned HTTP 200 `application/dns-message` with matching DNS transaction ID.
+- Review trail:
+  - **Astra xhigh** found and fixes landed for missing CertificateVerify enforcement, unsupported cipher/algorithm offers, monotonic trust timestamp, plaintext scope bypass, arena lifetime leak, socket deadline/cancel bypass, structural BasicConstraints validation, malformed ALPN fallback, lazy-init deadline accounting, config/package-path issues, partial config cleanup, and ALPN length overflow; final re-review **PASS**.
+  - **Kimi K3.1** found RSA-only DoH regression; RSA-PSS verification/offers added and re-review **PASS**.
+  - **DeepSeek V4.1** found `SIGPIPE` availability issue on raw TCP writes; serve path now ignores `SIGPIPE` and re-review **PASS**.
+  - Residual limits: native CA path-length constraints are not enforced (BasicConstraints presence/structure is enforced); server listener/client-facing I/O remains poll-based (upstream raw I/O and TCP connects use shared `io_uring` where probed); RSA-only live interoperability was not run (FDN is ECDSA P-384); cancellation during a blocked socket `operateTimeout` is bounded by the absolute deadline rather than immediate wake; `zigantic`/`tint` remain pinned external fetches during clean builds; vendored non-reachable httpx exports are not build-verified.
+
 ## Next sprint actions
 
 1. Keep the Ventuno AArch64 suite current; optional topology-aware pool placement is landed and benchmarked. Next optimize Q6_K and remaining AArch64 hotspots, reduce short-op pool wake variance, then compare Vulkan/NPU.

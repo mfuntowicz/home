@@ -42,6 +42,8 @@ const LoadedDocument = struct {
         self.parsed.deinit();
         allocator.free(self.source);
         self.source = &.{};
+        if (self.policy_rules.len > 0) allocator.free(self.policy_rules);
+        self.policy_rules = &.{};
     }
 };
 
@@ -386,6 +388,7 @@ fn parseDocument(allocator: std.mem.Allocator, text: []const u8) !LoadedDocument
     if (field(root, "enrichment_enabled")) |value| config.enrichment_enabled = try boolValue(value);
 
     var policy_rules: []policy.RuleSpec = &.{};
+    errdefer if (policy_rules.len > 0) allocator.free(policy_rules);
     if (field(root, "policy_rules")) |value| policy_rules = try parsePolicyRules(allocator, value);
     return .{
         .parsed = parsed,
@@ -619,128 +622,12 @@ fn socketFamily(address: routes.IpAddress) u32 {
     };
 }
 
-const RealIoError = error{ Timeout, Transport };
-
-fn waitFd(fd: i32, events: i16, deadline_ms: u64) bool {
-    while (true) {
-        const now = realNowMs();
-        if (now >= deadline_ms) return false;
-        const remaining = deadline_ms - now;
-        const timeout: i32 = if (remaining > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(remaining);
-        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-        const rc = linux.poll(&pfd, 1, timeout);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return rc != 0,
-            .INTR => continue,
-            else => return false,
-        }
-    }
-}
-
-fn sendAll(fd: i32, bytes: []const u8, deadline_ms: u64) RealIoError!void {
-    var sent: usize = 0;
-    while (sent < bytes.len) {
-        if (realNowMs() >= deadline_ms) return error.Timeout;
-        const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) return error.Transport;
-                sent += rc;
-            },
-            .AGAIN, .INTR => if (!waitFd(fd, linux.POLL.OUT, deadline_ms)) return error.Timeout,
-            else => return error.Transport,
-        }
-    }
-}
-
-fn recvExact(fd: i32, bytes: []u8, deadline_ms: u64) RealIoError!void {
-    var received: usize = 0;
-    while (received < bytes.len) {
-        if (realNowMs() >= deadline_ms) return error.Timeout;
-        const rc = linux.recvfrom(fd, bytes[received..].ptr, bytes.len - received, linux.MSG.DONTWAIT, null, null);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) return error.Transport;
-                received += rc;
-            },
-            .AGAIN, .INTR => if (!waitFd(fd, linux.POLL.IN, deadline_ms)) return error.Timeout,
-            else => return error.Transport,
-        }
-    }
-}
-
-fn realUdpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
-    const rc = linux.socket(socketFamily(req.endpoint.address), linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return .{ .failure = .@"unreachable" };
-    const fd: i32 = @intCast(rc);
-    defer _ = linux.close(fd);
-
-    var target: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
-    const target_len = setSockaddr(req.endpoint.address, req.endpoint.port, &target);
-    const send_rc = linux.sendto(fd, req.query.ptr, req.query.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, @ptrCast(&target), target_len);
-    if (linux.errno(send_rc) != .SUCCESS or send_rc != req.query.len) return .{ .failure = .@"unreachable" };
-    const deadline = realNowMs() +| req.timeout_ms;
-    if (!waitFd(fd, linux.POLL.IN, deadline)) {
-        return .{ .failure = if (realNowMs() >= deadline) .timeout else .@"unreachable" };
-    }
-    var source: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
-    var source_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
-    const received = linux.recvfrom(fd, req.response_buf.ptr, req.response_buf.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, @ptrCast(&source), &source_len);
-    if (linux.errno(received) != .SUCCESS) return .{ .failure = .@"unreachable" };
-    if (received == 0 or received > req.response_buf.len) return .{ .failure = .malformed_response };
-    const peer = decodeSockaddr(&source, source_len) orelse return .{ .failure = .wrong_family };
-    return .{ .response = .{
-        .len = received,
-        .meta = .{
-            .peer_address = peer.address,
-            .peer_port = peer.port,
-            .transport = .udp,
-        },
-    } };
-}
-
-fn realTcpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
-    const rc = linux.socket(socketFamily(req.endpoint.address), linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return .{ .failure = .@"unreachable" };
-    const fd: i32 = @intCast(rc);
-    defer _ = linux.close(fd);
-    const deadline = realNowMs() +| req.timeout_ms;
-
-    var target: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
-    const target_len = setSockaddr(req.endpoint.address, req.endpoint.port, &target);
-    const connect_rc = linux.connect(fd, @ptrCast(&target), target_len);
-    if (linux.errno(connect_rc) != .SUCCESS and linux.errno(connect_rc) != .INPROGRESS) return .{ .failure = .@"unreachable" };
-    if (!waitFd(fd, linux.POLL.OUT, deadline)) return .{ .failure = if (realNowMs() >= deadline) .timeout else .@"unreachable" };
-    var so_error: i32 = 0;
-    var so_len: linux.socklen_t = @sizeOf(i32);
-    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&so_error).ptr, &so_len)) != .SUCCESS or so_error != 0) {
-        return .{ .failure = .@"unreachable" };
-    }
-    if (req.query.len > std.math.maxInt(u16)) return .{ .failure = .malformed_response };
-    const prefix = wire.tcpLengthPrefix(@intCast(req.query.len));
-    sendAll(fd, prefix[0..], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
-    sendAll(fd, req.query, deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
-
-    var response_prefix: [2]u8 = undefined;
-    recvExact(fd, response_prefix[0..], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
-    const response_len = wire.tcpLengthFromPrefix(response_prefix);
-    if (response_len == 0 or @as(usize, response_len) > req.response_buf.len) return .{ .failure = .malformed_response };
-    recvExact(fd, req.response_buf[0..@as(usize, response_len)], deadline) catch |err| return .{ .failure = if (err == error.Timeout) .timeout else .@"unreachable" };
-    return .{ .response = .{
-        .len = @as(usize, response_len),
-        .meta = .{
-            .peer_address = req.endpoint.address,
-            .peer_port = req.endpoint.port,
-            .transport = .tcp,
-        },
-    } };
-}
-
-fn realEncryptedExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
+fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
     const state: *RuntimeState = @ptrCast(@alignCast(ptr orelse return .{ .failure = .tls_unavailable }));
     if (req.transport == .doq) return .{ .failure = .unsupported_transport };
-    if (state.upstream_system == null) state.ensureUpstreamSystem() catch return .{ .failure = .tls_unavailable };
-    const transport = if (state.upstream_system) |*system| system.transport() else return .{ .failure = .tls_unavailable };
+    const encrypted = req.transport.isEncrypted();
+    state.ensureSystemForTransport(encrypted) catch return .{ .failure = if (encrypted) .tls_unavailable else .io_error };
+    const transport = if (state.upstream_system) |*system| system.transport() else return .{ .failure = if (encrypted) .tls_unavailable else .io_error };
     const address = server.toTypesIp(req.endpoint.address);
     const framed = req.transport.isFramed();
     var query_frame: [upstream.max_query_wire_len + wire.tcp_length_prefix_len]u8 = undefined;
@@ -751,10 +638,13 @@ fn realEncryptedExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) s
     const request = upstream.ExchangeRequest{
         .endpoint = .{
             .id = 1,
-            .scope = .public_recursive,
+            .scope = if (encrypted) .public_recursive else .lan_router,
             .transport = req.transport,
             .bootstrap = .{ .address = address, .port = req.endpoint.port },
-            .tls = .{ .server_name = req.tls_server_name, .trust_anchor_id = upstream.system_trust_anchor_id },
+            .tls = if (encrypted) upstream.TlsIdentity{
+                .server_name = req.tls_server_name,
+                .trust_anchor_id = upstream.system_trust_anchor_id,
+            } else null,
             .http_path = req.http_path,
             .allow_public_plaintext = false,
         },
@@ -768,10 +658,16 @@ fn realEncryptedExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) s
         .cancel = null,
     };
 
-    // DoH returns the raw DNS body directly into the caller's buffer.
+    // Framed transports carry a prefixed frame in `response_frame`; raw
+    // transports write the DNS body directly into the caller's buffer.
     var response_frame: [upstream.max_tcp_frame_cap]u8 = undefined;
     const prefix_len: usize = if (framed) wire.tcp_length_prefix_len else 0;
-    const out = if (framed) response_frame[0 .. req.response_buf.len + prefix_len] else req.response_buf;
+    const framed_cap = if (framed)
+        std.math.add(usize, req.response_buf.len, prefix_len) catch return .{ .failure = .malformed_response }
+    else
+        req.response_buf.len;
+    if (framed and framed_cap > response_frame.len) return .{ .failure = .malformed_response };
+    const out = if (framed) response_frame[0..framed_cap] else req.response_buf;
     var info = upstream.ResponseInfo{};
     const received = transport.exchange(transport.ctx, &request, out, &info) catch |err| return .{ .failure = switch (err) {
         error.TlsTrustFailed => .tls_trust_failed,
@@ -797,18 +693,10 @@ fn realEncryptedExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) s
             .peer_address = req.endpoint.address,
             .peer_port = req.endpoint.port,
             .transport = req.transport,
-            .tls_authenticated = true,
-            .tls_server_name = req.tls_server_name,
+            .tls_authenticated = encrypted,
+            .tls_server_name = if (encrypted) req.tls_server_name else "",
         },
     } };
-}
-
-fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
-    return switch (req.transport) {
-        .udp => realUdpExchange(req),
-        .tcp => realTcpExchange(req),
-        .tls, .doh, .doq => realEncryptedExchange(ptr, req),
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +736,7 @@ const RuntimeState = struct {
     ca_bundle: std.crypto.Certificate.Bundle = .empty,
     ca_lock: std.Io.RwLock = .init,
     upstream_system: ?upstream.SystemTransport = null,
+    ca_loaded: bool = false,
     config: server.Config,
     service: server.Service = undefined,
     service_ready: bool = false,
@@ -941,14 +830,24 @@ const RuntimeState = struct {
         self.udp_buffer = &.{};
         if (self.service_ready) self.service.deinit();
         self.service_ready = false;
+        if (self.upstream_system) |*system| system.deinit();
+        self.upstream_system = null;
+        self.ca_loaded = false;
         self.ca_bundle.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
     fn ensureUpstreamSystem(self: *RuntimeState) !void {
+        try self.ensureSystemForTransport(true);
+    }
+
+    fn ensureSystemForTransport(self: *RuntimeState, requires_tls: bool) !void {
+        if (requires_tls and !self.ca_loaded) {
+            try self.ca_bundle.rescan(self.allocator, self.io, std.Io.Timestamp.now(self.io, .real));
+            self.ca_loaded = true;
+        }
+        if (requires_tls and self.ca_bundle.map.count() == 0) return error.EmptyCaBundle;
         if (self.upstream_system != null) return;
-        try self.ca_bundle.rescan(self.allocator, self.io, std.Io.Timestamp.now(self.io, .real));
-        if (self.ca_bundle.map.count() == 0) return error.EmptyCaBundle;
         self.upstream_system = upstream.SystemTransport.init(
             self.io,
             self.allocator,
@@ -1477,7 +1376,7 @@ fn run(init: std.process.Init) !u8 {
     const args = args_list.items[1..];
     if (std.mem.eql(u8, command, "validate-config")) return runValidateArgs(allocator, init.io, args);
     if (std.mem.eql(u8, command, "explain-route")) return runExplainArgs(allocator, init.io, args);
-    if (std.mem.eql(u8, command, "serve")) return runServeArgs(allocator, init.io, args);
+    if (std.mem.eql(u8, command, "serve")) return runServeArgs(init.gpa, init.io, args);
     try errorText(init.io, "dnsd: unknown command '{s}'\n", .{command});
     try usage(init.io);
     return 2;
@@ -1508,4 +1407,12 @@ pub fn installServeSignals() void {
     };
     std.posix.sigaction(.TERM, &action, null);
     std.posix.sigaction(.INT, &action, null);
+    // Raw socket writes can surface EPIPE asynchronously (IoService uses
+    // write semantics); never let a reset upstream terminate dnsd.
+    const ignore = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &ignore, null);
 }

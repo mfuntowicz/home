@@ -1,0 +1,34 @@
+{
+  "listeners": [
+    {"id": 1, "address": "127.0.0.1", "port": 1053}
+  ],
+  "views": [
+    {
+      "name": "home",
+      "id": 10,
+      "local_suffix": "home.arpa.",
+      "trusted": [
+        {"prefix": "127.0.0.0/8", "listener_id": 1}
+      ]
+    }
+  ],
+  "destinations": [],
+  "revservers": [],
+  "allow": [],
+  "protected_prefixes": [
+    "127.0.0.0/8"
+  ],
+  "protected_suffixes": [
+    "home.arpa.",
+    "local."
+  ],
+  "public_upstream": {
+    "name": "FDN-DoH",
+    "address": "80.67.169.12",
+    "port": 443,
+    "transport": "doh",
+    "path": "/dns-query",
+    "tls_server_name": "ns0.fdn.fr"
+  },
+  "enrichment_enabled": false
+}

@@ -453,6 +453,12 @@ pub fn build(b: *std.Build) void {
         "Include test fixtures in the homed registry. `zig build test` always compiles the fixture registry.",
     ) orelse false;
 
+    const httpx_dep = b.dependency("httpx", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const httpx_mod = httpx_dep.module("httpx");
+
     // Directory membership participates in build invalidation. Adding or removing an
     // integration directory reruns this build script without editing build.zig or a registry file.
     b.dependOnDirectoryContents(b.path("src/integrations"));
@@ -708,6 +714,7 @@ pub fn build(b: *std.Build) void {
     // dnsd shares one module instance per source file across executables and
     // tests. In particular, named `types` imports in different test roots must
     // not become independent copies with incompatible nominal types.
+    const home_io = createDnsdModule(b, "src/home/io.zig", target, optimize, &.{});
     const dnsd_types = createDnsdModule(b, "dnsd/src/types.zig", target, optimize, &.{});
     const dnsd_wire = createDnsdModule(b, "dnsd/src/wire.zig", target, optimize, &.{});
     const dnsd_routes = createDnsdModule(b, "dnsd/src/routes.zig", target, optimize, &.{});
@@ -722,6 +729,8 @@ pub fn build(b: *std.Build) void {
     const dnsd_upstream = createDnsdModule(b, "dnsd/src/upstream.zig", target, optimize, &.{
         .{ .name = "types", .module = dnsd_types },
         .{ .name = "wire", .module = dnsd_wire },
+        .{ .name = "httpx", .module = httpx_mod },
+        .{ .name = "home_io", .module = home_io },
     });
     const dnsd_config = createDnsdModule(b, "dnsd/src/config.zig", target, optimize, &.{
         .{ .name = "upstream", .module = dnsd_upstream },
