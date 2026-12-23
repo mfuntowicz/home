@@ -9,6 +9,7 @@ const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
 const ops = @import("ops.zig");
 const mel = @import("mel.zig");
+const workers = @import("threadpool.zig");
 const disjoint = @import("quant.zig").disjoint;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -48,6 +49,77 @@ test "audio depthwise bias precedes pointwise mixing; only the mixed channels ge
     try stage.forward(.{}, .{ null, &center, null }, &depth, &flat);
     // Flatten in [channel][frequency] order, not [frequency][channel].
     try testing.expectEqualSlices(f32, &.{ try ops.silu(2), try ops.silu(-12), try ops.silu(-9), try ops.silu(-1) }, &flat);
+}
+
+test "audio vector taps and pointwise tiles preserve channel and tap order" {
+    @setFloatMode(.strict);
+    const count = 4;
+    const bins = 32;
+    var columns: [3][count * 2 * bins]f32 = undefined;
+    for (&columns, 0..) |*column, t| {
+        for (column, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 13 + 7 * t) % 31)) / 9 - 1;
+    }
+    var weights: [count * 9]f32 = undefined;
+    for (&weights, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 17) % 23)) / 13 - 1;
+    const stage: Stage = .{
+        .spatial = .{ .weight = &weights, .bias = &.{ 0.1, -0.5, 0.3, 0.9 } },
+        .pointwise = .{ .weight = weights[0 .. count * count], .bias = &.{ 0.4, 0.1, 0.3, -0.1 } },
+    };
+    var depth: [count * bins]f32 = undefined;
+    var output: [count * bins]f32 = undefined;
+    var reference: [count * bins]f32 = undefined;
+    for ([_]usize{ 16, 32 }) |n| {
+        try stage.forward(.{}, .{ &columns[0], &columns[1], &columns[2] }, &depth, output[0 .. count * n]);
+        for (0..count) |c| {
+            for (0..n) |f| {
+                var sum: f32 = 0;
+                for (0..3) |kf| {
+                    if (2 * f + kf == 0) continue;
+                    for (&columns, 0..) |*x, kt| sum += x[c * 2 * n + 2 * f + kf - 1] * weights[c * 9 + kf * 3 + kt];
+                }
+                try testing.expectEqual(sum + stage.spatial.bias[c], depth[c * n + f]);
+                sum = 0;
+                for (0..count) |k| sum += weights[c * count + k] * depth[k * n + f];
+                reference[c * n + f] = sum + stage.pointwise.?.bias[c];
+            }
+        }
+        try ops.siluArray(reference[0 .. count * n]);
+        try testing.expectEqualSlices(f32, reference[0 .. count * n], output[0 .. count * n]);
+    }
+}
+
+test "audio chained channel tiles match separate stages across padded time taps" {
+    const count = 16;
+    var pool: workers.Pool = undefined;
+    try pool.init(testing.io, 2);
+    defer pool.deinit();
+    var input: [mel_bins]f32 = undefined;
+    var weights: [count * count]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 11)) / 9 - 0.5;
+    for (&weights, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i % 13)) / 10 - 0.5;
+    const bias: [count]f32 = @splat(0.125);
+    const first: Stage = .{ .spatial = .{ .weight = weights[0 .. count * 9], .bias = &bias } };
+    const later: Stage = .{ .spatial = first.spatial, .pointwise = .{ .weight = &weights, .bias = &bias } };
+    var a: [count * 64]f32 = undefined;
+    var b: [count * 32]f32 = undefined;
+    var depth_b: [b.len]f32 = undefined;
+    var depth_c: [count * 16]f32 = undefined;
+    var expected: [depth_c.len]f32 = undefined;
+    var actual: [depth_c.len]f32 = undefined;
+    try first.forward(.{}, .{ null, &input, null }, &.{}, &a);
+    try later.forward(.{}, .{ null, &a, null }, &depth_b, &b);
+    try later.forward(.{}, .{ null, &b, null }, &depth_c, &expected);
+    @memset(&a, std.math.nan(f32));
+    @memset(&b, std.math.nan(f32));
+    @memset(&depth_b, std.math.nan(f32));
+    @memset(&depth_c, std.math.nan(f32));
+    var jobs = [_]Stage.Job{
+        first.job(.{ null, &input, null }, &.{}, &a),
+        later.job(.{ null, &a, null }, &depth_b, &b),
+        later.job(.{ null, &b, null }, &depth_c, &actual),
+    };
+    try Stage.Job.execute(.{ .pool = &pool }, &jobs);
+    try testing.expectEqualSlices(f32, &expected, &actual);
 }
 
 test "audio finalization supplies a missing column only at the incomplete strides" {
@@ -329,6 +401,7 @@ const window = spec.window;
 const taps = spec.taps;
 const block_count = spec.layers.len;
 const rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
+const RopeSchedule = ops.Rope.Schedule(rope, head_dim / 2);
 
 comptime {
     if (mel.mel_bins != mel_bins) @compileError("mel frontend and speech encoder disagree");
@@ -383,9 +456,7 @@ fn floats(bytes: []const u8) []const f32 {
     return @alignCast(std.mem.bytesAsSlice(f32, bytes));
 }
 
-fn checkFinite(values: []const f32) Error!void {
-    for (values) |value| if (!std.math.isFinite(value)) return error.NonFinite;
-}
+const checkFinite = ops.checkFinite;
 
 const Matrix = kernels.Matrix;
 const Linear = kernels.Linear;
@@ -399,34 +470,147 @@ const Stage = struct {
 
     /// One output time column. The full first convolution has one input
     /// channel; later spatial kernels operate on their own channel only.
-    fn forward(self: Stage, exec: kernels.Execution, input: Triplet, scratch: []f32, output: []f32) Error!void {
-        @setFloatMode(.strict);
-        const count = self.spatial.bias.len;
-        const bins = output.len / count;
-        const spatial = if (self.pointwise != null) scratch[0..output.len] else output;
-        for (self.spatial.bias, 0..) |bias, channel| {
-            const area = kernel_size * kernel_size;
-            const kernel = self.spatial.weight[channel * area ..][0..area];
-            const base = if (self.pointwise != null) channel * spec.stride * bins else 0;
-            for (0..bins) |bin| {
+    fn forward(self: *const Stage, exec: kernels.Execution, input: Triplet, scratch: []f32, output: []f32) Error!void {
+        var jobs = [_]Job{self.job(input, scratch, output)};
+        try Job.execute(exec, &jobs);
+    }
+
+    fn job(self: *const Stage, input: Triplet, scratch: []f32, output: []f32) Job {
+        return .{
+            .stage = self,
+            .input = input,
+            .bins = output.len / self.spatial.bias.len,
+            .spatial = if (self.pointwise != null) scratch[0..output.len] else output,
+            .output = output,
+        };
+    }
+
+    const Job = struct {
+        stage: *const Stage,
+        input: Triplet,
+        bins: usize,
+        spatial: []f32,
+        output: []f32,
+        next: ?*Job = null,
+        invalid: std.atomic.Value(bool) = .init(false),
+
+        // A depthwise kernel only reads its own channels. Once the preceding
+        // stage has activated those channels, the same worker can produce
+        // their next spatial rows before the pointwise mixing barrier.
+        fn execute(exec: kernels.Execution, jobs: []Job) Error!void {
+            for (jobs, 0..) |*current, i| {
+                const count = current.stage.spatial.bias.len;
+                const bins = current.bins;
+                const tiled = exec.gpu_backend == null and count % 4 == 0 and (bins == 16 or bins == 32);
+                if (i + 1 < jobs.len and (current.stage.pointwise == null or tiled)) current.next = &jobs[i + 1];
+                if (i == 0 or jobs[i - 1].next == null) try current.run(exec, spatialTile);
+                if (current.stage.pointwise) |point| {
+                    if (tiled) {
+                        try current.run(exec, pointwiseTile);
+                    } else {
+                        try kernels.matmulF32WithBias(exec, point.weight, current.spatial, current.output, .{ .m = count, .k = count, .n = bins }, point.bias);
+                        try ops.siluArray(current.output);
+                    }
+                }
+            }
+        }
+
+        fn run(self: *Job, exec: kernels.Execution, kernel: workers.Kernel) Error!void {
+            const count = self.stage.spatial.bias.len;
+            if (exec.pool) |pool| {
+                try pool.run(count, 8, self, kernel, exec.cancel);
+            } else try workers.runSerial(count, 8, self, kernel, exec.cancel);
+            if (self.invalid.load(.monotonic)) return error.NonFinite;
+        }
+
+        fn spatialTile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const self: *Job = @ptrCast(@alignCast(raw));
+            self.spatialRows(begin, end) catch self.invalid.store(true, .monotonic);
+        }
+
+        fn spatialRows(self: *Job, begin: usize, end: usize) Error!void {
+            const depthwise = self.stage.pointwise != null;
+            const bins = self.bins;
+            const pad: [mel_bins]f32 = @splat(0);
+            for (begin..end) |channel| {
+                const base = if (depthwise) channel * spec.stride * bins else 0;
+                var columns: [kernel_size][]const f32 = undefined;
+                inline for (self.input, 0..) |column, t| columns[t] = if (column) |x| x[base..] else &pad;
+                const area = kernel_size * kernel_size;
+                convolve(columns, self.stage.spatial.weight[channel * area ..][0..area], self.stage.spatial.bias[channel], self.spatial[channel * bins ..][0..bins]);
+            }
+            if (depthwise) return checkFinite(self.spatial[begin * bins .. end * bins]);
+            try self.activate(begin, end);
+        }
+
+        fn activate(self: *Job, begin: usize, end: usize) Error!void {
+            try ops.siluArray(self.output[begin * self.bins .. end * self.bins]);
+            if (self.next) |next| try next.spatialRows(begin, end);
+        }
+
+        fn convolve(columns: [kernel_size][]const f32, kernel: *const [kernel_size * kernel_size]f32, bias: f32, row: []f32) void {
+            @setFloatMode(.strict);
+            const V = @Vector(4, f32);
+            // Even/odd deinterleave gives the center and right taps. Carry
+            // the previous odd lane for the left tap, initially zero padded.
+            var previous: [kernel_size]V = @splat(@splat(0));
+            var bin: usize = 0;
+            while (row.len - bin >= 4) : (bin += 4) {
+                var taps4: [kernel_size * kernel_size]V = undefined;
+                inline for (columns, 0..) |x, t| {
+                    const a: V = x[2 * bin ..][0..4].*;
+                    const b: V = x[2 * bin + 4 ..][0..4].*;
+                    const odd = @shuffle(f32, a, b, @Vector(4, i32){ 1, 3, -2, -4 });
+                    taps4[t] = @shuffle(f32, previous[t], odd, @Vector(4, i32){ 3, -1, -2, -3 });
+                    taps4[3 + t] = @shuffle(f32, a, b, @Vector(4, i32){ 0, 2, -1, -3 });
+                    taps4[6 + t] = odd;
+                    previous[t] = odd;
+                }
+                var sum: V = @splat(0);
+                inline for (taps4, kernel) |x, w| sum += x * @as(V, @splat(w));
+                row[bin..][0..4].* = sum + @as(V, @splat(bias));
+            }
+            while (bin < row.len) : (bin += 1) {
                 var sum: f32 = 0;
                 for (0..kernel_size) |kf| {
                     const shifted = spec.stride * bin + kf;
-                    if (shifted == 0) continue; // left frequency pad; input has 2*bins rows
-                    for (input, 0..) |column, kt| {
-                        if (column) |x| sum += x[base + shifted - 1] * kernel[kernel_size * kf + kt];
-                    }
+                    if (shifted == 0) continue;
+                    inline for (columns, 0..) |x, t| sum += x[shifted - 1] * kernel[kernel_size * kf + t];
                 }
-                const value = sum + bias;
-                if (!std.math.isFinite(value)) return error.NonFinite;
-                spatial[channel * bins + bin] = value;
+                row[bin] = sum + bias;
             }
         }
-        if (self.pointwise) |point| {
-            try kernels.matmulF32WithBias(exec, point.weight, spatial, output, .{ .m = count, .k = count, .n = bins }, point.bias);
+
+        fn pointwiseTile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const self: *Job = @ptrCast(@alignCast(raw));
+            if (self.bins == 16) self.mix(16, begin, end) else self.mix(32, begin, end);
+            self.activate(begin, end) catch self.invalid.store(true, .monotonic);
         }
-        try ops.siluArray(output);
-    }
+
+        // Four output channels reuse each 16-bin load, including on the
+        // wider stage. Keep the 64 accumulators in strict channel order.
+        fn mix(self: *Job, comptime bins: usize, begin: usize, end: usize) void {
+            @setFloatMode(.strict);
+            const rows = 4;
+            const V = @Vector(16, f32);
+            const point = self.stage.pointwise.?;
+            const count = point.bias.len;
+            var first = begin;
+            while (first < end) : (first += rows) {
+                inline for (0..bins / 16) |stripe| {
+                    const offset = stripe * 16;
+                    var sum: [rows]V = @splat(@splat(0));
+                    for (0..count) |k| {
+                        const x: V = self.spatial[k * bins + offset ..][0..16].*;
+                        inline for (0..rows) |r| sum[r] += @as(V, @splat(point.weight[(first + r) * count + k])) * x;
+                    }
+                    inline for (0..rows) |r| {
+                        self.output[(first + r) * bins + offset ..][0..16].* = sum[r] + @as(V, @splat(point.bias[first + r]));
+                    }
+                }
+            }
+        }
+    };
 };
 
 const Attention = struct {
@@ -548,6 +732,7 @@ pub const Model = struct {
     projector_norm: Affine,
     projector_in: Linear,
     projector_out: Linear,
+    schedule: RopeSchedule,
 
     /// Supply the release's size and digest through options for activation.
     pub fn init(allocator: Allocator, io: std.Io, path: []const u8, options: gguf.LoadOptions) Error!Model {
@@ -573,6 +758,7 @@ pub const Model = struct {
         model.projector_in = try loader.linear(weights.mm_a_mlp_1);
         model.projector_out = try loader.linear(weights.mm_a_mlp_3);
         try loader.checkComplete();
+        model.schedule = try RopeSchedule.init();
         return model;
     }
 
@@ -594,13 +780,17 @@ fn Columns(comptime size: usize) type {
         }
 
         fn tail(self: *@This(), count: usize) Triplet {
-            const center = (count - 1) / spec.stride * spec.stride;
-            return .{
-                if (center == 0) null else self.at(center - 1),
-                self.at(center),
-                if (center + 1 < count) self.at(center + 1) else null,
-            };
+            return timeTaps(.{ &self.data[0], &self.data[1], &self.data[2] }, count);
         }
+    };
+}
+
+fn timeTaps(columns: [kernel_size][]const f32, count: usize) Triplet {
+    const center = (count - 1) / spec.stride * spec.stride;
+    return .{
+        if (center == 0) null else columns[(center - 1) % kernel_size],
+        columns[center % kernel_size],
+        if (center + 1 < count) columns[(center + 1) % kernel_size] else null,
     };
 }
 
@@ -613,20 +803,27 @@ const Downsampler = struct {
     input: Columns(mel_bins),
     first: Columns(channels * (mel_bins / strides[0])),
     second: Columns(channels * (mel_bins / strides[1])),
-    depth: [channels * (mel_bins / strides[1])]f32,
 
-    fn advance(self: *Downsampler, exec: kernels.Execution, stages: *const [strides.len]Stage, frames: usize, flush: bool, dest: *[flat_size]f32) Error!bool {
+    fn advance(self: *Downsampler, exec: kernels.Execution, stages: *const [strides.len]Stage, columns: [kernel_size][]const f32, frames: usize, flush: bool, depth: []f32, dest: *[flat_size]f32) Error!bool {
+        var jobs: [strides.len]Stage.Job = undefined;
+        var n: usize = 0;
         if (emit(frames, strides[0], flush)) {
-            try stages[0].forward(exec, self.input.tail(frames), &.{}, self.first.at((frames - 1) / strides[0]));
+            jobs[n] = stages[0].job(timeTaps(columns, frames), &.{}, self.first.at((frames - 1) / strides[0]));
+            n += 1;
         }
+        const split = channels * (mel_bins / strides[1]);
         if (emit(frames, strides[1], flush)) {
-            try stages[1].forward(exec, self.first.tail(ceilDiv(frames, strides[0])), &self.depth, self.second.at((frames - 1) / strides[1]));
+            jobs[n] = stages[1].job(self.first.tail(ceilDiv(frames, strides[0])), depth[0..split], self.second.at((frames - 1) / strides[1]));
+            n += 1;
         }
-        if (!emit(frames, strides[2], flush)) return false;
-        // Processing a single time column already gives the transpose of
-        // GGML's [time, frequency * channel], with frequency fastest here.
-        try stages[2].forward(exec, self.second.tail(ceilDiv(frames, strides[1])), &self.depth, dest);
-        return true;
+        const ready = emit(frames, strides[2], flush);
+        if (ready) {
+            // The final column is already flat in [channel][frequency] order.
+            jobs[n] = stages[2].job(self.second.tail(ceilDiv(frames, strides[1])), depth[split..], dest);
+            n += 1;
+        }
+        try Stage.Job.execute(exec, jobs[0..n]);
+        return ready;
     }
 };
 
@@ -636,8 +833,30 @@ const Scratch = struct {
     flat: [tile_size * flat_size]f32,
     hidden: [tile_size * width]f32,
     phases: [tile_size * (head_dim / 2)]ops.Rope.Phase,
-    projected: [tile_size * embedding_length]f32,
     graph: kernels.CausalBatch(spec, tile_size, flat_size, window),
+};
+
+comptime {
+    const downsample_depth = channels * (mel_bins / strides[1]) + flat_size;
+    if (downsample_depth > tile_size * width) @compileError("downsampler depth scratch exceeds graph branch");
+}
+
+const ProjectorActivation = struct {
+    values: []f32,
+    invalid: std.atomic.Value(bool) = .init(false),
+
+    fn apply(exec: kernels.Execution, values: []f32) Error!void {
+        if (exec.pool) |pool| {
+            var job: ProjectorActivation = .{ .values = values };
+            try pool.run(values.len, 512, &job, tile, exec.cancel);
+            if (job.invalid.load(.monotonic)) return error.NonFinite;
+        } else try ops.geluArray(values);
+    }
+
+    fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+        const self: *ProjectorActivation = @ptrCast(@alignCast(raw));
+        ops.geluArray(self.values[begin..end]) catch self.invalid.store(true, .monotonic);
+    }
 };
 
 const Storage = struct {
@@ -768,22 +987,47 @@ pub const Session = struct {
         }
         const start = self.num_positions;
         var pending: usize = 0;
-        for (0..features.frames) |t| {
-            const dest = self.storage.down.input.at(self.num_frames);
-            switch (layout) {
-                .mel_major => for (dest, 0..) |*x, m| {
+        const ring = &self.storage.down.input;
+        var columns: [kernel_size][]const f32 = .{ ring.at(0), ring.at(1), ring.at(2) };
+        // A single mel-major frame is already contiguous, too.
+        const contiguous = layout == .frame_major or features.frames == 1;
+        var t: usize = 0;
+        while (t < features.frames) {
+            const take = @min(spec.stride - self.num_frames % spec.stride, features.frames - t);
+            if (contiguous) {
+                for (0..take) |i| {
+                    columns[(self.num_frames + i) % kernel_size] = features.values[(t + i) * mel_bins ..][0..mel_bins];
+                }
+            } else {
+                const a = ring.at(self.num_frames);
+                if (take == 2) {
+                    const b = ring.at(self.num_frames + 1);
+                    for (a, b, 0..) |*x, *y, m| {
+                        const pair = features.values[m * features.frames + t ..][0..2];
+                        x.* = pair[0];
+                        y.* = pair[1];
+                    }
+                } else for (a, 0..) |*x, m| {
                     x.* = features.values[m * features.frames + t];
-                },
-                .frame_major => @memcpy(dest, features.values[t * mel_bins ..][0..mel_bins]),
+                }
             }
-            self.num_frames += 1;
-            if (try self.advance(false, pending)) pending += 1;
+            t += take;
+            self.num_frames += take;
+            if (self.num_frames % spec.stride != 0) break;
+            if (try self.advance(columns, false, pending)) pending += 1;
             if (pending == tile_size) {
                 try self.encodeTile(pending, values[(self.num_positions - start) * embedding_length ..][0 .. pending * embedding_length]);
                 pending = 0;
             }
         }
-        if (final and try self.advance(true, pending)) pending += 1;
+        if (final) {
+            if (self.num_frames % spec.downsample != 0 and try self.advance(columns, true, pending)) pending += 1;
+        } else if (contiguous) {
+            // Borrow contiguous frames during this call. Retain only the last
+            // odd column and an unmatched center, never a caller's pointer.
+            const keep = @min(features.frames, 1 + self.num_frames % spec.stride);
+            for (self.num_frames - keep..self.num_frames) |i| @memcpy(ring.at(i), columns[i % kernel_size]);
+        }
         if (pending != 0) try self.encodeTile(pending, values[(self.num_positions - start) * embedding_length ..]);
         if (self.exec.cancel) |cancel| try cancel.check();
         std.debug.assert(self.num_positions - start == count);
@@ -794,10 +1038,12 @@ pub const Session = struct {
         return .{ .positions = count, .values = values };
     }
 
-    fn advance(self: *Session, flush: bool, pending: usize) Error!bool {
+    fn advance(self: *Session, columns: [kernel_size][]const f32, flush: bool, pending: usize) Error!bool {
         if (self.exec.cancel) |cancel| try cancel.check();
-        const dest = self.storage.scratch.flat[pending * flat_size ..][0..flat_size];
-        return self.storage.down.advance(self.exec, &self.model.stages, self.num_frames, flush, dest);
+        const scratch = &self.storage.scratch;
+        const dest = scratch.flat[pending * flat_size ..][0..flat_size];
+        // The graph branch is idle until all the tile's flat rows are ready.
+        return self.storage.down.advance(self.exec, &self.model.stages, columns, self.num_frames, flush, &scratch.graph.branch, dest);
     }
 
     fn encodeTile(self: *Session, n: usize, output: []f32) Error!void {
@@ -806,16 +1052,17 @@ pub const Session = struct {
         const hidden = s.hidden[0 .. n * width];
         const branch = s.graph.branch[0..hidden.len];
         try self.model.pre_encode.forward(batch, self.exec, n, s.flat[0 .. n * flat_size], hidden);
-        const table = try rope.precompute(self.num_positions, s.phases[0 .. n * (head_dim / 2)]);
+        const table = try self.model.schedule.precompute(self.num_positions, s.phases[0 .. n * (head_dim / 2)]);
         for (&self.model.layers, &self.states) |*layer, *state| {
             try s.graph.runLayer(self.exec, hidden, layer, state, rope, table, window);
         }
         try ops.rmsNorm(hidden, hidden, width, self.model.post_ln);
         const norm = self.model.projector_norm;
         try ops.layerNorm(hidden, branch, width, norm.weight, norm.bias, spec.projector_eps);
-        const projected = s.projected[0 .. n * embedding_length];
+        // The pre-encoder consumed the entire flat tile before the first layer.
+        const projected = s.flat[0 .. n * embedding_length];
         try self.model.projector_in.forward(batch, self.exec, n, branch, projected);
-        try ops.geluArray(projected);
+        try ProjectorActivation.apply(self.exec, projected);
         try self.model.projector_out.forward(batch, self.exec, n, projected, output);
         self.num_positions += n;
     }

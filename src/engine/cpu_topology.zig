@@ -42,8 +42,9 @@ pub fn setAffinity(mask: Mask) bool {
     if (builtin.os.tag != .linux) return false;
     var native: std.os.linux.cpu_set_t = @splat(0);
     native[0..mask.masks.len].* = mask.masks;
-    std.os.linux.sched_setaffinity(0, &native) catch return false;
-    return true;
+    // Denied affinity changes and CPU hotplug are normal fallback cases;
+    // the standard wrapper reports them as unexpected errno diagnostics.
+    return std.os.linux.syscall3(.sched_setaffinity, 0, @sizeOf(std.os.linux.cpu_set_t), @intFromPtr(&native)) == 0;
 }
 
 fn readScores(io: std.Io, allowed: Mask, scores: *[Mask.bit_length]u32, comptime attribute: []const u8) !void {
@@ -86,7 +87,14 @@ fn selectForPlacement(scores: *const [Mask.bit_length]u32, allowed: Mask, limit:
 pub fn pinHighest(io: std.Io, limit: usize) ?Mask {
     const original = currentAffinity() orelse return null;
     const selected = highestCapacity(io, original, limit) orelse return null;
-    return if (setAffinity(selected)) original else null;
+    if (!setAffinity(selected)) return null;
+    // Linux may silently intersect the requested CPUs with a changing
+    // cpuset. Never spawn the pool assuming the full selection in that case.
+    if (currentAffinity()) |applied| {
+        if (applied.eql(selected)) return original;
+    }
+    _ = setAffinity(original);
+    return null;
 }
 
 fn testMask(ids: []const usize) Mask {
@@ -123,6 +131,8 @@ test "placement needs distinct capacity tiers within the allowed CPUs" {
     const fast = testMask(&.{ 0, 1, 2, 3 });
     try std.testing.expectEqual(null, selectForPlacement(&scores, fast, 2));
     try std.testing.expectEqual(fast, selectForPlacement(&scores, allowed, 4).?);
+    const restricted = testMask(&.{ 1, 3, 4, 6, 7 });
+    try std.testing.expectEqual(testMask(&.{ 1, 3, 4 }), selectForPlacement(&scores, restricted, 3).?);
 }
 
 test "a long capacity list and oversized budget cannot exceed the CPU mask" {

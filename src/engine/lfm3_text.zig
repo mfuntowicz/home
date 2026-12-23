@@ -46,6 +46,8 @@ test "LFM3 pinned backbone prefill, greedy ranks on reference prefixes, reset an
     try testing.expectError(error.EmptyPrompt, session.prefill(&.{}, logits));
     try testing.expectError(error.InvalidShape, session.prefill(&prompt, logits[1..]));
     try testing.expectError(error.InvalidToken, session.prefill(&.{ prompt[0], vocab_size }, logits));
+    try testing.expectError(error.InvalidToken, session.forwardToken(vocab_size, 0, logits));
+    try testing.expectError(error.AliasedOutput, session.forwardToken(prompt[0], 0, session.storage[0..vocab_size]));
     try session.forwardToken(prompt[0], 0, first);
     session.reset();
     try session.prefill(prompt[0..1], logits);
@@ -269,12 +271,35 @@ test "LFM3 full attention uses split halves, full frequency spacing and a masked
     head[16] = 1;
     head[32] = 2;
     head[96] = -3;
-    try full_rope.apply(&head, 10, try fullPhases(10, &phases));
+    const schedule = try FullSchedule.init();
+    try full_rope.apply(&head, 10, try schedule.precompute(10, &phases));
     const angle: f32 = 0.31622777; // 10 * (1e6)^(-16/64)
     try testing.expectApproxEqAbs(@cos(angle), head[16], 1e-6);
     try testing.expectApproxEqAbs(@sin(angle), head[80], 1e-6);
     try testing.expectEqual(2.0, head[32]);
     try testing.expectEqual(-3.0, head[96]);
+}
+
+test "cached text RoPE schedules preserve absolute phases across tiles and the sliding boundary" {
+    const full = try FullSchedule.init();
+    const sliding = try SlidingSchedule.init();
+    var actual: [3 * pairs]ops.Rope.Phase = undefined;
+    var expected: [actual.len]ops.Rope.Phase = undefined;
+    for ([_]usize{ 0, sliding_window - 1, max_seq - 3 }) |first| {
+        _ = try sliding.precompute(first, &actual);
+        _ = try sliding_rope.precompute(first, &expected);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+        _ = try full.precompute(first, &actual);
+        _ = try full_rope.precompute(first, &expected);
+        for (0..3) |row| {
+            const start = row * pairs;
+            try testing.expectEqualSlices(u8, std.mem.asBytes(expected[start..][0..active_pairs]), std.mem.asBytes(actual[start..][0..active_pairs]));
+            for (actual[start + active_pairs ..][0 .. pairs - active_pairs]) |p| {
+                try testing.expectEqual(1.0, p.cos);
+                try testing.expectEqual(0.0, p.sin);
+            }
+        }
+    }
 }
 
 test "LFM3 rejects misplaced sliding layers, KV head counts and truncated patterns" {
@@ -306,6 +331,9 @@ const pairs = spec.pairs;
 const active_pairs = spec.active_pairs;
 const full_rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
 const sliding_rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.sliding_theta, .layout = omni.rope_layout };
+// Mask the zero-frequency tail without changing the full 128-wide schedule.
+const FullSchedule = ops.Rope.Schedule(full_rope, active_pairs);
+const SlidingSchedule = ops.Rope.Schedule(sliding_rope, pairs);
 
 pub const Config = struct {
     vocab_size: usize,
@@ -456,7 +484,7 @@ const Loader = struct {
         if (recipe.storage != .fixed) @compileError("expected F32 tensor");
         const view = try self.weight(recipe);
         const values = floats(view.data);
-        for (values) |value| if (!std.math.isFinite(value)) return error.NonFinite;
+        try ops.checkFinite(values);
         return values;
     }
 
@@ -496,6 +524,8 @@ pub const Model = struct {
     token_embd: Matrix,
     output_norm: []const f32,
     layers: [block_count]Layer,
+    full_schedule: FullSchedule,
+    sliding_schedule: SlidingSchedule,
 
     /// Supply the immutable release's size and digest through options for
     /// activation. Graph checks alone do not authenticate model bytes.
@@ -519,6 +549,8 @@ pub const Model = struct {
         for (&model.layers, 0..) |*layer, i| layer.* = try loader.layer(i);
         // In particular, never silently ignore a separate output projection.
         if (loader.bound != model.file.tensorCount()) return error.TensorMismatch;
+        model.full_schedule = try FullSchedule.init();
+        model.sliding_schedule = try SlidingSchedule.init();
         model.config = .{
             .vocab_size = vocab_size,
             .max_seq = max_seq,
@@ -534,14 +566,6 @@ pub const Model = struct {
         self.* = undefined;
     }
 };
-
-// NEOX pairs i with i+64. The GGUF 1e30 factors encode the zero-frequency
-// tail, NOT a smaller n_rot: the active pairs still use the 128-wide schedule.
-fn fullPhases(position: usize, storage: []ops.Rope.Phase) Error!ops.Rope.Table {
-    const table = try full_rope.precompute(position, storage);
-    for (0..storage.len / pairs) |t| @memset(storage[t * pairs + active_pairs ..][0 .. pairs - active_pairs], .{ .cos = 1, .sin = 0 });
-    return table;
-}
 
 const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
 
@@ -615,7 +639,14 @@ pub const Session = struct {
     /// Positions are absolute and contiguous, starting at zero after reset.
     pub fn forwardToken(self: *Session, token_id: u32, position: usize, logits_out: []f32) Error!void {
         if (position != self.next_position) return error.PositionUnavailable;
-        return self.prefill(&.{token_id}, logits_out);
+        try self.checkFrame(1, logits_out);
+        if (token_id >= vocab_size) return error.InvalidToken;
+        errdefer self.abortPrefill(logits_out);
+        if (self.exec.cancel) |cancel| try cancel.check();
+        const hidden = self.scratch.hidden[0..width];
+        try self.model.token_embd.embed(token_id, hidden);
+        try self.runTile(hidden);
+        try self.projectLast(hidden, logits_out);
     }
 
     /// Append to the current prefix, returning only the final token's logits.
@@ -639,14 +670,18 @@ pub const Session = struct {
         return self.prefillParts(prefix, embeddings, suffix, logits_out);
     }
 
-    fn prefillParts(self: *Session, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
-        if (embeddings.len % width != 0) return error.InvalidShape;
-        const rows = embeddings.len / width;
-        const count = prefix.len +| rows +| suffix.len;
+    fn checkFrame(self: *const Session, count: usize, logits_out: []f32) Error!void {
         if (count == 0) return error.EmptyPrompt;
         if (count > self.max_seq - self.next_position) return error.SequenceTooLong;
         if (logits_out.len != vocab_size) return error.InvalidShape;
         try self.checkExternal(logits_out);
+    }
+
+    fn prefillParts(self: *Session, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
+        if (embeddings.len % width != 0) return error.InvalidShape;
+        const rows = embeddings.len / width;
+        const count = prefix.len +| rows +| suffix.len;
+        try self.checkFrame(count, logits_out);
         for ([_][]const u32{ prefix, suffix }) |tokens| {
             if (tokens.len == 0) continue;
             try disjoint(logits_out, std.mem.sliceAsBytes(tokens));
@@ -656,34 +691,39 @@ pub const Session = struct {
         if (rows != 0) {
             try disjoint(logits_out, std.mem.sliceAsBytes(embeddings));
             try self.checkExternal(embeddings);
-            for (embeddings) |value| if (!std.math.isFinite(value)) return error.NonFinite;
+            try ops.checkFinite(embeddings);
         }
 
         errdefer self.abortPrefill(logits_out);
-        var offset: usize = 0;
-        while (offset < count) {
+        var before = prefix;
+        var media = embeddings;
+        var after = suffix;
+        var remaining = count;
+        while (remaining != 0) {
             if (self.exec.cancel) |cancel| try cancel.check();
-            const n: usize = @min(tile_size, count - offset);
+            const n: usize = @min(tile_size, remaining);
             const hidden = self.scratch.hidden[0 .. n * width];
-            for (0..n) |i| {
-                const index = offset + i;
-                const dest = hidden[i * width ..][0..width];
-                if (index >= prefix.len and index < prefix.len + rows) {
-                    @memcpy(dest, embeddings[(index - prefix.len) * width ..][0..width]);
-                } else {
-                    const id = if (index < prefix.len) prefix[index] else suffix[index - prefix.len - rows];
-                    try self.model.token_embd.embed(id, dest);
-                }
-            }
+            // Split once per tile. Consecutive audio rows are one bulk copy.
+            const p = @min(n, before.len);
+            const m = @min((n - p) * width, media.len);
+            const s = n - p - m / width;
+            for (before[0..p], 0..) |id, i| try self.model.token_embd.embed(id, hidden[i * width ..][0..width]);
+            if (m != 0) @memcpy(hidden[p * width ..][0..m], media[0..m]);
+            for (after[0..s], n - s..) |id, i| try self.model.token_embd.embed(id, hidden[i * width ..][0..width]);
+            before = before[p..];
+            media = media[m..];
+            after = after[s..];
             try self.runTile(hidden);
-            offset += n;
-            if (offset == count) {
-                const graph = &self.scratch.graph;
-                const last = hidden[hidden.len - width ..];
-                try ops.rmsNorm(last, graph.branch[0..width], width, self.model.output_norm);
-                try graph.batch.project(self.exec, 1, self.model.token_embd, graph.branch[0..width], logits_out);
-            }
+            remaining -= n;
+            if (remaining == 0) try self.projectLast(hidden, logits_out);
         }
+    }
+
+    fn projectLast(self: *Session, hidden: []const f32, logits_out: []f32) Error!void {
+        const graph = &self.scratch.graph;
+        const last = hidden[hidden.len - width ..];
+        try ops.rmsNorm(last, graph.branch[0..width], width, self.model.output_norm);
+        try graph.batch.project(self.exec, 1, self.model.token_embd, graph.branch[0..width], logits_out);
     }
 
     fn checkExternal(self: *const Session, values: []const f32) Error!void {
@@ -704,8 +744,8 @@ pub const Session = struct {
     fn runTile(self: *Session, hidden: []f32) Error!void {
         const s = self.scratch;
         const n = hidden.len / width;
-        const full = try fullPhases(self.next_position, s.full[0 .. n * pairs]);
-        const sliding = try sliding_rope.precompute(self.next_position, s.sliding[0 .. n * pairs]);
+        const full = try self.model.full_schedule.precompute(self.next_position, s.full[0 .. n * pairs]);
+        const sliding = try self.model.sliding_schedule.precompute(self.next_position, s.sliding[0 .. n * pairs]);
         for (&self.model.layers, &self.states) |*layer, *state| {
             const window = switch (layer.op) {
                 .attention => |*a| a.window,

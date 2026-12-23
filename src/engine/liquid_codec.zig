@@ -8,6 +8,7 @@ const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
 const ops = @import("ops.zig");
+const workers = @import("threadpool.zig");
 const disjoint = @import("quant.zig").disjoint;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -66,12 +67,56 @@ test "LiquidCodec streaming Hann overlap normalizes edge impulses and trims both
         if (position == frame_stack - 1) try testing.expectEqual(1440, written);
     }
     try testing.expectEqual(3360, written);
-    try synthesis.tail(pcm[written..][0..tail_samples]);
+    try synthesis.tail(&tables, pcm[written..][0..tail_samples]);
     for (pcm, 0..) |value, i| {
         // Interior envelopes sum to 1.5; the two edge impulses lack one 0.5^2 tap.
         const expected: f32 = if (i % 320 != 160) 0 else if (i == 160 or i == pcm.len - 160) 0.8 else 2.0 / 3.0;
         try testing.expectApproxEqAbs(expected, value, 2e-6);
     }
+}
+
+test "LiquidCodec overlap reconstructs a constant through every onset and tail sample" {
+    const tables = Tables.init();
+    var fft: Transform = undefined;
+    var synthesis: Synthesis = .{};
+    // The DFT of a periodic Hann window is N/2 at DC and -N/4 at ±1.
+    // The second synthesis window makes each contribution w².
+    var polar: [polar_width]f32 = @splat(0);
+    @memset(polar[0..bins], -1000);
+    polar[0] = @log(@as(f32, n_fft / 2));
+    polar[1] = @log(@as(f32, n_fft / 4));
+    polar[bins + 1] = std.math.pi;
+    var pcm: [samples_per_frame]f32 = undefined;
+    var written: usize = 0;
+    for (0..frame_stack) |position| {
+        written += try synthesis.push(&tables, &fft, &polar, position, pcm[written..]);
+    }
+    try testing.expectEqual(first_frame_samples, written);
+    try synthesis.tail(&tables, pcm[written..][0..tail_samples]);
+    for (pcm) |value| try testing.expectApproxEqAbs(1.0, value, 2e-6);
+}
+
+test "LiquidCodec parallel inverse transforms retain causal overlap order and reject bad phases" {
+    const tables = Tables.init();
+    var pool: workers.Pool = undefined;
+    try pool.init(testing.io, 2);
+    defer pool.deinit();
+    const transforms = try testing.allocator.create([frame_stack]Transform);
+    defer testing.allocator.destroy(transforms);
+    var polar: [frame_stack * polar_width]f32 = undefined;
+    for (&polar, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 47)) / 13 - 2;
+    var serial: Synthesis = .{};
+    var parallel: Synthesis = .{};
+    var reference: [samples_per_frame]f32 = undefined;
+    var actual: [samples_per_frame]f32 = undefined;
+    for (0..2) |frame| {
+        const n = try serial.decode(.{}, &tables, transforms, &polar, frame * frame_stack, &reference);
+        const written = try parallel.decode(.{ .pool = &pool }, &tables, transforms, &polar, frame * frame_stack, &actual);
+        try testing.expectEqual(n, written);
+        try testing.expectEqualSlices(f32, reference[0..n], actual[0..written]);
+    }
+    polar[polar.len - 1] = std.math.inf(f32);
+    try testing.expectError(error.NonFinite, parallel.decode(.{ .pool = &pool }, &tables, transforms, &polar, 2 * frame_stack, &actual));
 }
 
 test "LiquidCodec loader rejects missing, transposed, mixed, nonfinite and unbound weights" {
@@ -318,6 +363,7 @@ const taps = spec.taps;
 const bins = spec.bins;
 const polar_width = spec.polar_width;
 const rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
+const RopeSchedule = ops.Rope.Schedule(rope, head_dim / 2);
 
 pub const Error = gguf.Error || kernels.Error || ops.Error || error{
     InvalidMetadata,
@@ -384,7 +430,7 @@ const Loader = struct {
         const view = self.file.findTensor(key) orelse return error.MissingTensor;
         if (view.dtype != dtype or !std.mem.eql(u64, view.dims, recipe.dims)) return error.TensorMismatch;
         if (dtype == .F32) {
-            for (floats(view.data)) |x| if (!std.math.isFinite(x)) return error.NonFinite;
+            try ops.checkFinite(floats(view.data));
         } else {
             // Every Q4_0/Q8_0 block starts with one binary16 scale.
             const stride: usize = @intCast(dtype.blockBytes());
@@ -461,6 +507,7 @@ pub const Model = struct {
     output_norm: []const f32,
     output: Linear,
     tables: Tables,
+    schedule: RopeSchedule,
 
     /// Supply the immutable release's size and digest through options for activation.
     pub fn init(allocator: Allocator, io: std.Io, path: []const u8, options: gguf.LoadOptions) Error!Model {
@@ -482,6 +529,7 @@ pub const Model = struct {
         model.output = try loader.linear(weights.tfm_out_proj);
         try loader.checkComplete();
         model.tables = Tables.init();
+        model.schedule = try RopeSchedule.init();
         return model;
     }
 
@@ -492,8 +540,8 @@ pub const Model = struct {
 };
 
 fn gather(codebook: []const f32, codes: Codes12, result: *[fsq_width]f32) Error!void {
-    for (codes) |code| if (code >= eos_code) return error.InvalidCode;
-    for (codes, 0..) |code, i| {
+    if (@reduce(.Max, @as(@Vector(codebooks, u16), codes)) >= eos_code) return error.InvalidCode;
+    inline for (codes, 0..) |code, i| {
         const start = @as(usize, code) * levels;
         @memcpy(result[i * levels ..][0..levels], codebook[start..][0..levels]);
     }
@@ -501,13 +549,18 @@ fn gather(codebook: []const f32, codes: Codes12, result: *[fsq_width]f32) Error!
 
 const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
 const Scratch = struct {
-    hidden: [frame_stack * width]f32,
-    phases: [frame_stack * (head_dim / 2)]ops.Rope.Phase,
+    // The projected polar frames outlive the graph, but none of the decoder
+    // scratch does. Reuse its space for the six independent inverse FFTs.
     polar: [frame_stack * polar_width]f32,
-    graph: kernels.CausalBatch(spec, frame_stack, spec.ffn_width, window),
     work: union {
-        quant: struct { codes: [fsq_width]f32, projected: [quant_width]f32 },
-        fft: Transform,
+        decoder: struct {
+            hidden: [frame_stack * width]f32,
+            phases: [frame_stack * (head_dim / 2)]ops.Rope.Phase,
+            graph: kernels.CausalBatch(spec, frame_stack, spec.ffn_width, window),
+            codes: [fsq_width]f32,
+            projected: [quant_width]f32,
+        },
+        transforms: [frame_stack]Transform,
     },
 };
 
@@ -582,33 +635,29 @@ pub const Session = struct {
     pub fn decodeFrame(self: *Session, codes: Codes12, pcm_out: []f32) Error!usize {
         if (self.num_frames >= max_frames) return error.SequenceTooLong;
         const pcm = try self.checkedOutput(pcm_out, if (self.num_frames == 0) first_frame_samples else samples_per_frame);
-        const s = &self.storage.scratch;
-        s.work = .{ .quant = undefined };
-        const q = &s.work.quant;
-        try gather(self.model.codebook, codes, &q.codes);
+        const scratch = &self.storage.scratch;
+        scratch.work = .{ .decoder = undefined };
+        const s = &scratch.work.decoder;
+        try gather(self.model.codebook, codes, &s.codes);
         errdefer {
             self.reset();
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(pcm));
         }
         const batch = &s.graph.batch;
-        try self.model.quant_proj.forward(batch, self.exec, 1, &q.codes, &q.projected);
-        try self.model.input.forward(batch, self.exec, 1, &q.projected, s.hidden[0..width]);
+        try self.model.quant_proj.forward(batch, self.exec, 1, &s.codes, &s.projected);
+        try self.model.input.forward(batch, self.exec, 1, &s.projected, s.hidden[0..width]);
         // Repeat the projected input, not the decoder output. The stack is
         // one causal tile; only the overlap-add synthesis must stream out.
         for (1..frame_stack) |i| @memcpy(s.hidden[i * width ..][0..width], s.hidden[0..width]);
         const base = self.num_frames * frame_stack;
-        const table = try rope.precompute(base, &s.phases);
+        const table = try self.model.schedule.precompute(base, &s.phases);
         for (&self.model.layers, &self.states) |*layer, *state| {
             try s.graph.runLayer(self.exec, &s.hidden, layer, state, rope, table, window);
         }
         try ops.rmsNorm(&s.hidden, &s.graph.branch, width, self.model.output_norm);
-        try self.model.output.forward(batch, self.exec, frame_stack, &s.graph.branch, &s.polar);
-        s.work = .{ .fft = undefined };
-        var written: usize = 0;
-        for (0..frame_stack) |i| {
-            const polar = s.polar[i * polar_width ..][0..polar_width];
-            written += try self.storage.synthesis.push(&self.model.tables, &s.work.fft, polar, base + i, pcm[written..]);
-        }
+        try self.model.output.forward(batch, self.exec, frame_stack, &s.graph.branch, &scratch.polar);
+        scratch.work = .{ .transforms = undefined };
+        const written = try self.storage.synthesis.decode(self.exec, &self.model.tables, &scratch.work.transforms, &scratch.polar, base, pcm);
         if (self.exec.cancel) |cancel| try cancel.check();
         std.debug.assert(written == pcm.len);
         self.num_frames += 1;
@@ -622,7 +671,7 @@ pub const Session = struct {
         const pcm = try self.checkedOutput(pcm_out, tail_samples);
         defer self.reset();
         errdefer std.crypto.secureZero(u8, std.mem.sliceAsBytes(pcm));
-        try self.storage.synthesis.tail(pcm[0..tail_samples]);
+        try self.storage.synthesis.tail(&self.model.tables, pcm[0..tail_samples]);
         if (self.exec.cancel) |cancel| try cancel.check();
         return pcm.len;
     }
@@ -631,8 +680,16 @@ pub const Session = struct {
 const Complex = struct { re: f32, im: f32 };
 
 const Tables = struct {
+    const V = @Vector(4, f32);
+
     roots: [n_fft]Complex,
     hann: [n_fft]f32,
+    // The non-DC outputs of a radix-five leaf occupy one NEON vector.
+    leaf: [4]struct { re: V, im: V },
+    // The overlap envelope depends only on how many hops have arrived,
+    // never on the decoded audio. After a full frame it is stationary.
+    envelope: [n_fft / hop_size][hop_size]f32,
+    tail_envelope: [tail_samples]f32,
 
     fn init() Tables {
         @setFloatMode(.strict);
@@ -644,7 +701,31 @@ const Tables = struct {
             root.* = .{ .re = @cos(angle), .im = @sin(angle) };
             w.* = 0.5 * (1.0 - root.re);
         }
+        for (&result.leaf, 1..) |*row, i| {
+            inline for (0..4) |lane| {
+                const root = result.roots[((lane + 1) * i % 5) * (n_fft / 5)];
+                row.re[lane] = root.re;
+                row.im[lane] = root.im;
+            }
+        }
+        for (&result.envelope, 1..) |*row, count| {
+            for (row, 0..) |*d, i| d.* = result.denominator(i, count);
+        }
+        for (&result.tail_envelope, 0..) |*d, i| d.* = result.denominator(i + hop_size, (n_fft - 1 - i) / hop_size);
         return result;
+    }
+
+    fn denominator(self: *const Tables, offset: usize, count: usize) f32 {
+        @setFloatMode(.strict);
+        // Match streaming accumulation: oldest contribution first.
+        var sum: f32 = 0;
+        var remaining = count;
+        while (remaining > 0) {
+            remaining -= 1;
+            const w = self.hann[offset + remaining * hop_size];
+            sum = w * w + sum;
+        }
+        return if (sum > 1e-8) sum else 1;
     }
 
     // 1280 = 5 * 2^8. Read even and odd bins by stride into disjoint halves
@@ -653,17 +734,22 @@ const Tables = struct {
         @setFloatMode(.strict);
         const stride = n_fft / n;
         if (n == 5) {
-            for (out, 0..) |*y, k| {
-                var re: f32 = 0;
-                var im: f32 = 0;
-                for (0..n) |i| {
-                    const x = input[i * stride];
-                    const w = self.roots[(k * i % n) * stride];
-                    re += x.re * w.re - x.im * w.im;
-                    im += x.re * w.im + x.im * w.re;
-                }
-                y.* = .{ .re = re * 0.2, .im = im * 0.2 };
+            var dc = input[0];
+            var re: V = @splat(dc.re);
+            var im: V = @splat(dc.im);
+            inline for (&self.leaf, 1..) |*w, i| {
+                const x = input[i * stride];
+                dc.re += x.re;
+                dc.im += x.im;
+                const xr: V = @splat(x.re);
+                const xi: V = @splat(x.im);
+                re += xr * w.re - xi * w.im;
+                im += xr * w.im + xi * w.re;
             }
+            out[0] = .{ .re = dc.re * 0.2, .im = dc.im * 0.2 };
+            re *= @as(V, @splat(0.2));
+            im *= @as(V, @splat(0.2));
+            inline for (0..4) |lane| out[lane + 1] = .{ .re = re[lane], .im = im[lane] };
             return;
         }
         const half = n / 2;
@@ -691,8 +777,8 @@ const Transform = struct {
 
     fn inverse(self: *Transform, tables: *const Tables, polar: *const [polar_width]f32) Error!void {
         @setFloatMode(.strict);
+        try ops.checkFinite(polar[bins..]);
         for (polar[0..bins], polar[bins..], 0..) |log_mag, phase, k| {
-            if (!std.math.isFinite(phase)) return error.NonFinite;
             const mag = try ops.exp(log_mag);
             const re = mag * @cos(phase);
             const im = mag * @sin(phase);
@@ -703,42 +789,85 @@ const Transform = struct {
     }
 };
 
+const InverseJob = struct {
+    tables: *const Tables,
+    transforms: *[frame_stack]Transform,
+    polar: *const [frame_stack * polar_width]f32,
+    errors: [frame_stack]?Error = @splat(null),
+
+    fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+        const self: *InverseJob = @ptrCast(@alignCast(raw));
+        for (begin..end) |i| {
+            self.transforms[i].inverse(self.tables, self.polar[i * polar_width ..][0..polar_width]) catch |err| {
+                self.errors[i] = err;
+            };
+        }
+    }
+};
+
 const Synthesis = struct {
     overlap: [n_fft - hop_size]f32 = @splat(0),
-    envelope: [n_fft - hop_size]f32 = @splat(0),
 
-    fn normalized(sample: f32, sum_square: f32) Error!f32 {
-        @setFloatMode(.strict);
-        const value = if (sum_square > 1e-8) sample / sum_square else sample;
-        if (!std.math.isFinite(value)) return error.NonFinite;
-        return value;
-    }
-
-    fn push(self: *Synthesis, tables: *const Tables, fft: *Transform, polar: *const [polar_width]f32, position: usize, output: []f32) Error!usize {
-        @setFloatMode(.strict);
-        try fft.inverse(tables, polar);
-        const skip = @min(hop_size, tail_samples -| position * hop_size);
-        // Traverse forwards: old tap i is consumed before i+hop writes it.
-        // Folding and shifting together needs only the outstanding 960 samples.
-        for (fft.signal, tables.hann, 0..) |x, w, i| {
-            var sample = x.re * w;
-            var sum_square = w * w;
-            if (i < self.overlap.len) {
-                sample += self.overlap[i];
-                sum_square += self.envelope[i];
-            }
-            if (!std.math.isFinite(sample) or !std.math.isFinite(x.im)) return error.NonFinite;
-            if (i < hop_size) {
-                if (i >= skip) output[i - skip] = try normalized(sample, sum_square);
-            } else {
-                self.overlap[i - hop_size] = sample;
-                self.envelope[i - hop_size] = sum_square;
+    fn decode(self: *Synthesis, exec: kernels.Execution, tables: *const Tables, transforms: *[frame_stack]Transform, polar: *const [frame_stack * polar_width]f32, base: usize, output: []f32) Error!usize {
+        var written: usize = 0;
+        if (exec.pool) |pool| {
+            var job: InverseJob = .{ .tables = tables, .transforms = transforms, .polar = polar };
+            try pool.run(frame_stack, 1, &job, InverseJob.tile, exec.cancel);
+            for (job.errors) |err| if (err) |e| return e;
+            // Only the transforms are independent. Fold in absolute position
+            // order so adjacent frames have the same overlap and trim points.
+            for (transforms, 0..) |*fft, i| written += try self.fold(tables, fft, base + i, output[written..]);
+        } else {
+            for (0..frame_stack) |i| {
+                if (exec.cancel) |cancel| try cancel.check();
+                written += try self.push(tables, &transforms[0], polar[i * polar_width ..][0..polar_width], base + i, output[written..]);
             }
         }
+        return written;
+    }
+
+    const V = @Vector(4, f32);
+
+    fn push(self: *Synthesis, tables: *const Tables, fft: *Transform, polar: *const [polar_width]f32, position: usize, output: []f32) Error!usize {
+        try fft.inverse(tables, polar);
+        return self.fold(tables, fft, position, output);
+    }
+
+    fn fold(self: *Synthesis, tables: *const Tables, fft: *const Transform, position: usize, output: []f32) Error!usize {
+        @setFloatMode(.strict);
+        const skip = @min(hop_size, tail_samples -| position * hop_size);
+        const envelope = &tables.envelope[@min(position, tables.envelope.len - 1)];
+        // Check the largest unsigned magnitude once per window. Both NaNs
+        // and infinities sort above finite values after stripping the sign.
+        const Bits = @Vector(4, u32);
+        var peak: Bits = @splat(0);
+        var i: usize = 0;
+        while (i < n_fft) : (i += 4) {
+            const x = fft.signal[i..][0..4];
+            const re = V{ x[0].re, x[1].re, x[2].re, x[3].re };
+            const im = V{ x[0].im, x[1].im, x[2].im, x[3].im };
+            const w: V = tables.hann[i..][0..4].*;
+            var sample = re * w;
+            // Old tap i is consumed before i+hop writes it.
+            if (i < self.overlap.len) sample += @as(V, self.overlap[i..][0..4].*);
+            if (i >= hop_size) {
+                self.overlap[i - hop_size ..][0..4].* = sample;
+            } else if (i >= skip) {
+                sample /= @as(V, envelope[i..][0..4].*);
+                output[i - skip ..][0..4].* = sample;
+            }
+            peak = @max(peak, @as(Bits, @bitCast(@abs(sample))), @as(Bits, @bitCast(@abs(im))));
+        }
+        if (@reduce(.Max, peak) >= 0x7f800000) return error.NonFinite;
         return hop_size - skip;
     }
 
-    fn tail(self: *const Synthesis, output: *[tail_samples]f32) Error!void {
-        for (output, 0..) |*x, i| x.* = try normalized(self.overlap[i], self.envelope[i]);
+    fn tail(self: *const Synthesis, tables: *const Tables, output: *[tail_samples]f32) Error!void {
+        @setFloatMode(.strict);
+        var i: usize = 0;
+        while (i < tail_samples) : (i += 4) {
+            output[i..][0..4].* = @as(V, self.overlap[i..][0..4].*) / @as(V, tables.tail_envelope[i..][0..4].*);
+        }
+        try ops.checkFinite(output);
     }
 };

@@ -59,11 +59,14 @@ pub const Pool = struct {
     // Both futex words reserve their high bit for a possible sleeper.
     // Registering on the word itself closes the check-to-sleep race.
     const waiting: u32 = 1 << 31;
-    // Keep an ARM worker hot across a projection's activation packing or
-    // normalization. Longer waits still park on the generation futex.
-    const spin_count = if (@import("builtin").cpu.arch == .aarch64) 2048 else 512;
+    const arm = @import("builtin").cpu.arch == .aarch64;
+    const spin_count = if (arm) 2048 else 512;
+    // Only placed workers with a CPU each spin through longer gaps (packing
+    // and normalization). The caller only waits for the tail of a single job.
+    const placed_spins = if (arm) 8192 else spin_count;
 
     const Job = struct {
+        stealable: bool,
         total: usize,
         grain: usize,
         batch: usize,
@@ -77,6 +80,34 @@ pub const Pool = struct {
         }
     };
 
+    // One contiguous stream per participant. Its owner starts on the first
+    // batch without a claim; peers can help with everything after that. Keep
+    // each local cursor off the lines written by the other cores.
+    const Lane = struct {
+        next: Atomic(usize) align(std.atomic.cache_line),
+        first: usize,
+        count: usize,
+
+        fn drain(self: *Lane, job: *const Job, id: usize, own: bool) bool {
+            // Don't take write ownership of an already exhausted peer's line.
+            if (!own and self.next.load(.monotonic) >= self.count) return true;
+            var offset: usize = if (own) 0 else self.next.fetchAdd(job.batch, .monotonic);
+            while (offset < self.count) {
+                const limit = @min(offset + job.batch, self.count);
+                var begin = (self.first + offset) * job.grain;
+                for (offset..limit) |_| {
+                    if (!job.active()) return false;
+                    const end = begin + @min(job.grain, job.total - begin);
+                    job.kernel(job.ctx, id, begin, end);
+                    begin = end;
+                }
+                if (limit == self.count) break;
+                offset = self.next.fetchAdd(job.batch, .monotonic);
+            }
+            return true;
+        }
+    };
+
     io: std.Io,
     gate: std.Io.Mutex = .init,
     threads: [max_threads - 1]std.Thread = undefined,
@@ -84,7 +115,7 @@ pub const Pool = struct {
     original_affinity: ?topology.Mask = null,
     stopping: bool = false,
     job: Job align(std.atomic.cache_line) = undefined,
-    next: Atomic(usize) align(std.atomic.cache_line) = .init(0),
+    lanes: [max_threads]Lane = undefined,
     generation: Atomic(u32) align(std.atomic.cache_line) = .init(0),
     pending: Atomic(u32) align(std.atomic.cache_line) = .init(0),
 
@@ -102,8 +133,12 @@ pub const Pool = struct {
         errdefer self.deinit();
         if (config.placement == .highest_capacity)
             self.original_affinity = topology.pinHighest(io, config.threads);
+        const spins: usize = if (self.original_affinity) |mask|
+            if (mask.count() >= config.threads) placed_spins else 0
+        else
+            spin_count;
         for (1..config.threads) |id| {
-            self.threads[id - 1] = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ self, id });
+            self.threads[id - 1] = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ self, id, spins });
             self.spawned += 1;
         }
     }
@@ -138,16 +173,32 @@ pub const Pool = struct {
         if (self.spawned == 0 or total <= grain) return runSerial(total, grain, ctx, kernel, cancel);
         if (cancel) |token| try token.check();
 
-        // Leave several batches per worker for load balancing, particularly
-        // for the short, wide KV projections on heterogeneous cores.
-        const tiles_per_thread = total / grain / (self.spawned + 1);
-        const batch = if (tiles_per_thread >= 16) 4 * grain else if (tiles_per_thread >= 8) 2 * grain else grain;
-        self.job = .{ .total = total, .grain = grain, .batch = batch, .ctx = ctx, .kernel = kernel, .cancel = cancel };
-        self.next.store(grain, .monotonic);
+        // Divide whole tiles, not elements: the only clipped tile is still
+        // the last one. Local tickets never exceed ceil(maxInt / 2) tiles
+        // plus one speculative batch per participant, even at grain 1.
+        const threads: usize = self.spawned + 1;
+        const tiles = 1 + (total - 1) / grain;
+        const per_thread = tiles / threads;
+        const extra = tiles % threads;
+        const batch = @min(16, @max(1, per_thread / 8));
+        var first: usize = 0;
+        for (self.lanes[0..threads], 0..) |*lane, id| {
+            const count = per_thread + @as(usize, @intFromBool(id < extra));
+            lane.* = .{ .first = first, .count = count, .next = .init(batch) };
+            first += count;
+        }
+        self.job = .{
+            .stealable = tiles > threads,
+            .total = total,
+            .grain = grain,
+            .batch = batch,
+            .ctx = ctx,
+            .kernel = kernel,
+            .cancel = cancel,
+        };
         self.pending.store(self.spawned, .monotonic);
         self.publish();
-        if (self.job.active()) kernel(ctx, 0, 0, grain);
-        self.steal(0);
+        self.work(0);
 
         self.waitForWorkers();
         self.job = undefined;
@@ -162,19 +213,20 @@ pub const Pool = struct {
             self.io.futexWake(u32, &self.generation.raw, self.spawned);
     }
 
-    fn workerMain(self: *Pool, id: usize) void {
+    fn workerMain(self: *Pool, id: usize, spins: usize) void {
         var seen: u32 = 0;
         while (true) {
-            seen = self.waitForJob(seen);
+            seen = self.waitForJob(seen, spins);
             if (self.stopping) return;
-            self.steal(id);
-            if (self.pending.fetchSub(1, .acq_rel) == (waiting | 1))
+            self.work(id);
+            // The caller acquires all releases in this RMW chain at zero.
+            if (self.pending.fetchSub(1, .release) == (waiting | 1))
                 self.io.futexWake(u32, &self.pending.raw, 1);
         }
     }
 
-    fn waitForJob(self: *Pool, seen: u32) u32 {
-        for (0..spin_count) |_| {
+    fn waitForJob(self: *Pool, seen: u32, spins: usize) u32 {
+        for (0..spins) |_| {
             const generation = self.generation.load(.acquire) & ~waiting;
             if (generation != seen) return generation;
             std.atomic.spinLoopHint();
@@ -207,31 +259,17 @@ pub const Pool = struct {
         }
     }
 
-    fn steal(self: *Pool, id: usize) void {
-        const job = &self.job;
-        // One final speculative claim per participant plus the rounded-up
-        // last batch. With this headroom an atomic add cannot wrap. For huge
-        // ranges retain a saturating CAS so no tile can ever be reissued.
-        const tickets = job.batch <= (std.math.maxInt(usize) - job.total) / (max_threads + 1);
+    fn work(self: *Pool, id: usize) void {
+        // With at most one tile per participant all work is reserved. Don't
+        // pull any peer cursors into cache for these short jobs.
+        if (!self.lanes[id].drain(&self.job, id, true) or !self.job.stealable) return;
+
+        // Visit each peer once in ring order. No work can appear behind us:
+        // cursors only advance until the join.
+        var source = id;
         while (true) {
-            var begin: usize = undefined;
-            var end: usize = undefined;
-            if (tickets) {
-                begin = self.next.fetchAdd(job.batch, .monotonic);
-                if (begin >= job.total) return;
-                end = @min(begin + job.batch, job.total);
-            } else {
-                begin = self.next.load(.monotonic);
-                if (begin >= job.total) return;
-                end = begin + @min(job.batch, job.total - begin);
-                if (self.next.cmpxchgWeak(begin, end, .monotonic, .monotonic) != null) continue;
-            }
-            while (begin < end) {
-                if (!job.active()) return;
-                const tile_end = begin + @min(job.grain, end - begin);
-                job.kernel(job.ctx, id, begin, tile_end);
-                begin = tile_end;
-            }
+            source = if (source == self.spawned) 0 else source + 1;
+            if (source == id or !self.lanes[source].drain(&self.job, id, false)) return;
         }
     }
 };
@@ -375,6 +413,19 @@ const TestCounter = struct {
         _ = self.calls.fetchAdd(1, .monotonic);
     }
 };
+
+test "uneven lanes and clipped final tiles near the address limit survive changing jobs" {
+    var pool: Pool = undefined;
+    try pool.init(std.testing.io, 4);
+    defer pool.deinit();
+    const total = std.math.maxInt(usize);
+    for ([_]usize{ 521, 3, 1024, 33, 2 }) |tiles| {
+        var counter: TestCounter = .{};
+        try pool.run(total, total / tiles + 1, &counter, TestCounter.add, null);
+        try std.testing.expectEqual(total, counter.covered.load(.monotonic));
+        try std.testing.expectEqual(tiles, counter.calls.load(.monotonic));
+    }
+}
 
 test "invalid jobs and nested dispatch are rejected; shutdown joins idle workers" {
     const Nested = struct {

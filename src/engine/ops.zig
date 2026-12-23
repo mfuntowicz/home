@@ -8,6 +8,41 @@ inline fn load4(data: []const f32, i: usize) F4 {
     return data[i..][0..4].*;
 }
 
+// Compare magnitudes as unsigned bits: infinities and *all* NaNs sort above
+// the largest finite value. Do the horizontal reduction once per output span
+// rather than branching and moving a predicate to the CPU every four floats.
+const FiniteRange = struct {
+    const Bits = @Vector(4, u32);
+    peak: Bits = @splat(0),
+
+    inline fn observe(self: *FiniteRange, v: F4) void {
+        self.peak = @max(self.peak, @as(Bits, @bitCast(@abs(v))));
+    }
+
+    inline fn check(self: FiniteRange) Error!void {
+        if (@reduce(.Max, self.peak) >= 0x7f800000) return error.NonFinite;
+    }
+};
+
+// Four independent rows in the lanes, four successive columns in the result.
+// This lets strict reductions use SIMD without changing their addition order.
+inline fn columns4(rows: []const f32, stride: usize) [4]F4 {
+    const a = load4(rows, 0);
+    const b = load4(rows, stride);
+    const c = load4(rows, 2 * stride);
+    const d = load4(rows, 3 * stride);
+    const lo = @Vector(4, i32){ 0, -1, 1, -2 };
+    const hi = @Vector(4, i32){ 2, -3, 3, -4 };
+    const ac0 = @shuffle(f32, a, c, lo);
+    const ac1 = @shuffle(f32, a, c, hi);
+    const bd0 = @shuffle(f32, b, d, lo);
+    const bd1 = @shuffle(f32, b, d, hi);
+    return .{
+        @shuffle(f32, ac0, bd0, lo), @shuffle(f32, ac0, bd0, hi),
+        @shuffle(f32, ac1, bd1, lo), @shuffle(f32, ac1, bd1, hi),
+    };
+}
+
 inline fn finite4(x: F4) Error!F4 {
     if (!@reduce(.And, @abs(x) <= @as(F4, @splat(std.math.floatMax(f32))))) return error.NonFinite;
     return x;
@@ -33,9 +68,11 @@ fn finite(x: f32) Error!f32 {
     return x;
 }
 
-fn checkFinite(values: []const f32) Error!void {
+pub fn checkFinite(values: []const f32) Error!void {
+    var range: FiniteRange = .{};
     var i: usize = 0;
-    while (values.len - i >= 4) : (i += 4) _ = try finite4(load4(values, i));
+    while (values.len - i >= 4) : (i += 4) range.observe(load4(values, i));
+    try range.check();
     for (values[i..]) |v| _ = try finite(v);
 }
 
@@ -57,8 +94,14 @@ fn checkPointwise(input: []const f32, output: []f32) Error!void {
 pub fn add(target: []f32, update: []const f32) Error!void {
     @setFloatMode(.strict);
     try checkPointwise(update, target);
+    var range: FiniteRange = .{};
     var i: usize = 0;
-    while (target.len - i >= 4) : (i += 4) target[i..][0..4].* = try finite4(load4(target, i) + load4(update, i));
+    while (target.len - i >= 4) : (i += 4) {
+        const sum = load4(target, i) + load4(update, i);
+        range.observe(sum);
+        target[i..][0..4].* = sum;
+    }
+    try range.check();
     while (i < target.len) : (i += 1) target[i] = try finite(target[i] + update[i]);
 }
 
@@ -91,29 +134,63 @@ pub fn silu(x: f32) Error!f32 {
 }
 
 pub fn siluArray(values: []f32) Error!void {
-    return activate(values, null);
+    return activate(false, values, values);
 }
 
 /// Fuse SiLU(gate) with the up projection, without a temporary vector.
 pub fn swiGlu(up: []f32, gate: []const f32) Error!void {
     try checkPointwise(gate, up);
-    return activate(up, gate);
+    return activate(true, up, gate);
 }
 
-fn activate(values: []f32, gate: ?[]const f32) Error!void {
+// exp(-a) for a >= 0. Match Zig 0.17 compiler_rt.exp_f32's split ln(2),
+// rational approximation and rounding order, but keep four lanes in SIMD.
+// Beyond 104 the tail rounds to zero. Bound the reduction before converting
+// to integers; activate still multiplies by the original, unchecked input.
+inline fn expNeg4(magnitude: F4) F4 {
     @setFloatMode(.strict);
-    const source: []const f32 = gate orelse values;
+    const limit: F4 = @splat(104);
+    const a = @select(f32, magnitude <= limit, magnitude, limit);
+    const one: F4 = @splat(1);
+    const zero: F4 = @splat(0);
+    const k = @select(
+        f32,
+        a > @as(F4, @splat(1.5 * std.math.ln2)),
+        @trunc(a * @as(F4, @splat(std.math.log2e)) + @as(F4, @splat(0.5))),
+        @select(f32, a > @as(F4, @splat(0.5 * std.math.ln2)), one, zero),
+    );
+    const hi = a - k * @as(F4, @splat(6.9314575195e-1));
+    const lo = k * @as(F4, @splat(1.4286067653e-6));
+    const r = hi - lo;
+    const square = r * r;
+    const c = r + square * (@as(F4, @splat(1.6666625440e-1)) - square * @as(F4, @splat(2.7667332906e-3)));
+    const correction = r * c / (@as(F4, @splat(2)) + c) + lo - hi;
+    const reduced = one + @select(f32, a > @as(F4, @splat(0x1p-13)), correction, -a);
+
+    // k is in [0, 150]. Keep 2^(32-k) normal and round only once when
+    // the final multiplication produces a subnormal result.
+    const exponent: @Vector(4, u32) = @intFromFloat(@as(F4, @splat(127 + 32)) - k);
+    const scale: F4 = @bitCast(exponent << @splat(23));
+    return reduced * scale * @as(F4, @splat(0x1p-32));
+}
+
+fn activate(comptime gated: bool, values: []f32, source: []const f32) Error!void {
+    @setFloatMode(.strict);
+    var range: FiniteRange = .{};
     const ones: F4 = @splat(1);
     var i: usize = 0;
     while (values.len - i >= 4) : (i += 4) {
         const x = load4(source, i);
-        const tail = @exp(-@abs(x));
+        const tail = expNeg4(@abs(x));
         const y = x * (@select(f32, x < @as(F4, @splat(0)), tail, ones) / (ones + tail));
-        values[i..][0..4].* = try finite4(if (gate == null) y else load4(values, i) * y);
+        const result = if (gated) load4(values, i) * y else y;
+        range.observe(result);
+        values[i..][0..4].* = result;
     }
+    try range.check();
     while (i < values.len) : (i += 1) {
         const y = try silu(source[i]);
-        values[i] = if (gate == null) y else try finite(values[i] * y);
+        values[i] = if (gated) try finite(values[i] * y) else y;
     }
 }
 
@@ -145,31 +222,52 @@ pub fn geluErf(x: f32) Error!f32 {
     return @floatCast(@as(f64, x) * (if (x < 0) tail else 1.0 - tail));
 }
 
-/// Evaluate the central CDF series in pairs by Horner's rule. Keep the
-/// direct small-tail evaluation for large magnitudes and mixed pairs.
+/// Integrate the Gaussian directly in the central interval. Use f64 pairs
+/// so the negative tail retains f32 precision after subtraction from 1/2.
 pub fn geluArray(values: []f32) Error!void {
     @setFloatMode(.strict);
     const V = @Vector(2, f64);
-    const one: V = @splat(1);
+    const Pair = @Vector(2, f32);
+    // Power coefficients in z = x² - 8, interpolating (Phi(x) - 1/2)/x
+    // = integral_0^1 exp(-x² t²/2) dt / sqrt(2 pi) at the 20 Chebyshev
+    // roots on z in [-8, 8]. The interpolation remainder is bounded by
+    // 2^21 / (41 * sqrt(2 pi) * 20!) before arithmetic rounding.
+    const coeff = [_]f64{
+        1.75949780765213649e-1,  -1.05401811262458134e-2,
+        8.73971937691220061e-4,  -7.20104030269437809e-5,
+        5.49759527040373578e-6,  -3.80625211921094057e-7,
+        2.37921176015809067e-8,  -1.34578592907886853e-9,
+        6.92218347796943925e-11, -3.25605360108892000e-12,
+        1.40858337917350055e-13, -5.63426297743939867e-15,
+        2.09394549546523337e-16, -7.26415505101844083e-18,
+        2.36489347825354416e-19, -7.22883587716997316e-21,
+        2.04201050180858473e-22, -5.59889440958310723e-24,
+        1.77563703472656517e-25, -4.30951144476117019e-27,
+    };
     var i: usize = 0;
     while (values.len - i >= 2) : (i += 2) {
-        const pair: @Vector(2, f32) = values[i..][0..2].*;
-        const x: V = @floatCast(pair);
-        const a = @abs(x);
-        if (!@reduce(.And, a < @as(V, @splat(3)))) {
-            values[i] = try geluErf(pair[0]);
-            values[i + 1] = try geluErf(pair[1]);
-            continue;
+        const pair: Pair = values[i..][0..2].*;
+        const central = @abs(pair) <= @as(Pair, @splat(4));
+        const x: V = @floatCast(@select(f32, central, pair, @as(Pair, @splat(0))));
+        const z = x * x - @as(V, @splat(8));
+        const z2 = z * z;
+        // Two independent Horner chains to overlap the FMA latency.
+        const last = coeff.len - 2;
+        var even: V = @splat(coeff[last]);
+        var odd: V = @splat(coeff[last + 1]);
+        inline for (0..last / 2) |j| {
+            const k = last - 2 * (j + 1);
+            even = @mulAdd(V, z2, even, @as(V, @splat(coeff[k])));
+            odd = @mulAdd(V, z2, odd, @as(V, @splat(coeff[k + 1])));
         }
-        const square = a * a;
-        const density = @exp(@as(V, @splat(-0.5)) * square) / @as(V, @splat(@sqrt(2.0 * std.math.pi)));
-        var series = one;
-        inline for (0..24) |j| {
-            const reciprocal = 1.0 / @as(f64, @floatFromInt(2 * (24 - j) + 1));
-            series = one + square * @as(V, @splat(reciprocal)) * series;
+        const integral = @mulAdd(V, z, odd, even);
+        var y: Pair = @floatCast(x * @mulAdd(V, x, integral, @as(V, @splat(0.5))));
+        // Evaluate just the outlying lanes directly, including nonfinites.
+        if (!@reduce(.And, central)) {
+            inline for (0..2) |lane| {
+                if (!central[lane]) y[lane] = try geluErf(pair[lane]);
+            }
         }
-        const tail = @as(V, @splat(0.5)) - density * (a * series);
-        const y: @Vector(2, f32) = @floatCast(x * @select(f64, x < @as(V, @splat(0)), tail, one - tail));
         values[i..][0..2].* = y;
     }
     if (i < values.len) values[i] = try geluErf(values[i]);
@@ -200,6 +298,35 @@ fn normalize(comptime center: bool, input: []const f32, output: []f32, width: us
     }
     const n: f32 = @floatFromInt(width);
     var start: usize = 0;
+    if (width % 4 == 0) {
+        const lengths: F4 = @splat(n);
+        while ((input.len - start) / 4 >= width) : (start += 4 * width) {
+            const rows = input[start..];
+            var means: F4 = @splat(0);
+            if (center) {
+                var j: usize = 0;
+                while (j < width) : (j += 4) {
+                    inline for (columns4(rows[j..], width)) |v| means += v;
+                }
+                means = try finite4(means / lengths);
+            }
+            var squares: F4 = @splat(0);
+            var j: usize = 0;
+            while (j < width) : (j += 4) {
+                inline for (columns4(rows[j..], width)) |v| {
+                    const delta = if (center) v - means else v;
+                    squares += delta * delta;
+                }
+            }
+            // Epsilon is positive; check the combined denominator before
+            // taking its reciprocal, including overflow in the moment sum.
+            const denominator = try finite4(squares / lengths + @as(F4, @splat(epsilon)));
+            const scales = @as(F4, @splat(1)) / @sqrt(denominator);
+            inline for (0..4) |r| {
+                try writeNormalized(center, input, output, start + r * width, width, means[r], scales[r], weight, bias);
+            }
+        }
+    }
     while (start < input.len) : (start += width) {
         const row = input[start..][0..width];
         var mean: f32 = 0;
@@ -211,30 +338,41 @@ fn normalize(comptime center: bool, input: []const f32, output: []f32, width: us
         const means: F4 = @splat(mean);
         var j: usize = 0;
         while (width - j >= 4) : (j += 4) {
-            const delta = load4(row, j) - means;
+            const v = load4(row, j);
+            const delta = if (center) v - means else v;
             squares = sum4(squares, delta * delta);
         }
         for (row[j..]) |v| {
-            const delta = v - mean;
+            const delta = if (center) v - mean else v;
             squares += delta * delta;
         }
-        const variance = try finite(squares / n);
-        const scale = try finite(try rsqrt(variance + epsilon));
-        const gamma = if (weight) |w| w[start % w.len ..] else null;
-        const beta = if (bias) |b| b[start % b.len ..] else null;
-        j = 0;
-        while (width - j >= 4) : (j += 4) {
-            var y = (load4(row, j) - means) * @as(F4, @splat(scale));
-            if (gamma) |w| y *= load4(w, j);
-            if (beta) |b| y += load4(b, j);
-            output[start + j ..][0..4].* = try finite4(y);
-        }
-        for (row[j..], j..) |v, i| {
-            var y = (v - mean) * scale;
-            if (gamma) |w| y *= w[i];
-            if (beta) |b| y += b[i];
-            output[start + i] = try finite(y);
-        }
+        const scale = try rsqrt(squares / n + epsilon);
+        try writeNormalized(center, input, output, start, width, mean, scale, weight, bias);
+    }
+}
+
+fn writeNormalized(comptime center: bool, input: []const f32, output: []f32, start: usize, width: usize, mean: f32, scale: f32, weight: ?[]const f32, bias: ?[]const f32) Error!void {
+    @setFloatMode(.strict);
+    const row = input[start..][0..width];
+    const dest = output[start..][0..width];
+    const gamma = if (weight) |w| w[(if (w.len == width) 0 else start % w.len)..] else null;
+    const beta = if (bias) |b| b[(if (b.len == width) 0 else start % b.len)..] else null;
+    var range: FiniteRange = .{};
+    var j: usize = 0;
+    while (width - j >= 4) : (j += 4) {
+        const v = load4(row, j);
+        var y = (if (center) v - @as(F4, @splat(mean)) else v) * @as(F4, @splat(scale));
+        if (gamma) |w| y *= load4(w, j);
+        if (beta) |b| y += load4(b, j);
+        range.observe(y);
+        dest[j..][0..4].* = y;
+    }
+    try range.check();
+    for (row[j..], j..) |v, i| {
+        var y = (if (center) v - mean else v) * scale;
+        if (gamma) |w| y *= w[i];
+        if (beta) |b| y += b[i];
+        dest[i] = try finite(y);
     }
 }
 
@@ -259,11 +397,16 @@ pub fn softmax(input: []const f32, output: []f32, mask: ?[]const bool) Error!voi
         if (mask == null or mask.?[i]) maximum = @max(maximum, x);
     }
     if (maximum == -std.math.inf(f32)) return error.EmptyMask;
+    softmaxFromMaximum(input, output, mask, maximum);
+}
+
+fn softmaxFromMaximum(input: []const f32, output: []f32, mask: ?[]const bool, maximum: f32) void {
+    @setFloatMode(.strict);
     var sum: f32 = 0;
-    j = 0;
+    var j: usize = 0;
     if (mask == null) {
         while (input.len - j >= 4) : (j += 4) {
-            const values = @exp(load4(input, j) - @as(F4, @splat(maximum)));
+            const values = expNeg4(@as(F4, @splat(maximum)) - load4(input, j));
             output[j..][0..4].* = values;
             sum = sum4(sum, values);
         }
@@ -318,13 +461,42 @@ pub const Rope = struct {
     /// position. The same frequencies serve either layout and every Q/K head.
     pub fn precompute(self: Rope, first: usize, storage: []Phase) Error!Table {
         try self.validate();
+        return self.fill(first, storage, null);
+    }
+
+    /// Cache the exact f64 frequencies once for fixed graph geometry. Masked
+    /// pairs are identities but still count towards the frequency spacing.
+    pub fn Schedule(comptime rope: Rope, comptime active: usize) type {
+        if (active > rope.n_rot / 2) @compileError("too many active RoPE pairs");
+        return struct {
+            frequencies: [active]f64,
+
+            pub fn init() Error!@This() {
+                try rope.validate();
+                var result: @This() = undefined;
+                for (&result.frequencies, 0..) |*freq, i| freq.* = rope.frequency(i);
+                return result;
+            }
+
+            pub fn precompute(schedule: *const @This(), first: usize, storage: []Phase) Error!Table {
+                try disjoint(storage, @as([]const f64, &schedule.frequencies));
+                return rope.fill(first, storage, &schedule.frequencies);
+            }
+        };
+    }
+
+    fn fill(self: Rope, first: usize, storage: []Phase, frequencies: ?[]const f64) Error!Table {
         const pairs = self.n_rot / 2;
         if (storage.len == 0 or storage.len % pairs != 0) return error.InvalidShape;
         const rows = storage.len / pairs;
         _ = try std.math.add(usize, first, rows - 1);
-        for (0..pairs) |i| {
-            const freq = self.frequency(i);
+        const active = if (frequencies) |freqs| freqs.len else pairs;
+        for (0..active) |i| {
+            const freq = if (frequencies) |freqs| freqs[i] else self.frequency(i);
             for (0..rows) |row| storage[row * pairs + i] = phase(freq, first + row);
+        }
+        if (active < pairs) {
+            for (0..rows) |row| @memset(storage[row * pairs + active ..][0 .. pairs - active], .{ .cos = 1, .sin = 0 });
         }
         return .{ .first = first, .n_rot = self.n_rot, .theta = self.theta, .entries = storage };
     }
@@ -346,6 +518,7 @@ pub const Rope = struct {
         var pair: usize = 0;
         if (row != null and self.layout == .rotate_half) {
             const phases = row.?;
+            var range: FiniteRange = .{};
             while (pairs - pair >= 4) : (pair += 4) {
                 var cos: F4 = undefined;
                 var sin: F4 = undefined;
@@ -355,9 +528,14 @@ pub const Rope = struct {
                 }
                 const a = load4(head, pair);
                 const b = load4(head, pair + pairs);
-                head[pair..][0..4].* = try finite4(a * cos - b * sin);
-                head[pair + pairs ..][0..4].* = try finite4(a * sin + b * cos);
+                const left = a * cos - b * sin;
+                const right = a * sin + b * cos;
+                range.observe(left);
+                range.observe(right);
+                head[pair..][0..4].* = left;
+                head[pair + pairs ..][0..4].* = right;
             }
+            try range.check();
         }
         for (pair..pairs) |i| {
             const p = if (row) |r| r[i] else phase(self.frequency(i), position);
@@ -444,40 +622,15 @@ pub const ShortConv = struct {
         try disjoint(output, self.history);
         try disjoint(input, self.history);
 
-        // Work backwards: output can hold bx until its final use, and history
-        // stays intact until every result (including the gate) has succeeded.
-        if (gated) self.writeBx(input, output);
-        const bx: []const f32 = if (gated) output else input;
-        const past = self.kernel_size - 1;
-        var t = output.len / width;
-        while (t != 0) {
-            t -= 1;
-            const from_history = past -| t;
-            const first = (t -| past) * width;
-            const start = t * width;
-            var channel: usize = 0;
-            while (width - channel >= 4) : (channel += 4) {
-                var sum: F4 = @splat(0);
-                for (0..self.kernel_size) |i| {
-                    var weights: F4 = undefined;
-                    inline for (0..4) |lane| weights[lane] = self.kernel[(channel + lane) * self.kernel_size + i];
-                    const x = if (i < from_history)
-                        load4(self.history, (t + i) * width + channel)
-                    else
-                        load4(bx, first + (i - from_history) * width + channel);
-                    sum += weights * x;
-                }
-                if (gated) sum *= load4(input, 3 * start + width + channel);
-                output[start + channel ..][0..4].* = try finite4(sum);
-            }
-            for (channel..width) |ch| {
-                const taps = self.kernel[ch * self.kernel_size ..][0..self.kernel_size];
-                var sum: f32 = 0;
-                for (taps[0..from_history], 0..) |w, i| sum += w * self.history[(t + i) * width + ch];
-                for (taps[from_history..], 0..) |w, i| sum += w * bx[first + i * width + ch];
-                if (gated) sum *= input[3 * start + width + ch];
-                output[start + ch] = try finite(sum);
-            }
+        // Keep the tap window in registers across the tile. Neither the old
+        // history nor any caller-provided samples are overwritten on failure.
+        const vec_end = width - width % 4;
+        switch (self.kernel_size) {
+            inline 3, 7 => |taps| {
+                try self.convolveChannels(gated, taps, 4, input, output, 0, vec_end);
+                if (vec_end != width) try self.convolveChannels(gated, taps, 1, input, output, vec_end, width);
+            },
+            else => unreachable,
         }
 
         // Commit just the suffix needed for the next call, never the gates.
@@ -490,6 +643,41 @@ pub const ShortConv = struct {
             @memcpy(self.history[keep..], input[input.len - count ..]);
         }
     }
+
+    fn convolveChannels(self: *const ShortConv, comptime gated: bool, comptime taps: usize, comptime lanes: usize, input: []const f32, output: []f32, first: usize, end: usize) Error!void {
+        @setFloatMode(.strict);
+        const V = @Vector(lanes, f32);
+        const width = self.channels;
+        var range: FiniteRange = .{};
+        var ch = first;
+        while (ch < end) : (ch += lanes) {
+            var weights: [taps]V = undefined;
+            inline for (0..taps) |tap| {
+                inline for (0..lanes) |lane| weights[tap][lane] = self.kernel[(ch + lane) * taps + tap];
+            }
+            var past: [taps - 1]V = undefined;
+            inline for (0..taps - 1) |tap| past[tap] = self.history[tap * width + ch ..][0..lanes].*;
+            var start: usize = 0;
+            while (start < output.len) : (start += width) {
+                const row = input[(if (gated) 3 * start else start) + ch ..];
+                var bx: V = row[0..lanes].*;
+                if (gated) bx *= @as(V, row[2 * width ..][0..lanes].*);
+                var sum: V = @splat(0);
+                inline for (0..taps - 1) |tap| sum += weights[tap] * past[tap];
+                sum += weights[taps - 1] * bx;
+                if (gated) sum *= @as(V, row[width..][0..lanes].*);
+                if (lanes == 4) {
+                    range.observe(sum);
+                } else {
+                    _ = try finite(sum[0]);
+                }
+                output[start + ch ..][0..lanes].* = sum;
+                inline for (0..taps - 2) |tap| past[tap] = past[tap + 1];
+                past[taps - 2] = bx;
+            }
+        }
+        if (lanes == 4) try range.check();
+    }
 };
 
 pub fn kvHead(query_head: usize, query_heads: usize, kv_heads: usize) Error!usize {
@@ -500,6 +688,11 @@ pub fn kvHead(query_head: usize, query_heads: usize, kv_heads: usize) Error!usiz
 pub fn scaledDot(query: []const f32, key: []const f32, scale: f32) Error!f32 {
     @setFloatMode(.strict);
     if (query.len == 0 or query.len != key.len) return error.InvalidShape;
+    return dot(query, key, scale);
+}
+
+fn dot(query: []const f32, key: []const f32, scale: f32) Error!f32 {
+    @setFloatMode(.strict);
     var sum: f32 = 0;
     var i: usize = 0;
     while (query.len - i >= 4) : (i += 4) sum = sum4(sum, load4(query, i) * load4(key, i));
@@ -607,35 +800,227 @@ pub const KVCache = struct {
         try disjoint(output, query);
         try disjoint(scores, query);
         try disjoint(scores, output);
+        if (heads % self.kv_heads != 0) return error.InvalidShape;
+        const group = heads / self.kv_heads;
         const stride = self.kv_heads * dim;
         const first_slot = range.first % self.capacity;
-        for (0..heads) |h| {
-            const kv = try kvHead(h, heads, self.kv_heads);
-            const q = query[h * dim ..][0..dim];
-            const out = output[h * dim ..][0..dim];
-            var slot = first_slot;
-            for (scores) |*score| {
-                const start = slot * stride + kv * dim;
-                score.* = try scaledDot(q, self.keys[start..][0..dim], scale);
-                slot += 1;
-                if (slot == self.capacity) slot = 0;
+        const split = @min(count, self.capacity - first_slot);
+        for (0..self.kv_heads) |kv| {
+            const base = kv * dim;
+            const start = first_slot * stride + base;
+            for (kv * group..(kv + 1) * group) |h| {
+                const q = query[h * dim ..][0..dim];
+                const out = output[h * dim ..][0..dim];
+                // At most two contiguous spans. Fold the maximum into dot
+                // product generation; scores are already checked for finiteness.
+                var maximum = try scoreSpan(q, self.keys[start..], stride, scale, scores[0..split]);
+                if (split != count) maximum = @max(maximum, try scoreSpan(q, self.keys[base..], stride, scale, scores[split..]));
+                if (count == 1) {
+                    scores[0] = 1;
+                } else {
+                    softmaxFromMaximum(scores, scores, null, maximum);
+                }
+                try mixValues(self.values[start..], self.values[base..], stride, scores, split, out);
             }
-            try softmax(scores, scores, null);
-            @memset(out, 0);
-            slot = first_slot;
-            for (scores) |probability| {
-                const start = slot * stride + kv * dim;
-                const values = self.values[start..][0..dim];
+        }
+    }
+
+    fn scoreSpan(q: []const f32, keys: []const f32, stride: usize, scale: f32, scores: []f32) Error!f32 {
+        @setFloatMode(.strict);
+        var i: usize = 0;
+        var maxima: F4 = @splat(-std.math.inf(f32));
+        if (q.len % 4 == 0) {
+            while (scores.len - i >= 4) : (i += 4) {
+                const rows = keys[i * stride ..];
+                var sums: F4 = @splat(0);
                 var j: usize = 0;
-                while (dim - j >= 4) : (j += 4) out[j..][0..4].* = load4(out, j) + @as(F4, @splat(probability)) * load4(values, j);
-                for (out[j..], values[j..]) |*y, v| y.* += probability * v;
-                slot += 1;
-                if (slot == self.capacity) slot = 0;
+                while (j < q.len) : (j += 4) {
+                    const qs = load4(q, j);
+                    inline for (columns4(rows[j..], stride), 0..) |k, lane| sums += @as(F4, @splat(qs[lane])) * k;
+                }
+                const scaled = try finite4(sums * @as(F4, @splat(scale)));
+                scores[i..][0..4].* = scaled;
+                maxima = @max(maxima, scaled);
             }
-            try checkFinite(out);
+        }
+        var maximum = @reduce(.Max, maxima);
+        for (scores[i..], i..) |*score, slot| {
+            score.* = try dot(q, keys[slot * stride ..][0..q.len], scale);
+            maximum = @max(maximum, score.*);
+        }
+        return maximum;
+    }
+
+    // Keep a cache line of outputs in registers throughout the chronological
+    // reduction. Each vector is written and checked just once, not per slot.
+    fn mixValues(first: []const f32, wrapped: []const f32, stride: usize, scores: []const f32, split: usize, out: []f32) Error!void {
+        @setFloatMode(.strict);
+        var range: FiniteRange = .{};
+        var j: usize = 0;
+        while (out.len - j >= 16) : (j += 16) {
+            var sums: [4]F4 = @splat(@as(F4, @splat(0)));
+            inline for (.{ first, wrapped }, .{ scores[0..split], scores[split..] }) |span, probabilities| {
+                for (probabilities, 0..) |p, i| {
+                    const values = span[i * stride + j ..];
+                    inline for (0..4) |v| sums[v] += @as(F4, @splat(p)) * load4(values, 4 * v);
+                }
+            }
+            inline for (0..4) |v| {
+                range.observe(sums[v]);
+                out[j + 4 * v ..][0..4].* = sums[v];
+            }
+        }
+        try range.check();
+        while (j < out.len) : (j += 1) {
+            var sum: f32 = 0;
+            for (scores[0..split], 0..) |p, i| sum += p * first[i * stride + j];
+            for (scores[split..], 0..) |p, i| sum += p * wrapped[i * stride + j];
+            out[j] = try finite(sum);
         }
     }
 };
+
+test "batched normalization matches independent rows including affine bank wrap and trailing rows" {
+    const width = 128;
+    const rows = 6;
+    var input: [rows * width]f32 = undefined;
+    var weight: [3 * width]f32 = undefined;
+    var bias: [width]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 37)) / 13 - 1;
+    for (&weight, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 11)) / 7;
+    for (&bias, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 17)) / 19;
+    inline for (.{ false, true }) |center| {
+        var actual = input;
+        var expected: [input.len]f32 = undefined;
+        for (0..rows) |r| {
+            const src = input[r * width ..][0..width];
+            const dst = expected[r * width ..][0..width];
+            const w = weight[(r % 3) * width ..][0..width];
+            if (center) try layerNorm(src, dst, width, w, &bias, 1e-6) else try rmsNorm(src, dst, width, w);
+        }
+        if (center) try layerNorm(&actual, &actual, width, &weight, &bias, 1e-6) else try rmsNorm(&actual, &actual, width, &weight);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+    }
+    input[2 * width + 15] = std.math.floatMax(f32);
+    try std.testing.expectError(error.NonFinite, rmsNorm(&input, &input, width, null));
+}
+
+test "GELU covers the central interval, mixed tail lanes and a scalar remainder" {
+    var values: [263]f32 = undefined;
+    for (values[0..257], 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i)) - 128) / 32;
+    values[257..].* = .{ -4.25, 0.5, -12, std.math.floatMax(f32), -std.math.floatMax(f32), -1.75 };
+    const input = values;
+    try geluArray(&values);
+    for (input, values) |x, y| {
+        const expected = try geluErf(x);
+        try std.testing.expectApproxEqAbs(expected, y, 1e-7);
+        if (x < -4) try std.testing.expectEqual(expected, y);
+    }
+}
+
+test "SiLU preserves tiny tails, reduction boundaries and exact gate aliasing" {
+    const xs = [_]f32{
+        -std.math.floatMax(f32), std.math.floatMax(f32), -104,                -100,
+        -90,                     -87,                    -1.5 * std.math.ln2, -0.5 * std.math.ln2,
+        -0x1p-13,                -0.0,                   0.5 * std.math.ln2,  1.5 * std.math.ln2,
+        3,
+    };
+    var values = xs;
+    try siluArray(&values);
+    for (xs, values) |x, y| try std.testing.expectApproxEqRel(try silu(x), y, 2e-7);
+    values = xs;
+    const shared = values[4..];
+    try swiGlu(shared, shared);
+    for (xs[4..], shared) |x, y| try std.testing.expectApproxEqRel(x * try silu(x), y, 2e-7);
+    try std.testing.expectError(error.AliasedOutput, swiGlu(values[1..], values[0 .. values.len - 1]));
+}
+
+test "vector nonlinearities reject nonfinite lanes and overflowing gate products" {
+    var values: [9]f32 = undefined;
+    for ([_]f32{ -std.math.inf(f32), std.math.inf(f32), std.math.nan(f32) }) |bad| {
+        values = @splat(2);
+        values[1] = bad;
+        try std.testing.expectError(error.NonFinite, siluArray(&values));
+        values[1] = bad;
+        try std.testing.expectError(error.NonFinite, geluArray(&values));
+        values = @splat(2);
+        values[values.len - 1] = bad;
+        try std.testing.expectError(error.NonFinite, geluArray(&values));
+    }
+    values = @splat(2);
+    const gate: [9]f32 = @splat(std.math.floatMax(f32));
+    try std.testing.expectError(error.NonFinite, swiGlu(&values, &gate));
+}
+
+test "seven-tap GLU keeps a chronological vector window across tiles and never commits invalid lanes" {
+    @setFloatMode(.strict);
+    const width = 5;
+    const tokens = 9;
+    var kernel: [width * 7]f32 = undefined;
+    var history: [width * 6]f32 = undefined;
+    var input: [tokens * width * 3]f32 = undefined;
+    var bx: [tokens * width]f32 = undefined;
+    var output: [bx.len]f32 = undefined;
+    for (&kernel, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 13)) / 7 - 1;
+    for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 23)) / 11 - 1;
+    var conv = try ShortConv.init(width, 7, &kernel, &history);
+    try conv.glu(input[0 .. 3 * width], output[0..width]);
+    try conv.glu(input[3 * width ..], output[width..]);
+    for (0..tokens) |t| {
+        const row = input[t * 3 * width ..];
+        for (0..width) |ch| {
+            bx[t * width + ch] = row[ch] * row[2 * width + ch];
+            var sum: f32 = 0;
+            for (0..7) |tap| {
+                if (t + tap >= 6) sum += kernel[ch * 7 + tap] * bx[(t + tap - 6) * width + ch];
+            }
+            try std.testing.expectEqual(sum * row[width + ch], output[t * width + ch]);
+        }
+    }
+    try std.testing.expectEqualSlices(f32, bx[3 * width ..], conv.read());
+    input[width + 2] = std.math.nan(f32);
+    try std.testing.expectError(error.NonFinite, conv.glu(&input, &output));
+    try std.testing.expectEqualSlices(f32, bx[3 * width ..], conv.read());
+}
+
+test "wrapped 128-wide GQA matches chronological scalar score and value reductions" {
+    @setFloatMode(.strict);
+    const dim = 128;
+    const slots = 9;
+    const stride = 2 * dim;
+    var keys: [slots * stride]f32 = undefined;
+    var values: [keys.len]f32 = undefined;
+    var cache = try KVCache.init(2, dim, &keys, &values);
+    var key: [stride]f32 = undefined;
+    var value: [stride]f32 = undefined;
+    var query: [4 * dim]f32 = undefined;
+    var actual: [query.len]f32 = undefined;
+    var scores: [slots]f32 = undefined;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
+    for (&query, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 23)) / 13 - 1;
+    for (0..slots + 4) |t| {
+        for (&key, &value, 0..) |*k, *v, i| {
+            k.* = @as(f32, @floatFromInt((t * stride + i) % 29)) / 17 - 1;
+            v.* = @as(f32, @floatFromInt((t * stride + i) % 31)) / 19 - 1;
+        }
+        _ = try cache.append(&key, &value);
+    }
+    const position = cache.next_position - 1;
+    try cache.attention(&query, position, scale, slots, &scores, &actual);
+    for (0..4) |h| {
+        const q = query[h * dim ..][0..dim];
+        for (&scores, 4..) |*score, t| score.* = try scaledDot(q, (try cache.read(t, h / 2)).key, scale);
+        try softmax(&scores, &scores, null);
+        var expected: [dim]f32 = @splat(0);
+        for (scores, 4..) |p, t| {
+            const entry = try cache.read(t, h / 2);
+            for (&expected, entry.value) |*y, v| y.* += p * v;
+        }
+        try std.testing.expectEqualSlices(f32, &expected, actual[h * dim ..][0..dim]);
+    }
+    query[dim + 17] = std.math.inf(f32);
+    try std.testing.expectError(error.NonFinite, cache.attention(&query, position, scale, slots, &scores, &actual));
+}
 
 fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void {
     try std.testing.expectEqual(expected.len, actual.len);
@@ -720,6 +1105,10 @@ test "softmax subtracts only an allowed maximum and writes exact zeros for exclu
     try std.testing.expectEqual(0.0, scores[2]);
     try softmax(&.{ -1000, -1000, -2000 }, &scores, null);
     try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0 }, &scores);
+    const max = std.math.floatMax(f32);
+    var extreme = [_]f32{ -max, max, max, -max };
+    try softmax(&extreme, &extreme, null);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0.5, 0.5, 0 }, &extreme);
     try std.testing.expectError(error.EmptyMask, softmax(&scores, &scores, &.{ false, false, false }));
     try std.testing.expectError(error.InvalidShape, softmax(&scores, &scores, &.{false}));
     try std.testing.expectError(error.InvalidShape, softmax(&scores, scores[0..2], null));

@@ -114,13 +114,24 @@ pub const Tables = struct {
         @setFloatMode(.strict);
         const stride = window_size / n;
         if (n == 5) {
-            for (out, 0..) |*bin, k| {
-                var sum: Complex = @splat(0);
-                inline for (0..5) |i| {
+            // All five frequencies share these conversions. Unroll the
+            // roots too, so no remainder or table index depends on k.
+            var samples: [5]Complex = undefined;
+            var dc: f64 = 0;
+            inline for (0..5) |i| {
+                const x: f64 = input[i * stride];
+                samples[i] = @splat(x);
+                dc += x;
+            }
+            out[0] = .{ dc, 0 };
+            inline for (1..5) |k| {
+                // The first sample has unit phase for every frequency.
+                var sum = Complex{ samples[0][0], 0 };
+                inline for (1..5) |i| {
                     const phase = ((k * i) % 5) * stride;
-                    sum += @as(Complex, @splat(input[i * stride])) * Complex{ self.cos[phase], -self.sin[phase] };
+                    sum += samples[i] * Complex{ self.cos[phase], -self.sin[phase] };
                 }
-                bin.* = sum;
+                out[k] = sum;
             }
             return;
         }
@@ -149,15 +160,23 @@ pub const Tables = struct {
     // just the non-redundant power spectrum in the model's f32 format.
     fn powerSpectrum(self: *const Tables, signal: *const [window_size]f32, power: *[spectrum_bins]f32) Error!void {
         @setFloatMode(.strict);
-        var spectrum: [window_size]Complex = undefined;
-        self.fft(window_size, signal, &spectrum);
-        for (power, spectrum[0..spectrum_bins]) |*bin, value| {
-            const re = value[0];
-            const im = value[1];
-            const squared = re * re + im * im;
-            if (!(squared <= std.math.floatMax(f32))) return error.NonFinite;
-            bin.* = @floatCast(squared);
-        }
+        const half = window_size / 2;
+        var even: [half]Complex = undefined;
+        var odd: [half]Complex = undefined;
+        self.fft(half, signal, &even);
+        self.fft(half, signal[1..], &odd);
+        // Only the DC butterfly needs both outputs (DC and Nyquist).
+        const dc = self.twiddle(odd[0], 0);
+        power[0] = try squaredMagnitude(even[0] + dc);
+        power[half] = try squaredMagnitude(even[0] - dc);
+        for (1..half) |k| power[k] = try squaredMagnitude(even[k] + self.twiddle(odd[k], k));
+    }
+
+    inline fn squaredMagnitude(value: Complex) Error!f32 {
+        @setFloatMode(.strict);
+        const squared = value[0] * value[0] + value[1] * value[1];
+        if (!(squared <= std.math.floatMax(f32))) return error.NonFinite;
+        return @floatCast(squared);
     }
 
     fn writeFrame(self: *const Tables, prefix: []const f32, suffix: []const f32, column: []f32, stride: usize) Error!void {

@@ -8,6 +8,7 @@ const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
 const ops = @import("ops.zig");
+const workers = @import("threadpool.zig");
 const disjoint = @import("quant.zig").disjoint;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -30,9 +31,9 @@ test "depth masked slots ignore their IDs; revealed slots and logits share codeb
     mask[0] = 1;
     mask[11] = 1;
     try validateCodes(&codes, &mask);
-    var hidden: [codebooks]f32 = @splat(2);
-    var scratch: [1]f32 = undefined;
-    try table.addInputs(&codes, &mask, &.{-1}, &hidden, &scratch);
+    const projected: [codebooks]f32 = @splat(2);
+    var hidden: [codebooks]f32 = undefined;
+    try table.addInputs(&codes, &mask, &.{-1}, &projected, &hidden);
     try testing.expectEqual(5.0, hidden[0]);
     try testing.expect(std.mem.allEqual(f32, hidden[1..11], 1));
     try testing.expectEqual(-7.0, hidden[11]);
@@ -54,14 +55,15 @@ test "depth attention sees the final position from the first and gates each grou
     a.values[11][0] = 24;
     a.values[11][head_dim] = -12;
     a.gate[3] = @log(@as(f32, 3));
-    try a.mix(0);
+    const bank = try a.bank();
+    try a.mix(&bank, 0);
     try testing.expectApproxEqAbs(1.0, a.attended[0], 1e-6);
     try testing.expectApproxEqAbs(1.5, a.attended[3 * head_dim], 1e-6);
     try testing.expectApproxEqAbs(-0.5, a.attended[4 * head_dim], 1e-6);
     try testing.expectEqual(0.0, a.attended[5 * head_dim + 1]);
     a.query[0] = @sqrt(@as(f32, head_dim));
     a.keys[11][0] = @log(@as(f32, 11));
-    try a.mix(0);
+    try a.mix(&bank, 0);
     // Final key now has half the probability mass, before the 0.5 gate.
     try testing.expectApproxEqAbs(6.0, a.attended[0], 2e-6);
 }
@@ -173,6 +175,15 @@ test "LFM3 depth pinned mmproj: finite logits, bidirectional reveal, feedback, r
     mask[11] = 1;
     try session.pass(&input, &codes, &mask, &logits);
     try testing.expect(!std.mem.eql(f32, &first, &logits[0]));
+    // The second pass reused the initial conditioning. It must match a cold
+    // pass, and a caller mutating the same hidden buffer must not hit stale data.
+    const revealed = logits[0];
+    session.reset();
+    try session.pass(&input, &codes, &mask, &logits);
+    try testing.expectEqualSlices(f32, &revealed, &logits[0]);
+    input[5] = -0.5;
+    try session.pass(&input, &codes, &mask, &logits);
+    try testing.expect(!std.mem.eql(f32, &revealed, &logits[0]));
 
     const frame: Codes = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
     const eos: Codes = @splat(eos_code);
@@ -268,9 +279,7 @@ fn floats(bytes: []const u8) []const f32 {
     return @alignCast(std.mem.bytesAsSlice(f32, bytes));
 }
 
-fn checkFinite(values: []const f32) Error!void {
-    for (values) |value| if (!std.math.isFinite(value)) return error.NonFinite;
-}
+const checkFinite = ops.checkFinite;
 
 const Matrix = struct {
     dtype: tensor.DataType,
@@ -282,9 +291,9 @@ const Matrix = struct {
         return .{ .dtype = self.dtype, .data = self.data[cb * stride ..][0..stride] };
     }
 
-    fn row(self: Matrix, code: i32, scratch: []f32) Error![]const f32 {
-        const stride = self.data.len / vocab_size;
-        const index: usize = @intCast(code);
+    fn row(self: Matrix, cb: usize, code: i32, scratch: []f32) Error![]const f32 {
+        const stride = self.data.len / (codebooks * vocab_size);
+        const index = cb * vocab_size + @as(usize, @intCast(code));
         const bytes = self.data[index * stride ..][0..stride];
         switch (self.dtype) {
             .F32 => return floats(bytes),
@@ -295,11 +304,17 @@ const Matrix = struct {
         return scratch;
     }
 
-    fn addInputs(self: Matrix, codes: *const Codes, mask: *const Mask, masked: []const f32, hidden: []f32, scratch: []f32) Error!void {
+    fn addInputs(self: Matrix, codes: *const Codes, mask: *const Mask, masked: []const f32, projected: []const f32, hidden: []f32) Error!void {
+        @setFloatMode(.strict);
         for (codes, mask, 0..) |code, reveal, cb| {
-            const embedding = if (reveal == 1) try self.book(cb).row(code, scratch) else masked;
-            try ops.add(hidden[cb * masked.len ..][0..masked.len], embedding);
+            const start = cb * masked.len;
+            const dest = hidden[start..][0..masked.len];
+            // Quantized rows can decode directly into their final slot. A
+            // masked or F32 row instead reads straight from the model.
+            const embedding = if (reveal == 1) try self.row(cb, code, dest) else masked;
+            for (dest, projected[start..][0..masked.len], embedding) |*y, x, e| y.* = x + e;
         }
+        try checkFinite(hidden);
     }
 };
 
@@ -430,40 +445,118 @@ pub const Model = struct {
     }
 };
 
+// One disjoint destination per codebook. Finish all workers before returning
+// an error: the caller may immediately wipe the entire session on failure.
+fn eachBook(pool: ?*workers.Pool, cancel: ?*const workers.CancelToken, job: anytype) Error!void {
+    const Work = struct {
+        task: @TypeOf(job),
+        errors: [codebooks]?Error = @splat(null),
+
+        fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (begin..end) |cb| {
+                self.task.run(cb) catch |err| {
+                    self.errors[cb] = err;
+                };
+            }
+        }
+    };
+    if (pool) |p| {
+        var work: Work = .{ .task = job };
+        try p.run(codebooks, 1, &work, Work.tile, cancel);
+        for (work.errors) |err| if (err) |e| return e;
+    } else {
+        for (0..codebooks) |cb| {
+            if (cancel) |token| try token.check();
+            try job.run(cb);
+        }
+    }
+}
+
 const Attention = struct {
     keys: [codebooks][kv_width]f32,
     values: [codebooks][kv_width]f32,
     query: [codebooks * width]f32,
     gate: [codebooks * heads]f32,
-    scores: [codebooks]f32,
     attended: [codebooks * width]f32,
+
+    fn bank(self: *Attention) Error!ops.KVCache {
+        var cache = try ops.KVCache.init(kv_heads, head_dim, @as(*[codebooks * kv_width]f32, @ptrCast(&self.keys)), @as(*[codebooks * kv_width]f32, @ptrCast(&self.values)));
+        cache.next_position = codebooks;
+        return cache;
+    }
 
     // All keys participate, including later and unrevealed codebooks. The
     // reveal mask selects input embeddings; it is not an attention mask.
-    fn mix(self: *Attention, position: usize) Error!void {
+    fn mix(self: *Attention, cache: *const ops.KVCache, position: usize) Error!void {
         @setFloatMode(.strict);
         const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+        var scores: [codebooks]f32 = undefined;
+        const out = self.attended[position * width ..][0..width];
+        try cache.attention(self.query[position * width ..][0..width], codebooks - 1, scale, null, &scores, out);
         for (self.gate[position * heads ..][0..heads], 0..) |gate, h| {
-            const start = try ops.kvHead(h, heads, kv_heads) * head_dim;
-            const q = self.query[position * width + h * head_dim ..][0..head_dim];
-            for (&self.keys, &self.scores) |*key, *score| {
-                score.* = try ops.scaledDot(q, key[start..][0..head_dim], scale);
-            }
-            try ops.softmax(&self.scores, &self.scores, null);
-            const out = self.attended[position * width + h * head_dim ..][0..head_dim];
-            @memset(out, 0);
-            for (&self.values, self.scores) |*value, probability| {
-                for (out, value[start..][0..head_dim]) |*y, v| y.* += probability * v;
-            }
-            const multiplier = try ops.sigmoid(gate);
-            for (out) |*y| y.* *= multiplier;
-            try checkFinite(out);
+            const V = @Vector(head_dim, f32);
+            const row = out[h * head_dim ..][0..head_dim];
+            // The bank checked all sums. The sigmoid only attenuates them.
+            row.* = @as(V, row.*) * @as(V, @splat(try ops.sigmoid(gate)));
         }
     }
 };
 
-fn normalizeAndRotate(values: []f32, weight: []const f32, position: usize, table: ops.Rope.Table) Error!void {
-    try ops.rmsNorm(values, values, head_dim, weight);
+const QueryJob = struct {
+    attention: *Attention,
+    cache: *const ops.KVCache,
+    norm: []const f32,
+    table: ops.Rope.Table,
+
+    fn run(self: QueryJob, position: usize) Error!void {
+        const query = self.attention.query[position * width ..][0..width];
+        try ops.rmsNorm(query, query, head_dim, self.norm);
+        try rotate(query, position, self.table);
+        try self.attention.mix(self.cache, position);
+    }
+};
+
+const GateJob = struct {
+    up: []f32,
+    gate: []const f32,
+
+    fn run(self: GateJob, cb: usize) Error!void {
+        const start = cb * ffn_width;
+        try ops.swiGlu(self.up[start..][0..ffn_width], self.gate[start..][0..ffn_width]);
+    }
+};
+
+const HeadBatch = kernels.Batch(1, width);
+const HeadJob = struct {
+    batches: *[codebooks]HeadBatch,
+    exec: kernels.Execution,
+    embd: Matrix,
+    hidden: *[codebooks * width]f32,
+    output_norm: []const f32,
+    head_norm: []const f32,
+    logits: [][vocab_size]f32,
+
+    fn run(self: HeadJob, cb: usize) Error!void {
+        const row = self.hidden[cb * width ..][0..width];
+        try ops.rmsNorm(row, row, width, self.output_norm);
+        try ops.rmsNorm(row, row, width, self.head_norm[cb * width ..][0..width]);
+        try self.batches[cb].project(self.exec, 1, self.embd.book(cb), row, &self.logits[cb]);
+    }
+};
+
+const FeedbackJob = struct {
+    embd: Matrix,
+    codes: *const Codes,
+    scratch: *[codebooks][embedding_length]f32,
+    rows: *[codebooks][]const f32,
+
+    fn run(self: FeedbackJob, cb: usize) Error!void {
+        self.rows[cb] = try self.embd.row(cb, self.codes[cb], &self.scratch[cb]);
+    }
+};
+
+fn rotate(values: []f32, position: usize, table: ops.Rope.Table) Error!void {
     for (0..values.len / head_dim) |h| try rope.apply(values[h * head_dim ..][0..head_dim], position, table);
 }
 
@@ -471,11 +564,42 @@ const Storage = struct {
     hidden: [codebooks * width]f32,
     normalized: [codebooks * width]f32,
     batch: kernels.Batch(codebooks, ffn_width),
+    // A frame's MaskGIT passes share the same conditioning projection, not
+    // the revealed IDs, KV, or layer outputs. The model pointer is the valid bit.
+    conditioning: struct {
+        model: ?*const Model,
+        native: bool,
+        input: [embedding_length]f32,
+        projected: [codebooks * width]f32,
+    },
     work: union {
-        row: [embedding_length]f32,
+        rows: [codebooks][embedding_length]f32,
+        heads: [codebooks]HeadBatch,
         attention: Attention,
         ffn: struct { up: [codebooks * ffn_width]f32, gate: [codebooks * ffn_width]f32 },
     },
+
+    fn condition(self: *Storage, model: *const Model, exec: kernels.Execution, input: []const f32, mask: *const Mask) Error!void {
+        const cached = &self.conditioning;
+        const cpu = exec.gpu_backend == null and exec.q8_backend == null;
+        const native = exec.model_precision == .native;
+        // An entirely masked request starts a new frame. Never suppress an
+        // accelerator call or its fallback reporting, even for equal inputs.
+        if (cpu and cached.model == model and cached.native == native and
+            !std.mem.allEqual(f32, mask, 0) and std.mem.eql(u8, std.mem.asBytes(&cached.input), std.mem.sliceAsBytes(input)))
+        {
+            if (exec.cancel) |cancel| try cancel.check();
+            return;
+        }
+        cached.model = null;
+        try self.batch.project(exec, 1, model.projection, input, &cached.projected);
+        try ops.add(&cached.projected, model.bias);
+        if (cpu) {
+            @memcpy(&cached.input, input);
+            cached.native = native;
+            cached.model = model;
+        }
+    }
 
     fn runLayer(self: *Storage, exec: kernels.Execution, layer: *const Layer, table: ops.Rope.Table) Error!void {
         @setFloatMode(.strict);
@@ -484,15 +608,14 @@ const Storage = struct {
         const a = &self.work.attention;
         // Finish projecting every K/V before updating any residual row.
         const norm = try self.batch.bind(exec, codebooks, layer.q.dtype, &self.normalized);
-        try norm.project(layer.k, @as(*[codebooks * kv_width]f32, @ptrCast(&a.keys)));
-        try norm.project(layer.v, @as(*[codebooks * kv_width]f32, @ptrCast(&a.values)));
+        const cache = try a.bank();
+        try norm.project(layer.k, cache.keys);
+        try norm.project(layer.v, cache.values);
         try norm.project(layer.q, &a.query);
         try norm.project(layer.attn_gate, &a.gate);
-        for (0..codebooks) |pos| try normalizeAndRotate(&a.keys[pos], layer.k_norm, pos, table);
-        for (0..codebooks) |pos| {
-            try normalizeAndRotate(a.query[pos * width ..][0..width], layer.q_norm, pos, table);
-            try a.mix(pos);
-        }
+        try ops.rmsNorm(cache.keys, cache.keys, head_dim, layer.k_norm);
+        for (&a.keys, 0..) |*key, pos| try rotate(key, pos, table);
+        try eachBook(exec.pool, exec.cancel, QueryJob{ .attention = a, .cache = &cache, .norm = layer.q_norm, .table = table });
         try self.batch.project(exec, codebooks, layer.attn_out, &a.attended, &self.normalized);
         try ops.add(&self.hidden, &self.normalized);
         try ops.rmsNorm(&self.hidden, &self.normalized, width, layer.ln2);
@@ -501,7 +624,7 @@ const Storage = struct {
         const x = try self.batch.bind(exec, codebooks, layer.up.dtype, &self.normalized);
         try x.project(layer.up, &f.up);
         try x.project(layer.gate, &f.gate);
-        try ops.swiGlu(&f.up, &f.gate);
+        try eachBook(exec.pool, exec.cancel, GateJob{ .up = &f.up, .gate = &f.gate });
         try self.batch.project(exec, codebooks, layer.down, &f.up, &self.normalized);
         try ops.add(&self.hidden, &self.normalized);
     }
@@ -516,7 +639,9 @@ pub const Session = struct {
 
     /// The model must stay at a stable address until deinit.
     pub fn init(allocator: Allocator, model: *const Model) Error!Session {
-        return .{ .allocator = allocator, .model = model, .storage = try allocator.create(Storage) };
+        const storage = try allocator.create(Storage);
+        storage.conditioning.model = null;
+        return .{ .allocator = allocator, .model = model, .storage = storage };
     }
 
     pub fn deinit(self: *Session) void {
@@ -560,17 +685,25 @@ pub const Session = struct {
         }
         const s = self.storage;
         const model = self.model;
-        try s.batch.project(self.exec, 1, model.projection, h_state, &s.hidden);
-        try ops.add(&s.hidden, model.bias);
-        s.work = .{ .row = undefined };
-        try model.embd.addInputs(codes, mask, model.mask_embd, &s.hidden, s.work.row[0..width]);
+        try s.condition(model, self.exec, h_state, mask);
+        try model.embd.addInputs(codes, mask, model.mask_embd, &s.conditioning.projected, &s.hidden);
         const table: ops.Rope.Table = .{ .first = 0, .n_rot = head_dim, .theta = rope.theta, .entries = &model.phases };
         for (&model.layers) |*layer| try s.runLayer(self.exec, layer, table);
-        try ops.rmsNorm(&s.hidden, &s.hidden, width, model.output_norm);
-        try ops.rmsNorm(&s.hidden, &s.hidden, width, model.head_norm);
-        for (logits_out, 0..) |*row, cb| {
-            try s.batch.project(self.exec, 1, model.embd.book(cb), s.hidden[cb * width ..][0..width], row);
-        }
+        // Dispatch the twelve independent vocabulary banks together on CPU.
+        // Backends retain their serial calls and original fallback slots.
+        s.work = .{ .heads = undefined };
+        var inner = self.exec;
+        const outer = if (inner.gpu_backend == null and inner.q8_backend == null) inner.pool else null;
+        if (outer != null) inner.pool = null;
+        try eachBook(outer, self.exec.cancel, HeadJob{
+            .batches = &s.work.heads,
+            .exec = inner,
+            .embd = model.embd,
+            .hidden = &s.hidden,
+            .output_norm = model.output_norm,
+            .head_norm = model.head_norm,
+            .logits = logits_out,
+        });
         if (self.exec.cancel) |cancel| try cancel.check();
     }
 
@@ -584,12 +717,27 @@ pub const Session = struct {
             self.reset();
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(out));
         }
-        self.storage.work = .{ .row = undefined };
-        @memset(out, 0);
-        for (codes, 0..) |code, cb| {
-            if (self.exec.cancel) |cancel| try cancel.check();
-            const row = try self.model.out_embd.book(cb).row(code, &self.storage.work.row);
-            try ops.add(out, row);
+        @setFloatMode(.strict);
+        self.storage.conditioning.model = null;
+        self.storage.work = .{ .rows = undefined };
+        var rows: [codebooks][]const f32 = undefined;
+        const embd = self.model.out_embd;
+        try eachBook(if (embd.dtype == .F32) null else self.exec.pool, self.exec.cancel, FeedbackJob{
+            .embd = embd,
+            .codes = codes,
+            .scratch = &self.storage.work.rows,
+            .rows = &rows,
+        });
+        comptime {
+            if (embedding_length % 16 != 0) @compileError("embedding_length must be a multiple of 16");
+        }
+        const V = @Vector(16, f32);
+        var i: usize = 0;
+        while (i < embedding_length) : (i += 16) {
+            var sum: V = @splat(0);
+            inline for (rows) |row| sum += @as(V, row[i..][0..16].*);
+            if (!@reduce(.And, @abs(sum) <= @as(V, @splat(std.math.floatMax(f32))))) return error.NonFinite;
+            out[i..][0..16].* = sum;
         }
         if (self.exec.cancel) |cancel| try cancel.check();
     }

@@ -465,8 +465,9 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
         work: union {
             dense: struct { rhs: [max_tokens * max_width]f32, out: [max_tokens * max_width]f32 },
             sdot: struct {
-                groups: [((max_tokens + 3) / 4) * max_blocks]quant.Quartet,
-                tail: [3 * max_blocks]quant.Activation,
+                groups: [(max_tokens / 4) * max_blocks]quant.Quartet,
+                tail: [@min(max_tokens, 3) * max_blocks]quant.Activation,
+                pairs: [max_blocks / 2]quant.DecodePair,
             },
         },
 
@@ -481,26 +482,38 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             if (k > max_width) return error.InvalidShape;
             try quant.disjoint(@constCast(input), std.mem.asBytes(self));
             if (exec.cancel) |cancel| try cancel.check();
-            const integer = quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null and
-                (dtype == .Q4_0 or (dtype == .Q8_0 and exec.q8_backend == null));
-            if (integer) {
-                if (k % 32 != 0) return error.InvalidShape;
+            const packed_stride: ?usize = if (quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null)
+                switch (dtype) {
+                    .Q4_0 => try Q4.rowBytes(k),
+                    inline .Q6_K, .Q8_0 => |kind| if (kind == .Q6_K or exec.q8_backend == null) try quant.Layout(kind).rowBytes(k) else null,
+                    else => null,
+                }
+            else
+                null;
+            if (packed_stride != null) {
                 const blocks = k / 32;
                 self.work = .{ .sdot = undefined };
                 const groups = n / 4;
+                // Adjacent quartets for the same K block form one sequential
+                // input stream while the kernel holds the weights in registers.
+                const packed_groups = self.work.sdot.groups[0 .. groups * blocks];
                 for (0..groups) |group| {
                     const start = group * 4 * k;
-                    for (0..blocks) |i| self.work.sdot.groups[group * blocks + i] = try quant.Quartet.pack(input[start + i * 32 ..], k, 4);
+                    for (0..blocks) |i| packed_groups[i * groups + group] = try quant.Quartet.pack(input[start + i * 32 ..], k, 4);
                 }
-                // Keep the remaining tokens contiguous, including n=1 decode.
-                // Do not spend a full quartet of SDOTs on a partial group.
-                const tail = input[groups * 4 * k ..];
+                const pairs = if (n == 1) blocks / 2 else 0;
+                for (self.work.sdot.pairs[0..pairs], 0..) |*pair, i| {
+                    pair.* = try quant.DecodePair.pack(input[i * 64 ..][0..64], dtype);
+                }
+                // No padded SDOTs: 1–3 token tails stay token-major. Decode
+                // uses the same representation for a lone odd K block.
+                const tail = input[groups * 4 * k + pairs * 64 ..];
                 for (0..tail.len / 32) |i| self.work.sdot.tail[i] = try quant.Activation.pack(tail[i * 32 ..][0..32]);
             } else if (n > 1) {
                 self.work = .{ .dense = undefined };
                 transpose(input, self.work.dense.rhs[0..input.len], n, k);
             }
-            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .integer = integer };
+            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .packed_stride = packed_stride };
         }
 
         const Bound = struct {
@@ -510,7 +523,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             n: usize,
             k: usize,
             dtype: DataType,
-            integer: bool,
+            packed_stride: ?usize,
 
             pub fn project(self: Bound, matrix: anytype, output: []f32) Error!void {
                 if (matrix.dtype != self.dtype or output.len == 0 or output.len % self.n != 0) return error.InvalidShape;
@@ -521,20 +534,25 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 try quant.disjoint(output, weights);
                 try quant.disjoint(output, std.mem.asBytes(self.batch));
                 const shape: Shape = .{ .m = m, .k = self.k, .n = self.n };
-                if (quant.has_dotprod and self.integer) {
+                if (quant.has_dotprod and self.packed_stride != null) {
                     const blocks = self.k / 32;
-                    const stride = blocks * (if (self.dtype == .Q4_0) @as(usize, q4_block_bytes) else q8_block_bytes);
+                    const stride = self.packed_stride.?;
                     if (weights.len != try std.math.mul(usize, m, stride)) return error.InvalidShape;
+                    const pairs = if (self.n == 1) blocks / 2 else 0;
                     var job: PackedJob = .{
                         .lhs = weights,
                         .output = output,
                         .stride = stride,
                         .shape = shape,
                         .groups = self.batch.work.sdot.groups[0 .. blocks * (self.n / 4)],
-                        .tail = self.batch.work.sdot.tail[0 .. blocks * (self.n % 4)],
+                        .tail = self.batch.work.sdot.tail[0 .. blocks * (self.n % 4) - 2 * pairs],
+                        .pairs = self.batch.work.sdot.pairs[0..pairs],
                     };
                     const grain = job.grainSize();
-                    const kernel = if (self.dtype == .Q4_0) PackedJob.tile(.Q4_0) else PackedJob.tile(.Q8_0);
+                    const kernel = switch (self.dtype) {
+                        inline .Q4_0, .Q6_K, .Q8_0 => |kind| PackedJob.tile(kind, max_tokens, self.n),
+                        else => unreachable,
+                    };
                     try schedule(self.exec, m, grain, &job, kernel);
                     if (job.invalid.load(.monotonic)) return error.NonFinite;
                     return;
@@ -600,6 +618,7 @@ const PackedJob = struct {
     shape: Shape,
     groups: []const quant.Quartet,
     tail: []const quant.Activation,
+    pairs: []const quant.DecodePair,
     invalid: std.atomic.Value(bool) = .init(false),
 
     fn grainSize(self: *const PackedJob) usize {
@@ -612,67 +631,167 @@ const PackedJob = struct {
         return 4 * @max(1, @min(s.m / (128 * 4), macs / s.k / s.n / 4));
     }
 
-    fn tile(comptime dtype: DataType) workers.Kernel {
+    fn tile(comptime dtype: DataType, comptime max_tokens: usize, n: usize) workers.Kernel {
+        // Dispatch once per projection, not inside the K loop. Static token
+        // counts let the compiler keep the running sums in NEON registers.
+        inline for (1..max_tokens + 1) |tokens| {
+            if (n == tokens) return kernel(dtype, tokens);
+        }
+        unreachable;
+    }
+
+    fn kernel(comptime dtype: DataType, comptime tokens: usize) workers.Kernel {
+        // Four rows × two quartets keep eight SDOT chains live alongside
+        // nine sums at n=9. Narrow the tile before additional tokens spill.
+        // Q6_K gets its independent dots from within each 128-code half.
+        const nr = if (dtype == .Q6_K) 1 else if (tokens == 1 or tokens > 9) 2 else 4;
         return struct {
             fn compute(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
                 const self: *PackedJob = @ptrCast(@alignCast(raw));
                 if (self.invalid.load(.monotonic)) return;
                 var row = begin;
-                while (end - row >= 4) : (row += 4) {
-                    if (end - row >= 8) {
-                        // Seed the next four streams without crossing a tile
-                        // or touching memory outside the borrowed GGUF view.
-                        inline for (0..4) |r| @prefetch(&self.lhs[(row + 4 + r) * self.stride], .{ .locality = 2 });
-                    }
-                    self.rows(dtype, 4, row);
+                while (end - row >= nr) : (row += nr) {
+                    self.rows(dtype, tokens, nr, row);
                 }
-                while (row < end) : (row += 1) self.rows(dtype, 1, row);
+                while (row < end) : (row += 1) self.rows(dtype, tokens, 1, row);
             }
         }.compute;
     }
 
-    fn rows(self: *PackedJob, comptime dtype: DataType, comptime nr: usize, first: usize) void {
+    fn rows(self: *PackedJob, comptime dtype: DataType, comptime tokens: usize, comptime nr: usize, first: usize) void {
         const layout = quant.Layout(dtype);
         const lhs = self.lhs[first * self.stride ..];
-        const blocks = self.shape.k / 32;
-        const groups = self.shape.n / 4;
-        for (0..groups) |group| {
-            const sums = layout.dotPacked(false, nr, lhs, self.stride, self.groups[group * blocks ..][0..blocks]);
-            if (nr == 4) {
-                const columns = transpose4(sums[0], sums[1], sums[2], sums[3]);
-                inline for (0..4) |lane| self.store4((4 * group + lane) * self.shape.m + first, columns[lane]);
-            } else {
-                inline for (0..4) |lane| self.store((4 * group + lane) * self.shape.m + first, sums[0][lane]);
-            }
+        if (tokens == 1) {
+            self.store(nr, first, layout.dotDecode(nr, lhs, self.stride, self.pairs, self.tail));
+            return;
         }
-        const tail_count = self.shape.n % 4;
-        if (nr == 4) {
-            inline for (1..4) |tokens| {
-                if (tail_count == tokens) {
-                    const sums = layout.dotTail4(tokens, lhs, self.stride, self.tail);
-                    inline for (0..tokens) |t| self.store4((4 * groups + t) * self.shape.m + first, sums[t]);
+        const sums = layout.dotBatch(nr, tokens, lhs, self.stride, self.groups, self.tail);
+        inline for (sums.groups, 0..) |group, g| {
+            if (nr == 4) {
+                const columns = transpose4(group[0], group[1], group[2], group[3]);
+                inline for (0..4) |lane| self.store(nr, (4 * g + lane) * self.shape.m + first, columns[lane]);
+            } else {
+                inline for (0..4) |lane| {
+                    var values: @Vector(nr, f32) = undefined;
+                    inline for (0..nr) |r| values[r] = group[r][lane];
+                    self.store(nr, (4 * g + lane) * self.shape.m + first, values);
                 }
             }
-        } else {
-            for (0..tail_count) |t| {
-                const sums = layout.dotPacked(true, 1, lhs, self.stride, self.tail[t * blocks ..][0..blocks]);
-                self.store((4 * groups + t) * self.shape.m + first, sums[0][0]);
+        }
+        inline for (sums.tail, 0..) |values, t| self.store(nr, (tokens / 4 * 4 + t) * self.shape.m + first, values);
+    }
+
+    inline fn store(self: *PackedJob, comptime nr: usize, i: usize, values: @Vector(nr, f32)) void {
+        if (!@reduce(.And, @abs(values) <= @as(@Vector(nr, f32), @splat(std.math.floatMax(f32))))) {
+            self.invalid.store(true, .monotonic);
+        } else self.output[i..][0..nr].* = values;
+    }
+};
+
+test "native projections preserve block rounding across odd K, row and token tails" {
+    if (!quant.has_dotprod) return error.SkipZigTest;
+    @setFloatMode(.strict);
+    const n = 16;
+    const m = 7;
+    const blocks = 35; // Exercises both prefetch and the final unpaired block.
+    const k = blocks * 32;
+    var batch: Batch(n, k) = undefined;
+    var input: [n * k]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
+    var output: [n * m]f32 = undefined;
+    inline for (.{ DataType.Q4_0, DataType.Q8_0 }) |dtype| {
+        const bytes = quant.Layout(dtype).block_bytes;
+        var storage: [1 + m * blocks * bytes]u8 align(4) = undefined;
+        const weights = storage[1..];
+        for (weights, 0..) |*b, i| b.* = @truncate(i * 19 + i / 7);
+        for (0..m * blocks) |i| {
+            const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x4bad };
+            std.mem.writeInt(u16, weights[i * bytes ..][0..2], scales[i % scales.len], .little);
+        }
+        const matrix: Matrix = .{ .dtype = dtype, .data = weights };
+        var expected: [n * m]f32 = @splat(0);
+        for (0..n) |t| {
+            for (0..blocks) |i| {
+                const a = try quant.Activation.pack(input[t * k + i * 32 ..][0..32]);
+                for (0..m) |r| {
+                    const block = weights[(r * blocks + i) * bytes ..][0..bytes];
+                    const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+                    var dot: i32 = 0;
+                    inline for (0..2) |half| {
+                        inline for (0..16) |lane| {
+                            const j = half * 16 + lane;
+                            const code: i32 = if (dtype == .Q4_0)
+                                @as(i32, (block[2 + j % 16] >> @intCast(4 * (j / 16))) & 15) - 8
+                            else
+                                @as(i8, @bitCast(block[2 + j]));
+                            dot += code * a.codes[half][lane];
+                        }
+                    }
+                    expected[t * m + r] += @as(f32, @floatFromInt(dot)) * (d * a.d);
+                }
+            }
+        }
+        for (1..n + 1) |count| {
+            try batch.project(.{}, count, matrix, input[0 .. count * k], output[0 .. count * m]);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0 .. count * m]), std.mem.sliceAsBytes(output[0 .. count * m]));
+        }
+        std.mem.writeInt(u16, weights[weights.len - bytes ..][0..2], 0x7c00, .little);
+        try std.testing.expectError(error.NonFinite, batch.project(.{}, 1, matrix, input[0..k], output[0..m]));
+        try std.testing.expectError(error.NonFinite, batch.project(.{}, 9, matrix, input[0 .. 9 * k], output[0 .. 9 * m]));
+    }
+}
+
+test "native Q6_K projections combine signed subscales before each Q8 activation scale" {
+    if (!quant.has_dotprod) return error.SkipZigTest;
+    @setFloatMode(.strict);
+    const n = 16;
+    const m = 3;
+    const blocks = 5;
+    const k = blocks * q6_block_len;
+    var batch: Batch(n, k) = undefined;
+    var input: [n * k]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
+    var storage: [1 + m * blocks * q6_block_bytes]u8 align(4) = undefined;
+    const weights = storage[1..];
+    for (weights, 0..) |*b, i| b.* = @truncate(i * 19 + i / 7);
+    var expected: [n * m]f32 = @splat(0);
+    for (0..m * blocks) |i| {
+        const block = weights[i * q6_block_bytes ..][0..q6_block_bytes];
+        // Use the strict row codec with a unit scale as an independent
+        // integer reference for the ql/qh permutation and signed subscales.
+        var codes: [q6_block_len]f32 = undefined;
+        std.mem.writeInt(u16, block[208..210], 0x3c00, .little);
+        try Q6.dequantize(block, &codes);
+        const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x4bad };
+        const bits = scales[i % scales.len];
+        std.mem.writeInt(u16, block[208..210], bits, .little);
+        const d: f32 = @floatCast(@as(f16, @bitCast(bits)));
+        for (0..n) |t| {
+            for (0..8) |g| {
+                const start = t * k + (i % blocks) * q6_block_len + g * 32;
+                const a = try quant.Activation.pack(input[start..][0..32]);
+                var dot: i32 = 0;
+                inline for (0..2) |half| {
+                    inline for (0..16) |lane| {
+                        const j = half * 16 + lane;
+                        dot += @as(i32, @intFromFloat(codes[g * 32 + j])) * a.codes[half][lane];
+                    }
+                }
+                expected[t * m + i / blocks] += @as(f32, @floatFromInt(dot)) * (d * a.d);
             }
         }
     }
-
-    inline fn store4(self: *PackedJob, i: usize, values: F4) void {
-        if (!@reduce(.And, @abs(values) <= @as(F4, @splat(std.math.floatMax(f32))))) {
-            self.invalid.store(true, .monotonic);
-        } else self.output[i..][0..4].* = values;
+    var output: [n * m]f32 = undefined;
+    const matrix: Matrix = .{ .dtype = .Q6_K, .data = weights };
+    for (1..n + 1) |count| {
+        try batch.project(.{}, count, matrix, input[0 .. count * k], output[0 .. count * m]);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0 .. count * m]), std.mem.sliceAsBytes(output[0 .. count * m]));
     }
-
-    inline fn store(self: *PackedJob, i: usize, value: f32) void {
-        if (!std.math.isFinite(value)) {
-            self.invalid.store(true, .monotonic);
-        } else self.output[i] = value;
-    }
-};
+    try std.testing.expectError(error.InvalidShape, batch.bind(.{}, 1, .Q6_K, input[0 .. k - 32]));
+    std.mem.writeInt(u16, weights[weights.len - 2 ..][0..2], 0x7c00, .little);
+    try std.testing.expectError(error.NonFinite, batch.project(.{}, 1, matrix, input[0..k], output[0..m]));
+    try std.testing.expectError(error.NonFinite, batch.project(.{}, 9, matrix, input[0 .. 9 * k], output[0 .. 9 * m]));
+}
 
 test "GPU fallback is explicit, preserves bias and precedes Q8 NPU fallback" {
     var gpu: vulkan.Backend = .{};

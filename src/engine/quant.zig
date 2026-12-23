@@ -107,7 +107,7 @@ pub fn Layout(comptime dtype: DataType) type {
         const Bytes = @Vector(16, u8);
         const Codes = @Vector(16, i8);
         // Decode in logical groups of 16 for strict SIMD products and
-        // batched columns. Q4_0 and Q8_0 also reuse this unpacker for SDOT.
+        // batched columns. SDOT consumes both halves of a block together.
         inline fn codes16(block: *const Block, part: usize) Codes {
             switch (dtype) {
                 .Q8_0 => {
@@ -119,18 +119,22 @@ pub fn Layout(comptime dtype: DataType) type {
                     const nibbles = (bytes >> @splat(@intCast(4 * part))) & @as(Bytes, @splat(15));
                     return @as(Codes, @intCast(nibbles)) - @as(Codes, @splat(8));
                 },
-                .Q6_K => {
-                    const half = part / 8;
-                    const group = part / 2 % 4;
-                    const start = (part % 2) * 16;
-                    const ql: Bytes = block[half * 64 + (group % 2) * 32 + start ..][0..16].*;
-                    const qh: Bytes = block[128 + half * 32 + start ..][0..16].*;
-                    const lo = (ql >> @splat(@intCast((group / 2) * 4))) & @as(Bytes, @splat(15));
-                    const hi = (qh >> @splat(@intCast(group * 2))) & @as(Bytes, @splat(3));
-                    return @as(Codes, @intCast(lo | (hi << @splat(4)))) - @as(Codes, @splat(32));
-                },
+                .Q6_K => return q6Unsigned(block, part) - @as(Codes, @splat(32)),
                 else => unreachable,
             }
+        }
+
+        // Groups 0/2 and 1/3 share a ql vector; all four share qh.
+        // Keep the zero point separate so decode can fold it into the RHS.
+        inline fn q6Unsigned(block: *const Block, part: usize) Codes {
+            const half = part / 8;
+            const group = part / 2 % 4;
+            const start = (part % 2) * 16;
+            const ql: Bytes = block[half * 64 + (group % 2) * 32 + start ..][0..16].*;
+            const qh: Bytes = block[128 + half * 32 + start ..][0..16].*;
+            const lo = (ql >> @splat(@intCast((group / 2) * 4))) & @as(Bytes, @splat(15));
+            const hi = (qh >> @splat(@intCast(group * 2))) & @as(Bytes, @splat(3));
+            return @bitCast(lo | (hi << @splat(4)));
         }
 
         inline fn factor16(block: *const Block, part: usize) f32 {
@@ -314,82 +318,249 @@ pub fn Layout(comptime dtype: DataType) type {
             return sums;
         }
 
-        /// A decode token or the final 1–3 tokens of a prefill. Here each
-        /// result lane owns a weight row rather than a token. The two SDOTs
-        /// per row produce four partial integer sums; three ADDPs reduce
-        /// all four rows into one vector before the float conversion.
-        pub fn dotTail4(comptime tokens: usize, rows: []const u8, stride: usize, input: []const Activation) [tokens]Float4 {
-            if (dtype != .Q4_0 and dtype != .Q8_0)
-                @compileError("dotTail4 requires one weight scale per 32 codes");
-            if (tokens == 0 or tokens > 3) @compileError("expected one to three tail tokens");
+        // GGUF scales and payloads need only byte alignment. Q4's first
+        // 16 columns are the low nibbles, the next 16 the high nibbles of
+        // the SAME load. Decode folds their -8 offset into the activation.
+        inline fn weightCodes(block: *const Block, comptime folded: bool) [2]Codes {
+            switch (dtype) {
+                .Q8_0 => return .{ codes16(block, 0), codes16(block, 1) },
+                .Q4_0 => {
+                    const bytes: Bytes = block[2..18].*;
+                    const low: Codes = @bitCast(bytes & @as(Bytes, @splat(15)));
+                    const high: Codes = @bitCast(bytes >> @splat(4));
+                    const offset: Codes = @splat(if (folded) 0 else 8);
+                    return .{ low - offset, high - offset };
+                },
+                else => unreachable,
+            }
+        }
+
+        inline fn weightScale(block: *const Block) f16 {
+            return @bitCast(std.mem.readInt(u16, block[0..2], .little));
+        }
+
+        // Continue a stream into the corresponding row of the next tile,
+        // not an already active row of this tile. The borrowed slice can end
+        // at any row, including in the middle of the next tile.
+        inline fn prefetchRows(comptime nr: usize, rows: []const u8, stride: usize, base: usize, comptime distance: usize) void {
+            const ahead = base + @min(distance, stride);
+            const span = (nr - 1) * stride;
+            const target = if (ahead < stride) ahead else ahead + span;
+            if (target < rows.len - span) {
+                inline for (0..nr) |r| @prefetch(&rows[target + r * stride], .{ .locality = 0 });
+            }
+        }
+
+        // Eight independent 16-code SDOTs per half. ADDP first reduces
+        // within each signed subscale; only after the integer multiplies
+        // may adjacent subscales share their 32-code activation scale.
+        fn dotDecodeQ6(rows: []const u8, stride: usize, pairs: []const DecodePair) f32 {
             @setFloatMode(.strict);
-            const blocks = stride / block_bytes;
-            std.debug.assert(input.len == tokens * blocks);
-            var sums: [tokens]Float4 = @splat(@splat(0));
-            for (0..blocks) |i| {
-                var scales: @Vector(4, f16) = undefined;
-                var block: [4]*const Block = undefined;
-                inline for (0..4) |r| {
-                    block[r] = rows[r * stride + i * block_bytes ..][0..block_bytes];
-                    scales[r] = @bitCast(std.mem.readInt(u16, block[r][0..2], .little));
+            std.debug.assert(pairs.len == 4 * (stride / block_bytes));
+            var sum: f32 = 0;
+            for (0..stride / block_bytes) |i| {
+                const base = i * block_bytes;
+                if (rows.len - base >= 4 * block_bytes) {
+                    inline for (0..4) |line| @prefetch(&rows[base + 3 * block_bytes + 64 * line], .{ .locality = 0 });
                 }
-                const d: Float4 = @floatCast(scales);
-                var acc: [tokens][4]Int4 = @splat(@splat(@splat(0)));
-                inline for (0..2) |half| {
-                    inline for (0..4) |r| {
-                        const weights = codes16(block[r], half);
-                        inline for (0..tokens) |t| {
-                            acc[t][r] = dot16(acc[t][r], input[t * blocks + i].codes[half], weights);
+                const block = rows[base..][0..block_bytes];
+                const d: Float4 = @splat(scale(block));
+                for (0..2) |half| {
+                    const x = pairs[4 * i + 2 * half ..][0..2];
+                    const sc: @Vector(8, i8) = @bitCast(block[192 + 8 * half ..][0..8].*);
+                    var weighted: [2]Int4 = undefined;
+                    inline for (0..2) |p| {
+                        var acc: [4]Int4 = undefined;
+                        inline for (0..4) |j| {
+                            const w = q6Unsigned(block, half * 8 + p * 4 + j);
+                            acc[j] = dot16(@splat(0), x[p].codes[j / 2][j % 2], w);
+                        }
+                        const dots = reduceDots(4, acc) + x[p].offset;
+                        weighted[p] = dots * @as(Int4, @intCast(std.simd.extract(sc, p * 4, 4)));
+                    }
+                    // Even 32 * 127 * 128 * 32 is below 2^24.
+                    const dots = pairSum(weighted[0], weighted[1]);
+                    const dx = @shuffle(f32, x[0].d, x[1].d, Int4{ 0, 2, -1, -3 });
+                    const products = @as(Float4, @floatFromInt(dots)) * (d * dx);
+                    inline for (0..4) |j| sum += products[j];
+                }
+            }
+            return sum;
+        }
+
+        // Decode: two sequential streams, two successive blocks per stream.
+        // [row0 k, row1 k, row0 k+1, row1 k+1] lets FCVTL, ADDP and the
+        // scale products run four-wide, but keeps the two FADDs in order.
+        pub fn dotDecode(comptime nr: usize, rows: []const u8, stride: usize, pairs: []const DecodePair, last: []const Activation) @Vector(nr, f32) {
+            @setFloatMode(.strict);
+            if (nr != 1 and nr != 2) @compileError("expected one or two decode rows");
+            if (dtype == .Q6_K) {
+                std.debug.assert(last.len == 0);
+                var result: @Vector(nr, f32) = undefined;
+                inline for (0..nr) |r| result[r] = dotDecodeQ6(rows[r * stride ..], stride, pairs);
+                return result;
+            }
+            std.debug.assert(last.len <= 1 and stride == (2 * pairs.len + last.len) * block_bytes);
+            const V = @Vector(nr, f32);
+            const F = @Vector(2 * nr, f32);
+            var sums: V = @splat(0);
+            for (pairs, 0..) |*x, i| {
+                const base = i * (2 * block_bytes);
+                // 11–15 lines per stream; Q4 consumes fewer bytes per pair.
+                prefetchRows(nr, rows, stride, base, (if (dtype == .Q4_0) 40 else 28) * block_bytes);
+                var scales: @Vector(2 * nr, f16) = undefined;
+                var weights: [2][nr][2]Codes = undefined;
+                inline for (0..2) |k| {
+                    inline for (0..nr) |r| {
+                        const block = rows[r * stride + base + k * block_bytes ..][0..block_bytes];
+                        scales[k * nr + r] = weightScale(block);
+                        weights[k][r] = weightCodes(block, true);
+                    }
+                }
+                // Issue all four independent low halves before extending
+                // their chains. Both rows consume the same RHS register.
+                var acc: [2 * nr]Int4 = @splat(@splat(0));
+                inline for (0..2) |h| {
+                    inline for (0..2) |k| {
+                        const codes = x.codes[k][h];
+                        inline for (0..nr) |r| {
+                            const j = k * nr + r;
+                            acc[j] = dot16(acc[j], codes, weights[k][r][h]);
                         }
                     }
                 }
-                inline for (0..tokens) |t| {
-                    const a = acc[t];
-                    const dots = pairSum(pairSum(a[0], a[1]), pairSum(a[2], a[3]));
-                    const factor = d * @as(Float4, @splat(input[t * blocks + i].d));
-                    sums[t] += @as(Float4, @floatFromInt(dots)) * factor;
+                const lanes = @Vector(2, i32){ 0, 2 };
+                var dots = reduceDots(2 * nr, acc);
+                if (dtype == .Q4_0) dots += if (nr == 2) x.offset else @shuffle(i32, x.offset, undefined, lanes);
+                const d = if (nr == 2) x.d else @shuffle(f32, x.d, undefined, lanes);
+                const products = @as(F, @floatFromInt(dots)) * (@as(F, @floatCast(scales)) * d);
+                sums += std.simd.extract(products, 0, nr);
+                sums += std.simd.extract(products, nr, nr);
+            }
+            if (last.len != 0) {
+                // An odd final block is not padded: even the very last
+                // tensor row may end immediately after its codes.
+                const end = rows[stride - block_bytes ..];
+                const odd = dotPacked(true, nr, end, stride, last);
+                inline for (0..nr) |r| sums[r] += odd[r][0];
+            }
+            return sums;
+        }
+
+        fn Sums(comptime nr: usize, comptime tokens: usize) type {
+            return struct {
+                groups: [tokens / 4][nr]Float4 = @splat(@splat(@splat(0))),
+                tail: [tokens % 4]@Vector(nr, f32) = @splat(@splat(0)),
+            };
+        }
+
+        fn dotBatchQ6(comptime nr: usize, comptime tokens: usize, rows: []const u8, stride: usize, input: []const Quartet, tail: []const Activation) Sums(nr, tokens) {
+            @setFloatMode(.strict);
+            const groups = tokens / 4;
+            const blocks = 8 * (stride / block_bytes);
+            std.debug.assert(input.len == groups * blocks and tail.len == (tokens % 4) * blocks);
+            var sums: Sums(nr, tokens) = .{};
+            for (0..stride / block_bytes) |i| {
+                inline for (0..nr) |r| {
+                    const block = rows[r * stride + i * block_bytes ..][0..block_bytes];
+                    const d = scale(block);
+                    for (0..8) |g| {
+                        const k = 8 * i + g;
+                        const w = [2]Codes{ codes16(block, 2 * g), codes16(block, 2 * g + 1) };
+                        const a: i32 = @as(i8, @bitCast(block[192 + 2 * g]));
+                        const b: i32 = @as(i8, @bitCast(block[193 + 2 * g]));
+                        inline for (0..groups) |q| {
+                            const x = &input[k * groups + q];
+                            var lo: Int4 = @splat(0);
+                            var hi: Int4 = @splat(0);
+                            inline for (0..4) |j| {
+                                lo = dotLane(j, lo, x.codes[j], w[0]);
+                                hi = dotLane(j, hi, x.codes[4 + j], w[1]);
+                            }
+                            const dots = lo * @as(Int4, @splat(a)) + hi * @as(Int4, @splat(b));
+                            sums.groups[q][r] += @as(Float4, @floatFromInt(dots)) * (@as(Float4, @splat(d)) * x.d);
+                        }
+                        inline for (0..tokens % 4) |t| {
+                            const x = &tail[t * blocks + k];
+                            const lo = @reduce(.Add, dot16(@splat(0), x.codes[0], w[0]));
+                            const hi = @reduce(.Add, dot16(@splat(0), x.codes[1], w[1]));
+                            sums.tail[t][r] += @as(f32, @floatFromInt(lo * a + hi * b)) * (d * x.d);
+                        }
+                    }
                 }
             }
             return sums;
         }
 
-        /// Q4_0/Q8_0 only: one 32-code weight block per activation block.
-        /// Apply both scales after the integer reduction, identically for
-        /// decode, prefill and partial row groups.
-        pub fn dotPacked(comptime single: bool, comptime nr: usize, rows: []const u8, stride: usize, input: []const (if (single) Activation else Quartet)) [nr]Float4 {
-            if (dtype != .Q4_0 and dtype != .Q8_0)
-                @compileError("dotPacked requires Q4_0 or Q8_0 weights with one scale per 32 codes");
+        /// A single pass over each weight row. Quartets are contiguous
+        /// within a K block (SDOT lanes are tokens); the remaining 1–3
+        /// activation streams use full-vector SDOTs (result lanes are rows).
+        /// Both forms convert only the final integer dot and round the scale
+        /// product, scaled dot and running sum separately, just like decode.
+        pub fn dotBatch(comptime nr: usize, comptime tokens: usize, rows: []const u8, stride: usize, input: []const Quartet, tail: []const Activation) Sums(nr, tokens) {
             @setFloatMode(.strict);
-            var sums: [nr]Float4 = @splat(@splat(0));
-            for (input, 0..) |*x, i| {
-                var block: [nr]*const Block = undefined;
-                var scales: [nr]f32 = undefined;
+            if (dtype == .Q6_K) return dotBatchQ6(nr, tokens, rows, stride, input, tail);
+            const groups = tokens / 4;
+            const remaining = tokens % 4;
+            const blocks = if (groups != 0) input.len / groups else tail.len / remaining;
+            std.debug.assert(input.len == groups * blocks and tail.len == remaining * blocks);
+            const V = @Vector(nr, f32);
+            var sums: Sums(nr, tokens) = .{};
+            for (0..blocks) |i| {
+                // Cover roughly the same number of SDOTs at every tile width.
+                const lookahead = @max(1, @min(16, 192 / (nr * tokens)));
+                prefetchRows(nr, rows, stride, i * block_bytes, lookahead * block_bytes);
+                var scales: @Vector(nr, f16) = undefined;
+                var w: [nr][2]Codes = undefined;
                 inline for (0..nr) |r| {
-                    block[r] = rows[r * stride + i * block_bytes ..][0..block_bytes];
-                    scales[r] = scale(block[r]);
+                    const block = rows[r * stride + i * block_bytes ..][0..block_bytes];
+                    scales[r] = weightScale(block);
+                    w[r] = weightCodes(block, false);
                 }
-                var acc: [nr]Int4 = @splat(@splat(0));
-                inline for (0..2) |half| {
-                    var weights: [nr]Codes = undefined;
-                    inline for (0..nr) |r| weights[r] = codes16(block[r], half);
-                    if (single) {
-                        inline for (0..nr) |r| acc[r] = dot16(acc[r], x.codes[half], weights[r]);
-                    } else {
-                        inline for (0..4) |lane| {
-                            const codes = x.codes[half * 4 + lane];
-                            inline for (0..nr) |r| acc[r] = dotLane(lane, acc[r], codes, weights[r]);
-                        }
+                const d: V = @floatCast(scales);
+                // Interleave quartets by lane, not by entire dot. In a 4x9
+                // tile this exposes eight independent SDOT chains and reuses
+                // each weight lane for both quartets before advancing.
+                var dots: [groups][nr]Int4 = @splat(@splat(@splat(0)));
+                inline for (0..8) |j| {
+                    inline for (0..groups) |g| {
+                        const codes = input[i * groups + g].codes[j];
+                        inline for (0..nr) |r| dots[g][r] = dotLane(j % 4, dots[g][r], codes, w[r][j / 4]);
                     }
                 }
-                inline for (0..nr) |r| {
-                    const d = scales[r];
-                    if (single) {
-                        sums[r][0] += @as(f32, @floatFromInt(@reduce(.Add, acc[r]))) * (d * x.d);
-                    } else {
-                        sums[r] += @as(Float4, @floatFromInt(acc[r])) * (@as(Float4, @splat(d)) * x.d);
+                inline for (0..groups) |g| {
+                    const x = &input[i * groups + g];
+                    inline for (0..nr) |r| {
+                        const factor = @as(Float4, @splat(d[r])) * x.d;
+                        sums.groups[g][r] += @as(Float4, @floatFromInt(dots[g][r])) * factor;
                     }
+                }
+                inline for (0..remaining) |t| {
+                    const x = &tail[t * blocks + i];
+                    var acc: [nr]Int4 = undefined;
+                    inline for (0..nr) |r| {
+                        const lo = dot16(@splat(0), x.codes[0], w[r][0]);
+                        acc[r] = dot16(lo, x.codes[1], w[r][1]);
+                    }
+                    const factor = d * @as(V, @splat(x.d));
+                    sums.tail[t] += @as(V, @floatFromInt(reduceDots(nr, acc))) * factor;
                 }
             }
+            return sums;
+        }
+
+        pub fn dotTail4(comptime tokens: usize, rows: []const u8, stride: usize, input: []const Activation) [tokens]Float4 {
+            if (tokens == 0 or tokens > 3) @compileError("expected one to three tail tokens");
+            std.debug.assert(input.len == tokens * (stride / block_bytes));
+            return dotBatch(4, tokens, rows, stride, &.{}, input).tail;
+        }
+
+        /// A single quartet, or a single token in lane zero of each row.
+        pub fn dotPacked(comptime single: bool, comptime nr: usize, rows: []const u8, stride: usize, input: []const (if (single) Activation else Quartet)) [nr]Float4 {
+            if (!single) return dotBatch(nr, 4, rows, stride, input, &.{}).groups[0];
+            const dots = dotBatch(nr, 1, rows, stride, &.{}, input).tail[0];
+            var sums: [nr]Float4 = @splat(@splat(0));
+            inline for (0..nr) |r| sums[r][0] = dots[r];
             return sums;
         }
 
@@ -447,6 +618,13 @@ inline fn pairSum(a: Int4, b: Int4) Int4 {
         : [a] "w" (a),
           [b] "w" (b),
     );
+}
+
+inline fn reduceDots(comptime n: usize, acc: [n]Int4) @Vector(n, i32) {
+    if (n == 4) return pairSum(pairSum(acc[0], acc[1]), pairSum(acc[2], acc[3]));
+    var dots: @Vector(n, i32) = undefined;
+    inline for (0..n) |i| dots[i] = @reduce(.Add, acc[i]);
+    return dots;
 }
 
 inline fn dot16(acc: Int4, x: Bytes16, w: Bytes16) Int4 {
@@ -526,6 +704,45 @@ pub const Activation = struct {
             result.codes[h] = codes;
         }
         return result;
+    }
+};
+
+/// Two activation blocks, laid out for a 2-row × 2-block decode tile.
+/// For Q4, sum((nibble - 8) * x) = sum(nibble * x) - 8 * sum(x).
+/// Q6_K needs a distinct -32 * sum(x) per 16 codes, before subscaling.
+/// Fold both corrections at bind time; all terms fit exactly in i32.
+pub const DecodePair = struct {
+    codes: [2][2]Bytes16,
+    d: Float4,
+    offset: Int4,
+
+    fn correction(x: *const Activation) i32 {
+        const Wide = @Vector(16, i16);
+        const total: i32 = @reduce(.Add, @as(Wide, @intCast(x.codes[0])) + @as(Wide, @intCast(x.codes[1])));
+        return -8 * total;
+    }
+
+    fn q6Correction(x: Bytes16) i32 {
+        return -32 * @as(i32, @reduce(.Add, @as(@Vector(16, i16), @intCast(x))));
+    }
+
+    pub fn pack(input: *const [64]f32, dtype: DataType) Error!DecodePair {
+        const a = try Activation.pack(input[0..32]);
+        const b = try Activation.pack(input[32..64]);
+        return .{
+            .codes = .{ a.codes, b.codes },
+            .d = .{ a.d, a.d, b.d, b.d },
+            .offset = switch (dtype) {
+                .Q4_0 => blk: {
+                    const ca = correction(&a);
+                    const cb = correction(&b);
+                    break :blk .{ ca, ca, cb, cb };
+                },
+                .Q6_K => .{ q6Correction(a.codes[0]), q6Correction(a.codes[1]), q6Correction(b.codes[0]), q6Correction(b.codes[1]) },
+                .Q8_0 => undefined,
+                else => unreachable,
+            },
+        };
     }
 };
 

@@ -360,6 +360,70 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - Verification: host Q4_0/Q8_0 engine suites **154 passed, 3 skipped (157 total)** each; Ventuno AArch64 Q8 suite **155 passed, 2 skipped**; Ventuno accelerator-enabled run **154 passed, 3 skipped** with optional HVX and Vulkan lvp tests passing; no diagnostics/failures. Perf baseline showed 92.7% samples in Q8 tile; after opt2 71.2% samples in packed SDOT kernel with tokenizer/JSON remaining.
 - Review trail: Kimi found P2 activation halfway rounding; DeepSeek found P2 silent Q6_K `dotPacked` scale bug; both fixed with tests and re-reviewed PASS. Final strict NEON restoration and tile dispatch re-reviewed PASS by both reviewers.
 
+## CPU engine follow-up: Q6_K native projections, vector math and audio/codec/depth
+
+- Follow-up optimizations on top of the static-graph CPU track:
+  - `quant.zig`/`kernels.zig`: model-native Q6_K Q8-activation batched and decode projections (`dotBatchQ6`/`dotDecodeQ6`) using signed subscale folding and exact integer bounds, generalized packed jobs, Q8/Q4 prefill row/token batching and decode pairs. Q6_K stays on the dotprod packed path when an unrelated Q8/NPU backend is configured (preserved in the original inline dispatch shape after a separate-arm codegen regression was measured). Public strict products remain unchanged.
+  - `ops.zig`/`lfm3_text.zig`: vectorized GELU/exp/SiLU with strict finite validation, precomputed RoPE schedules, direct `forwardToken` path, and attention/norm/ShortConv fast paths. GELU approximation is within the existing `1e-7` tolerance; `expNeg4` is used only on finite-guarded inputs.
+  - `lfm3_audio.zig`/`lfm3_depth.zig`/`liquid_codec.zig`/`mel.zig`: split-radix mel power spectrum, vectorized audio taps/pointwise tiles and streaming stages, parallel depth query/gate/head banks with conditioning reuse, depth feedback vectorization, and codec synthesis/envelope optimizations. Compile-time assertions guard the downsampler depth scratch and 16-wide feedback geometry.
+  - `threadpool.zig`/`cpu_topology.zig`: contiguous per-lane work queues with atomic work stealing, placement verification against the applied affinity, raw `sched_setaffinity` fallback without diagnostics, and bounded spins for placed workers.
+  - `tools/ai/bench_compare.py`: rejects non-positive llama samples and avoids double-counting skipped stages; `python3 -B -m doctest tools/ai/bench_compare.py` passes.
+- Verification:
+  - Host final `zig build test-engine` with Q4_0 backbone/mmproj, tokenizer and Silero VAD: **166 passed, 5 skipped (171 total), RC=0**. Model outputs reported finite and within pinned cosine targets.
+  - Ventuno final Q8_0+Silero ReleaseFast `zig build test-engine` on the board checkout: **RC=0** (final board run after the last kernel dispatch fix; model outputs included `LFM3 Q8_0 audio cosine=0.9996052/0.9997403` and LiquidCodec cosine `0.9959–0.9997`).
+- Ventuno final 4-thread placed benchmark (same board, warmup 1, iterations 3, median ns; baseline = pre-follow-up native engine build, candidate = final follow-up build; llama.cpp reference = same board/4T fixed CPU build, text-only synthetic token IDs):
+
+| Stage (Q8_0) | Baseline ns | Candidate ns | Engine change | llama.cpp ns | llama.cpp / candidate |
+|---|---:|---:|---:|---:|---:|
+| tokenizer | 1,094 | 1,302 | +19.0% (short-op noise) | — | — |
+| LFM3 text prefill (9 tokens) | 155,887,403 | 126,380,828 | **1.233× faster (-18.9%)** | 188,045,750 | **1.488× faster** |
+| LFM3 text decode (1 token) | 79,054,408 | 75,359,808 | **1.049× faster (-4.7%)** | 73,727,560 | 0.978× (2.2% slower) |
+| mel (1 s) | 963,702 | 954,170 | 1.010× | — | — |
+| LFM3 audio encoder | 54,002,805 | 20,249,970 | **2.667× faster (-62.5%)** | — | — |
+| LFM3 depth pass | 9,726,859 | 5,656,896 | **1.719× faster (-41.8%)** | — | — |
+| LFM3 depth feedback | 10,208 | 10,261 | 0.995× (noise) | — | — |
+| LiquidCodec | 29,214,223 | 5,627,208 | **5.192× faster (-80.7%)** | — | — |
+| Q8_0 matvec (256×2048) | 164,063 | 128,906 | **1.273× faster** | — | — |
+| Q4_0 matvec (256×2048) | 166,927 | 128,646 | **1.298× faster** | — | — |
+
+| Stage (Q4_0) | Baseline ns | Candidate ns | Engine change | llama.cpp ns | llama.cpp / candidate |
+|---|---:|---:|---:|---:|---:|
+| tokenizer | 1,146 | 1,146 | 1.000× | — | — |
+| LFM3 text prefill (9 tokens) | 199,375,637 | 136,162,479 | **1.464× faster (-31.7%)** | 128,805,040 | 0.946× (5.4% slower) |
+| LFM3 text decode (1 token) | 81,619,418 | 45,112,406 | **1.809× faster (-44.7%)** | 43,381,837 | 0.962× (3.8% slower) |
+| mel (1 s) | 978,233 | 945,211 | 1.035× | — | — |
+| LFM3 audio encoder | 35,019,453 | 19,936,532 | **1.757× faster (-43.1%)** | — | — |
+| LFM3 depth pass | 7,932,946 | 4,925,591 | **1.611× faster (-37.9%)** | — | — |
+| LFM3 depth feedback | 9,844 | 8,958 | **1.099× faster** | — | — |
+| LiquidCodec | 23,797,276 | 5,896,271 | **4.036× faster (-75.2%)** | — | — |
+| Q8_0 matvec (256×2048) | 184,428 | 127,761 | **1.444× faster** | — | — |
+| Q4_0 matvec (256×2048) | 201,928 | 127,813 | **1.580× faster** | — | — |
+
+- Interpretation: Q8 prefill is now **1.49× faster than llama.cpp**; Q4 prefill/decode are 5.4%/3.8% behind llama.cpp, and Q8 decode is 2.2% behind. Audio/depth/codec stages remain native-only because the reference harness has no matching audio/TTS binaries. Short tokenizer/mel/depth-feedback deltas are below scheduler/frequency noise; repeated runs on the board vary with CPU frequency and load. `llama.cpp` results are from `tools/ai/bench_compare.py compare ... --llama ... --markdown --json`; reports were generated on the Ventuno.
+- Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS**, no blockers. Non-blocking findings addressed or explicitly retained:
+  - Q6_K packed-path gating on `q8_backend` fixed (kept in original inline dispatch shape because separate switch arms measurably hurt prefill/audio codegen).
+  - Compile-time bounds assertions added for audio downsampler scratch and depth feedback width; prefetch row assumption hardened/reverted with Q6 batch prefetch after measured regression.
+  - GELU polynomial is within `1e-7` but not bit-identical to `geluErf`; `expNeg4` requires finite inputs (callers guard). Vectorized finite validation leaves failing output chunks mutated on error, matching the module’s discard-output contract; callers reset/wipe state.
+  - Residual hardware risks: AArch64 dotprod/Q6_K behavior is validated by the Ventuno suite; threadpool spin/load balance may vary under heterogeneous load; depth conditioning cache assumes immutable model lifetime; audio/codec scratch reuse relies on pinned geometry assertions.
+
+## DNS encrypted upstreams (DoT/DoH/DoQ contract) and FDN DoT
+
+- Added `.doh` and `.doq` to `types.Transport` with `isEncrypted()`/`isFramed()` predicates; UDP/DoH carry raw DNS, TCP/DoT/DoQ carry 2-byte framed DNS.
+- `dnsd/src/upstream.zig`: DoT request/response framing, DoH HTTP/1.1 POST over TLS with bounded status/header/chunk/close-delimited parsing, media-type and conflicting-length rejection, system CA + explicit hostname verification, bounded POSIX connect/poll connector, cancellation/deadline mapping, explicit bootstrap validation, and no cleartext downgrade or UDP-truncation fallback. DoQ is represented in validation/framing and fails terminally with `UnsupportedTransport` (no QUIC stack, no substitute transport).
+- `config.zig`/`server.zig`/`main.zig`/`build.zig`: public transport/path configuration, bounded HTTP path storage, shared encrypted endpoint validators, CA bundle and `SystemTransport` lifecycle with lazy initialization after config swaps, DoT framing and DoH body handling, response metadata transport/hostname verification, pending-state invalidation on encrypted endpoint changes, explicit unicast validation for public upstreams, two-pass connection initialization on startup failure, and early DoQ fail-closed mapping in the runtime adapter.
+- Added [`dnsd/docs/fdn-dot.config.json`](dnsd/docs/fdn-dot.config.json) selecting one encrypted FDN path: **DoT to `ns0.fdn.fr` (`80.67.169.12:853`)**; `ns1.fdn.fr` (`80.67.169.40:853`) and FDN DoH URLs are documented alternatives. Updated `dnsd/README.md` and `dnsd/docs/runbook.md` with selection, validation, and transport constraints.
+- Verification:
+  - Host final `zig build dnsd test-security test-integration gate-check fuzz-smoke test-recovery test-home`: **26/26 build steps succeeded, RC=0**.
+  - `dnsd validate-config --config dnsd/docs/fdn-dot.config.json` and `explain-route ...` validate one view/public route; live FDN **DoT** through dnsd on both host and Ventuno returned `NOERROR` for `example.org A` (host and board `dig` RC=0).
+  - Direct FDN DoH probe returned HTTP 400 requiring HTTP/2; FDN advertises HTTP/2 only with ALPN `h2`, which the Zig 0.17 standard TLS client does not offer. FDN deployment therefore uses the verified DoT path; the HTTP/1.1 DoH path is covered by deterministic tests and fails closed against FDN.
+  - DoH unit coverage includes fixed/chunked/close-delimited bodies, redirects, duplicate/conflicting headers, invalid paths/identity, framing/failover/downgrade, trust/hostname failures, and exact size limits.
+- Review trail: **DeepSeek-1214 PASS** (no production defects) and **Kimi-K3.1** findings addressed:
+  - Partial `RuntimeState.connections` initialization on startup allocation failure fixed.
+  - DoQ returns `unsupported_transport` before framing in the runtime adapter.
+  - Public upstream multicast/broadcast addresses rejected during validation via explicit-unicast check.
+  - CA bundle/`SystemTransport` initialized lazily when a config swap activates public upstream use.
+  - Retained limitations: DoH is HTTP/1.1-only (FDN requires HTTP/2+ALPN; use DoT); DoQ has no QUIC implementation; deterministic tests do not exercise fragmented TLS-record reads or live CA failure paths; pre-existing compiled-config `pinned_sha256` metadata is not enforced by `SystemTransport` and is not exposed by the JSON runtime config.
+
 ## Next sprint actions
 
 1. Keep the Ventuno AArch64 suite current; optional topology-aware pool placement is landed and benchmarked. Next optimize Q6_K and remaining AArch64 hotspots, reduce short-op pool wake variance, then compare Vulkan/NPU.
@@ -386,3 +450,4 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `938dc828df` `feat(engine): pin LFM3 config and add Q8 Hexagon benchmark path` — generated compile-time LFM3 config/graph, comptime chat-template registry, direct Hexagon FastRPC Q8_0 skeleton/backend, benchmark JSON and llama.cpp comparison harness, Ventuno Q8 NPU smoke/full-model evidence and dual review sign-off.
 - `21f8d76dc7` `feat(dnsd): embed compiled blocklist with indexed lookup and providers` — strict Adblock ingestion, five HaGeZi provider manifest and offline provisioning tool, v2 hash-index lookup, `-Ddnsd-blocklist` compile-time embedding with metadata digest pin, Ventuno embedded blocking tests and dual review sign-off.
 - `b774c6f3ee` `perf(engine): static-graph CPU batching, HVX NPU v2, and Vulkan backend` — AArch64 dotprod SDOT/tails and batched text/audio/depth/codec static graphs, vectorized NEON ops/mel FFT, HVX v2 packed NPU path, pure-Zig Vulkan compute backend, explicit GPU/NPU fallback and Ventuno benchmark/hardware evidence with dual review sign-off.
+- `b05b4abd65` `feat(dnsd): add encrypted upstream transports and FDN DoT config` — DoT/DoH transport core with bounded DoH HTTP/1.1 parser, explicit DoQ fail-closed contract, runtime CA trust/wiring and unicast validation, deterministic transport tests, FDN DoT config and operator docs with dual review fixes.

@@ -67,6 +67,15 @@ ValueError: candidate: invalid summary
 Traceback (most recent call last):
 ...
 ValueError: llama-bench: unexpected n_depth
+>>> raw[0]["n_gpu_layers"] = -1
+>>> llama_sample(raw, (0, 1, 9), threads=4, warmup=1, iterations=2)
+(13, 'lfm3 2B Q8_0')
+>>> llama_cpu_flags("Available devices:\\n  (none)\\n")
+[]
+>>> llama_cpu_flags("Available devices:\\n  Vulkan0: fake GPU\\n")
+['-ngl', '0', '--repack', '0']
+>>> llama_media_cpu_flags("Available devices:\\n  Vulkan0: fake GPU\\n")
+['-ngl', '0', '--no-repack']
 """
 
 import argparse
@@ -240,14 +249,40 @@ def llama_sample(raw, shape, threads, warmup, iterations):
     if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict):
         raise ValueError("llama-bench: expected one JSON result")
     row = raw[0]
-    for key, expected in zip(("n_prompt", "n_gen", "n_depth", "n_threads", "n_gpu_layers"),
-                             (*shape, threads, 0), strict=True):
+    for key, expected in zip(("n_prompt", "n_gen", "n_depth", "n_threads"),
+                             (*shape, threads), strict=True):
         if not integer(row.get(key)) or row[key] != expected:
             raise ValueError(f"llama-bench: unexpected {key}")
+    # -1 is llama.cpp's default "auto" and is CPU-only when no accelerator is
+    # listed; -ngl 0 is passed explicitly when an accelerator is present.
+    if type(row.get("n_gpu_layers")) is not int or row["n_gpu_layers"] not in (-1, 0):
+        raise ValueError("llama-bench: unexpected n_gpu_layers")
     model = row.get("model_type")
     if not text(model) or not model.lower().startswith("lfm3 "):
         raise ValueError("llama-bench: expected LFM3 model_type")
     return median_ns(row.get("samples_ns"), warmup, iterations), model
+
+
+def has_accelerator(device_list):
+    return any(
+        line.strip() and "(none)" not in line and "Available devices" not in line
+        for line in device_list.splitlines()
+    )
+
+
+def llama_cpu_flags(device_list):
+    """Keep the default CPU path when no accelerator exists.
+
+    Explicit `-ngl 0 --repack 0` is only needed to force CPU execution on a
+    host that advertises accelerator devices. `-ngl 0 -dev none` with default
+    repacking selects a much slower LFM3 CPU prefill path in current llama.cpp.
+    """
+    return ["-ngl", "0", "--repack", "0"] if has_accelerator(device_list) else []
+
+
+def llama_media_cpu_flags(device_list):
+    """mtmd/TTS common options use boolean `--no-repack`, not `--repack 0`."""
+    return ["-ngl", "0", "--no-repack"] if has_accelerator(device_list) else []
 
 
 def record_llama(args):
@@ -277,7 +312,9 @@ def record_llama(args):
 
     threads = args.threads
     count = args.warmup + args.iterations
-    common = ["-m", args.backbone, "-t", str(threads), "-ngl", "0", "-dev", "none"]
+    devices = invoke([args.llama_bench, "--list-devices"], capture=True).decode("utf-8", errors="replace")
+    common = ["-m", args.backbone, "-t", str(threads), *llama_cpu_flags(devices)]
+    media_common = ["-m", args.backbone, "-t", str(threads), *llama_media_cpu_flags(devices)]
     stages = []
     model_type = None
     # Separate invocations: -d populates the KV cache outside the decode timer.
@@ -307,7 +344,7 @@ def record_llama(args):
         stages.append(dict(name=name, status="measured", metrics=metrics,
                            median_ns=median_ns(samples, args.warmup, args.iterations)))
 
-    media = [*common, "--offline", "--mmproj", args.mmproj, "--no-mmproj-offload", "--seed", "1"]
+    media = [*media_common, "--offline", "--mmproj", args.mmproj, "--no-mmproj-offload", "--seed", "1"]
     if args.llama_mtmd_cli:
         process("llama_mtmd_process", [args.llama_mtmd_cli, *media, "--audio", args.audio,
                                        "-p", "Transcris cet audio.", "-n", "1"],
