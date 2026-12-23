@@ -305,6 +305,39 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS** (independent ONNX trace, GGUF hash reproduction and VADIterator comparison).
 - Remaining for full G4V/G5: 8 kHz handling if required, real silence/noise/speech recordings, mute/USB reconnect tests and 40-case end-to-end replay. The Omni audio encoder bridge, utterance finalization and audio prompt/prefill path are now landed.
 
+## Compile-time LFM3-Omni config and chat templates (code slice)
+
+- Added `tools/ai/generate_lfm3_omni_config.py`, an offline stdlib-only generator reading `base/config.json` plus pinned Q4_0/Q8_0 GGUF metadata/manifest and emitting `src/engine/lfm3_omni_config.zig`. The generated module pins text/audio/depth/codec tensor shapes, quantization recipes, layer/attention patterns, RoPE parameters, MaskGIT schedule and global graph constants; no weights or JSON ship in the binary. Regenerating to a temporary file produces a byte-identical module (`diff` RC=0).
+- Text/audio/depth/codec loaders and speech now bind through the generated declarations and validate GGUF metadata/dtype/shape mismatches. `src/engine/chat_templates.zig` embeds every required GGUF chat template (`lfm3_omni_chat.jinja`, `lfm3_omni_tts.jinja`) at comptime; `tokenizer`/`omni_prompt` render exact prompt and audio marker paths without runtime template files and reject caller-supplied role/media marker injection.
+- Verification: host `zig build test-engine` with Q4_0 backbone/mmproj/tokenizer + Silero VAD → **144 passed, 1 skipped (145 total), RC=0**; same suite with Q8_0 backbone/mmproj/tokenizer + Silero → **144 passed, 1 skipped, RC=0** (179 s each). `python3 -B -m doctest tools/ai/bench_compare.py` passed. Ventuno full Q8_0 stage benchmark exercised all generated loaders.
+
+## Direct Hexagon/FastRPC Q8_0 offload (hardware smoke)
+
+- Added the plain-C Hexagon skeleton `dsp/hexagon/home_q8.{c,h}` (built with Hexagon SDK `hexagon-clang`, no QNN/QAIRT/QAIC) and Zig host loader/backend `src/engine/hexagon/fastrpc.zig`. Runtime loading uses `libcdsprpc.so.1` and `DSP_LIBRARY_PATH`; the skeleton validates request/reply ABI, buffer sizes/alignment/overlap, finite inputs/outputs and nonfinite scales. The host cache keys by weight address/dtype shape, rounds to 4 KiB, uses 256 FIFO entries, 512 MiB per matrix and a 3 GiB cap; benchmark/tests clear cached weights before model unmapping. Dispatch is opt-in through `Execution.q8_backend`; default CPU behavior and explicit failure when requested without a backend are unchanged.
+- Ventuno cDSP opened with unsigned PD, 4 HVX128 units, static mapping and async unsupported; a 3×3 Q8_0 matmul smoke test matched CPU with `max_diff=0` in both scalar and HVX128 modes. `omni-bench --q8-npu --q8-cache-mb 2048` completed the full Q8_0 model on the NPU: tokenizer 52 µs, text prefill 103.65 s, decode 13.12 s, mel 11.21 ms, audio 13.79 s, depth pass 4.06 s, depth feedback 137 µs, LiquidCodec 4.73 s, Q8_0 matvec 4.74 ms (1 iteration, 4 threads, 2 GiB cache; full-model RSS not repeated here).
+- **Performance warning:** this first skeleton is functionally validated but slower than CPU on target. Steady-state Q8_0 256×2048 matvec is 4.74 ms via HVX128 versus 134 µs CPU 4T (Q4_0 remains CPU at 555 µs); the full Q8_0 CPU benchmark is prefill 1.76 s, decode 228 ms, audio 281 ms, depth pass 64.4 ms, codec 69.3 ms. RPC/DMA and skeleton throughput need optimization before NPU is a production performance path. The NPU path is opt-in and fails closed; no default regression.
+- Dual review: Kimi-K3.1 **PASS** (no blocker or provable patch-introduced correctness defect; residual risk: hardware-dependent async/static-mapping behavior and exhaustive HVX floating-point corners were not independently executed). DeepSeek-1214 initially flagged two P2 cache-sizing issues (benchmark default 512 MiB thrashed the ~1.75 GiB Q8 text working set; library default 256 MiB rejected the 265.625 MiB output projection); both defaults raised to 2048 MiB and re-reviewed **PASS**. Residual unverified hardware paths: async descriptor/jobid lifetime, `pre_map` teardown, and HVX subnormal scalar FP parity.
+
+## Q8_0 Ventuno stage benchmark: placement before/after and llama.cpp
+
+- Same Ventuno A78C host, Q8_0 backbone/mmproj/tokenizer, 4 threads, warmup 1, iterations 3, median ns. Baseline is the same binary with `--no-placement`; candidate uses the default `highest_capacity` CPU placement. `llama.cpp` reference is commit `8642541b2` built on Ventuno with system `clang++-20` (`GGML_NATIVE=ON`), recorded through `tools/ai/bench_compare.py record-llama` (text stages only; optional mtmd/TTS explicitly skipped). Native and llama.cpp both compare 9-token prefill and 1-token decode at context 9; llama-bench uses synthetic token IDs.
+
+| Stage | Before (no placement) ns | After (placed) ns | Change | llama.cpp ns | llama.cpp / after |
+|---|---:|---:|---:|---:|---:|
+| tokenizer | 1,250 | 1,302 | +4.16% (short-op noise) | — | — |
+| LFM3 text prefill (9 tokens) | 1,809,260,065 | 1,761,186,375 | -2.66% | 185,731,733 | 0.105× |
+| LFM3 text decode (1 token) | 235,120,982 | 227,618,790 | -3.19% | 72,943,583 | 0.320× |
+| mel (1 s, 99 frames) | 10,753,489 | 10,756,824 | +0.03% (noise) | — | — |
+| LFM3 audio encoder (13 positions) | 1,058,469,137 | 281,152,598 | -73.44% (3.77×) | — | — |
+| LFM3 depth pass (12 codebooks) | 292,665,168 | 64,402,820 | -77.99% (4.54×) | — | — |
+| LFM3 depth feedback | 56,667 | 32,865 | -42.00% (1.72×) | — | — |
+| LiquidCodec (2 frames + flush) | 463,537,089 | 69,280,188 | -85.05% (6.69×) | — | — |
+| Q8_0 matvec (256×2048) | 643,233 | 134,219 | -79.13% (4.79×) | — | — |
+| Q4_0 matvec (256×2048) | 522,815 | 133,698 | -74.43% (3.91×) | — | — |
+
+- Report generated by `python3 -B tools/ai/bench_compare.py compare ... --llama ... --markdown --json`; the only harness-flagged regressions are the 52 ns tokenizer delta and 3.3 ns mel delta (noise on micro-stages), while all placement-sensitive stages improved 1.7–6.7×. Native text remains slower than llama.cpp on this target (9.5× prefill, 3.1× decode); prefill batching and decode kernel throughput are the next CPU bottlenecks. Optional llama.cpp mtmd/TTS comparisons were skipped because those CLIs were not built; audio/depth/codec rows are native-only.
+- NPU comparison is intentionally separate: offloaded Q8_0 stages are not yet competitive (see table above); the benchmark harness keeps backend/placement metadata and never divides unmatched workloads.
+
 ## Next sprint actions
 
 1. Keep the Ventuno AArch64 suite current; optional topology-aware pool placement is landed and benchmarked. Next optimize Q6_K and remaining AArch64 hotspots, reduce short-op pool wake variance, then compare Vulkan/NPU.
@@ -328,3 +361,4 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `d4c92318d6` `feat: add speech input utterance and Omni prompt` — bounded VAD endpoint assembly, exact LFM3-Omni audio ChatML prompt, single-projection `prefillAudio`, marker injection rejection and pinned Silero/Q4/Q8 tests.
 - `b62f5eea9b` `perf: optimize AArch64 quantized matvec kernels` — strict-order four-row/single-row NEON Q4_0/Q8_0 dots, wide-row characterization and Ventuno pinned performance-core benchmark evidence.
 - `0becfb25ca` `perf: place CPU pool on highest-capacity cores` — optional Linux topology selection within the caller mask, fallback for uniform/denied/unavailable topology, pool restore-on-deinit and placed benchmark defaults.
+- `938dc828df` `feat(engine): pin LFM3 config and add Q8 Hexagon benchmark path` — generated compile-time LFM3 config/graph, comptime chat-template registry, direct Hexagon FastRPC Q8_0 skeleton/backend, benchmark JSON and llama.cpp comparison harness, Ventuno Q8 NPU smoke/full-model evidence and dual review sign-off.

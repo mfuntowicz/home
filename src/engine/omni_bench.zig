@@ -14,8 +14,9 @@ const audio = engine.lfm3_audio;
 const depth = engine.lfm3_depth;
 const codec = engine.liquid_codec;
 const allocator = std.heap.smp_allocator;
-// Leave room for the 128000 x 2048 Q8_0 output projection (265.625 MiB).
-const default_cache_mb = 512;
+// Cover the pinned Q8_0 text working set (~1.75 GiB), including the
+// 128000 x 2048 output projection (265.625 MiB), without repeated repacking.
+const default_cache_mb = 2048;
 const max_cache_mb = hexagon.max_cache_bytes >> 20;
 
 // Pinned no-BOS tokenizer fixture. The backbone can run without a tokenizer.

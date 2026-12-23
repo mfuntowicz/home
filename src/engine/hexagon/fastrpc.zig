@@ -24,10 +24,12 @@ pub const max_cache_bytes = 3 << 30;
 pub const Config = struct {
     mode: Mode = .hvx128,
     /// FIFO budget for up to 256 packed DMA buffers, charged in 4 KiB pages.
-    /// Each matrix is limited to 512 MiB. This is not a reservation: the DMA
-    /// heap or cDSP session may run out sooner, especially with static maps.
-    /// Input/output scratch is separate from this budget.
-    cache_bytes: usize = 256 << 20,
+    /// Default covers the pinned Q8_0 text working set (~1.75 GiB) and the
+    /// 265.625 MiB 128000x2048 output projection. Each matrix is limited to
+    /// 512 MiB. This is not a reservation: the DMA heap or cDSP session may
+    /// run out sooner, especially with static maps. Input/output scratch is
+    /// separate from this budget.
+    cache_bytes: usize = 2048 << 20,
     timeout_ms: u32 = 5000,
     /// Require explicit STATIC mappings rather than FastRPC's per-call maps.
     pre_map: bool = false,
