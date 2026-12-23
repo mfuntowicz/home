@@ -48,6 +48,49 @@ fn createDnsdModule(
     return module;
 }
 
+fn configureDnsdBlocklist(b: *std.Build, root: *std.Build.Module) !void {
+    const path = b.option([]const u8, "dnsd-blocklist", "Embed a local blocklistc snapshot and its <snapshot>.json metadata in dnsd") orelse {
+        const options = b.addOptions();
+        options.addOption(bool, "has_blocklist", false);
+        root.addOptions("dnsd_options", options);
+        return;
+    };
+
+    const metadata_path = b.fmt("{s}.json", .{path});
+    b.dependOnFileContents(b.graph.cwdRelativePath(metadata_path));
+    const json = try Io.Dir.cwd().readFileAlloc(b.graph.io, metadata_path, b.allocator, .limited(256 * 1024));
+    try embedDnsdSnapshot(b, root, b.graph.cwdRelativePath(path), json);
+}
+
+fn embedDnsdSnapshot(b: *std.Build, root: *std.Build.Module, snapshot: std.Build.LazyPath, json: []const u8) !void {
+    const options = b.addOptions();
+    options.addOption(bool, "has_blocklist", true);
+    const meta = try std.json.parseFromSliceLeaky(struct {
+        name: []const u8,
+        version: []const u8,
+        provenance: []const u8,
+        license: []const u8,
+        source_sha256: []const u8,
+        snapshot_digest: []const u8,
+    }, b.allocator, json, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" });
+    inline for (.{ "name", "version", "provenance", "license" }) |field| {
+        const text = @field(meta, field);
+        if (text.len > 128 or std.mem.trim(u8, text, " ").len == 0) return error.InvalidBlocklistMetadata;
+        for (text) |c| if (c < 0x20 or c == 0x7f) return error.InvalidBlocklistMetadata;
+        options.addOption([]const u8, field, text);
+    }
+    inline for (.{ "source_sha256", "snapshot_digest" }) |field| {
+        const hex = @field(meta, field);
+        var digest: [32]u8 = undefined;
+        if (hex.len != 64) return error.InvalidBlocklistDigest;
+        _ = try std.fmt.hexToBytes(&digest, hex);
+        if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidBlocklistDigest;
+        options.addOption([32]u8, field, digest);
+    }
+    root.addOptions("dnsd_options", options);
+    root.addAnonymousImport("dnsd_snapshot", .{ .root_source_file = snapshot });
+}
+
 fn createDnsdTest(
     b: *std.Build,
     name: []const u8,
@@ -715,18 +758,25 @@ pub fn build(b: *std.Build) void {
         .{ .name = "home_bridge", .module = dnsd_home_bridge },
     });
 
+    const dnsd_main_imports = [_]DnsdImport{
+        .{ .name = "server", .module = dnsd_server },
+        .{ .name = "routes", .module = dnsd_routes },
+        .{ .name = "policy", .module = dnsd_policy },
+        .{ .name = "blocklist", .module = dnsd_blocklist },
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "wire", .module = dnsd_wire },
+    };
     const dnsd_exe = b.addExecutable(.{
         .name = "dnsd",
-        .root_module = createDnsdModule(b, "dnsd/src/main.zig", target, optimize, &.{
-            .{ .name = "server", .module = dnsd_server },
-            .{ .name = "routes", .module = dnsd_routes },
-            .{ .name = "policy", .module = dnsd_policy },
-            .{ .name = "blocklist", .module = dnsd_blocklist },
-            .{ .name = "types", .module = dnsd_types },
-            .{ .name = "wire", .module = dnsd_wire },
-        }),
+        .root_module = createDnsdModule(b, "dnsd/src/main.zig", target, optimize, &dnsd_main_imports),
     });
-    b.installArtifact(dnsd_exe);
+    configureDnsdBlocklist(b, dnsd_exe.root_module) catch |err| {
+        const failure = b.addFail(b.fmt("Invalid -Ddnsd-blocklist metadata (<snapshot>.json): {s}", .{@errorName(err)}));
+        dnsd_exe.step.dependOn(&failure.step);
+    };
+    const dnsd_step = b.step("dnsd", "Install just the DNS daemon");
+    dnsd_step.dependOn(&b.addInstallArtifact(dnsd_exe, .{}).step);
+    b.getInstallStep().dependOn(dnsd_step);
 
     const blocklistc_exe = b.addExecutable(.{
         .name = "blocklistc",
@@ -734,7 +784,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "blocklist", .module = dnsd_blocklist },
         }),
     });
-    b.installArtifact(blocklistc_exe);
+    const blocklistc_step = b.step("blocklistc", "Install the offline DNS blocklist compiler");
+    blocklistc_step.dependOn(&b.addInstallArtifact(blocklistc_exe, .{}).step);
+    b.getInstallStep().dependOn(blocklistc_step);
 
     const dnsd_bench_exe = b.addExecutable(.{
         .name = "dnsd-bench",
@@ -804,6 +856,36 @@ pub fn build(b: *std.Build) void {
             .{ .name = "blocklist", .module = dnsd_blocklist },
         }),
     };
+    const blocklist_tests = b.step("test-blocklist", "Test the DNS snapshot compiler, lookup and offline provisioning");
+    blocklist_tests.dependOn(&b.addRunArtifact(dnsd_test_blocklist.artifact).step);
+    const provider_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    provider_tests.addFileArg(b.path("dnsd/tests/blocklist_provider_test.py"));
+    provider_tests.addArg("--blocklistc");
+    provider_tests.addArtifactArg2(blocklistc_exe, .{ .make_absolute = true });
+    provider_tests.addFileInput(b.path("dnsd/tools/blocklist_provider.py"));
+    provider_tests.addFileInput(b.path("dnsd/blocklists/providers.json"));
+    blocklist_tests.dependOn(&provider_tests.step);
+
+    // Exercise the real metadata parser and daemon root. A well-formed sidecar
+    // for a different list must fail compilation, not merely fail at startup.
+    const blocklist_fixture = b.addRunArtifact(blocklistc_exe);
+    blocklist_fixture.addArgs(&.{ "compile", "--input" });
+    blocklist_fixture.addFileArg(b.path("dnsd/tests/fixtures/sample_blocklist.txt"));
+    blocklist_fixture.addArg("--output");
+    const fixture_snapshot = blocklist_fixture.addOutputFileArg("sample.bin");
+    const stale_sidecar =
+        \\{"name":"sample","version":"stale","provenance":"synthetic","license":"CC0-1.0",
+        \\ "source_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        \\ "snapshot_digest":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}
+    ;
+    const embed_probe = b.addExecutable(.{
+        .name = "dnsd-stale-blocklist",
+        .root_module = createDnsdModule(b, "dnsd/src/main.zig", target, optimize, &dnsd_main_imports),
+    });
+    embedDnsdSnapshot(b, embed_probe.root_module, fixture_snapshot, stale_sidecar) catch @panic("invalid test metadata");
+    embed_probe.expect_errors = .{ .contains = "embedded blocklist snapshot digest does not match metadata" };
+    blocklist_tests.dependOn(&embed_probe.step);
+
     const dnsd_test_stats = DnsdTest{
         .name = "stats",
         .artifact = createDnsdTest(b, "dnsd_stats_tests", "dnsd/tests/stats_test.zig", target, optimize, &.{

@@ -3,11 +3,12 @@ const blocklist = @import("blocklist");
 
 const usage_text =
     "Usage:\n" ++
-    "  blocklistc compile --format plain|hosts --input <path> --output <path> [options]\n" ++
+    "  blocklistc compile --format plain|hosts|adblock --input <path> --output <path> [options]\n" ++
     "  blocklistc validate <snapshot>\n" ++
+    "  blocklistc bench <snapshot>  compare sorted and indexed lookups on a v2 snapshot\n" ++
     "\n" ++
     "Compile options:\n" ++
-    "  --format=plain|hosts       input format (default: plain)\n" ++
+    "  --format=plain|hosts|adblock  input format (default: plain)\n" ++
     "  --input=<path>             source text path\n" ++
     "  --output=<path>            snapshot output path\n" ++
     "  --default-mode=exact|subtree  bare-name mode (default: subtree)\n" ++
@@ -20,7 +21,8 @@ const usage_text =
     "  --max-labels=<n>            labels-per-name limit\n" ++
     "\n" ++
     "Plain input accepts exact:name and subtree:name prefixes; hosts input\n" ++
-    "accepts sink addresses 0.0.0.0, 127.0.0.1, ::, or ::1.\n";
+    "accepts sink addresses 0.0.0.0, 127.0.0.1, ::, or ::1. Adblock accepts\n" ++
+    "only [Adblock Plus], ! comments and ||domain^ rules (always subtree).\n";
 
 fn printUsage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io, usage_text);
@@ -117,6 +119,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, args: []cons
                     options.format = .plain;
                 } else if (std.mem.eql(u8, value, "hosts")) {
                     options.format = .hosts;
+                } else if (std.mem.eql(u8, value, "adblock")) {
+                    options.format = .adblock;
                 } else {
                     return failUsage(init.io, "blocklistc: unsupported --format '{s}'\n", .{value});
                 }
@@ -319,13 +323,87 @@ fn runValidate(init: std.process.Init, allocator: std.mem.Allocator, args: []con
     const digest_hex = std.fmt.bytesToHex(view.digest(), .lower);
     var buf: [256]u8 = undefined;
     const text = std.fmt.bufPrint(buf[0..], "ok version={d} bytes={d} exact={d} subtree={d} digest={s}\n", .{
-        blocklist.format_version,
+        view.versionNumber(),
         bytes.len,
         view.exactCount(),
         view.subtreeCount(),
         digest_hex[0..],
     }) catch "ok\n";
     try std.Io.File.stdout().writeStreamingAll(init.io, text);
+    return 0;
+}
+
+const BenchQuery = struct {
+    bytes: [blocklist.max_name_bytes]u8 = undefined,
+    len: usize,
+
+    fn name(self: *const BenchQuery) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+fn timeLookups(io: std.Io, view: blocklist.View, queries: []const BenchQuery, comptime indexed: bool, expected_hits: usize) !u64 {
+    var hits: usize = 0;
+    const start = std.Io.Timestamp.now(io, .awake);
+    for (queries) |*query| {
+        const match = if (indexed) view.matchCanonical(query.name()) else view.matchSorted(query.name());
+        hits += @intFromBool(match.blocked());
+    }
+    const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake)).toNanoseconds();
+    if (hits != expected_hits) return error.LookupMismatch;
+    return @intCast(elapsed);
+}
+
+fn runBench(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !u8 {
+    if (args.len != 1) return failUsage(init.io, "blocklistc: bench requires a snapshot path\n", .{});
+    var snapshot = try blocklist.loadFromFile(allocator, init.io, args[0]);
+    defer snapshot.deinit();
+    const view = snapshot.view;
+    if (view.indexBytes() == 0) return failUsage(init.io, "blocklistc: recompile the snapshot before benchmarking\n", .{});
+
+    // Sample the whole dataset rather than repeatedly querying a hot handful
+    // of labels. Build and cross-check the query set outside the timed loops.
+    const queries = try allocator.alloc(BenchQuery, 16_384);
+    defer allocator.free(queries);
+    var state: u64 = 0x5eedd05;
+    var hits: usize = 0;
+    for (queries, 0..) |*query, i| {
+        state = state *% 6364136223846793005 +% 1;
+        const row = (state >> 32) % @as(u64, view.totalCount());
+        const original = if (row < view.exactCount())
+            view.entry(.exact, @intCast(row))
+        else
+            view.entry(.subtree, @intCast(row - view.exactCount()));
+        const text = switch (i % 4) {
+            0 => try std.fmt.bufPrint(&query.bytes, "{s}", .{original}),
+            1 => if (original.len + 2 <= query.bytes.len)
+                try std.fmt.bufPrint(&query.bytes, "x.{s}", .{original})
+            else
+                try std.fmt.bufPrint(&query.bytes, "{s}", .{original}),
+            2 => if (original.len < query.bytes.len and std.mem.indexOfScalar(u8, original, '.').? < blocklist.max_label_bytes)
+                try std.fmt.bufPrint(&query.bytes, "x{s}", .{original})
+            else
+                try std.fmt.bufPrint(&query.bytes, "x{x}.invalid.", .{state}),
+            else => try std.fmt.bufPrint(&query.bytes, "host{x}.bench.invalid.", .{state}),
+        };
+        query.len = text.len;
+        const sorted = view.matchSorted(text);
+        const indexed = view.matchCanonical(text);
+        if (sorted.exact != indexed.exact or sorted.subtree != indexed.subtree) return error.LookupMismatch;
+        hits += @intFromBool(sorted.blocked());
+    }
+
+    const rounds = 4;
+    var sorted_ns: u64 = 0;
+    var indexed_ns: u64 = 0;
+    for (0..rounds) |i| {
+        if (i % 2 == 0) sorted_ns += try timeLookups(init.io, view, queries, false, hits);
+        indexed_ns += try timeLookups(init.io, view, queries, true, hits);
+        if (i % 2 != 0) sorted_ns += try timeLookups(init.io, view, queries, false, hits);
+    }
+    const count = rounds * queries.len;
+    var buf: [512]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&buf, "bytes={d} index_bytes={d} exact={d} subtree={d} queries={d} hits={d} sorted_ns_per_query={d} indexed_ns_per_query={d}\n", .{ snapshot.data().len, view.indexBytes(), view.exactCount(), view.subtreeCount(), count, hits * rounds, sorted_ns / count, indexed_ns / count }));
     return 0;
 }
 
@@ -355,6 +433,9 @@ fn run(init: std.process.Init) !u8 {
     }
     if (std.mem.eql(u8, command, "validate")) {
         return runValidate(init, allocator, args_list.items[1..]);
+    }
+    if (std.mem.eql(u8, command, "bench")) {
+        return runBench(init, allocator, args_list.items[1..]);
     }
     return failUsage(init.io, "blocklistc: unknown command '{s}'\n", .{command});
 }

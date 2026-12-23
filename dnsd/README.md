@@ -59,6 +59,81 @@ G7 validates evidence only. It never switches DHCP or starts a rollout. A lab
 build may proceed to a separately authorized canary while G7 remains pending;
 it is not household-wide approval.
 
+## Provisioning a DNS blocklist
+
+The default build includes no third-party list. Neither the build, the tests
+nor the daemon fetch feeds. From the repository root, an operator can run:
+
+```sh
+zig build blocklistc -Doptimize=fast
+zig build test-blocklist
+work=$(mktemp -d)
+python3 dnsd/tools/blocklist_provider.py \
+  --providers dnsd/blocklists/providers.json --cache-dir "$work/cache" \
+  --output "$work/dns.bin"
+zig-out/bin/blocklistc validate "$work/dns.bin"
+zig-out/bin/blocklistc bench "$work/dns.bin"
+zig build dnsd -Doptimize=fast -Ddnsd-blocklist="$work/dns.bin"
+zig-out/bin/dnsd validate-config --config dnsd/tests/fixtures/gate_config.json
+```
+
+Only the Python provisioning command above accesses the network. Add
+`--offline` to use local `CACHE/<name>.txt` files instead. Use a private cache:
+on first offline import the raw files are trusted unless the manifest specifies
+a lowercase `sha256` pin. Subsequent offline imports check the cached URL,
+size and SHA-256 against `CACHE/<name>.txt.json`. The tool uses Python 3.9+
+and the standard library. Override the host compiler with `--blocklistc PATH`.
+An online refresh uses HTTPS with a 30-second socket timeout and refuses
+downgrade redirects. Failed downloads or compilation do not replace the output.
+
+Copy the [provider manifest](blocklists/providers.json) to select lists with
+`enabled`, change URLs, or add providers (up to 64). Names are unique, safe
+filename stems. Include license and provenance for each provider. The initial
+lists are [HaGeZi's](https://github.com/hagezi/dns-blocklists); review their
+[GPLv3 terms](https://github.com/hagezi/dns-blocklists/blob/main/LICENSE)
+before redistributing a snapshot or a binary containing it. The Ultimate list
+can break services; test your chosen combination before deployment.
+
+Only `adblock` / `subtree` feeds are merged. `blocklistc compile --format
+adblock --input FILE --output SNAPSHOT` accepts blank lines, `[Adblock Plus]`,
+`!` comments and `||domain^` rules. A rule blocks the domain and whole-label
+descendants, not a string prefix. Case and a final dot are normalized;
+duplicates collapse. Exceptions, options, regexes, cosmetic rules and invalid
+domains reject the entire input. Plain and hosts inputs remain separate
+`blocklistc` formats. Limits are 8 MiB per provider, 16 MiB merged, 1,024
+bytes per line, 2 million input rules and 64 MiB per snapshot.
+
+`CACHE/merged.adblock` contains the exact compiler input, in provider-name
+order. `SNAPSHOT.json` records upstream versions, sizes and hashes alongside
+the merged source and snapshot identities. `-Ddnsd-blocklist=SNAPSHOT` embeds
+the snapshot and requires that adjacent JSON file. For a manually compiled
+snapshot supply `name`, `version`, `license`, `provenance` (1–128 printable
+UTF-8 bytes each), `source_sha256` (hex SHA-256 of compiler input) and
+`snapshot_digest` (the `digest=` value from `blocklistc validate`, **not** the
+whole-file SHA-256). Keep the source, manifest and metadata for reproducibility.
+Digests detect mismatches, not authenticity; use trusted build inputs.
+
+`validate-config` reports the embedded identity and active counts. Embedded
+bytes are validated before any runtime replacement or socket bind. A valid
+JSON `blocklist_path` supersedes the embedded list; an invalid configured
+path or corrupt baseline prevents startup. A rejected live update preserves
+the last known good list. Omit `blocklist_path` to use only the embedded
+baseline without deploying any list files.
+
+For Ventuno, cross-build with the host-generated snapshot:
+
+```sh
+zig build dnsd blocklistc -Dtarget=aarch64-linux -Doptimize=fast \
+  -Ddnsd-blocklist="$work/dns.bin" --prefix "$work/arm"
+```
+
+Copy `arm/bin/blocklistc` and `dns.bin` to the board and run
+`./blocklistc bench dns.bin`. It checks exact and subtree results against
+the sorted v1 search, then times both methods on the same mixed set of hits,
+descendants, near matches and misses. It reports mean nanoseconds per query,
+snapshot size and index overhead. This is a lookup microbenchmark, not a G6
+result. Old v1 snapshots remain readable; recompile them to generate v2 indexes.
+
 ## Benchmarks and reports
 
 `tools/bench.zig` exercises the landed pure modules with a fixed-seed,

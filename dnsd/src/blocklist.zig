@@ -1,14 +1,15 @@
 //! Immutable, validated DNS blocklist snapshots.
 //!
-//! The module contains a deterministic compiler for plain-domain and hosts
-//! files, a compact big-endian binary format with exact/subtree matching, and a
-//! validated runtime snapshot manager. Pure parsing, validation and matching
-//! stay separate from filesystem access.
+//! The deterministic compiler accepts plain domains, hosts and Adblock DNS
+//! rules. Snapshots contain sorted names plus exact and subtree indexes. The
+//! runtime snapshot manager keeps parsing, validation and matching separate
+//! from filesystem access.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const format_version: u16 = 1;
+pub const format_version: u16 = 2;
+const sorted_version: u16 = 1;
 pub const header_size: usize = 96;
 pub const digest_size: usize = 32;
 pub const digest_algorithm_sha256: u16 = 1;
@@ -73,8 +74,8 @@ fn clampU32(value: usize) u32 {
     return if (value > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(value);
 }
 
-fn align4(value: u64) u64 {
-    return (value + 3) & ~@as(u64, 3);
+fn align4(value: usize) usize {
+    return (value + 3) & ~@as(usize, 3);
 }
 
 pub fn sha256(data: []const u8) [digest_size]u8 {
@@ -100,7 +101,7 @@ fn computeDigest(bytes: []const u8) [digest_size]u8 {
     return out;
 }
 
-pub const Format = enum { plain, hosts };
+pub const Format = enum { plain, hosts, adblock };
 pub const Mode = enum { exact, subtree };
 
 pub const Match = struct {
@@ -138,6 +139,7 @@ pub const DiagnosticCode = enum {
     name_too_long,
     too_many_labels,
     output_too_large,
+    index_probe_limit,
     internal_error,
 };
 
@@ -192,6 +194,7 @@ pub const ValidationError = error{
     TooManyLabels,
     UnsortedNames,
     DuplicateName,
+    InvalidIndex,
     InvalidDigest,
 };
 
@@ -200,7 +203,99 @@ pub const Table = struct {
     offsets_off: u32,
     names_off: u32,
     names_len: u32,
+    index_off: u32 = 0,
+    index_mask: u32 = 0,
+
+    fn reserveIndex(self: *Table, cursor: *usize) void {
+        if (self.count == 0) return;
+        var capacity: u32 = 2;
+        while (capacity < self.count * 2) capacity *= 2;
+        self.index_off = @intCast(cursor.*);
+        self.index_mask = capacity - 1;
+        cursor.* += capacity * 4;
+    }
+
+    fn name(self: Table, bytes: []const u8, index: usize) []const u8 {
+        const offsets = self.offsets_off + index * 4;
+        const start = readU32(bytes, offsets);
+        const end = readU32(bytes, offsets + 4);
+        return bytes[self.names_off + start .. self.names_off + end];
+    }
+
+    fn firstBucket(self: Table, hash: u64) u32 {
+        return @as(u32, @truncate(hash ^ (hash >> 32))) & self.index_mask;
+    }
+
+    // Rows are inserted in lexical order. During validation, a later row
+    // marks a bucket which was still empty when `row` was inserted.
+    fn insertionOffset(self: Table, bytes: []const u8, hash: u64, row: u32) ?usize {
+        var bucket = self.firstBucket(hash);
+        for (0..max_probes) |_| {
+            const offset = self.index_off + bucket * 4;
+            const occupied = readU32(bytes, offset) & row_mask;
+            if (occupied == 0 or occupied >= row) return offset;
+            bucket = (bucket + 1) & self.index_mask;
+        }
+        return null;
+    }
+
+    fn validateIndex(self: Table, bytes: []const u8) ValidationError!void {
+        if (self.count == 0) return;
+        var occupied: usize = 0;
+        for (0..self.index_mask + 1) |bucket| {
+            if (readU32(bytes, self.index_off + bucket * 4) != 0) occupied += 1;
+        }
+        if (occupied != self.count) return error.InvalidIndex;
+        for (0..self.count) |i| {
+            const row: u32 = @intCast(i + 1);
+            const hash = nameHash(self.name(bytes, i));
+            const offset = self.insertionOffset(bytes, hash, row) orelse return error.InvalidIndex;
+            if (readU32(bytes, offset) != (hashTag(hash) | row)) return error.InvalidIndex;
+        }
+    }
+
+    fn indexedContains(self: Table, bytes: []const u8, query: []const u8, hash: u64) bool {
+        var bucket = self.firstBucket(hash);
+        const tag = hashTag(hash);
+        for (0..max_probes) |_| {
+            const slot = readU32(bytes, self.index_off + bucket * 4);
+            if (slot == 0) return false;
+            if (slot & ~row_mask == tag and std.mem.eql(u8, self.name(bytes, (slot & row_mask) - 1), query)) return true;
+            bucket = (bucket + 1) & self.index_mask;
+        }
+        return false;
+    }
 };
+
+// v2 appends two power-of-two linear-probing tables after the aligned v1
+// payload, with load <= 1/2. A big-endian slot holds an 11-bit fingerprint
+// and a one-based row (zero slot = empty). No name is accepted on hash alone.
+// Reverse FNV-1a lets all whole-label suffixes share one pass over the query.
+const row_mask: u32 = (1 << 21) - 1;
+const max_probes = 128;
+const hash_basis: u64 = 14695981039346656037;
+
+comptime {
+    std.debug.assert(max_entries <= row_mask);
+}
+
+fn hashByte(hash: u64, byte: u8) u64 {
+    return (hash ^ byte) *% 1099511628211;
+}
+
+fn nameHash(name: []const u8) u64 {
+    var hash = hash_basis;
+    var pos = name.len;
+    while (pos != 0) {
+        pos -= 1;
+        hash = hashByte(hash, name[pos]);
+    }
+    return hash;
+}
+
+fn hashTag(hash: u64) u32 {
+    return @as(u32, @truncate(hash >> 32)) & ~row_mask;
+}
 
 const Section = struct {
     offset: usize,
@@ -302,7 +397,8 @@ pub const View = struct {
         if (bytes.len < header_size) return error.Truncated;
         if (bytes.len > max_snapshot_bytes) return error.SnapshotTooLarge;
         if (!std.mem.eql(u8, bytes[off_magic .. off_magic + magic.len], magic[0..])) return error.BadMagic;
-        if (readU16(bytes, off_version) != format_version) return error.UnsupportedVersion;
+        const version = readU16(bytes, off_version);
+        if (version != format_version and version != sorted_version) return error.UnsupportedVersion;
         if (readU16(bytes, off_header_size) != header_size) return error.BadHeaderSize;
         if (readU32(bytes, off_flags) != 0) return error.BadFlags;
         if (readU16(bytes, off_digest_algorithm) != digest_algorithm_sha256) return error.BadDigestAlgorithm;
@@ -361,13 +457,13 @@ pub const View = struct {
             }
         }
 
-        const exact_table = Table{
+        var exact_table = Table{
             .count = exact_count,
             .offsets_off = exact_offsets_off,
             .names_off = exact_names_off,
             .names_len = exact_names_len,
         };
-        const subtree_table = Table{
+        var subtree_table = Table{
             .count = subtree_count,
             .offsets_off = subtree_offsets_off,
             .names_off = subtree_names_off,
@@ -376,6 +472,25 @@ pub const View = struct {
 
         try validateTable(bytes, exact_table);
         try validateTable(bytes, subtree_table);
+
+        // All section lengths are bounded by max_snapshot_bytes above. The
+        // compiler packs them in header order with only zero alignment bytes.
+        var cursor: usize = header_size;
+        for (sections) |section| {
+            if (section.offset != align4(cursor)) return error.InvalidOffset;
+            if (!std.mem.allEqual(u8, bytes[cursor..section.offset], 0)) return error.NonZeroReserved;
+            cursor = section.offset + section.len;
+        }
+        if (version == format_version) {
+            if (align4(cursor) > bytes.len) return error.Truncated;
+            if (!std.mem.allEqual(u8, bytes[cursor..align4(cursor)], 0)) return error.NonZeroReserved;
+            cursor = align4(cursor);
+            exact_table.reserveIndex(&cursor);
+            subtree_table.reserveIndex(&cursor);
+            if (cursor != total_size) return error.InvalidIndex;
+            try exact_table.validateIndex(bytes);
+            try subtree_table.validateIndex(bytes);
+        } else if (cursor != total_size) return error.TrailingBytes;
 
         return .{
             .bytes = bytes,
@@ -402,12 +517,20 @@ pub const View = struct {
         return out;
     }
 
-    fn tableName(self: View, table: Table, index: usize) []const u8 {
-        const offsets_off: usize = @intCast(table.offsets_off);
-        const names_off: usize = @intCast(table.names_off);
-        const start = readU32(self.bytes, offsets_off + index * 4);
-        const end = readU32(self.bytes, offsets_off + (index + 1) * 4);
-        return self.bytes[names_off + @as(usize, start) .. names_off + @as(usize, end)];
+    pub fn versionNumber(self: View) u16 {
+        return readU16(self.bytes, off_version);
+    }
+
+    pub fn indexBytes(self: View) usize {
+        const start = if (self.exact.index_off != 0) self.exact.index_off else self.subtree.index_off;
+        return if (start == 0) 0 else self.bytes.len - start;
+    }
+
+    /// Enumerate a validated table in lexical order.
+    pub fn entry(self: View, mode: Mode, index: usize) []const u8 {
+        const table = if (mode == .exact) self.exact else self.subtree;
+        std.debug.assert(index < table.count);
+        return table.name(self.bytes, index);
     }
 
     fn findInTable(self: View, table: Table, name: []const u8) bool {
@@ -415,7 +538,7 @@ pub const View = struct {
         var hi: usize = @intCast(table.count);
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const candidate = self.tableName(table, mid);
+            const candidate = table.name(self.bytes, mid);
             switch (std.mem.order(u8, candidate, name)) {
                 .eq => return true,
                 .lt => lo = mid + 1,
@@ -425,9 +548,8 @@ pub const View = struct {
         return false;
     }
 
-    /// Match a canonical lowercase ASCII name with a trailing dot. Query names
-    /// from the DNS wire and policy layers already use that representation.
-    pub fn matchCanonical(self: View, canonical: []const u8) Match {
+    /// Original v1 matcher, also available for side-by-side measurements.
+    pub fn matchSorted(self: View, canonical: []const u8) Match {
         if (canonical.len == 0 or canonical[canonical.len - 1] != '.') return .{};
 
         const exact_match = self.findInTable(self.exact, canonical);
@@ -447,11 +569,35 @@ pub const View = struct {
         return .{ .exact = exact_match, .subtree = false };
     }
 
+    /// Match a canonical lowercase ASCII name with a trailing dot. Query names
+    /// from the DNS wire and policy layers already use that representation.
+    pub fn matchCanonical(self: View, canonical: []const u8) Match {
+        if (self.versionNumber() == sorted_version) return self.matchSorted(canonical);
+        if (canonical.len == 0 or canonical[canonical.len - 1] != '.') return .{};
+        if (self.subtree.count == 0) return .{ .exact = self.exactEntryExists(canonical) };
+
+        var hash = hash_basis;
+        var subtree = false;
+        var pos = canonical.len;
+        while (pos != 0) {
+            pos -= 1;
+            hash = hashByte(hash, canonical[pos]);
+            if (subtree or (pos != 0 and canonical[pos - 1] != '.')) continue;
+            subtree = self.subtree.indexedContains(self.bytes, canonical[pos..], hash);
+            if (subtree and self.exact.count == 0) return .{ .subtree = true };
+        }
+        return .{
+            .subtree = subtree,
+            .exact = self.exact.count != 0 and self.exact.indexedContains(self.bytes, canonical, hash),
+        };
+    }
+
     pub fn isBlocked(self: View, canonical: []const u8) bool {
         return self.matchCanonical(canonical).blocked();
     }
 
     pub fn exactEntryExists(self: View, canonical: []const u8) bool {
+        if (self.exact.index_off != 0) return self.exact.indexedContains(self.bytes, canonical, nameHash(canonical));
         return self.findInTable(self.exact, canonical);
     }
 };
@@ -523,7 +669,7 @@ fn entryLessThan(blob: []const u8, lhs: Entry, rhs: Entry) bool {
     const rhs_name = entryName(blob, rhs);
     const order = std.mem.order(u8, lhs_name, rhs_name);
     if (order != .eq) return order == .lt;
-    return @intFromEnum(lhs.mode) < @intFromEnum(rhs.mode);
+    return @backingInt(lhs.mode) < @backingInt(rhs.mode);
 }
 
 const ParseError = error{ ParseFailed, OutOfMemory };
@@ -600,7 +746,10 @@ const Parser = struct {
     ) ParseError!TokenInfo {
         var mode = default_mode;
         var domain = raw;
-        if (raw.len >= 6 and std.ascii.eqlIgnoreCase(raw[0..6], "exact:")) {
+        if (self.options.format == .adblock) {
+            // Adblock rules never accept the plain/hosts mode override.
+            mode = .subtree;
+        } else if (raw.len >= 6 and std.ascii.eqlIgnoreCase(raw[0..6], "exact:")) {
             mode = .exact;
             domain = raw[6..];
         } else if (raw.len >= 8 and std.ascii.eqlIgnoreCase(raw[0..8], "subtree:")) {
@@ -614,6 +763,7 @@ const Parser = struct {
         }
         for (domain) |ch| {
             if (isUnsupportedPatternChar(ch)) {
+                if (self.options.format == .adblock) return self.fail(.unsupported_pattern, line_no, col, "unsupported character '{c}' in Adblock domain", .{ch});
                 return self.fail(.unsupported_pattern, line_no, col, "unsupported pattern character '{c}'; use exact:name or subtree:name", .{ch});
             }
             if (ch >= 0x80) {
@@ -692,6 +842,21 @@ const Parser = struct {
             return self.fail(.line_too_long, line_no, 1, "line is {d} bytes; limit is {d}", .{ line.len, self.options.max_line_bytes });
         }
 
+        // Parse before stripping plain/hosts inline comments. In particular
+        // neither a cosmetic filter nor an option may become a broader rule.
+        if (self.options.format == .adblock) {
+            if (std.mem.indexOfAny(u8, line, "\r\x00")) |i| {
+                return self.fail(.unsupported_pattern, line_no, i + 1, "invalid Adblock line terminator", .{});
+            }
+            const rule = std.mem.trim(u8, line, " \t");
+            if (rule.len == 0 or rule[0] == '!' or std.mem.eql(u8, rule, "[Adblock Plus]")) return;
+            const col = columnFor(line, rule);
+            if (!std.mem.startsWith(u8, rule, "||") or rule[rule.len - 1] != '^') {
+                return self.fail(.unsupported_pattern, line_no, col, "expected ||domain^; exceptions, options and non-DNS filters are not supported", .{});
+            }
+            return self.addEntry(rule[2 .. rule.len - 1], line_no, col + 2, .subtree);
+        }
+
         var content = line;
         if (std.mem.indexOfAny(u8, line, "#;")) |comment_index| {
             content = line[0..comment_index];
@@ -704,6 +869,7 @@ const Parser = struct {
         const first_col = columnFor(line, first);
 
         switch (self.options.format) {
+            .adblock => unreachable,
             .plain => {
                 if (tokens.next()) |second| {
                     return self.fail(.unsupported_pattern, line_no, columnFor(line, second), "expected one domain per line; use --format hosts for hosts entries", .{});
@@ -741,6 +907,42 @@ const Parser = struct {
             pos = newline + 1;
             line_no += 1;
         }
+    }
+};
+
+const TableWriter = struct {
+    table: Table = .{ .count = 0, .offsets_off = 0, .names_off = 0, .names_len = 0 },
+    row: u32 = 0,
+    written: u32 = 0,
+
+    fn reserveNames(self: *TableWriter, cursor: *usize) void {
+        cursor.* = align4(cursor.*);
+        self.table.offsets_off = @intCast(cursor.*);
+        cursor.* += (self.table.count + 1) * 4;
+        self.table.names_off = @intCast(cursor.*);
+        cursor.* += self.table.names_len;
+    }
+
+    fn writeHeader(self: TableWriter, bytes: []u8, base: usize) void {
+        const table = self.table;
+        writeU32(bytes, base, table.count);
+        writeU32(bytes, base + 4, table.offsets_off);
+        writeU32(bytes, base + 8, (table.count + 1) * 4);
+        writeU32(bytes, base + 12, table.names_off);
+        writeU32(bytes, base + 16, table.names_len);
+    }
+
+    fn append(self: *TableWriter, bytes: []u8, name: []const u8) bool {
+        self.row += 1;
+        const table = self.table;
+        const hash = nameHash(name);
+        const slot = table.insertionOffset(bytes, hash, self.row) orelse return false;
+        writeU32(bytes, slot, hashTag(hash) | self.row);
+        const start = table.names_off + self.written;
+        @memcpy(bytes[start..][0..name.len], name);
+        self.written += @intCast(name.len);
+        writeU32(bytes, table.offsets_off + self.row * 4, self.written);
+        return true;
     }
 };
 
@@ -789,75 +991,32 @@ pub fn compile(allocator: Allocator, source: []const u8, options: CompileOptions
     const blob = parser.name_blob.items;
     std.mem.sort(Entry, parser.entries.items, blob, entryLessThan);
 
-    var exact_names: std.ArrayList(u8) = .empty;
-    defer exact_names.deinit(allocator);
-    var exact_offsets: std.ArrayList(u32) = .empty;
-    defer exact_offsets.deinit(allocator);
-    var subtree_names: std.ArrayList(u8) = .empty;
-    defer subtree_names.deinit(allocator);
-    var subtree_offsets: std.ArrayList(u32) = .empty;
-    defer subtree_offsets.deinit(allocator);
-
-    try exact_offsets.append(allocator, 0);
-    try subtree_offsets.append(allocator, 0);
-
-    var previous: ?Entry = null;
+    // Compact the sorted rows in place and size the final allocation. Both
+    // name blobs and their indexes can then be emitted directly into it.
+    var exact = TableWriter{};
+    var subtree = TableWriter{};
+    var unique: usize = 0;
     for (parser.entries.items) |entry| {
-        const name = entryName(blob, entry);
-        if (previous) |prev| {
-            if (prev.mode == entry.mode and std.mem.eql(u8, entryName(blob, prev), name)) continue;
+        if (unique != 0) {
+            const prev = parser.entries.items[unique - 1];
+            if (prev.mode == entry.mode and std.mem.eql(u8, entryName(blob, prev), entryName(blob, entry))) continue;
         }
-        previous = entry;
-        switch (entry.mode) {
-            .exact => {
-                if (exact_names.items.len > max_snapshot_bytes or name.len > max_snapshot_bytes - exact_names.items.len) {
-                    return .{ .err = Diagnostic.init(.output_too_large, 1, 1, "snapshot exceeds size limit", .{}) };
-                }
-                try exact_names.appendSlice(allocator, name);
-                try exact_offsets.append(allocator, @intCast(exact_names.items.len));
-            },
-            .subtree => {
-                if (subtree_names.items.len > max_snapshot_bytes or name.len > max_snapshot_bytes - subtree_names.items.len) {
-                    return .{ .err = Diagnostic.init(.output_too_large, 1, 1, "snapshot exceeds size limit", .{}) };
-                }
-                try subtree_names.appendSlice(allocator, name);
-                try subtree_offsets.append(allocator, @intCast(subtree_names.items.len));
-            },
-        }
+        parser.entries.items[unique] = entry;
+        unique += 1;
+        const writer = if (entry.mode == .exact) &exact else &subtree;
+        writer.table.count += 1;
+        writer.table.names_len += entry.len;
     }
 
-    const exact_count = exact_offsets.items.len - 1;
-    const subtree_count = subtree_offsets.items.len - 1;
-    if (exact_count + subtree_count > max_entries) {
-        return .{ .err = Diagnostic.init(.too_many_entries, 1, 1, "snapshot exceeds entry limit", .{}) };
-    }
-
-    const exact_offsets_len: u64 = @as(u64, @intCast(exact_offsets.items.len)) * 4;
-    const subtree_offsets_len: u64 = @as(u64, @intCast(subtree_offsets.items.len)) * 4;
-
-    var pos: u64 = header_size;
-    const exact_offsets_off: usize = @intCast(pos);
-    pos += exact_offsets_len;
-    if (pos > max_snapshot_bytes) return .{ .err = Diagnostic.init(.output_too_large, 1, 1, "snapshot exceeds size limit", .{}) };
-
-    pos = align4(pos);
-    const exact_names_off: usize = @intCast(pos);
-    pos += @intCast(exact_names.items.len);
-    if (pos > max_snapshot_bytes) return .{ .err = Diagnostic.init(.output_too_large, 1, 1, "snapshot exceeds size limit", .{}) };
-
-    pos = align4(pos);
-    const subtree_offsets_off: usize = @intCast(pos);
-    pos += subtree_offsets_len;
-    if (pos > max_snapshot_bytes) return .{ .err = Diagnostic.init(.output_too_large, 1, 1, "snapshot exceeds size limit", .{}) };
-
-    pos = align4(pos);
-    const subtree_names_off: usize = @intCast(pos);
-    pos += @intCast(subtree_names.items.len);
-    if (pos > max_snapshot_bytes or pos > std.math.maxInt(u32)) {
+    var total_size: usize = header_size;
+    exact.reserveNames(&total_size);
+    subtree.reserveNames(&total_size);
+    total_size = align4(total_size);
+    exact.table.reserveIndex(&total_size);
+    subtree.table.reserveIndex(&total_size);
+    if (total_size > max_snapshot_bytes) {
         return .{ .err = Diagnostic.init(.output_too_large, 1, 1, "snapshot exceeds size limit", .{}) };
     }
-
-    const total_size: usize = @intCast(pos);
     const bytes = try allocator.alloc(u8, total_size);
     @memset(bytes, 0);
 
@@ -868,28 +1027,14 @@ pub fn compile(allocator: Allocator, source: []const u8, options: CompileOptions
     writeU16(bytes, off_digest_algorithm, digest_algorithm_sha256);
     writeU16(bytes, off_reserved, 0);
     writeU32(bytes, off_total_size, @intCast(total_size));
-    writeU32(bytes, off_exact_count, @intCast(exact_count));
-    writeU32(bytes, off_exact_offsets, @intCast(exact_offsets_off));
-    writeU32(bytes, off_exact_offsets_len, @intCast(exact_offsets_len));
-    writeU32(bytes, off_exact_names, @intCast(exact_names_off));
-    writeU32(bytes, off_exact_names_len, @intCast(exact_names.items.len));
-    writeU32(bytes, off_subtree_count, @intCast(subtree_count));
-    writeU32(bytes, off_subtree_offsets, @intCast(subtree_offsets_off));
-    writeU32(bytes, off_subtree_offsets_len, @intCast(subtree_offsets_len));
-    writeU32(bytes, off_subtree_names, @intCast(subtree_names_off));
-    writeU32(bytes, off_subtree_names_len, @intCast(subtree_names.items.len));
-
-    for (exact_offsets.items, 0..) |value, i| {
-        writeU32(bytes, exact_offsets_off + i * 4, value);
-    }
-    if (exact_names.items.len > 0) {
-        @memcpy(bytes[exact_names_off .. exact_names_off + exact_names.items.len], exact_names.items);
-    }
-    for (subtree_offsets.items, 0..) |value, i| {
-        writeU32(bytes, subtree_offsets_off + i * 4, value);
-    }
-    if (subtree_names.items.len > 0) {
-        @memcpy(bytes[subtree_names_off .. subtree_names_off + subtree_names.items.len], subtree_names.items);
+    exact.writeHeader(bytes, off_exact_count);
+    subtree.writeHeader(bytes, off_subtree_count);
+    for (parser.entries.items[0..unique]) |entry| {
+        const writer = if (entry.mode == .exact) &exact else &subtree;
+        if (!writer.append(bytes, entryName(blob, entry))) {
+            allocator.free(bytes);
+            return .{ .err = Diagnostic.init(.index_probe_limit, 1, 1, "index exceeds {d} probes per name", .{max_probes}) };
+        }
     }
 
     const digest = computeDigest(bytes);
@@ -913,6 +1058,8 @@ pub const EmbeddedMeta = struct {
     provenance: []const u8,
     license: []const u8,
     source_sha256: [digest_size]u8,
+    /// Optional pin for the snapshot's digest (SHA-256 with the digest field zeroed).
+    snapshot_digest: ?[digest_size]u8 = null,
     is_test_fixture: bool = false,
 };
 
@@ -921,7 +1068,11 @@ pub const EmbeddedAsset = struct {
     meta: EmbeddedMeta,
 
     pub fn validate(self: EmbeddedAsset) ValidationError!View {
-        return View.init(self.bytes);
+        const view = try View.init(self.bytes);
+        if (self.meta.snapshot_digest) |pin| {
+            if (!std.mem.eql(u8, &pin, &view.digest())) return error.InvalidDigest;
+        }
+        return view;
     }
 };
 
@@ -938,9 +1089,15 @@ pub fn embedded(comptime bytes: []const u8, comptime meta: EmbeddedMeta) Embedde
         if (bytes.len < header_size) @compileError("embedded blocklist snapshot is truncated");
         if (bytes.len > max_snapshot_bytes) @compileError("embedded blocklist snapshot is too large");
         if (!std.mem.eql(u8, bytes[off_magic .. off_magic + magic.len], magic[0..])) @compileError("embedded blocklist snapshot has invalid magic");
-        if (readU16(bytes, off_version) != format_version) @compileError("embedded blocklist snapshot has unsupported version");
+        const version = readU16(bytes, off_version);
+        if (version != format_version and version != sorted_version) @compileError("embedded blocklist snapshot has unsupported version");
         if (readU16(bytes, off_header_size) != header_size) @compileError("embedded blocklist snapshot has unsupported header size");
         if (@as(usize, readU32(bytes, off_total_size)) != bytes.len) @compileError("embedded blocklist snapshot length mismatch");
+        if (meta.snapshot_digest) |pin| {
+            if (!std.mem.eql(u8, &pin, bytes[off_digest .. off_digest + digest_size])) {
+                @compileError("embedded blocklist snapshot digest does not match metadata");
+            }
+        }
     }
     return .{ .bytes = bytes, .meta = meta };
 }
@@ -1011,7 +1168,7 @@ pub const Manager = struct {
 
     pub fn init(allocator: Allocator, embedded_asset: ?EmbeddedAsset) !Manager {
         if (embedded_asset) |asset| {
-            const view = try View.init(asset.bytes);
+            const view = try asset.validate();
             const snap = try allocator.create(ManagedSnapshot);
             snap.* = .{
                 .bytes = asset.bytes,

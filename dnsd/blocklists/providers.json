@@ -1,0 +1,50 @@
+{
+  "name": "hagezi-dns",
+  "providers": [
+    {
+      "name": "ultimate.mini",
+      "url": "https://hagezi-mirror.dnsbunker.org/adblock/ultimate.mini.txt",
+      "format": "adblock",
+      "mode": "subtree",
+      "license": "GPL-3.0",
+      "provenance": "https://github.com/hagezi/dns-blocklists",
+      "enabled": true
+    },
+    {
+      "name": "tif.medium",
+      "url": "https://hagezi-mirror.dnsbunker.org/adblock/tif.medium.txt",
+      "format": "adblock",
+      "mode": "subtree",
+      "license": "GPL-3.0",
+      "provenance": "https://github.com/hagezi/dns-blocklists",
+      "enabled": true
+    },
+    {
+      "name": "native.apple",
+      "url": "https://hagezi-mirror.dnsbunker.org/adblock/native.apple.txt",
+      "format": "adblock",
+      "mode": "subtree",
+      "license": "GPL-3.0",
+      "provenance": "https://github.com/hagezi/dns-blocklists",
+      "enabled": true
+    },
+    {
+      "name": "native.winoffice",
+      "url": "https://hagezi-mirror.dnsbunker.org/adblock/native.winoffice.txt",
+      "format": "adblock",
+      "mode": "subtree",
+      "license": "GPL-3.0",
+      "provenance": "https://github.com/hagezi/dns-blocklists",
+      "enabled": true
+    },
+    {
+      "name": "native.samsung",
+      "url": "https://hagezi-mirror.dnsbunker.org/adblock/native.samsung.txt",
+      "format": "adblock",
+      "mode": "subtree",
+      "license": "GPL-3.0",
+      "provenance": "https://github.com/hagezi/dns-blocklists",
+      "enabled": true
+    }
+  ]
+}

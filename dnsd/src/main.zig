@@ -13,6 +13,19 @@ const policy = @import("policy");
 const blocklist = @import("blocklist");
 const types = @import("types");
 const wire = @import("wire");
+const dnsd_options = @import("dnsd_options");
+
+const embedded_baseline: ?blocklist.EmbeddedAsset = if (dnsd_options.has_blocklist)
+    blocklist.embedded(@embedFile("dnsd_snapshot"), .{
+        .name = dnsd_options.name,
+        .version = dnsd_options.version,
+        .provenance = dnsd_options.provenance,
+        .license = dnsd_options.license,
+        .source_sha256 = dnsd_options.source_sha256,
+        .snapshot_digest = dnsd_options.snapshot_digest,
+    })
+else
+    null;
 
 const max_config_bytes: usize = 1024 * 1024;
 const max_listener_specs: usize = routes.max_listeners;
@@ -121,7 +134,7 @@ fn parseQType(text: []const u8) !types.QType {
 
 fn parseRouteQType(text: []const u8) !routes.QueryType {
     const qtype = try parseQType(text);
-    return @enumFromInt(qtype.toU16());
+    return @fromBackingInt(@intCast(qtype.toU16()));
 }
 
 fn parseEndpoint(value: std.json.Value) !routes.Endpoint {
@@ -405,12 +418,11 @@ fn writeErr(io: std.Io, text: []const u8) !void {
 }
 
 fn usage(io: std.Io) !void {
-    try writeOut(io,
-        "dnsd - bounded DNS caching/filtering forwarder\n" ++
+    try writeOut(io, "dnsd - bounded DNS caching/filtering forwarder\n" ++
         "  dnsd validate-config --config FILE\n" ++
         "  dnsd explain-route --config FILE --source IP --qname NAME [--qtype TYPE] [--listener-id ID] [--lease-epoch N]\n" ++
         "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...]\n" ++
-        "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits.\n" ++
+        "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits, blocklist_path.\n" ++
         "No listener is created unless serve names configured listener ids explicitly.\n");
 }
 
@@ -418,6 +430,16 @@ fn errorText(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
     var buffer: [1024]u8 = undefined;
     const text = std.fmt.bufPrint(&buffer, fmt, args) catch "dnsd: invalid command or configuration\n";
     try writeErr(io, text);
+}
+
+fn checkBlocklistInstall(io: std.Io, outcome: blocklist.InstallOutcome) !bool {
+    switch (outcome) {
+        .installed => return true,
+        .rejected => |rejection| {
+            try errorText(io, "dnsd: blocklist activation failed: {s}\n", .{@tagName(rejection.reason)});
+            return false;
+        },
+    }
 }
 
 fn runValidateConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u8 {
@@ -435,16 +457,13 @@ fn runValidateConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8)
         return 1;
     };
     defer policy_engine.deinit();
+    var manager = blocklist.Manager.init(allocator, embedded_baseline) catch |err| {
+        try errorText(io, "dnsd: embedded blocklist is invalid: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer manager.deinit();
     if (document.blocklist_path) |block_path| {
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, block_path, allocator, .limited(blocklist.max_snapshot_bytes + 1)) catch |err| {
-            try errorText(io, "dnsd: blocklist is invalid: {s}\n", .{@errorName(err)});
-            return 1;
-        };
-        defer allocator.free(bytes);
-        _ = blocklist.View.init(bytes) catch |err| {
-            try errorText(io, "dnsd: blocklist is invalid: {s}\n", .{@errorName(err)});
-            return 1;
-        };
+        if (!try checkBlocklistInstall(io, manager.installFile(io, block_path))) return 1;
     }
     const table = document.config.routes.compile(0) catch |err| {
         try errorText(io, "dnsd: route compilation failed: {s}\n", .{@errorName(err)});
@@ -454,6 +473,13 @@ fn runValidateConfig(allocator: std.mem.Allocator, io: std.Io, path: []const u8)
     var buffer: [512]u8 = undefined;
     const text = std.fmt.bufPrint(&buffer, "ok views={d} destinations={d} prefix_routes={d} suffix_routes={d} protected_prefixes={d} protected_suffixes={d}\n", .{ counts.views, counts.destinations, counts.prefix_routes, counts.suffix_routes, counts.protected_prefixes, counts.protected_suffixes }) catch "ok\n";
     try writeOut(io, text);
+    if (embedded_baseline) |asset| {
+        const status = manager.status();
+        const meta = asset.meta;
+        var details: [1024]u8 = undefined;
+        try writeOut(io, try std.fmt.bufPrint(&details, "embedded_blocklist={s} version={s} license={s} provenance={s} source_sha256={s}\n" ++
+            "blocklist active_is_fallback={} degraded={} generation={d} exact={d} subtree={d}\n", .{ meta.name, meta.version, meta.license, meta.provenance, std.fmt.bytesToHex(meta.source_sha256, .lower), status.active_is_fallback, status.degraded, status.generation, status.exact_count, status.subtree_count }));
+    }
     return 0;
 }
 
@@ -774,6 +800,7 @@ const RuntimeState = struct {
             .transport = .{ .exchange_fn = realUpstreamExchange },
             .sink = .{ .ptr = self, .deliver_fn = realClientDeliver },
             .random = .{ .fill_fn = realRandomFill },
+            .embedded_baseline = embedded_baseline,
         };
         self.service = try server.Service.init(allocator, config, policy_rules, options);
         self.service_ready = true;
@@ -798,7 +825,6 @@ const RuntimeState = struct {
             }
             if (!found) return error.UnknownListener;
         }
-        try self.bindListeners();
         return self;
     }
 
@@ -1182,35 +1208,18 @@ fn runServe(allocator: std.mem.Allocator, io: std.Io, path: []const u8, selected
         return 1;
     };
 
-    var blocklist_bytes: ?[]u8 = null;
-    if (document.blocklist_path) |block_path| {
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, block_path, allocator, .limited(blocklist.max_snapshot_bytes + 1)) catch |err| {
-            try errorText(io, "dnsd: blocklist is invalid: {s}\n", .{@errorName(err)});
-            return 1;
-        };
-        blocklist_bytes = bytes;
-        _ = blocklist.View.init(bytes) catch |err| {
-            allocator.free(bytes);
-            try errorText(io, "dnsd: blocklist is invalid: {s}\n", .{@errorName(err)});
-            return 1;
-        };
-    }
-    defer if (blocklist_bytes) |bytes| allocator.free(bytes);
-
     const state = RuntimeState.create(allocator, document.config, document.policy_rules, selected_ids) catch |err| {
         try errorText(io, "dnsd: listener startup failed: {s}\n", .{@errorName(err)});
         return 1;
     };
     defer state.deinit();
-    if (blocklist_bytes) |bytes| {
-        switch (state.service.installBlocklist(bytes)) {
-            .installed => {},
-            .rejected => |rejection| {
-                try errorText(io, "dnsd: blocklist activation failed: {s}\n", .{@tagName(rejection.reason)});
-                return 1;
-            },
-        }
+    if (document.blocklist_path) |block_path| {
+        if (!try checkBlocklistInstall(io, state.service.installBlocklistFile(io, block_path))) return 1;
     }
+    state.bindListeners() catch |err| {
+        try errorText(io, "dnsd: listener startup failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     installServeSignals();
     serveRuntime(state) catch |err| {
         try errorText(io, "dnsd: listener stopped: {s}\n", .{@errorName(err)});

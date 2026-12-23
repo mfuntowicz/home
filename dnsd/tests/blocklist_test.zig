@@ -166,7 +166,8 @@ fn makeEmptySnapshot(allocator: std.mem.Allocator) ![]u8 {
 fn comptimeTinySnapshot() [124]u8 {
     var bytes: [124]u8 = @splat(0);
     @memcpy(bytes[0..8], blocklist.magic[0..]);
-    writeU16(bytes[0..], 8, blocklist.format_version);
+    // Hand-built v1 asset: newly generated v2 snapshots must not break it.
+    writeU16(bytes[0..], 8, 1);
     writeU16(bytes[0..], 10, @intCast(blocklist.header_size));
     writeU16(bytes[0..], 16, blocklist.digest_algorithm_sha256);
     writeU32(bytes[0..], 20, @intCast(bytes.len));
@@ -192,7 +193,11 @@ const tiny_snapshot = blk: {
     @setEvalBranchQuota(1_000_000);
     break :blk comptimeTinySnapshot();
 };
-const tiny_embedded_asset = blocklist.embedded(tiny_snapshot[0..], fixture_meta);
+const tiny_embedded_asset = blk: {
+    var meta = fixture_meta;
+    meta.snapshot_digest = tiny_snapshot[64..96].*;
+    break :blk blocklist.embedded(tiny_snapshot[0..], meta);
+};
 
 const ReferenceEntry = struct {
     name: []const u8,
@@ -235,24 +240,6 @@ fn referenceMatch(name: []const u8) blocklist.Match {
     }
     return result;
 }
-
-fn testHash8(name: []const u8) u8 {
-    var hash: u8 = 0;
-    for (name) |c| hash +%= c;
-    return hash;
-}
-
-const CollisionReference = struct {
-    entries: [2][]const u8,
-
-    fn contains(self: CollisionReference, query: []const u8) bool {
-        const bucket = testHash8(query);
-        for (self.entries) |entry| {
-            if (testHash8(entry) == bucket and std.mem.eql(u8, entry, query)) return true;
-        }
-        return false;
-    }
-};
 
 const ConcurrentReaderArgs = struct {
     manager: *blocklist.Manager,
@@ -388,6 +375,56 @@ test "hosts parser accepts sink addresses aliases CRLF comments and modes" {
     try std.testing.expect(!snapshot.view.isBlocked("sub.metrics.example.net."));
 }
 
+test "Adblock provider rules normalize and deduplicate without losing subtree semantics" {
+    const options = blocklist.CompileOptions{ .format = .adblock, .default_mode = .exact };
+    var snapshot = try compileSnapshot(std.testing.allocator, "\xef\xbb\xbf[Adblock Plus]\r\n! Title: Example #1\r\n\r\n" ++
+        "||ADs.Example.Com.^\r\n ||ads.example.com^ \r\n" ++
+        "[Adblock Plus]\n! other provider\n||x.ads.example.com^\n||telemetry.example.org^", options);
+    defer snapshot.deinit();
+    var shuffled = try compileSnapshot(std.testing.allocator, "||telemetry.example.org^\n||x.ads.example.com^\n||ads.example.com^\n", options);
+    defer shuffled.deinit();
+    try std.testing.expectEqualSlices(u8, snapshot.data(), shuffled.data());
+    try std.testing.expectEqual(@as(u32, 0), snapshot.view.exactCount());
+    try std.testing.expectEqual(@as(u32, 3), snapshot.view.subtreeCount());
+    try expectMatch(snapshot.view, "ads.example.com.", false, true);
+    try expectMatch(snapshot.view, "a.x.ads.example.com.", false, true);
+    try expectMatch(snapshot.view, "badads.example.com.", false, false);
+    try expectMatch(snapshot.view, "ads.example.com.evil.", false, false);
+    try expectMatch(snapshot.view, "ads.example.com", false, false);
+}
+
+test "Adblock rejects whole input on unsupported filters or malformed domains" {
+    const options = blocklist.CompileOptions{ .format = .adblock };
+    for ([_][]const u8{
+        "@@||except.example^",       "example.com##.ad",            "/ads[0-9]/",                    "||ok.example^$third-party",
+        "||ok.example^#comment",     "||ok.example^;comment",       "||bad.example/path^",           "||*.example^",
+        "||exact:override.example^", "||subtree:override.example^", "|example^",                     "||missing.example",
+        "bare.example",              "[Adblock Plus 2.0]",          "||one.example^ ||two.example^", "!hidden\r@@||bad^",
+    }) |rule| {
+        var buf: [128]u8 = undefined;
+        const source = try std.fmt.bufPrint(&buf, "[Adblock Plus]\n||ok.example^\n  {s}\n", .{rule});
+        const result = try blocklist.compile(std.testing.allocator, source, options);
+        switch (result) {
+            .ok => |value| {
+                var accepted = value;
+                accepted.deinit();
+                return error.TestUnexpectedResult;
+            },
+            .err => |diag| {
+                try std.testing.expectEqual(@as(u32, 3), diag.line);
+                try std.testing.expect(diag.column >= 3);
+                try std.testing.expectEqual(blocklist.DiagnosticCode.unsupported_pattern, diag.code);
+            },
+        }
+    }
+    for ([_][]const u8{ "||^", "||bad..example^", "||bad-.example^", "||bad_example^", "||127.0.0.1^", "||bad name^" }) |rule| {
+        try expectDiag(std.testing.allocator, rule, options, .invalid_domain);
+    }
+    try expectDiag(std.testing.allocator, "[Adblock Plus]\n! no rules", options, .empty_list);
+    try expectDiag(std.testing.allocator, "||ads.example^", .{ .format = .adblock, .max_labels = 1 }, .too_many_labels);
+    try expectDiag(std.testing.allocator, "||a^\n||a^", .{ .format = .adblock, .max_entries = 1 }, .too_many_entries);
+}
+
 test "bare names honor an explicit exact default mode" {
     var snapshot = try compileSnapshot(std.testing.allocator, "example.com\n", .{ .default_mode = .exact });
     defer snapshot.deinit();
@@ -453,7 +490,7 @@ test "snapshot rejects wrong version truncation trailing bytes and corrupt diges
     const base = snapshot.data();
 
     try expectByteMutationError(std.testing.allocator, base, 0, 'X', false, error.BadMagic);
-    try expectU16MutationError(std.testing.allocator, base, 8, 2, false, error.UnsupportedVersion);
+    try expectU16MutationError(std.testing.allocator, base, 8, blocklist.format_version + 1, false, error.UnsupportedVersion);
     try expectU16MutationError(std.testing.allocator, base, 10, 95, false, error.BadHeaderSize);
     try expectU32MutationError(std.testing.allocator, base, 12, 1, false, error.BadFlags);
     try expectU16MutationError(std.testing.allocator, base, 16, 2, false, error.BadDigestAlgorithm);
@@ -547,24 +584,66 @@ test "independent reference matcher agrees over generated names and near matches
     }
 }
 
-test "deliberate hash collisions still require exact membership verification" {
-    var snapshot = try compileSnapshot(std.testing.allocator, "exact:ab.example.com\nexact:ba.example.com\n", .{});
+test "same bucket and fingerprint still require full name equality in both tables" {
+    var snapshot = try compileSnapshot(std.testing.allocator, "exact:a.example.com\nexact:e.example.com\na.example.com\ne.example.com\n", .{});
     defer snapshot.deinit();
-    const first = "ab.example.com.";
-    const second = "ba.example.com.";
-    try std.testing.expectEqual(testHash8(first), testHash8(second));
-    const reference = CollisionReference{ .entries = .{ first, second } };
-
-    const queries = [_][]const u8{
-        "ab.example.com.",
-        "ba.example.com.",
-        "ac.example.com.",
-        "ab.example.com.evil.",
-        "ba.example.com.evil.",
-    };
-    for (queries) |query| {
-        try std.testing.expectEqual(reference.contains(query), snapshot.view.exactEntryExists(query));
+    // These names differ only in bits above the low two of the final byte
+    // fed to reverse FNV. Check that the generated slots really collide.
+    for ([_]blocklist.Table{ snapshot.view.exact, snapshot.view.subtree }) |table| {
+        try std.testing.expectEqual(@as(u32, 3), table.index_mask);
+        var bucket: ?u32 = null;
+        var fingerprint: ?u32 = null;
+        for ([_][]const u8{ "a.example.com.", "e.example.com.", "i.example.com." }) |query| {
+            var hash: u64 = 14695981039346656037;
+            var pos = query.len;
+            while (pos != 0) {
+                pos -= 1;
+                hash = (hash ^ query[pos]) *% 1099511628211;
+            }
+            const home = @as(u32, @truncate(hash ^ (hash >> 32))) & table.index_mask;
+            const tag: u32 = @intCast(hash >> 53);
+            if (bucket) |first| try std.testing.expectEqual(first, home);
+            if (fingerprint) |first| try std.testing.expectEqual(first, tag);
+            bucket = home;
+            fingerprint = tag;
+        }
+        const first = readU32(snapshot.data(), table.index_off + bucket.? * 4);
+        const next = readU32(snapshot.data(), table.index_off + ((bucket.? + 1) & table.index_mask) * 4);
+        try std.testing.expectEqual((fingerprint.? << 21) | 1, first);
+        try std.testing.expectEqual((fingerprint.? << 21) | 2, next);
     }
+    try expectMatch(snapshot.view, "a.example.com.", true, true);
+    try expectMatch(snapshot.view, "e.example.com.", true, true);
+    try expectMatch(snapshot.view, "x.e.example.com.", false, true);
+    try expectMatch(snapshot.view, "i.example.com.", false, false);
+    try expectMatch(snapshot.view, "x.i.example.com.", false, false);
+}
+
+test "rehashing cannot hide a missing, duplicated, mis-tagged or displaced index row" {
+    var snapshot = try compileSnapshot(std.testing.allocator, "exact:a.example\nsubtree:b.example\n", .{});
+    defer snapshot.deinit();
+    const bytes = snapshot.bytes;
+    for ([_]blocklist.Table{ snapshot.view.exact, snapshot.view.subtree }) |table| {
+        const first = table.index_off;
+        const occupied = if (readU32(bytes, first) != 0) first else first + 4;
+        const empty = if (occupied == first) first + 4 else first;
+        const slot = readU32(bytes, occupied);
+        try expectU32MutationError(std.testing.allocator, bytes, occupied, 0, true, error.InvalidIndex);
+        try expectU32MutationError(std.testing.allocator, bytes, occupied, slot ^ 0x80000000, true, error.InvalidIndex);
+        try expectU32MutationError(std.testing.allocator, bytes, occupied, std.math.maxInt(u32), true, error.InvalidIndex);
+        try expectU32MutationError(std.testing.allocator, bytes, empty, slot, true, error.InvalidIndex);
+        writeU32(bytes, occupied, 0);
+        writeU32(bytes, empty, slot);
+        recomputeDigest(bytes);
+        try std.testing.expectError(error.InvalidIndex, blocklist.View.init(bytes));
+        writeU32(bytes, empty, 0);
+        writeU32(bytes, occupied, slot);
+        recomputeDigest(bytes);
+    }
+    const shortened = bytes[0 .. bytes.len - 4];
+    writeU32(shortened, 20, @intCast(shortened.len));
+    recomputeDigest(shortened);
+    try std.testing.expectError(error.InvalidIndex, blocklist.View.init(shortened));
 }
 
 test "compile-time embedded asset validates its header and metadata" {
@@ -579,6 +658,45 @@ test "compile-time embedded asset validates its header and metadata" {
     defer manager.deinit();
     try std.testing.expect(manager.status().active_is_fallback);
     try std.testing.expect(!manager.status().degraded);
+}
+
+test "pinned embedded baseline fails closed and survives file and control replacement" {
+    var base = try compileSnapshot(std.testing.allocator, "||ads.example^\n", .{ .format = .adblock });
+    defer base.deinit();
+    var update = try compileSnapshot(std.testing.allocator, "exact:update.example\n", .{});
+    defer update.deinit();
+    var meta = fixture_meta;
+    meta.snapshot_digest = base.view.digest();
+    const asset = blocklist.EmbeddedAsset{ .bytes = base.data(), .meta = meta };
+    try std.testing.expectError(error.InvalidDigest, blocklist.Manager.init(std.testing.allocator, .{ .bytes = update.data(), .meta = meta }));
+    try std.testing.expectError(error.Truncated, blocklist.Manager.init(std.testing.allocator, .{ .bytes = base.data()[0 .. base.data().len - 1], .meta = meta }));
+    base.bytes[base.bytes.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidDigest, blocklist.Manager.init(std.testing.allocator, asset));
+    base.bytes[base.bytes.len - 1] ^= 1;
+
+    var manager = try blocklist.Manager.init(std.testing.allocator, asset);
+    defer manager.deinit();
+    const status = manager.status();
+    try std.testing.expect(status.active_is_fallback and !status.degraded);
+    try std.testing.expectEqual(@as(u32, 0), status.exact_count);
+    try std.testing.expectEqual(@as(u32, 1), status.subtree_count);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "update.bin", .data = update.data() });
+    const path = try tmpFilePath(std.testing.allocator, &tmp, "update.bin");
+    defer std.testing.allocator.free(path);
+    const installed = manager.installFile(std.testing.io, path).installed;
+    try std.testing.expect(!installed.active_is_fallback and !installed.degraded);
+    try std.testing.expectEqual(@as(u32, 1), installed.exact_count);
+    try std.testing.expectEqual(@as(u32, 0), installed.subtree_count);
+    try std.testing.expectEqual(@as(u64, 2), manager.install(tiny_embedded_asset.bytes).installed.generation);
+    const rejected = try expectRejected(&manager, "broken", .invalid_snapshot);
+    try std.testing.expect(!rejected.active_is_fallback);
+    var reader = manager.acquire().?;
+    defer reader.deinit();
+    try expectMatch(reader.view().?.*, "a.example.com.", true, false);
+    try expectMatch(reader.view().?.*, "ads.example.", false, false);
+    try expectMatch(manager.fallback.?.view, "host.ads.example.", false, true);
 }
 
 test "embedded metadata and runtime fallback retain the last known good snapshot" {
@@ -631,7 +749,7 @@ test "embedded metadata and runtime fallback retain the last known good snapshot
 
     const wrong_version = try std.testing.allocator.dupe(u8, update.data());
     defer std.testing.allocator.free(wrong_version);
-    writeU16(wrong_version, 8, 2);
+    writeU16(wrong_version, 8, blocklist.format_version + 1);
     _ = try expectRejected(&manager, wrong_version, .invalid_snapshot);
 
     const empty = try makeEmptySnapshot(std.testing.allocator);
@@ -668,7 +786,7 @@ test "file loader validates snapshots and preserves current state on failures" {
 
     const wrong = try std.testing.allocator.dupe(u8, update.data());
     defer std.testing.allocator.free(wrong);
-    writeU16(wrong, 8, 2);
+    writeU16(wrong, 8, blocklist.format_version + 1);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "wrong.bin", .data = wrong });
     const wrong_path = try tmpFilePath(std.testing.allocator, &tmp, "wrong.bin");
     defer std.testing.allocator.free(wrong_path);

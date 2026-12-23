@@ -172,7 +172,7 @@ const BoundedText = struct {
     len: u8 = 0,
     bytes: [max_baseline_text_bytes]u8 = @splat(0),
 
-    fn init(text: []const u8) error{EmptyMetadata,MetadataTooLong}!BoundedText {
+    fn init(text: []const u8) error{ EmptyMetadata, MetadataTooLong }!BoundedText {
         if (text.len == 0) return error.EmptyMetadata;
         if (text.len > max_baseline_text_bytes) return error.MetadataTooLong;
         var out = BoundedText{};
@@ -862,7 +862,8 @@ fn validateBaseline(compiled: *CompiledConfig, baseline: ?EmbeddedBaselineConfig
     const license = BoundedText.init(meta.license) catch return error.InvalidEmbeddedBaseline;
     const snapshot = value.snapshot orelse return error.InvalidEmbeddedBaseline;
     if (snapshot.len == 0 or snapshot.len > max_snapshot_bytes) return error.InvalidEmbeddedBaseline;
-    _ = blocklist.View.init(snapshot) catch return error.InvalidEmbeddedBaseline;
+    const asset = blocklist.EmbeddedAsset{ .bytes = snapshot, .meta = meta };
+    _ = asset.validate() catch return error.InvalidEmbeddedBaseline;
     const digest = blocklist.sha256(snapshot);
     compiled.embedded_baseline = .{
         .present = true,

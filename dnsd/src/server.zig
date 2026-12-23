@@ -48,7 +48,7 @@ fn toTypesIp(address: routes.IpAddress) types.IpAddress {
 }
 
 fn routeQType(qtype: u16) routes.QueryType {
-    return @enumFromInt(qtype);
+    return @fromBackingInt(@intCast(qtype));
 }
 
 fn typeResponseCode(rcode: u4) types.ResponseCode {
@@ -230,7 +230,7 @@ pub const Config = struct {
         return self.public_tls_name[0..@as(usize, self.public_tls_name_len)];
     }
 
-    pub fn addProxySource(self: *Config, listener_id: ?u16, prefix: routes.IpPrefix, aggregate_registry_id: ?u64) error{InvalidConfiguration, TooManyProxySources}!void {
+    pub fn addProxySource(self: *Config, listener_id: ?u16, prefix: routes.IpPrefix, aggregate_registry_id: ?u64) error{ InvalidConfiguration, TooManyProxySources }!void {
         var free: ?usize = null;
         for (&self.proxy_sources, 0..) |*slot, index| {
             if (slot.used) {
@@ -441,7 +441,7 @@ pub fn explainRoute(config: *const Config, input: RouteExplainInput) !RouteExpla
         result.local_action = "local-negative";
     } else if (decision.result != .noerror) {
         result.local_action = "refused";
-    } else if (findLocalRecord(config, input.qname, @intFromEnum(input.qtype)) != .none) {
+    } else if (findLocalRecord(config, input.qname, @backingInt(input.qtype)) != .none) {
         result.local_record = true;
         result.local_action = "local-record";
     } else {
@@ -634,6 +634,8 @@ pub const ServiceOptions = struct {
     sink: OutputSink = .{ .deliver_fn = discardOutput },
     random: ?RandomSource = null,
     hooks: ControlHooks = .{},
+    /// Borrowed for the service lifetime; runtime installs replace only the active view.
+    embedded_baseline: ?blocklist.EmbeddedAsset = null,
 };
 
 pub const QueryInput = struct {
@@ -939,7 +941,7 @@ pub const Service = struct {
         var policy_engine = try policy.PolicyEngine.initWithConfig(allocator, config.policy_limits, initial_policy_rules);
         errdefer policy_engine.deinit();
 
-        var blocklist_manager = try blocklist.Manager.init(allocator, null);
+        var blocklist_manager = try blocklist.Manager.init(allocator, options.embedded_baseline);
         errdefer blocklist_manager.deinit();
 
         var cache_store = try cache.Cache.init(allocator, config.cache);
@@ -1057,7 +1059,11 @@ pub const Service = struct {
     }
 
     pub fn installBlocklist(self: *Service, bytes: []const u8) blocklist.InstallOutcome {
-        return serviceInstallBlocklist(self, bytes);
+        return finishBlocklistInstall(self, self.blocklist_manager.install(bytes));
+    }
+
+    pub fn installBlocklistFile(self: *Service, io: std.Io, path: []const u8) blocklist.InstallOutcome {
+        return finishBlocklistInstall(self, self.blocklist_manager.installFile(io, path));
     }
 
     pub fn observeLease(self: *Service, observation: LeaseObservation) !void {
@@ -1745,7 +1751,7 @@ fn notifyHook(self: *Service, event: HookEvent) void {
 
 fn recordHealth(self: *Service, kind: HealthEventKind, now_ms: u64) void {
     self.health_events_total +|= 1;
-    const index = @intFromEnum(kind);
+    const index = @backingInt(kind);
     if (index < self.health_event_totals.len) self.health_event_totals[index] +|= 1;
     if (kind == .loop_detected) self.loop_events +|= 1;
     if (self.last_health_event_ms) |last| {
@@ -2948,8 +2954,7 @@ fn serviceApplyPolicyOperation(self: *Service, operation: policy.Operation, now_
     return result;
 }
 
-fn serviceInstallBlocklist(self: *Service, bytes: []const u8) blocklist.InstallOutcome {
-    const outcome = self.blocklist_manager.install(bytes);
+fn finishBlocklistInstall(self: *Service, outcome: blocklist.InstallOutcome) blocklist.InstallOutcome {
     const now_ms = self.options.clock.now();
     switch (outcome) {
         .installed => {
@@ -3519,5 +3524,3 @@ pub const InProcessDriver = struct {
         return self.dropped_replies;
     }
 };
-
-
