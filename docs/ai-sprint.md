@@ -18,11 +18,11 @@ Source plan: `/mnt/c/Users/momo-/Downloads/Ventuno-Omni-Plan.md`
 | G0 — Reproducible inputs | in progress; engine and tokenizer green, manifest metadata pending | Engine loader/CPU/voice/manifest plus vendored zztok LFM3 tokenizer support landed. License accepted as author-owned. Redistribution review, llama.cpp build flags/platform pins in `config/ai/g0-manifest.json` remain pending. Wake word and Silero VAD are deferred to late G4W/G4V |
 | G1 — Direct speech feasibility | partial (French text and TTS reference) | Q4_0 llama-server text proposals: guarded 26/26, raw 11/26, p50 3.4 s / p95 5.0 s host. Q4_0 llama-tts generated 1.92 s non-silent 24 kHz French WAV at 1.76× real-time host. No audio→tool run; recordings absent |
 | G2 — Device authority | complete for simulator/kit contract | 40/40 companion-kit rows replayed with exact decisions, dispatches and replies; `voice-sim` CLI and 11 simulator tests; no physical adapter |
-| G3 — Board and acoustics | partial; ARM64 engine and per-stage baseline green | Ventuno AArch64 full engine suite 116/116 passed; Q4_0 stage benchmark recorded on host and board; board capability probe recorded; no microphone/acoustic capture or disconnected-boot run (audio ACL blocks current identity) |
-| G4 — Native text inference | complete (host + ARM64) | Exact zztok tokenizer/template, Q4_0/Q8_0 LFM3 text prefill/decode, logits/token goldens, 1/2/4-thread parity and allocation-free session tests; final full engine suite 116/116 on Ventuno |
+| G3 — Board and acoustics | partial; ARM64 engine, baseline and NEON kernels green | Ventuno AArch64 full engine suite 129/129 passed; AArch64 NEON Q4_0/Q8_0 kernels landed with pinned performance-core stage gains of 1.9–2.7×; unpinned heterogeneous placement remains a measured scheduler risk; board capability probe recorded; no microphone/acoustic capture or disconnected-boot run (audio ACL blocks current identity) |
+| G4 — Native text inference | complete (host + ARM64) | Exact zztok tokenizer/template, Q4_0/Q8_0 LFM3 text prefill/decode, logits/token goldens, 1/2/4-thread parity and allocation-free session tests; final full engine suite 129/129 on Ventuno with Q4_0+Silero fixtures |
 | G4W — Wake-word model (late gate) | pending | Deferred from G0/G1; candidate openWakeWord `hey_jarvis_v0.1.onnx` + shared mel/embedding models; offline export only and CC BY-NC-SA weight review required |
 | G4V — Silero VAD model (late gate) | partial; native model + Iterator green | Pinned Silero v6.3 MIT, offline ONNX→GGUF converter, native 16 kHz inference matching ONNX at 1e-4, VADIterator endpoint/hysteresis/padding; real speech/capture edge cases pending |
-| G5 — Native speech input | partial; preprocessing/encoder/VAD/bridge green | Omni mel + causal audio encoder/projector pass Q8_0/Q4_0 pinned oracles; native Silero VAD + VADIterator pass reference; `prefillEmbeddings` injects audio rows with token parity; waits recordings, mute/USB and 40-case replay |
+| G5 — Native speech input | partial; preprocessing/encoder/VAD/bridge/utterance/prompt green | Omni mel + causal audio encoder/projector pass Q8_0/Q4_0 pinned oracles; native Silero VAD + VADIterator pass reference; bounded pre-roll utterance finalization, exact Omni audio ChatML prompt plan and single-projection `prefillAudio` landed; waits recordings, mute/USB and 40-case replay |
 | G6 — Native speech output | partial; depth/codec/speech orchestration green | MaskGIT frame sampler, EOS/feedback, LiquidCodec streaming and bounded playback queue/cancellation landed; intelligibility fixtures and real-time optimization pending |
 | G7 — Production backend selection | pending; capability probe recorded | CPU/Vulkan/NPU comparison; Vulkan enumerates only llvmpipe software because `/dev/dri/renderD128` is permission-denied, FastRPC devices deny `O_RDWR` (no `render`/`fastrpc` group) |
 | G8 — Shadow operation | pending | Locked corpus + 72-hour soak |
@@ -251,12 +251,40 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - No-model run verified: skips model stages, still measures mel and Q4/Q8 matvecs, `SUMMARY measured=3 skipped=7`, RC=0. `--help` exits 0; unknown option prints `ERROR options (UnknownOption)` and exits 1. Configured Q4_0 runs passed on host and Ventuno.
 - Still blocked for G3 exit: microphone/acoustic capture and disconnected-boot run; current board user lacks `audio` group access.
 
+## G3 AArch64 NEON kernels and placement diagnosis
+
+- Optimized `src/engine/quant.zig` and `src/engine/kernels.zig` with four-row byte-interleaved NEON dots for Q4_0/Q8_0 and a single-row vectorized product path for underfilled jobs. Each lane owns an independent output row and adds one column at a time, preserving strict left-to-right f32 reduction. Four-row tiles are avoided when a 4-thread pool has fewer than 32 groups per participant.
+- Paired native microbench medians (ns, 256×2048, host/A78C pinned 4T): host Q4 `11,323→11,301`, Q8 `11,971→11,989` (byte-identical `.text`); Ventuno A78C Q4 1T `703,115→228,907`, Q4 4T `210,248→146,420`, Q8 1T `701,240→225,821`, Q8 4T `204,740→141,823` (**3.07×/1.44× Q4, 3.11×/1.44× Q8**). Unpinned samples were noisy; pinning removed scheduler variance.
+- Full-model Q4_0 stage benchmark (`zig build bench-omni -Doptimize=ReleaseFast -- --warmup 1 --iterations 3 --threads 4`, pinned to performance cores 0–3):
+
+| Stage | Baseline pinned | Final pinned | Speedup |
+| --- | ---: | ---: | ---: |
+| LFM3 text prefill (9 tokens) | 5,035.5 ms | 1,886.4 ms | 2.67× |
+| LFM3 text decode (1 token) | 708.0 ms | 373.1 ms | 1.90× |
+| mel (1 s, 99 frames) | 10.95 ms | 10.82 ms | 1.01× |
+| LFM3 audio encoder (13 positions) | 615.9 ms | 266.1 ms | 2.31× |
+| LFM3 depth pass (12 codebooks) | 170.7 ms | 63.2 ms | 2.70× |
+| LFM3 depth feedback | 28.7 µs | 33.8 µs | ~1.18× slower (noise/small op) |
+| LiquidCodec (2 frames + flush) | 167.5 ms | 75.7 ms | 2.21× |
+| Q8_0 matvec (256×2048) | 186.3 µs | 123.9 µs | 1.50× |
+| Q4_0 matvec (256×2048) | 187.2 µs | 124.6 µs | 1.50× |
+
+- Host stage benchmark after the change (4T, Q4_0): prefill 392.1 ms, decode 85.7 ms, mel 5.74 ms, audio 61.0 ms, depth 13.15 ms, feedback 15.45 µs, codec 16.05 ms, Q8/Q4 matvec 12.37/11.50 µs; no host regression.
+- **Unpinned scheduler hazard (perf):** running the full stage benchmark without `taskset` made post-text stages 1.5–5× slower (audio 966 ms, depth 246 ms, codec 429 ms, Q8 matvec 455–820 µs) even though `perf stat` showed final code executing ~3.9× fewer instructions/cycles (507 G instructions/279 G cycles vs 1.90 T/946 G baseline) and `perf record` concentrated >92% samples in the Q4/Q6 product tiles. Final unpinned used only 3.04 CPUs vs 3.83 baseline (task-clock 49.9 s vs 106.6 s), showing heterogeneous A55/A78C placement rather than arithmetic regression. Production needs explicit performance-core placement (optional `sched_setaffinity`/topology policy) before claiming unpinned target speedups; current measured gains require performance-core placement.
+- Verification: host `zig test src/engine/quant.zig` 5/5 and `kernels.zig` 26/26; Ventuno native `quant.zig` 5/5 and `kernels.zig` 26/26; Ventuno full engine Q4_0+Silero suite **129/129 passed, RC=0** (547.80 s). Dual review DeepSeek/Kimi: **PASS**.
+
 ## G5 audio embedding bridge (code slice)
 
 - Added `lfm3_text.Session.prefillEmbeddings(embeddings, logits_out)` in `src/engine/lfm3_text.zig`: appends consecutive 2048-wide rows at current positions through the same layer/RoPE/KV/position path as token prefill, with strict shape/alias/nonfinite validation, prefix preservation on rejected input, turn reset/wipe on execution failure, and no hot-path allocations. `prefill` and `prefillEmbeddings` share `stepEmbedding`; final output norm/logits projection is identical.
 - Opt-in Q4_0 backbone test verifies bit-exact logits vs token prefill using `token_embd.embed`, mixed audio-style embedding continuation, rejected-prefix continuation, cancellation reset/wipe and unchanged allocator counters. Host `zig test src/engine/lfm3_text.zig` → **59/59 passed**; Ventuno ReleaseFast filtered bridge test → **2/2 passed** (20.31 s); host engine suite with Silero+Q8 mmproj/tokenizer → **114 passed, 3 skipped (backbone-absent tests)**, RC=0.
 - Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS**; no findings.
-- Remaining for G5 end-to-end: buffered utterance assembly around `vad_stream.Iterator`, exact LFM3 chat/tool prompt with audio markers, real speech recordings, mute/USB reconnect tests and 40-case scored replay.
+- Remaining for G5 end-to-end: real speech recordings, mute/USB reconnect tests and 40-case scored replay. Buffered utterance assembly and exact audio prompt/prefill are now landed below.
+
+## G5 utterance finalization and Omni audio prompt
+
+- Added `src/engine/utterance.zig`: allocation-free `Assembler` and Silero-owning `Stream` around `vad_stream.Iterator`; 512-sample 16 kHz chunks, 12,000-sample (750 ms) pre-roll, 128,000-sample (8 s) utterance cap, exact pre-roll/tail trimming, borrowed `Window` validity/generation guard, atomic mute/reset wipe, retryable malformed PCM and fail-closed overflow/ordering errors. Pinned Silero returns exact `[0, 992)` on the official silence fixture.
+- Added `src/engine/omni_prompt.zig`, `tokenizer.Prompt.audio`, and `Session.prefillAudio` (in `src/engine/lfm3_text.zig`): renders exact LFM3-Omni ChatML `<|vision_start|>[audio rows]<|vision_end|>user text`, rejects caller-supplied role/media marker injection, validates token span/shape/aliases/capacity before mutation, projects logits once instead of three times, and preserves prefix/rollback/wipe semantics. Pinned Q4/Q8 logits match the old three-call sequence bit-for-bit.
+- Verification: host `zig build test-engine` with Q4_0 backbone/mmproj/tokenizer + Silero → **129/129 tests passed, 0 skipped, RC=0**; Ventuno native AArch64 same environment → **129/129 tests passed, RC=0** (547.80 s). Pinned scoped results: `lfm3_text` Q4 60/60, Q4 Omni filter 6/6, Q8 audio-span 2/2, Q8 Omni 2/2, tokenizer 7/7, utterance 48/48; opt-in `prefillAudio` integration timing 1.91 s → 1.82 s (single observation, includes model load/reference replay; not a throughput claim). Dual review DeepSeek/Kimi: **PASS**.
 
 ## G4V native Silero VAD (model package green)
 
@@ -268,13 +296,13 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - Added `src/engine/vad_stream.zig` implementing the Silero v6.3 VADIterator endpoint policy on top of the native model: defaults threshold `0.5`, hysteresis `max(threshold-0.15, 0.01)`, min silence `1600` samples (100 ms), speech pad `480` samples (30 ms); 512-sample chunk pushes return optional padded `start`/exclusive `end` sample offsets, reset clears model and tracker, invalid PCM is retryable, and tracker errors reset both states atomically. Pure tracker tests cover clamping, hysteresis, min silence, re-trigger and overflow; pinned model test verifies silence start/no-event/end `992` and reset idempotence without hot-path allocations.
 - Verification: host engine suite with Silero + VAD stream + Q8 mmproj/tokenizer → **114 passed, 2 skipped (text backbone absent)**; Ventuno AArch64 full Q4 suite with Silero + VAD stream → **116/116 tests passed, RC=0** (392.41 s).
 - Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS** (independent ONNX trace, GGUF hash reproduction and VADIterator comparison).
-- Remaining for full G4V/G5: 8 kHz handling if required, real silence/noise/speech recordings, mute/USB reconnect tests, upstream bridge into the Omni audio encoder and 40-case end-to-end replay.
+- Remaining for full G4V/G5: 8 kHz handling if required, real silence/noise/speech recordings, mute/USB reconnect tests and 40-case end-to-end replay. The Omni audio encoder bridge, utterance finalization and audio prompt/prefill path are now landed.
 
 ## Next sprint actions
 
-1. Complete the final Ventuno AArch64 107-test rerun after speech/SIMD changes and record it; keep G4/G3 CPU evidence current. Optimize AArch64 Q4/Q8 kernels separately (current scalar fallback preserves baseline; NEON experiment regressed and was reverted).
-2. Provide real matched recordings/speech fixtures; add playback device integration/ACL and signed waveform/SNR/intelligibility/cancellation-under-playback checks. Host synthetic synthesis estimate is now ~1.7× real-time after SIMD; Ventuno is ~0.13× and needs target SIMD/GPU/NPU work.
-3. Pin and offline-convert late G4V Silero VAD and G4W wake word weights after owner review; run G5 40-case end-to-end with recordings/event injection and separate raw model errors from guard interventions.
+1. Keep the 129-test Ventuno AArch64 suite current; implement and measure explicit performance-core placement for the fixed pool (optional affinity, fallback when unavailable) so target NEON speedups are reproducible without external `taskset`. Next optimize Q6_K and remaining AArch64 hotspots, then compare Vulkan/NPU.
+2. Provide real matched recordings/speech fixtures; add playback device integration/ACL and signed waveform/SNR/intelligibility/cancellation-under-playback checks. Host synthetic synthesis estimate is now ~1.7× real-time after x86 SIMD; Ventuno needs placement plus output-path optimization and GPU/NPU evaluation.
+3. Pin G4W wake-word weights after owner review; run G5 40-case end-to-end with recordings/event injection and separate raw model errors from guard interventions now that utterance finalization and audio prompt/prefill are landed.
 4. Request scoped `audio`, `render` and `fastrpc` permissions/identities only for the corresponding G3/G7 probes; compare scalar/NEON/SVE CPU, Adreno Vulkan compute and Hexagon HMX/HVX/QNN routes with explicit fallback and resource measurements.
 5. After G5–G7, connect read-only registry/sensors for G8 shadow operation and 72-hour soak, then obtain owner approval for the single bench-light G9 supervised pilot.
 
@@ -290,3 +318,5 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `fc63e41` `feat: add native Silero VAD model package` — pinned Silero v6.3 ONNX/GGUF, offline converter, native allocation-free 16 kHz inference, ONNX reference fixture and dual review sign-off.
 - `953c743` `feat: add streaming Silero VAD endpoint iterator` — official VADIterator hysteresis, min-silence and padded start/end coordinates with reset/overflow tests and Ventuno 116/116 verification.
 - `8174c0c` `feat: add LFM3 audio embedding prefill bridge` — shared token/embedding backbone path with bit-exact parity, rejection/cancellation tests and ARM64 filtered verification.
+- `d4c92318d6` `feat: add speech input utterance and Omni prompt` — bounded VAD endpoint assembly, exact LFM3-Omni audio ChatML prompt, single-projection `prefillAudio`, marker injection rejection and pinned Silero/Q4/Q8 tests.
+- `b62f5eea9b` `perf: optimize AArch64 quantized matvec kernels` — strict-order four-row/single-row NEON Q4_0/Q8_0 dots, wide-row characterization and Ventuno pinned performance-core benchmark evidence.
