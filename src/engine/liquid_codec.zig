@@ -105,6 +105,145 @@ test "LiquidCodec loader rejects missing, transposed, mixed, nonfinite and unbou
     try testing.expectError(error.NonFinite, loader.fixed("tfm.in_proj.bias", &.{1}));
 }
 
+const CodecReference = struct {
+    const known_codes: Codes12 = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
+    const Pcm = [3840]f32;
+
+    codes: Codes12,
+    frame_samples: [3]usize,
+    q4_0: Pcm,
+    q8_0: Pcm,
+
+    fn openFixture() !std.Io.File {
+        const io = testing.io;
+        const path = "tests/fixtures/lfm3-codec-ref.json";
+        const options: std.Io.Dir.OpenFileOptions = .{ .follow_symlinks = false };
+        const cwd = std.Io.Dir.cwd();
+        if (testing.environ.getPosix("HOME_PROJECT_ROOT")) |root| {
+            const dir = try cwd.openDir(io, root, .{});
+            defer dir.close(io);
+            return dir.openFile(io, path, options);
+        }
+        // A cached test run outside the checkout may resolve its own
+        // <root>/.zig-cache/o/<hash> layout, but not arbitrary ancestors.
+        return cwd.openFile(io, path, options) catch |err| switch (err) {
+            error.FileNotFound => {
+                var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const len = try std.process.executableDirPath(io, &buf);
+                const objects = std.fs.path.dirname(buf[0..len]) orelse return err;
+                const cache = std.fs.path.dirname(objects) orelse return err;
+                if (!std.mem.eql(u8, std.fs.path.basename(objects), "o") or
+                    !std.mem.eql(u8, std.fs.path.basename(cache), ".zig-cache")) return err;
+                const root = std.fs.path.dirname(cache) orelse return err;
+                const dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
+                defer dir.close(io);
+                return dir.openFile(io, path, options);
+            },
+            else => return err,
+        };
+    }
+
+    fn load() !std.json.Parsed(CodecReference) {
+        const io = testing.io;
+        const allocator = testing.allocator;
+        const file = try openFixture();
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size > 128 * 1024) return error.InvalidCodecFixture;
+        const bytes = try allocator.alloc(u8, @intCast(stat.size));
+        defer allocator.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.Truncated;
+        return std.json.parseFromSlice(CodecReference, allocator, bytes, .{});
+    }
+};
+
+const CodecParity = struct {
+    const Region = enum { first, second, tail, total };
+    const Sums = struct {
+        ref_sq: f64 = 0,
+        actual_sq: f64 = 0,
+        error_sq: f64 = 0,
+        dot: f64 = 0,
+    };
+
+    pcm: *const CodecReference.Pcm,
+    min_cosine: f64,
+    max_relative_l2: f64,
+
+    fn check(self: CodecParity, dtype: tensor.DataType, region: Region, sums: Sums) !void {
+        @setFloatMode(.strict);
+        try testing.expect(std.math.isFinite(sums.ref_sq) and sums.ref_sq > 0);
+        try testing.expect(std.math.isFinite(sums.actual_sq) and sums.actual_sq > 0);
+        const cosine = sums.dot / @sqrt(sums.ref_sq * sums.actual_sq);
+        const relative_l2 = @sqrt(sums.error_sq / sums.ref_sq);
+        std.debug.print("LiquidCodec {s}: cosine={d:.7} relative_l2={d:.7} region={s}\n", .{ @tagName(dtype), cosine, relative_l2, @tagName(region) });
+        if (dtype == .Q8_0 and region == .first) {
+            // This quiet onset has reference RMS 0.000901. Native RMSE is
+            // 0.000428 (relative L2 0.475), cosine 0.971 and RMS ratio 1.38.
+            const rms_ratio = @sqrt(sums.actual_sq / sums.ref_sq);
+            try testing.expect(cosine >= 0.95);
+            try testing.expect(rms_ratio >= 0.9 and rms_ratio <= 1.5);
+            try testing.expect(@sqrt(sums.error_sq / first_frame_samples) <= 0.0005);
+        } else {
+            try testing.expect(cosine >= self.min_cosine);
+            try testing.expect(relative_l2 <= self.max_relative_l2);
+        }
+    }
+};
+
+test "LiquidCodec pinned Q4 or Q8 known codes match llama.cpp GEN_WAV through flush" {
+    @setFloatMode(.strict);
+    const path = testing.environ.getPosix("HOME_LFM3_MMPROJ") orelse return error.SkipZigTest;
+    const reference = try CodecReference.load();
+    defer reference.deinit();
+    const ref = &reference.value;
+    try testing.expectEqual(CodecReference.known_codes, ref.codes);
+    try testing.expectEqual([3]usize{ 1440, 1920, 480 }, ref.frame_samples);
+    try testing.expect(!std.mem.eql(f32, &ref.q4_0, &ref.q8_0));
+
+    var model = try Model.init(testing.allocator, testing.io, path, .{});
+    defer model.deinit();
+    const dtype = model.input.weight.dtype;
+    // llama.cpp quantizes activations while the native path keeps f32.
+    const expected: CodecParity = switch (dtype) {
+        .Q4_0 => .{ .pcm = &ref.q4_0, .min_cosine = 0.99, .max_relative_l2 = 0.12 },
+        .Q8_0 => .{ .pcm = &ref.q8_0, .min_cosine = 0.995, .max_relative_l2 = 0.05 },
+        else => return error.UnexpectedQuantization,
+    };
+    var session = try Session.init(testing.allocator, &model);
+    defer session.deinit();
+    var pcm: CodecReference.Pcm = undefined;
+    const first = try session.decodeFrame(ref.codes, &pcm);
+    try testing.expectEqual(ref.frame_samples[0], first);
+    const second = try session.decodeFrame(ref.codes, pcm[first..]);
+    try testing.expectEqual(ref.frame_samples[1], second);
+    const tail = try session.flush(pcm[first + second ..]);
+    try testing.expectEqual(ref.frame_samples[2], tail);
+    try testing.expectEqual(pcm.len, first + second + tail);
+
+    var total: CodecParity.Sums = .{};
+    var start: usize = 0;
+    for ([_]CodecParity.Region{ .first, .second, .tail }, ref.frame_samples) |region, count| {
+        const end = start + count;
+        var sums: CodecParity.Sums = .{};
+        for (expected.pcm[start..end], pcm[start..end]) |r, a| {
+            const x: f64 = r;
+            const y: f64 = a;
+            sums.ref_sq += x * x;
+            sums.actual_sq += y * y;
+            sums.error_sq += (x - y) * (x - y);
+            sums.dot += x * y;
+        }
+        try expected.check(dtype, region, sums);
+        total.ref_sq += sums.ref_sq;
+        total.actual_sq += sums.actual_sq;
+        total.error_sq += sums.error_sq;
+        total.dot += sums.dot;
+        start = end;
+    }
+    try expected.check(dtype, .total, total);
+}
+
 test "LiquidCodec pinned mmproj: resume after rejected input, deterministic reset, flush and cancellation" {
     const path = testing.environ.getPosix("HOME_LFM3_MMPROJ") orelse return error.SkipZigTest;
     var model = try Model.init(testing.allocator, testing.io, path, .{});
@@ -113,7 +252,7 @@ test "LiquidCodec pinned mmproj: resume after rejected input, deterministic rese
     var session = try Session.init(counter.allocator(), &model);
     defer session.deinit();
     const allocations = counter.allocations;
-    const codes: Codes12 = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
+    const codes = CodecReference.known_codes;
     var original: [2 * samples_per_frame]f32 = undefined;
     var resumed: [2 * samples_per_frame]f32 = undefined;
     try testing.expectEqual(0, try session.flush(&.{}));

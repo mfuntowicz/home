@@ -1034,6 +1034,7 @@ pub fn build(b: *std.Build) void {
     engine_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
     engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-tokenizer-cases.json"));
     engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-audio-ref.json"));
+    engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-codec-ref.json"));
     engine_test_run.addFileInput(b.path("tests/fixtures/silero-vad-ref.json"));
     for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ", "HOME_SILERO_VAD" }) |key| {
         const path = b.graph.environ_map.get(key) orelse continue;
