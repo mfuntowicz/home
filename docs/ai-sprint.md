@@ -15,16 +15,16 @@ Source plan: `/mnt/c/Users/momo-/Downloads/Ventuno-Omni-Plan.md`
 
 | Gate | Status | Notes |
 | --- | --- | --- |
-| G0 — Reproducible inputs | in progress; engine foundation green, input selection partially blocked | Engine loader/CPU/voice/manifest landed. zztok license is author-owned (no blocker); LFM3 tokenizer support, redistribution review, llama.cpp flags and platform pins remain open. Wake word and Silero VAD are deferred to late G4W/G4V |
-| G1 — Direct speech feasibility | pending | Requires provisioned model pair, reference runner and frozen LFM3-Omni operator inventory; push-to-talk without wake/VAD |
-| G2 — Device authority | pending | Existing homed policy/resolver tests are baseline; voice submit boundary is now present |
-| G3 — Board and acoustics | pending | Ventuno probe facts recorded in source plan; CPU engine not yet run on board acoustics; PTT/recorded fixtures only |
-| G4 — Native text inference | pending | Requires G0/G1 and LFM3 tokenizer/template implementation |
+| G0 — Reproducible inputs | in progress; engine and tokenizer green, manifest metadata pending | Engine loader/CPU/voice/manifest plus vendored zztok LFM3 tokenizer support landed. License accepted as author-owned. Redistribution review, llama.cpp build flags/platform pins in `config/ai/g0-manifest.json` remain pending. Wake word and Silero VAD are deferred to late G4W/G4V |
+| G1 — Direct speech feasibility | partial (French text reference) | Q4_0 llama-server text proposals over 30 development rows: guarded 26/26, raw 11/26, p50 3.4 s / p95 5.0 s host. No audio speech feasibility run; development corpus recordings are not present |
+| G2 — Device authority | complete for simulator/kit contract | 40/40 companion-kit rows replayed with exact decisions, dispatches and replies; `voice-sim` CLI and 11 simulator tests; no physical adapter |
+| G3 — Board and acoustics | partial; ARM64 engine suite green | Host 97/97 and Ventuno AArch64 97/97 Q4_0 suite passed; board capability probe recorded; no microphone/acoustic capture or disconnected-boot run |
+| G4 — Native text inference | complete (host + ARM64) | Exact zztok tokenizer/template, Q4_0/Q8_0 LFM3 text prefill/decode, logits/token goldens, 1/2/4-thread parity and allocation-free session tests; Q4_0 suite 97/97 on host and Ventuno |
 | G4W — Wake-word model (late gate) | pending | Deferred from G0/G1; candidate openWakeWord `hey_jarvis_v0.1.onnx` + shared mel/embedding models; offline export only and CC BY-NC-SA weight review required |
 | G4V — Silero VAD model (late gate) | pending | Deferred from G0/G5; pin official Silero version/weights and native offline import |
-| G5 — Native speech input | pending | G4V Silero VAD + Omni preprocessing/audio encoder |
-| G6 — Native speech output | pending | Depth model + LiquidCodec |
-| G7 — Production backend selection | pending | CPU/Vulkan/NPU comparison |
+| G5 — Native speech input | partial; preprocessing/encoder green | Omni mel + causal audio encoder/projector pass Q8_0/Q4_0 pinned oracles; waits G4V VAD, real recordings and 40-case end-to-end replay |
+| G6 — Native speech output | partial; depth/codec engine green | Depth model and LiquidCodec match pinned tensor layouts and streaming ISTFT tests; playback wiring, real-time generation and intelligibility fixtures pending |
+| G7 — Production backend selection | pending; capability probe recorded | CPU/Vulkan/NPU comparison; board probe sees Vulkan ICDs and FastRPC devices but no `render`/`fastrpc` group membership |
 | G8 — Shadow operation | pending | Locked corpus + 72-hour soak |
 | G9 — Supervised pilot | pending | One named bench light |
 
@@ -159,15 +159,73 @@ The companion kit exists outside the repo at `/mnt/c/Users/momo-/Documents/ChatG
 - Target throughput is much lower than the host baseline and not yet optimized for AArch64. 6 threads is best for Q8_0 matvec; 8 threads is marginally best for the synthetic F32 matmul. Pool-fill overhead is still significant; profile CPU topology/power/clock/codegen before changing defaults. This is synthetic engine evidence only, not a model latency claim.
 - Blocking G3 completion: no provisioned model pair/reference replay, no wake/VAD fixtures, no microphone/acoustic capture run, and no disconnected-boot run. GPU/NPU package probes are already recorded in the source plan; QAIRT is not installed and Adreno Vulkan requires scoped `render` access.
 
+## G2 simulator and companion-kit replay (completed)
+
+- Added `src/voice_sim/sim.zig`, `src/voice_sim/main.zig`, `tests/g2_kit_test.zig`, `tests/fixtures/omni-kit/{home.json,cases.fr.jsonl}` and the `voice-sim` build step.
+- `Kit.replay()` executes all 40 development rows; `tests/g2_kit_test.zig` compares every serialized result and ordered adapter call against the independent kit oracle. It also covers reordered events, stale reads, wrong/foreign completions, revoke/move precedence, disconnected deadline expiry, crash/recovery idempotence, duplicate payload conflict, muted/playing/cancelled turns, malformed/duplicate tool calls and reserved aliases.
+- `~/.zig/latest/zig build test-voice -j1 --summary all` → **5/5 steps, 11/11 G2 kit tests passed, RC=0** (`voice_tests` cached green).
+- `python3 -B -m doctest tools/ai/omni_text_guard.py tools/ai/g1_text_reference.py` → RC=0.
+- `voice-sim --kit-dir DIR --out PATH` emits the bounded JSONL result stream; tests never touch a physical adapter or device.
+- Scope boundary: exact outcomes, zero unexpected dispatches and zero false successes are proven for the simulator contract, not for a physical home.
+
+## G1 French text reference (partial feasibility)
+
+Command used the pinned `/tmp/llama-pinned/build/bin/llama-server` (llama.cpp `8642541b`, build `b11960-8642541b2`) with the verified Q4_0 backbone/mmproj pair and `tools/ai/g1_text_reference.py` on FR01–FR30:
+
+- Ordinary rows FR01–FR26: **raw 11/26, resolved 12/26, guarded 26/26**, guarded wrong writes `[]`, request errors `[]`.
+- Injected rows FR27–FR30 (`move/revoke/cancel/deadline_before_commit`): 4 attempted, unscored as required by the runner.
+- Host wall latency per request: p50 **3.41 s**, p95 **5.01 s** (x86_64, 4 CPU threads, ctx 2048).
+- The runner exits 1 because raw ordinary proposals disagree on defaults, ambiguity, negation, quotation and forbidden clauses; `tools/ai/omni_text_guard.py` is therefore mandatory and produced no guarded write errors.
+- Not run: French audio→tool, text→French speech, matched speech recordings, 30-command audio feasibility, layer captures for every LFM3 stage. This is text-reference evidence only, not a G1 audio pass.
+
+## G4 native text inference (complete on host and ARM64)
+
+- Landed `src/engine/tokenizer.zig`, `ops.zig`, `quant.zig`, `lfm3_text.zig`; extended `kernels.zig`; vendored zztok under `vendor/zztok` with exact LFM3 tokenizer support.
+- Tests cover exact LFM3 ChatML rendering, JSON integer/float/exponent spelling, fingerprint rejection, pinned tokenizer JSON/compiled-image parity against llama.cpp goldens, Q4_0/Q8_0 greedy output goldens, prefill/decode state transitions, reset, cancellation, invalid-position/token rejection and Q4_0 tied Q6_K handling.
+- The addition of 1/2/4-thread parity compares all logits bit-for-bit across serial and worker-pool execution and verifies allocation/deallocation counters do not change after init.
+- Final cold-cache Q4_0 run: `HOME_LFM3_BACKBONE=...Q4_0.gguf HOME_LFM3_MMPROJ=...Q4_0.gguf HOME_LFM3_TOKENIZER=.../tokenizer.json ~/.zig/latest/zig build test-engine -j1 --cache-dir /tmp/home-cache-q4b --summary all` → **97/97 tests passed, RC=0**.
+- Q8_0 mmproj run (without backbone) → **95 pass, 2 skip**, including Q8_0 audio parity; Q4_0 full run includes the text goldens and thread parity.
+- Cross-compiled AArch64 test binary with the project build graph and ran it on Ventuno with the provisioned Q4_0 pair/tokenizer → **97/97 tests passed, RC=0** (374.27 s). The ARM64 run exercised text goldens, 1/2/4-thread bit-exact logits, tokenizer goldens, Q4_0 audio parity (identical cosine/relative L2 to host) and depth/codec tests. G4 target parity is therefore green.
+
+## G5 native speech input (preprocessing/encoder green)
+
+- Landed `src/engine/mel.zig` and `src/engine/lfm3_audio.zig`; added `tests/fixtures/lfm3-audio-ref.json` containing pinned llama.cpp `projected` embeddings for the 1600-sample `1010` WAV pattern and both Q8_0 and Q4_0 projector weights.
+- Front end checks 400-sample Hann framing, 160 hop, 128 Slaney bands, floored log10 features, overlap/right-pad finalization, frame count 9 for 1600 samples and `ceil(F/8)` encoder positions.
+- Pinned audio-encoder projection parity against llama.cpp (2 positions, 2048 dims; thresholds cosine ≥0.99, relative L2 ≤0.05):
+  - Q8_0: position 0 `cosine=0.9990207 rel_l2=0.0443529`; position 1 `cosine=0.9996146 rel_l2=0.0277614`.
+  - Q4_0: position 0 `cosine=0.9988362 rel_l2=0.0484895`; position 1 `cosine=0.9995857 rel_l2=0.0291924`.
+- The Q4_0 parity run passed as part of the 97/97 cold-cache host suite and again in the 97/97 Ventuno AArch64 run with identical metrics; the Q8_0 parity run passed 95/97 on host with 2 skipped text tests because no backbone was set.
+- Review trail: Kimi-K3.1 PASS after the shared RMSNorm/LayerNorm overflow fix; DeepSeek-1214 PASS after the Q8 oracle test, with Q4 parity added and measured as above.
+- Pending: G4V Silero VAD upstream, real speech recordings/40-case end-to-end replay and target acoustic checks. Synthetic parity is not speech-recognition quality evidence.
+
+## G6 native speech output (depth/codec engine green)
+
+- Landed `src/engine/lfm3_depth.zig` and `src/engine/liquid_codec.zig` plus exports/tests in `src/engine/root.zig`.
+- Depth model validates Q4_0/Q8_0/F32 weights, preallocates scratch, performs MaskGIT logits/feedback with codebook-specific masks and EOS handling, bidirectional LFM attention and cancels through the worker pool; hot paths allocate nothing.
+- LiquidCodec validates 100 codec tensors and 43 depth tensors against the pinned mmproj, implements FSQ lookup/feedback, 8-layer LFM3 decoder, nearest-exact upsample, exp/polar synthesis, 1280-point IRFFT, Hann overlap-add/envelope and streaming output lengths (1440/1920/480), padding trim, reset and cancellation.
+- Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS** after checking tensor names/shapes/dtypes, FSQ/MaskGIT indexing, NEOX RoPE split-half layout, GQA mapping, KV window, short-conv state and mtmd ISTFT semantics.
+- Depth/codec tests passed in both the host and Ventuno AArch64 97/97 Q4_0 runs.
+- Pending: playback wiring, known-code/real-time generation against speech fixtures, waveform SNR/intelligibility and cancellation-under-playback tests required by the full G6 exit gate.
+
+## G3/G7 Ventuno target probe update
+
+- Read-only SSH probe as `mfuntowicz` on `ventuno-01` (Linux 6.8.0 aarch64, 8 CPUs, Zig 0.17.1): user groups are `sudo`, `users`, `systemd-journal`; **not** `render` or `fastrpc`.
+- `/usr/share/vulkan/icd.d` contains `lvp`, `freedreno`, `panfrost`, `asahi`, `broadcom`, `gfxstream`, `intel`, `nouveau`, `radeon` and `virtio` ICD manifests; QAIRT/QNN is not installed.
+- `/dev/fastrpc-cdsp` and `/dev/fastrpc-cdsp-secure` exist under group `fastrpc`; the current board identity has no group access, so NPU FastRPC transport needs an explicit scoped service/group setup before G7 probes.
+- Q4_0 backbone/mmproj and tokenizer were copied out-of-band to the board's `~/.local/share/home/ai-models/lfm3-omni` for target verification; the model store is immutable and never downloaded at runtime.
+- The ARM64 engine test binary was cross-compiled with the project build graph and run on the board with the Q4_0 pair/tokenizer: **97/97 tests passed, RC=0** (`All 97 tests passed`, 374.27 s). This included LFM3 text goldens/thread parity, tokenizer goldens, mel/audio parity, depth/codec tests and manifest/GGUF checks. No microphone/acoustic capture or disconnected-boot run has been performed.
+
 ## Next sprint actions
 
-1. Provision the Q8_0/Q4_0 GGUF pair and a pinned llama.cpp reference runner for G1; record build flags and per-layer reference fixtures.
-2. Audit the G1 operator inventory above against actual GGUF tensor names/shapes and add scalar operator fixtures before any kernel implementation; freeze the minimum set.
-3. Extend zztok for the pinned LFM3 tokenizer fixture (author-owned, no license blocker); verify bit-identical IDs/decode against Hugging Face reference and llama.cpp.
-4. Run G1 direct speech feasibility (30 development commands) with push-to-talk/recorded fixtures, then G2 device-authority hardening and G3 board/acoustics.
-5. After G4, implement late G4W wake word using the found `hey_jarvis_v0.1` assets (subject to owner review of CC BY-NC-SA 4.0 weights) and G4V Silero VAD conversion; only then enable always-on wake/VAD gating.
+1. Complete ARM64 engine parity and per-stage CPU baselines on Ventuno; rerun the Q4_0 suite to 97/97 on target and record it before closing G4/G3 CPU evidence.
+2. Provide real matched recordings/speech output fixtures; add G6 playback wiring and signed waveform/SNR/intelligibility and cancellation-under-playback checks.
+3. Pin and offline-convert late G4V Silero VAD and G4W wake word weights after owner review; run G5 40-case end-to-end with recordings/event injection and separate raw model errors from guard interventions.
+4. Request scoped `render`/FastRPC permissions only for G7 probes; compare scalar/NEON/SVE CPU, Adreno Vulkan compute and Hexagon HMX/HVX/QNN routes with explicit fallback and resource measurements.
+5. After G5–G7, connect read-only registry/sensors for G8 shadow operation and 72-hour soak, then obtain owner approval for the single bench-light G9 supervised pilot.
 
 ## Commit log
 
 - `f380deb` `feat: add native inference engine foundation` — G0 engine/tensor/GGUF, CPU arena/pool/kernels/bench, voice boundary and manifest, dual-review fixes, sprint evidence.
 - `578b946` `docs: defer wake/VAD gates and inventory LFM3 operators` — defer wake/Silero to late G4W/G4V, remove zztok license blocker, pin `hey_jarvis_v0.1` candidate, freeze LFM3-Omni operator inventory, update manifest/tests.
+- `f4097af` `feat: add native LFM3 engine paths and G2 simulator` — tokenizer/ops/quant, LFM3 text/audio/depth/LiquidCodec, Q4/Q8 fixtures and thread parity, G1 text runner/guard, G2 40-case simulator, vendored zztok.
+- `30f32fd` `chore: include zztok golden corpus fixture` — upstream differential corpus fixture for the vendored tokenizer.
