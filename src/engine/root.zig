@@ -14,6 +14,8 @@ pub const liquid_codec = @import("liquid_codec.zig");
 pub const lfm3_speech = @import("lfm3_speech.zig");
 pub const silero_vad = @import("silero_vad.zig");
 pub const vad_stream = @import("vad_stream.zig");
+pub const utterance = @import("utterance.zig");
+pub const omni_prompt = @import("omni_prompt.zig");
 pub const manifest = @import("manifest.zig");
 
 test {
@@ -33,5 +35,7 @@ test {
     _ = lfm3_speech;
     _ = silero_vad;
     _ = vad_stream;
+    _ = utterance;
+    _ = omni_prompt;
     _ = manifest;
 }

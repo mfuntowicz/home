@@ -178,6 +178,83 @@ test "LFM3 pinned backbone embedding prefill matches tokens, preserves rejected 
     try testing.expectEqual(deallocations, counter.deallocations);
 }
 
+test "LFM3 pinned backbone audio span prefill matches three calls and rejects the whole turn before mutation" {
+    const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var model = try Model.init(allocator, testing.io, path, .{});
+    defer model.deinit();
+    const workers = @import("threadpool.zig");
+    var pool: workers.Pool = undefined;
+    try pool.init(testing.io, 4);
+    defer pool.deinit();
+    const prompt = [_]u32{ 124894, 125009 };
+    const prefix = prompt[1..];
+    const suffix = [_]u32{ 125010, 22 };
+    var rows: [2 * width]f32 = undefined;
+    for (&rows, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 17)) / 16 - 0.5;
+    var counter = testing.FailingAllocator.init(allocator, .{});
+    var session = try Session.init(counter.allocator(), &model, prompt.len + 2 + suffix.len);
+    defer session.deinit();
+    session.exec.pool = &pool;
+    const logits = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(logits);
+    const expected = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(expected);
+    const allocations = counter.allocations;
+
+    try session.prefill(prompt[0..1], logits);
+    @memcpy(expected, logits);
+    try testing.expectError(error.EmptyPrompt, session.prefillAudio(&.{}, &rows, &suffix, logits));
+    try testing.expectError(error.EmptyPrompt, session.prefillAudio(prefix, &.{}, &suffix, logits));
+    try testing.expectError(error.EmptyPrompt, session.prefillAudio(prefix, &rows, &.{}, logits));
+    try testing.expectError(error.SequenceTooLong, session.prefillAudio(&prompt, &rows, &suffix, logits));
+    try testing.expectError(error.InvalidToken, session.prefillAudio(&.{vocab_size}, &rows, &suffix, logits));
+    try testing.expectError(error.InvalidToken, session.prefillAudio(prefix, &rows, &.{ suffix[0], vocab_size }, logits));
+    try testing.expectError(error.InvalidShape, session.prefillAudio(prefix, rows[1..], &suffix, logits));
+    try testing.expectError(error.InvalidShape, session.prefillAudio(prefix, &rows, &suffix, logits[1..]));
+    try testing.expectError(error.AliasedOutput, session.prefillAudio(prefix, &rows, &suffix, session.storage[0..vocab_size]));
+    for ([_][]const f32{ logits, session.storage, &session.scratch.hidden, model.output_norm }) |alias| {
+        const ids: []const u32 = @ptrCast(alias[0..1]);
+        try testing.expectError(error.AliasedOutput, session.prefillAudio(ids, &rows, &suffix, logits));
+        try testing.expectError(error.AliasedOutput, session.prefillAudio(prefix, &rows, ids, logits));
+        try testing.expectError(error.AliasedOutput, session.prefillAudio(prefix, alias[0..width], &suffix, logits));
+    }
+    const last = rows[rows.len - 1];
+    rows[rows.len - 1] = std.math.inf(f32);
+    try testing.expectError(error.NonFinite, session.prefillAudio(prefix, &rows, &suffix, logits));
+    rows[rows.len - 1] = last;
+    try testing.expectEqual(1, session.next_position);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(logits));
+
+    // Continue the rejected prefix; compare with a fresh three-projection turn.
+    try session.prefillAudio(prefix, &rows, &suffix, logits);
+    try testing.expectEqual(session.max_seq, session.next_position);
+    session.reset();
+    try session.prefill(&prompt, expected);
+    try session.prefillEmbeddings(&rows, expected);
+    try session.prefill(&suffix, expected);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(logits));
+
+    // A finite but overflowing second row fails *after* token and audio steps.
+    session.reset();
+    rows[rows.len - 1] = std.math.floatMax(f32);
+    try testing.expectError(error.NonFinite, session.prefillAudio(prefix, &rows, &suffix, logits));
+    try testing.expectEqual(0, session.next_position);
+    try testing.expect(std.mem.allEqual(f32, session.storage, 0));
+    try testing.expect(std.mem.allEqual(f32, logits, 0));
+    rows[rows.len - 1] = last;
+    try session.prefill(prompt[0..1], logits);
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    session.exec.cancel = &cancel;
+    try testing.expectError(error.Cancelled, session.prefillAudio(prefix, &rows, &suffix, logits));
+    try testing.expectEqual(0, session.next_position);
+    try testing.expect(std.mem.allEqual(f32, session.storage, 0));
+    try testing.expect(std.mem.allEqual(f32, logits, 0));
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(0, counter.deallocations);
+}
+
 test "LFM3 full attention uses split halves, full frequency spacing and a masked tail" {
     var phases: [pairs]ops.Rope.Phase = undefined;
     var head: [head_dim]f32 = @splat(0);
@@ -574,43 +651,56 @@ pub const Session = struct {
     /// Invalid requests preserve the prefix and logits. On execution failure
     /// (including cancellation) reset the turn and wipe logits after jobs drain.
     pub fn prefill(self: *Session, tokens: []const u32, logits_out: []f32) Error!void {
-        try self.checkPrefill(tokens.len, logits_out);
-        for (tokens) |id| if (id >= vocab_size) return error.InvalidToken;
-        try disjoint(logits_out, std.mem.sliceAsBytes(tokens));
-
-        errdefer self.abortPrefill(logits_out);
-        for (tokens) |id| try self.step(id);
-        try self.projectLogits(logits_out);
+        return self.prefillParts(tokens, &.{}, &.{}, logits_out);
     }
 
     /// Append consecutive, row-major 2048-wide embeddings (e.g. audio positions)
     /// with the same position, logits and failure semantics as token prefill.
     pub fn prefillEmbeddings(self: *Session, embeddings: []const f32, logits_out: []f32) Error!void {
-        if (embeddings.len % width != 0) return error.InvalidShape;
-        const count = embeddings.len / width;
-        try self.checkPrefill(count, logits_out);
-        try disjoint(logits_out, std.mem.sliceAsBytes(embeddings));
-        try self.checkExternal(embeddings);
-        for (embeddings) |value| if (!std.math.isFinite(value)) return error.NonFinite;
-
-        errdefer self.abortPrefill(logits_out);
-        for (0..count) |i| {
-            if (self.exec.cancel) |cancel| try cancel.check();
-            @memcpy(&self.scratch.hidden, embeddings[i * width ..][0..width]);
-            try self.stepEmbedding();
-        }
-        try self.projectLogits(logits_out);
+        return self.prefillParts(&.{}, embeddings, &.{}, logits_out);
     }
 
-    fn checkPrefill(self: *const Session, count: usize, logits_out: []f32) Error!void {
+    /// Append three nonempty spans in order. The caller supplies any media
+    /// markers in the token spans. Validate the entire request before the first
+    /// step, and project only the final suffix token, with prefill's rollback.
+    pub fn prefillAudio(self: *Session, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
+        if (prefix.len == 0 or embeddings.len == 0 or suffix.len == 0) return error.EmptyPrompt;
+        return self.prefillParts(prefix, embeddings, suffix, logits_out);
+    }
+
+    fn prefillParts(self: *Session, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
+        if (embeddings.len % width != 0) return error.InvalidShape;
+        const rows = embeddings.len / width;
+        const count = prefix.len +| rows +| suffix.len;
         if (count == 0) return error.EmptyPrompt;
         if (count > self.max_seq - self.next_position) return error.SequenceTooLong;
         if (logits_out.len != vocab_size) return error.InvalidShape;
         try self.checkExternal(logits_out);
+        for ([_][]const u32{ prefix, suffix }) |tokens| {
+            if (tokens.len == 0) continue;
+            try disjoint(logits_out, std.mem.sliceAsBytes(tokens));
+            try self.checkExternal(@ptrCast(tokens));
+            for (tokens) |id| if (id >= vocab_size) return error.InvalidToken;
+        }
+        if (rows != 0) {
+            try disjoint(logits_out, std.mem.sliceAsBytes(embeddings));
+            try self.checkExternal(embeddings);
+            for (embeddings) |value| if (!std.math.isFinite(value)) return error.NonFinite;
+        }
+
+        errdefer self.abortPrefill(logits_out);
+        for (prefix) |id| try self.step(id);
+        for (0..rows) |i| {
+            if (self.exec.cancel) |cancel| try cancel.check();
+            @memcpy(&self.scratch.hidden, embeddings[i * width ..][0..width]);
+            try self.stepEmbedding();
+        }
+        for (suffix) |id| try self.step(id);
+        try self.projectLogits(logits_out);
     }
 
     fn checkExternal(self: *const Session, values: []const f32) Error!void {
-        // disjoint only compares addresses, including for read-only embeddings.
+        // Address checks only, including for read-only token and audio inputs.
         const buffer = @constCast(values);
         try disjoint(buffer, std.mem.asBytes(self));
         try disjoint(buffer, std.mem.sliceAsBytes(self.storage));

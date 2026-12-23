@@ -145,11 +145,16 @@ pub const Tokenizer = struct {
     }
 };
 
+pub const vision_start = "<|vision_start|>";
+pub const vision_end = "<|vision_end|>";
+
 pub const Prompt = struct {
     system: []const u8 = "",
     user: []const u8,
     /// A JSON array of function schemas, either bare or under `function`.
     tools_json: ?[]const u8 = null,
+    /// Reserve one gap for projected LFM3-Omni audio rows before user text.
+    audio: bool = false,
 };
 
 /// The one-turn, enable_thinking=false subset of the pinned chat template.
@@ -158,7 +163,7 @@ pub fn renderPrompt(buffer: []u8, prompt: Prompt) Error![]const u8 {
     if (prompt.system.len > max_prompt_bytes or prompt.user.len > max_prompt_bytes) return error.InputTooLong;
     for ([_][]const u8{ prompt.system, prompt.user }) |text| {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
-        if (hasRoleMarker(text)) return error.InvalidPrompt;
+        if (hasPromptMarker(text)) return error.InvalidPrompt;
     }
     var writer = std.Io.Writer.fixed(buffer[0..@min(buffer.len, max_prompt_bytes)]);
     writePrompt(&writer, prompt) catch |err| switch (err) {
@@ -168,8 +173,12 @@ pub fn renderPrompt(buffer: []u8, prompt: Prompt) Error![]const u8 {
     return writer.buffered();
 }
 
-fn hasRoleMarker(text: []const u8) bool {
-    for ([_][]const u8{ "<|im_start|>", "<|im_end|>", "<|startoftext|>", "<|endoftext|>" }) |marker| {
+fn hasPromptMarker(text: []const u8) bool {
+    // Reserve the added-token namespace, including the numbered image tiles.
+    if (std.mem.find(u8, text, "<|")) |start| {
+        if (std.mem.find(u8, text[start + 2 ..], "|>") != null) return true;
+    }
+    for ([_][]const u8{ "<image>", "<tools>", "</tools>", "<tool_response>", "</tool_response>" }) |marker| {
         if (std.mem.find(u8, text, marker) != null) return true;
     }
     return false;
@@ -185,6 +194,7 @@ fn writePrompt(w: *std.Io.Writer, prompt: Prompt) !void {
     const has_tools = if (prompt.tools_json) |json| try writeTools(w, json, has_system) else false;
     if (has_system or has_tools) try w.writeAll("<|im_end|>\n");
     try w.writeAll("<|im_start|>user\n");
+    if (prompt.audio) try w.writeAll(vision_start ++ vision_end);
     try w.writeAll(prompt.user);
     try w.writeAll("<|im_end|>\n<|im_start|>assistant\n<think></think>");
 }
@@ -239,8 +249,7 @@ fn writeTools(w: *std.Io.Writer, json: []const u8, has_system: bool) !bool {
 const SchemaError = std.Io.Writer.Error || error{InvalidToolSchema};
 
 fn writeSchemaString(w: *std.Io.Writer, value: []const u8) SchemaError!void {
-    if (hasRoleMarker(value) or std.mem.find(u8, value, "</tools>") != null or
-        std.mem.find(u8, value, "<tools>") != null) return error.InvalidToolSchema;
+    if (hasPromptMarker(value)) return error.InvalidToolSchema;
     try std.json.Stringify.value(value, .{}, w);
 }
 
