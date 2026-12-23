@@ -80,6 +80,7 @@ const Fault = enum {
     timeout,
     @"unreachable",
     tls_handshake_failed,
+    unsupported_transport,
     malformed_frame,
     wrong_txid,
     wrong_question_name,
@@ -195,7 +196,7 @@ const ScriptedTransport = struct {
     }
 
     fn queryBytes(request: *const upstream.ExchangeRequest) upstream.TransportError![]const u8 {
-        if (request.transport == .udp) return request.payload;
+        if (!request.transport.isFramed()) return request.payload;
         if (request.payload.len < wire.tcp_length_prefix_len) return error.MalformedFrame;
         const prefix: [2]u8 = request.payload[0..2].*;
         const declared = wire.tcpLengthFromPrefix(prefix);
@@ -207,7 +208,7 @@ const ScriptedTransport = struct {
     }
 
     fn writeMalformed(request: *const upstream.ExchangeRequest, out: []u8) upstream.TransportError!usize {
-        if (request.transport == .udp) {
+        if (!request.transport.isFramed()) {
             if (out.len < 3) return error.ResponseTooLarge;
             out[0] = 1;
             out[1] = 2;
@@ -241,7 +242,7 @@ const ScriptedTransport = struct {
         info.received_at_ms = null;
         info.truncated_by_buffer = false;
 
-        if (request.transport == .tls) {
+        if (request.transport.isEncrypted()) {
             const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
             try self.tls_peer.verify(identity);
         }
@@ -256,6 +257,7 @@ const ScriptedTransport = struct {
                 return error.Unreachable;
             },
             .tls_handshake_failed => return error.TlsHandshakeFailed,
+            .unsupported_transport => return error.UnsupportedTransport,
             .response_too_large => return error.ResponseTooLarge,
             .cancel_and_timeout => {
                 if (self.cancel_flag) |flag| flag.store(true, .release);
@@ -388,7 +390,7 @@ const ScriptedTransport = struct {
         if (step.fault == .not_response) response.header.setQr(false);
         if (truncated) response.header.setTc(true);
 
-        const encoded_len = if (request.transport == .udp) blk: {
+        const encoded_len = if (!request.transport.isFramed()) blk: {
             break :blk wire.encodeMessageInto(&response, out) catch |err| switch (err) {
                 error.NoSpace, error.MessageTooLarge => return error.ResponseTooLarge,
                 else => return error.TransportFailure,
@@ -403,7 +405,7 @@ const ScriptedTransport = struct {
         };
 
         if (step.fault == .multiple_question) {
-            const offset: usize = if (request.transport == .udp) 0 else wire.tcp_length_prefix_len;
+            const offset: usize = if (request.transport.isFramed()) wire.tcp_length_prefix_len else 0;
             out[offset + 4] = 0;
             out[offset + 5] = 2;
         }
@@ -919,6 +921,227 @@ test "N08 TLS trust and hostname failures never downgrade to cleartext" {
         try expectReject(error.CleartextDowngradeDenied, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
         try expectNoSends(&rig);
     }
+}
+
+fn encryptedServer(transport: types.Transport) upstream.ServerConfig {
+    const port: u16 = if (transport == .doh) 443 else 853;
+    var server = makeTlsServer(4, 10, v4(203, 0, 113, 53), port, "dns.test", "test-root");
+    server.endpoint.transport = transport;
+    return server;
+}
+
+test "N08 DoH carries raw DNS and DoQ frames each query and response" {
+    for ([_]types.Transport{ .doh, .doq }) |transport| {
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.scripted.addStep(.{});
+        const primary = encryptedServer(transport);
+        const request = basicRequest(10, &primary, "www.example.com.");
+        const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
+        const sent = &rig.scripted.recorded[0];
+        try testing.expectEqual(transport, sent.transport);
+        try testing.expectEqual(transport, response.transport);
+        try testing.expectEqual(upstream.ResponseClass.answer, response.responseClass());
+        const offset: usize = if (transport == .doh) 0 else 2;
+        if (transport == .doq) {
+            try testing.expectEqual(sent.payload_len - 2, @as(usize, be16(sent.payload(), 0)));
+            try testing.expectEqual(response.wire.len, @as(usize, be16(&rig.out, 0)));
+        }
+        try testing.expectEqual(sent.txid, be16(sent.payload(), offset));
+        try testing.expectEqual(sent.txid, be16(&rig.out, offset));
+        try testing.expectEqual(sent.txid, be16(response.wire, 0));
+        try testing.expect(response.wire.ptr == rig.out[offset..].ptr);
+    }
+}
+
+test "N08 encrypted candidates require an explicit bootstrap and identity; DoH rejects unsafe request targets" {
+    for ([_]types.Transport{ .doh, .doq }) |transport| {
+        var server = encryptedServer(transport);
+        try upstream.validateEndpoint(&server.endpoint, .{});
+        server.endpoint.bootstrap.address = null;
+        try testing.expectError(error.MissingBootstrap, upstream.validateEndpoint(&server.endpoint, .{}));
+        server.endpoint.bootstrap.address = v4(203, 0, 113, 53);
+        server.endpoint.tls.?.server_name = "bad\r\nHost: attacker.test";
+        try testing.expectError(error.InvalidTlsIdentity, upstream.validateEndpoint(&server.endpoint, .{}));
+        server.endpoint.tls = null;
+        try testing.expectError(error.InvalidTlsIdentity, upstream.validateEndpoint(&server.endpoint, .{}));
+    }
+
+    var primary = encryptedServer(.doh);
+    const tail: [128]u8 = @splat('a');
+    const long_path = "/" ++ tail;
+    for ([_][]const u8{ "/", "/custom?dns=1", long_path[0..128] }) |path| {
+        primary.endpoint.http_path = path;
+        try upstream.validateEndpoint(&primary.endpoint, .{});
+    }
+    var rig = TestRig{};
+    rig.init(1000);
+    const request = basicRequest(10, &primary, "www.example.com.");
+    for ([_][]const u8{ "", "dns-query", "/a b", "/\t", "/\r\nHost:x", "/\x00", "/\x7f", "/\x80", long_path[0..] }) |path| {
+        primary.endpoint.http_path = path;
+        try expectReject(error.InvalidEndpoint, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    }
+    try expectNoSends(&rig);
+}
+
+test "N08 encrypted failures cannot switch to plaintext or trigger UDP truncation fallback" {
+    for ([_]types.Transport{ .doh, .doq }) |transport| {
+        var primary = encryptedServer(transport);
+        var request = basicRequest(10, &primary, "www.example.com.");
+        var rig = TestRig{};
+        rig.init(1000);
+        var backup = publicUdpServer(5, 10);
+        backup.authorized_failover = true;
+        const targets = [_]*const upstream.ServerConfig{&backup};
+        request.failover = &targets;
+        for ([_]types.Transport{ .udp, .tcp }) |cleartext| {
+            backup.endpoint.transport = cleartext;
+            try expectReject(error.CleartextDowngradeDenied, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        }
+        try expectNoSends(&rig);
+        request.failover = &.{};
+        primary.endpoint.tls.?.server_name = "wrong.test";
+        rig.scripted.addStep(.{});
+        try expectReject(error.TlsHostnameMismatch, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        primary.endpoint.tls.?.server_name = "dns.test";
+        primary.endpoint.tls.?.trust_anchor_id = "untrusted";
+        rig.scripted.addStep(.{});
+        try expectReject(error.TlsTrustFailed, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        primary.endpoint.tls.?.trust_anchor_id = "test-root";
+        rig.resolver.limits.max_attempts_per_server = 1;
+        rig.scripted.addStep(.{ .fault = .tcp_truncated_flag });
+        try expectReject(error.TruncatedTcpResponse, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        try testing.expectEqual(@as(usize, 3), rig.scripted.recorded_count);
+        for (rig.scripted.recorded[0..3]) |*sent| try testing.expectEqual(transport, sent.transport);
+    }
+}
+
+test "N08 DoH to DoT failover reframes the same question with a fresh transaction ID" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 1;
+    rig.scripted.addStep(.{ .fault = .wrong_txid });
+    rig.scripted.addStep(.{});
+    const primary = encryptedServer(.doh);
+    var backup = makeTlsServer(5, 10, v4(203, 0, 113, 54), 853, "dns.test", "test-root");
+    backup.authorized_failover = true;
+    var request = basicRequest(10, &primary, "www.example.com.");
+    request.failover = &.{&backup};
+    const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
+    try testing.expectEqual(types.Transport.tls, response.transport);
+    try testing.expectEqual(@as(u8, 2), response.attempts);
+    const first = rig.scripted.recorded[0].payload();
+    const second = rig.scripted.recorded[1].payload();
+    try testing.expectEqual(first.len, @as(usize, be16(second, 0)));
+    try testing.expect(be16(first, 0) != be16(second, 2));
+    try testing.expectEqualSlices(u8, first[2..], second[4..]);
+}
+
+test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute transport" {
+    var rig = TestRig{};
+    rig.init(1000);
+    const primary = encryptedServer(.doq);
+    const request = basicRequest(10, &primary, "www.example.com.");
+    rig.scripted.addStep(.{ .fault = .unsupported_transport });
+    try expectReject(error.UnsupportedTransport, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+    try testing.expectEqual(upstream.FailureClass.configuration, upstream.classifyFailure(error.UnsupportedTransport));
+    try testing.expectEqual(types.ResponseCode.servfail, upstream.serverResultForFailure(error.UnsupportedTransport));
+
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    const sent = &rig.scripted.recorded[0];
+    var info: upstream.ResponseInfo = .{};
+    try testing.expectError(error.UnsupportedTransport, system.exchange(&.{
+        .endpoint = primary.endpoint,
+        .transport = .doq,
+        .payload = sent.payload(),
+        .txid = sent.txid,
+        .source_port = sent.source_port,
+        .started_at_ms = sent.started_at_ms,
+        .deadline_ms = sent.deadline_ms,
+        .timeout_ms = sent.timeout_ms,
+    }, &rig.out, &info));
+}
+
+const doh_head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n";
+const doh_body = "\x20\x01\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00";
+
+test "N08 DoH accepts bounded fixed, chunked and close-delimited DNS bodies" {
+    const responses = [_][]const u8{
+        "HTTP/1.1 200 OK\r\ncOnTeNt-TyPe:\tApplication/DNS-Message; charset=\"binary\"\r\ncontent-length: 12\r\n\r\n" ++ doh_body,
+        doh_head ++ "Transfer-Encoding: Chunked\r\n\r\n2;tag=1\r\n" ++ doh_body[0..2] ++ "\r\nA\r\n" ++ doh_body[2..] ++ "\r\n0\r\nX-Trace: ok\r\n\r\n",
+        doh_head ++ "Connection: close\r\n\r\n" ++ doh_body,
+    };
+    for (responses) |bytes| {
+        var reader = std.Io.Reader.fixed(bytes);
+        var out: [doh_body.len]u8 = undefined;
+        const n = try upstream.readDohResponse(&reader, &out);
+        try testing.expectEqualSlices(u8, doh_body, out[0..n]);
+    }
+}
+
+test "N08 DoH rejects redirects, unsafe headers, ambiguous lengths and incomplete bodies" {
+    const invalid = [_][]const u8{
+        "HTTP/1.1 302 Found\r\nLocation: https://other.test/\r\nContent-Type: application/dns-message\r\n\r\n" ++ doh_body,
+        "HTTP/1.1 200 OK\r\n\r\n" ++ doh_body,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message-bad\r\n\r\n" ++ doh_body,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message; p=\"bad\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Type: application/dns-message\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Encoding: gzip\r\n\r\n" ++ doh_body,
+        doh_head ++ "Bad Name: value\r\n\r\n" ++ doh_body,
+        doh_head ++ "X-Header: bad\x00value\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Length: 1_2\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Length: 12\r\nContent-Length: 12\r\n\r\n" ++ doh_body,
+        doh_head ++ "Transfer-Encoding: chunked\r\nContent-Length: 12\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Length: 13\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Length: 12\r\n\r\n" ++ doh_body ++ "x",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\nC\r\n" ++ doh_body ++ "\r\n",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\nC\r\n" ++ doh_body ++ "\n0\r\n\r\n",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\nC\r\n" ++ doh_body ++ "\r\n0\r\nContent-Length: 12\r\n\r\n",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\n+C\r\n" ++ doh_body ++ "\r\n0\r\n\r\n",
+        doh_head ++ "\r\n" ++ doh_body[0..11],
+    };
+    for (invalid) |bytes| {
+        var reader = std.Io.Reader.fixed(bytes);
+        var out: [64]u8 = undefined;
+        try testing.expectError(error.MalformedFrame, upstream.readDohResponse(&reader, &out));
+    }
+}
+
+test "F01 DoH bounds metadata, individual lines, decoded chunks and close-delimited data" {
+    const value: [1024]u8 = @splat('a');
+    const field = "X: " ++ value ++ "\r\n";
+    const fields = field ++ field ++ field ++ field;
+    const seven_fields = fields ++ field ++ field ++ field;
+    const fill: [8192 - doh_head.len - seven_fields.len - "X: \r\n".len]u8 = @splat('a');
+    const oversize = [_][]const u8{
+        doh_head ++ "X: " ++ value ++ value ++ "\r\n\r\n" ++ doh_body,
+        doh_head ++ fields ++ fields ++ "\r\n" ++ doh_body,
+        // The last header exhausts the budget exactly, before the empty line.
+        doh_head ++ seven_fields ++ "X: " ++ fill ++ "\r\n\r\n" ++ doh_body,
+        doh_head ++ "Content-Length: 65536\r\n\r\n",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFF\r\n",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\nC\r\n" ++ doh_body ++ "\r\n1\r\nx\r\n0\r\n\r\n",
+        doh_head ++ "\r\n" ++ doh_body ++ "x",
+    };
+    for (oversize) |bytes| {
+        var reader = std.Io.Reader.fixed(bytes);
+        var out: [doh_body.len]u8 = undefined;
+        try testing.expectError(error.ResponseTooLarge, upstream.readDohResponse(&reader, &out));
+    }
+}
+
+test "F01 close-delimited DoH never exceeds the DNS wire limit even with spare output capacity" {
+    const maximum: [wire.max_message_len]u8 = @splat(0);
+    const response = doh_head ++ "\r\n" ++ maximum ++ "x";
+    var out: [wire.max_message_len + 1]u8 = undefined;
+    var exact = std.Io.Reader.fixed(response[0 .. response.len - 1]);
+    try testing.expectEqual(wire.max_message_len, try upstream.readDohResponse(&exact, &out));
+    var over = std.Io.Reader.fixed(response[0..]);
+    try testing.expectError(error.ResponseTooLarge, upstream.readDohResponse(&over, &out));
 }
 
 test "N08 explicit public TCP uses length-prefixed framing" {

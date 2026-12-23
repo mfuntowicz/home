@@ -724,6 +724,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "wire", .module = dnsd_wire },
     });
     const dnsd_config = createDnsdModule(b, "dnsd/src/config.zig", target, optimize, &.{
+        .{ .name = "upstream", .module = dnsd_upstream },
         .{ .name = "routes", .module = dnsd_routes },
         .{ .name = "blocklist", .module = dnsd_blocklist },
         .{ .name = "policy", .module = dnsd_policy },
@@ -732,6 +733,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "types", .module = dnsd_types },
     });
     const dnsd_server = createDnsdModule(b, "dnsd/src/server.zig", target, optimize, &.{
+        .{ .name = "upstream", .module = dnsd_upstream },
         .{ .name = "types", .module = dnsd_types },
         .{ .name = "wire", .module = dnsd_wire },
         .{ .name = "routes", .module = dnsd_routes },
@@ -760,6 +762,7 @@ pub fn build(b: *std.Build) void {
 
     const dnsd_main_imports = [_]DnsdImport{
         .{ .name = "server", .module = dnsd_server },
+        .{ .name = "upstream", .module = dnsd_upstream },
         .{ .name = "routes", .module = dnsd_routes },
         .{ .name = "policy", .module = dnsd_policy },
         .{ .name = "blocklist", .module = dnsd_blocklist },

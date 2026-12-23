@@ -8,6 +8,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const server = @import("server");
+const upstream = @import("upstream");
 const routes = @import("routes");
 const policy = @import("policy");
 const blocklist = @import("blocklist");
@@ -144,6 +145,13 @@ fn parseEndpoint(value: std.json.Value) !routes.Endpoint {
     const address = routes.IpAddress.parse(address_text) catch return error.InvalidEndpoint;
     const port = if (field(obj, "port")) |port_value| try parseU16(port_value, "port") else routes.default_dns_port;
     return .{ .address = address, .port = port };
+}
+
+fn parsePublicTransport(text: []const u8) !types.Transport {
+    if (std.mem.eql(u8, text, "tls") or std.mem.eql(u8, text, "dot")) return .tls;
+    if (std.mem.eql(u8, text, "doh")) return .doh;
+    if (std.mem.eql(u8, text, "doq")) return .doq;
+    return error.InvalidTransport;
 }
 
 fn parsePrefixText(text: []const u8) !routes.IpPrefix {
@@ -364,10 +372,13 @@ fn parseDocument(allocator: std.mem.Allocator, text: []const u8) !LoadedDocument
         }
     }
     if (field(root, "public_upstream")) |value| {
-        const endpoint = try parseEndpoint(value);
         const obj = try object(value);
+        const address = routes.IpAddress.parse(try stringValue(try requiredField(obj, "address"))) catch return error.InvalidEndpoint;
+        const port = try parseU16(try requiredField(obj, "port"), "port");
         const name = if (try optionalString(obj, "name")) |upstream_name| upstream_name else "P";
-        try config.routes.setPublicUpstream(name, endpoint);
+        try config.routes.setPublicUpstream(name, .{ .address = address, .port = port });
+        if (field(obj, "transport")) |transport| config.public_transport = try parsePublicTransport(try stringValue(transport));
+        if (field(obj, "path")) |path| try config.setPublicHttpPath(try stringValue(path));
         const tls_name = try stringValue(try requiredField(obj, "tls_server_name"));
         try config.setPublicTlsName(tls_name);
     }
@@ -423,6 +434,7 @@ fn usage(io: std.Io) !void {
         "  dnsd explain-route --config FILE --source IP --qname NAME [--qtype TYPE] [--listener-id ID] [--lease-epoch N]\n" ++
         "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...]\n" ++
         "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits, blocklist_path.\n" ++
+        "public_upstream requires address (IP), port and tls_server_name; optional transport: tls/dot (default), doh, doq (unsupported at runtime); optional path: /dns-query (default).\n" ++
         "No listener is created unless serve names configured listener ids explicitly.\n");
 }
 
@@ -724,13 +736,78 @@ fn realTcpExchange(req: *const server.ExchangeRequest) server.ExchangeResult {
     } };
 }
 
-fn realUpstreamExchange(_: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
+fn realEncryptedExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
+    const state: *RuntimeState = @ptrCast(@alignCast(ptr orelse return .{ .failure = .tls_unavailable }));
+    if (req.transport == .doq) return .{ .failure = .unsupported_transport };
+    if (state.upstream_system == null) state.ensureUpstreamSystem() catch return .{ .failure = .tls_unavailable };
+    const transport = if (state.upstream_system) |*system| system.transport() else return .{ .failure = .tls_unavailable };
+    const address = server.toTypesIp(req.endpoint.address);
+    const framed = req.transport.isFramed();
+    var query_frame: [upstream.max_query_wire_len + wire.tcp_length_prefix_len]u8 = undefined;
+    const payload = if (framed) blk: {
+        const len = wire.writeTcpFrame(req.query, &query_frame) catch return .{ .failure = .malformed_response };
+        break :blk query_frame[0..len];
+    } else req.query;
+    const request = upstream.ExchangeRequest{
+        .endpoint = .{
+            .id = 1,
+            .scope = .public_recursive,
+            .transport = req.transport,
+            .bootstrap = .{ .address = address, .port = req.endpoint.port },
+            .tls = .{ .server_name = req.tls_server_name, .trust_anchor_id = upstream.system_trust_anchor_id },
+            .http_path = req.http_path,
+            .allow_public_plaintext = false,
+        },
+        .transport = req.transport,
+        .payload = payload,
+        .txid = req.upstream_id,
+        .source_port = req.source_port,
+        .started_at_ms = req.now_ms,
+        .deadline_ms = req.now_ms +| req.timeout_ms,
+        .timeout_ms = req.timeout_ms,
+        .cancel = null,
+    };
+
+    // DoH returns the raw DNS body directly into the caller's buffer.
+    var response_frame: [upstream.max_tcp_frame_cap]u8 = undefined;
+    const prefix_len: usize = if (framed) wire.tcp_length_prefix_len else 0;
+    const out = if (framed) response_frame[0 .. req.response_buf.len + prefix_len] else req.response_buf;
+    var info = upstream.ResponseInfo{};
+    const received = transport.exchange(transport.ctx, &request, out, &info) catch |err| return .{ .failure = switch (err) {
+        error.TlsTrustFailed => .tls_trust_failed,
+        error.TlsHostnameMismatch => .tls_hostname_mismatch,
+        error.TlsHandshakeFailed => .tls_unavailable,
+        error.Timeout => .timeout,
+        error.Unreachable => .@"unreachable",
+        error.ConnectionReset, error.TransportFailure => .io_error,
+        error.MalformedFrame, error.ResponseTooLarge => .malformed_response,
+        error.Cancelled => .canceled,
+        error.UnsupportedTransport => .unsupported_transport,
+    } };
+    if (!info.from.eql(address) or info.port != req.endpoint.port) return .{ .failure = .wrong_peer };
+    if (info.truncated_by_buffer or received > out.len or received < prefix_len + wire.header_len) return .{ .failure = .malformed_response };
+    const len = received - prefix_len;
+    if (framed) {
+        if (wire.tcpLengthFromPrefix(out[0..wire.tcp_length_prefix_len].*) != len) return .{ .failure = .malformed_response };
+        @memcpy(req.response_buf[0..len], out[prefix_len..received]);
+    }
+    return .{ .response = .{
+        .len = len,
+        .meta = .{
+            .peer_address = req.endpoint.address,
+            .peer_port = req.endpoint.port,
+            .transport = req.transport,
+            .tls_authenticated = true,
+            .tls_server_name = req.tls_server_name,
+        },
+    } };
+}
+
+fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
     return switch (req.transport) {
         .udp => realUdpExchange(req),
         .tcp => realTcpExchange(req),
-        // This build deliberately has no unverified TLS implementation. A
-        // public TLS route fails closed; it never silently becomes UDP/TCP.
-        .tls => .{ .failure = .tls_unavailable },
+        .tls, .doh, .doq => realEncryptedExchange(ptr, req),
     };
 }
 
@@ -767,6 +844,10 @@ const PollKind = enum { udp_listener, tcp_listener, tcp_connection };
 
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
+    ca_bundle: std.crypto.Certificate.Bundle = .empty,
+    ca_lock: std.Io.RwLock = .init,
+    upstream_system: ?upstream.SystemTransport = null,
     config: server.Config,
     service: server.Service = undefined,
     service_ready: bool = false,
@@ -779,15 +860,19 @@ const RuntimeState = struct {
     udp_buffer: []u8 = &.{},
     output_drops: u64 = 0,
 
-    fn create(allocator: std.mem.Allocator, config: server.Config, policy_rules: []const policy.RuleSpec, selected_ids: []const u16) !*RuntimeState {
+    fn create(allocator: std.mem.Allocator, io: std.Io, config: server.Config, policy_rules: []const policy.RuleSpec, selected_ids: []const u16) !*RuntimeState {
         const self = try allocator.create(RuntimeState);
-        self.* = .{ .allocator = allocator, .config = config };
+        self.* = .{ .allocator = allocator, .io = io, .config = config };
         errdefer self.deinit();
+
+        if (config.routes.public_upstream_set) try self.ensureUpstreamSystem();
 
         self.udp_buffer = try allocator.alloc(u8, config.limits.max_query_bytes);
         self.connections = try allocator.alloc(TcpConnection, config.limits.max_connections);
+        // Initialize every slot before any per-connection allocation can fail:
+        // errdefer deinit walks the whole slice.
+        for (self.connections) |*connection| connection.* = .{};
         for (self.connections) |*connection| {
-            connection.* = .{};
             connection.out = try allocator.alloc(u8, config.limits.max_tcp_output_bytes);
         }
         const poll_capacity = selected_ids.len * 2 + config.limits.max_connections;
@@ -797,7 +882,7 @@ const RuntimeState = struct {
 
         const options = server.ServiceOptions{
             .clock = .{ .now_fn = realClockNow },
-            .transport = .{ .exchange_fn = realUpstreamExchange },
+            .transport = .{ .ptr = self, .exchange_fn = realUpstreamExchange },
             .sink = .{ .ptr = self, .deliver_fn = realClientDeliver },
             .random = .{ .fill_fn = realRandomFill },
             .embedded_baseline = embedded_baseline,
@@ -856,7 +941,21 @@ const RuntimeState = struct {
         self.udp_buffer = &.{};
         if (self.service_ready) self.service.deinit();
         self.service_ready = false;
+        self.ca_bundle.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn ensureUpstreamSystem(self: *RuntimeState) !void {
+        if (self.upstream_system != null) return;
+        try self.ca_bundle.rescan(self.allocator, self.io, std.Io.Timestamp.now(self.io, .real));
+        if (self.ca_bundle.map.count() == 0) return error.EmptyCaBundle;
+        self.upstream_system = upstream.SystemTransport.init(
+            self.io,
+            self.allocator,
+            upstream.system_trust_anchor_id,
+            &self.ca_bundle,
+            &self.ca_lock,
+        );
     }
 
     fn bindListeners(self: *RuntimeState) !void {
@@ -1208,7 +1307,7 @@ fn runServe(allocator: std.mem.Allocator, io: std.Io, path: []const u8, selected
         return 1;
     };
 
-    const state = RuntimeState.create(allocator, document.config, document.policy_rules, selected_ids) catch |err| {
+    const state = RuntimeState.create(allocator, io, document.config, document.policy_rules, selected_ids) catch |err| {
         try errorText(io, "dnsd: listener startup failed: {s}\n", .{@errorName(err)});
         return 1;
     };

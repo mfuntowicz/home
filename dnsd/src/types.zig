@@ -26,6 +26,23 @@ pub const Transport = enum {
     udp,
     tcp,
     tls,
+    doh,
+    doq,
+
+    pub fn isEncrypted(self: Transport) bool {
+        return switch (self) {
+            .udp, .tcp => false,
+            .tls, .doh, .doq => true,
+        };
+    }
+
+    /// Whether DNS messages carry a two-byte length prefix on this transport.
+    pub fn isFramed(self: Transport) bool {
+        return switch (self) {
+            .udp, .doh => false,
+            .tcp, .tls, .doq => true,
+        };
+    }
 };
 
 pub const QType = enum(u16) {
@@ -44,11 +61,11 @@ pub const QType = enum(u16) {
     _,
 
     pub fn fromU16(value: u16) QType {
-        return @enumFromInt(value);
+        return @fromBackingInt(@intCast(value));
     }
 
     pub fn toU16(self: QType) u16 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -59,11 +76,11 @@ pub const DnsClass = enum(u16) {
     _,
 
     pub fn fromU16(value: u16) DnsClass {
-        return @enumFromInt(value);
+        return @fromBackingInt(@intCast(value));
     }
 
     pub fn toU16(self: DnsClass) u16 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -77,11 +94,11 @@ pub const ResponseCode = enum(u4) {
     _,
 
     pub fn fromU4(value: u4) ResponseCode {
-        return @enumFromInt(value);
+        return @fromBackingInt(@intCast(value));
     }
 
     pub fn toU4(self: ResponseCode) u4 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 

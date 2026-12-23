@@ -2,8 +2,8 @@
 //!
 //! Scope:
 //! - Plaintext router DNS only for explicitly configured LAN endpoints.
-//! - Public recursive upstreams over UDP, TCP and DNS-over-TLS. Public
-//!   plaintext requires an explicit opt-in on the endpoint; TLS endpoints
+//! - Public recursive upstreams over UDP, TCP, DNS-over-TLS and DNS-over-HTTPS.
+//!   Public plaintext requires explicit opt-in; encrypted endpoints
 //!   require an explicit bootstrap address, trust-anchor identity and server
 //!   name. No system resolver is ever consulted for bootstrap.
 //! - Every query has one monotonic total deadline; retries, backoff, UDP->TCP
@@ -12,7 +12,7 @@
 //!   complete question and freshness checks pass. Malformed, truncated or
 //!   stale replies never reach the caller as answers.
 //! - Failover is only allowed to explicitly authorized, same-view route
-//!   servers with the same or stronger security class. A TLS route never
+//!   servers with the same or stronger security class. An encrypted route never
 //!   downgrades to cleartext. Protected/local routes never fall back to public
 //!   upstreams unless explicitly permitted by the caller.
 //! - No cache is consulted or mutated here. `ValidatedResponse.encodeCacheable`
@@ -24,12 +24,11 @@
 //!   uses `std.crypto.tls.Client` for certificate, SNI and hostname validation.
 //!
 //! Transport framing contract:
-//! - UDP request payload is the raw DNS message; response bytes are the raw
-//!   DNS datagram.
-//! - TCP and TLS request payloads include the 2-byte DNS/TCP length prefix
-//!   produced with `wire.writeTcpFrame`; response bytes returned by the
-//!   transport must be exactly one 2-byte length-prefixed DNS message. The
-//!   exchange engine validates/removes that prefix using `wire` helpers.
+//! - UDP datagrams and DoH HTTP bodies carry raw DNS requests and responses.
+//! - TCP, TLS (DoT) and DoQ carry exactly one DNS message with a 2-byte
+//!   length prefix in each direction. The exchange engine validates/removes
+//!   this prefix. DoQ requires an injected QUIC transport; SystemTransport
+//!   reports UnsupportedTransport rather than sending via another protocol.
 
 const std = @import("std");
 const types = @import("types");
@@ -51,6 +50,8 @@ pub const max_backoff_cap_ms: u64 = 5_000;
 pub const default_timeout_ms: u64 = 2_000;
 pub const default_attempt_timeout_ms: u64 = 1_000;
 pub const internal_io_slice_ms: u64 = 100;
+pub const default_doh_path: []const u8 = "/dns-query";
+pub const system_trust_anchor_id: []const u8 = "system-ca";
 
 // ---------------------------------------------------------------------------
 // Errors and cancellation
@@ -74,6 +75,7 @@ pub const Error = error{
     QueryExceedsLimits,
     OutputTooSmall,
     InvalidTransport,
+    UnsupportedTransport,
     Cancelled,
     DeadlineExceeded,
     AttemptBudgetExhausted,
@@ -98,6 +100,7 @@ pub const Error = error{
 
 pub const TransportError = error{
     Timeout,
+    UnsupportedTransport,
     Unreachable,
     Cancelled,
     TlsTrustFailed,
@@ -169,6 +172,7 @@ pub fn classifyFailure(err: Error) FailureClass {
         error.QueryExceedsLimits,
         error.OutputTooSmall,
         error.InvalidTransport,
+        error.UnsupportedTransport,
         => .configuration,
         error.OutOfMemory => .temporary,
     };
@@ -279,6 +283,7 @@ pub const EndpointConfig = struct {
     transport: types.Transport = .udp,
     bootstrap: Bootstrap = .{},
     tls: ?TlsIdentity = null,
+    http_path: []const u8 = default_doh_path,
     /// Public plaintext UDP/TCP is allowed only when explicitly opted in.
     allow_public_plaintext: bool = false,
 };
@@ -359,7 +364,7 @@ pub const ExchangeRequest = struct {
     /// Actual transport for this physical attempt. For a UDP truncation retry
     /// this is `.tcp` while `endpoint.transport` remains `.udp` (same route).
     transport: types.Transport,
-    /// UDP: raw DNS query. TCP/TLS: 2-byte length-prefixed query.
+    /// UDP/DoH: raw DNS query. TCP/TLS/DoQ: 2-byte length-prefixed query.
     payload: []const u8,
     txid: u16,
     source_port: u16,
@@ -408,7 +413,7 @@ pub const ResponseClass = enum {
 };
 
 pub const ValidatedResponse = struct {
-    /// Points into the caller-provided output buffer. For TCP/TLS this is the
+    /// Points into the caller-provided output buffer. For TCP/TLS/DoQ this is the
     /// DNS payload with the 2-byte length prefix removed.
     wire: []const u8,
     view: types.ViewId = types.view_unknown,
@@ -493,9 +498,10 @@ pub fn validateEndpoint(endpoint: *const EndpointConfig, exclusions: SelfExclusi
                 return error.PlaintextPublicDenied;
             }
         },
-        .tls => {
+        .tls, .doh, .doq => {
             const identity = endpoint.tls orelse return error.InvalidTlsIdentity;
             if (!validTlsIdentity(identity)) return error.InvalidTlsIdentity;
+            if (endpoint.transport == .doh and !validDohPath(endpoint.http_path)) return error.InvalidEndpoint;
         },
     }
 }
@@ -512,7 +518,7 @@ pub fn validateServer(
 }
 
 fn validateFailoverCandidate(
-    primary: *const ServerConfig,
+    previous_transport: types.Transport,
     candidate: *const ServerConfig,
     request: *const ResolveRequest,
     exclusions: SelfExclusions,
@@ -523,7 +529,7 @@ fn validateFailoverCandidate(
     }
     try validateServer(candidate, request.view, exclusions);
 
-    const primary_scope = primary.endpoint.scope;
+    const primary_scope = request.primary.endpoint.scope;
     const candidate_scope = candidate.endpoint.scope;
 
     if (request.protected_local and candidate_scope == .public_recursive) {
@@ -535,9 +541,9 @@ fn validateFailoverCandidate(
     if (primary_scope == .public_recursive and candidate_scope != .public_recursive) {
         return error.UnauthorizedFailover;
     }
-    // Never downgrade from an authenticated TLS route to cleartext, even when
-    // the cleartext server was configured as a failover target.
-    if (primary.endpoint.transport == .tls and candidate.endpoint.transport != .tls) {
+    // Once a route reaches an authenticated candidate, all remaining
+    // candidates must also be authenticated, even with a plaintext primary.
+    if (previous_transport.isEncrypted() and !candidate.endpoint.transport.isEncrypted()) {
         return error.CleartextDowngradeDenied;
     }
 }
@@ -650,7 +656,7 @@ fn validLabel(label: []const u8) bool {
     return true;
 }
 
-fn validServerName(name: []const u8) bool {
+pub fn validServerName(name: []const u8) bool {
     if (name.len == 0 or name.len > 253) return false;
     if (name[name.len - 1] == '.') return false;
     var label_start: usize = 0;
@@ -666,6 +672,14 @@ fn validServerName(name: []const u8) bool {
     if (!validLabel(name[label_start..])) return false;
     labels += 1;
     return labels >= 2;
+}
+
+pub fn validDohPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 128 or path[0] != '/') return false;
+    for (path) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return false;
+    }
+    return true;
 }
 
 fn validTlsIdentity(identity: TlsIdentity) bool {
@@ -717,7 +731,7 @@ fn buildQueryTemplate(query: *const Query, out: []u8, limits: *const Limits) Err
 }
 
 fn patchTransactionId(buf: []u8, transport: types.Transport, txid: u16) void {
-    const offset: usize = if (transport == .udp) 0 else wire.tcp_length_prefix_len;
+    const offset: usize = if (transport.isFramed()) wire.tcp_length_prefix_len else 0;
     buf[offset] = @intCast((txid >> 8) & 0xFF);
     buf[offset + 1] = @intCast(txid & 0xFF);
 }
@@ -775,7 +789,8 @@ pub const Resolver = struct {
         candidates[0] = request.primary;
         var candidate_count: usize = 1;
         for (request.failover) |candidate| {
-            try validateFailoverCandidate(request.primary, candidate, request, self.self_exclusions);
+            const previous = candidates[candidate_count - 1].endpoint.transport;
+            try validateFailoverCandidate(previous, candidate, request, self.self_exclusions);
             for (candidates[0..candidate_count]) |existing| {
                 if (existing.endpoint.id == candidate.endpoint.id) return error.UnauthorizedFailover;
             }
@@ -783,8 +798,12 @@ pub const Resolver = struct {
             candidate_count += 1;
         }
 
-        var template_buf: [max_query_wire_len]u8 = undefined;
-        const template_len = try buildQueryTemplate(&request.query, template_buf[0..], &self.limits);
+        // Reserve the prefix once. All attempts share the same DNS bytes;
+        // only the transaction ID changes between synchronous exchanges.
+        var template_buf: [wire.tcp_length_prefix_len + max_query_wire_len]u8 = undefined;
+        const template_len = try buildQueryTemplate(&request.query, template_buf[wire.tcp_length_prefix_len..], &self.limits);
+        const frame = template_buf[0 .. wire.tcp_length_prefix_len + template_len];
+        frame[0..wire.tcp_length_prefix_len].* = wire.tcpLengthPrefix(@intCast(template_len));
         const expected_name = wire.Name.parse(request.query.name) catch return error.InvalidQuery;
 
         const cancel = request.cancel;
@@ -825,23 +844,12 @@ pub const Resolver = struct {
                 const txid = self.entropy.txid();
                 const source_port = self.entropy.sourcePort();
 
-                var payload_buf: [max_query_wire_len + wire.tcp_length_prefix_len]u8 = undefined;
-                var payload: []const u8 = undefined;
-                if (attempt_transport == .udp) {
-                    if (template_len > self.limits.max_udp_query_len) return error.QueryTooLarge;
-                    @memcpy(payload_buf[0..template_len], template_buf[0..template_len]);
-                    patchTransactionId(payload_buf[0..template_len], .udp, txid);
-                    payload = payload_buf[0..template_len];
-                } else {
-                    const framed_len = wire.writeTcpFrame(template_buf[0..template_len], payload_buf[0..]) catch |err| switch (err) {
-                        error.OutputTooSmall, error.FrameTooLarge, error.EmptyFrame => return error.QueryTooLarge,
-                        else => return error.InvalidQuery,
-                    };
-                    if (framed_len > self.limits.max_tcp_frame_len) return error.QueryTooLarge;
-                    patchTransactionId(payload_buf[0..framed_len], .tcp, txid);
-                    payload = payload_buf[0..framed_len];
+                const payload = if (attempt_transport.isFramed()) framed: {
+                    if (frame.len > self.limits.max_tcp_frame_len) return error.QueryTooLarge;
                     if (out.len < wire.tcp_length_prefix_len + wire.header_len) return error.OutputTooSmall;
-                }
+                    break :framed frame;
+                } else frame[wire.tcp_length_prefix_len..];
+                patchTransactionId(payload, attempt_transport, txid);
 
                 if (!fallback_now) {
                     attempts_on_server += 1;
@@ -878,6 +886,7 @@ pub const Resolver = struct {
                 } else |err| {
                     last_error = err;
                     if (err == error.Cancelled) return error.Cancelled;
+                    if (err == error.UnsupportedTransport) return err;
                     if (err == error.UdpTruncated) {
                         if (endpoint.transport != .udp or attempt_transport != .udp or tcp_fallback_used) {
                             return error.MalformedResponse;
@@ -985,9 +994,10 @@ pub const Resolver = struct {
         if (info.port != endpoint.bootstrap.port) return error.WrongPeer;
 
         var dns_wire: []const u8 = undefined;
-        if (attempt_transport == .udp) {
+        if (!attempt_transport.isFramed()) {
             if (received_len < wire.header_len) return error.MalformedResponse;
-            if (received_len > self.limits.max_udp_response_len) return error.ResponseTooLarge;
+            const limit = if (attempt_transport == .udp) self.limits.max_udp_response_len else wire.max_message_len;
+            if (received_len > limit) return error.ResponseTooLarge;
             dns_wire = out[0..received_len];
         } else {
             if (received_len < wire.tcp_length_prefix_len + wire.header_len) return error.MalformedResponse;
@@ -1042,6 +1052,7 @@ fn mapTransportError(err: TransportError) Error {
     return switch (err) {
         error.Timeout => error.UpstreamTimeout,
         error.Unreachable => error.UpstreamUnreachable,
+        error.UnsupportedTransport => error.UnsupportedTransport,
         error.Cancelled => error.Cancelled,
         error.TlsTrustFailed => error.TlsTrustFailed,
         error.TlsHostnameMismatch => error.TlsHostnameMismatch,
@@ -1162,7 +1173,7 @@ pub const SystemTransport = struct {
         return self.exchange(request, out, info);
     }
 
-    fn exchange(
+    pub fn exchange(
         self: *SystemTransport,
         request: *const ExchangeRequest,
         out: []u8,
@@ -1170,22 +1181,26 @@ pub const SystemTransport = struct {
     ) TransportError!usize {
         if (isCancelled(request.cancel)) return error.Cancelled;
         const address = request.endpoint.bootstrap.address orelse return error.TransportFailure;
+        if (request.endpoint.bootstrap.port == 0 or addressIsUnspecified(address) or
+            addressIsMulticastOrBroadcast(address)) return error.TransportFailure;
         // Resolver validates these invariants before every exchange. Keep the
         // same fail-closed guard at the socket boundary so a direct transport
         // caller cannot bypass plaintext scope rules.
         if (request.endpoint.scope == .lan_router and !isLanAddress(address)) {
             return error.TransportFailure;
         }
-        if (request.transport != .tls and
-            request.endpoint.scope == .public_recursive and
-            !request.endpoint.allow_public_plaintext)
-        {
-            return error.TransportFailure;
+        if (!request.transport.isEncrypted()) {
+            if (request.endpoint.transport.isEncrypted() or request.endpoint.tls != null) return error.TransportFailure;
+            if (request.endpoint.scope == .public_recursive and !request.endpoint.allow_public_plaintext) {
+                return error.TransportFailure;
+            }
         }
         return switch (request.transport) {
             .udp => self.exchangeUdp(request, address, out, info),
             .tcp => self.exchangeTcp(request, address, out, info),
-            .tls => self.exchangeTls(request, address, out, info),
+            .tls, .doh => self.exchangeTls(request, address, out, info),
+            // There is no QUIC stack here. Never substitute UDP, TCP or DoT.
+            .doq => error.UnsupportedTransport,
         };
     }
 
@@ -1245,14 +1260,7 @@ pub const SystemTransport = struct {
         if (out.len < wire.tcp_length_prefix_len + wire.header_len) return error.ResponseTooLarge;
         const deadline = deadlineFromNow(self.io, request.timeout_ms);
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const connect_timeout = timeoutUntil(self.io, deadline, max_timeout_cap_ms) orelse return error.Timeout;
-        const stream = std.Io.net.IpAddress.connect(&destination, self.io, .{
-            .mode = .stream,
-            .timeout = connect_timeout,
-        }) catch |err| {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            return mapNetError(err);
-        };
+        const stream = try connectStream(self.io, &destination, deadline, request.cancel);
         defer stream.close(self.io);
 
         try self.writeAllStream(request, &stream, request.payload, deadline);
@@ -1285,25 +1293,26 @@ pub const SystemTransport = struct {
         if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id)) {
             return error.TlsTrustFailed;
         }
-        if (out.len < wire.tcp_length_prefix_len + wire.header_len) return error.ResponseTooLarge;
+        const prefix_len: usize = if (request.transport.isFramed()) wire.tcp_length_prefix_len else 0;
+        if (out.len < prefix_len + wire.header_len) return error.ResponseTooLarge;
+        if (request.payload.len < prefix_len + wire.header_len or
+            request.payload.len > prefix_len + wire.max_message_len) return error.MalformedFrame;
+        if (request.transport == .doh) {
+            if (!validDohPath(request.endpoint.http_path)) return error.MalformedFrame;
+        } else if (wire.tcpLengthFromPrefix(request.payload[0..2].*) != request.payload.len - prefix_len) {
+            return error.MalformedFrame;
+        }
 
         const deadline = deadlineFromNow(self.io, request.timeout_ms);
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const connect_timeout = timeoutUntil(self.io, deadline, max_timeout_cap_ms) orelse return error.Timeout;
-        const stream = std.Io.net.IpAddress.connect(&destination, self.io, .{
-            .mode = .stream,
-            .timeout = connect_timeout,
-        }) catch |err| {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            return mapNetError(err);
-        };
+        const stream = try connectStream(self.io, &destination, deadline, request.cancel);
         defer stream.close(self.io);
 
         const Scratch = struct {
             input_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
             output_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
             client_read_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
-            client_write_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
+            client_write_buffer: [std.crypto.tls.max_ciphertext_inner_record_len]u8,
         };
         const scratch = self.gpa.create(Scratch) catch return error.TransportFailure;
         defer self.gpa.destroy(scratch);
@@ -1358,12 +1367,19 @@ pub const SystemTransport = struct {
             if (input.err) |mapped| return mapped;
             if (output.err) |mapped| return mapped;
             return switch (err) {
+                error.Canceled => error.Cancelled,
                 error.CertificateHostMismatch => error.TlsHostnameMismatch,
                 error.CertificateExpired,
                 error.CertificateNotYetValid,
                 error.TlsCertificateNotVerified,
                 error.CertificateIssuerMismatch,
                 error.CertificateSignatureInvalid,
+                error.CertificateSignatureAlgorithmMismatch,
+                error.CertificateSignatureAlgorithmUnsupported,
+                error.CertificateSignatureInvalidLength,
+                error.CertificateSignatureNamedCurveUnsupported,
+                error.CertificateSignatureUnsupportedBitCount,
+                error.CertificateTimeInvalid,
                 error.CertificatePublicKeyInvalid,
                 error.CertificateFieldHasInvalidLength,
                 error.CertificateFieldHasWrongDataType,
@@ -1375,39 +1391,25 @@ pub const SystemTransport = struct {
             };
         };
 
-        client.writer.writeAll(request.payload) catch {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            if (output.err) |mapped| return mapped;
-            return error.TlsHandshakeFailed;
-        };
-        client.writer.flush() catch {
+        writeTlsRequest(&client, request, identity) catch {
             if (isCancelled(request.cancel)) return error.Cancelled;
             if (output.err) |mapped| return mapped;
             return error.TlsHandshakeFailed;
         };
 
-        const prefix_ptr = client.reader.takeArray(2) catch {
+        const result = if (request.transport == .doh)
+            readDohResponse(&client.reader, out)
+        else
+            readDotResponse(&client.reader, out);
+        const total = result catch |err| {
             if (isCancelled(request.cancel)) return error.Cancelled;
             if (input.err) |mapped| return mapped;
-            return error.TransportFailure;
+            if (output.err) |mapped| return mapped;
+            return err;
         };
-        const prefix: [2]u8 = prefix_ptr.*;
-        const frame_len = wire.tcpLengthFromPrefix(prefix);
-        if (frame_len == 0) return error.MalformedFrame;
-        const total = wire.tcp_length_prefix_len + @as(usize, frame_len);
-        if (total > out.len or total > max_tcp_frame_cap) return error.ResponseTooLarge;
-        out[0] = prefix[0];
-        out[1] = prefix[1];
-        client.reader.readSliceAll(out[2..total]) catch {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            if (input.err) |mapped| return mapped;
-            return error.TransportFailure;
-        };
-
-        info.from = address;
-        info.port = request.endpoint.bootstrap.port;
-        info.received_at_ms = null;
-        info.truncated_by_buffer = false;
+        if (isCancelled(request.cancel)) return error.Cancelled;
+        if (deadlineExpired(self.io, deadline)) return error.Timeout;
+        info.* = .{ .from = address, .port = request.endpoint.bootstrap.port };
         return total;
     }
 
@@ -1471,6 +1473,282 @@ pub const SystemTransport = struct {
         }
     }
 };
+
+// Zig 0.17's threaded IpAddress.connect panics when given a timeout. Start
+// the connect nonblocking and poll in the same cancellation slices as the
+// subsequent std.Io reads and writes. Never fall back to an unbounded connect.
+fn connectStream(
+    io: std.Io,
+    destination: *const std.Io.net.IpAddress,
+    deadline: std.Io.Timestamp,
+    cancel: ?*const CancelFlag,
+) TransportError!std.Io.net.Stream {
+    const posix = std.posix;
+    const os = @import("builtin").os.tag;
+    if (os == .windows or os == .wasi) return error.UnsupportedTransport;
+    if (deadlineExpired(io, deadline)) return error.Timeout;
+    const local: std.Io.net.IpAddress = switch (destination.*) {
+        .ip4 => .{ .ip4 = .unspecified(0) },
+        .ip6 => .{ .ip6 = .unspecified(0) },
+    };
+    const socket = local.bind(io, .{ .mode = .stream }) catch |err| return mapNetError(err);
+    errdefer socket.close(io);
+    const fd = socket.handle;
+    const flags_rc = posix.system.fcntl(fd, posix.F.GETFL, @as(u32, 0));
+    if (posix.errno(flags_rc) != .SUCCESS) return error.TransportFailure;
+    const flags: usize = @intCast(flags_rc);
+    const nonblocking = flags | (1 << @bitOffsetOf(posix.O, "NONBLOCK"));
+    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, nonblocking)) != .SUCCESS) return error.TransportFailure;
+
+    var address: std.Io.Threaded.PosixAddress = undefined;
+    const address_len = std.Io.Threaded.addressToPosix(destination, &address);
+    if (isCancelled(cancel)) return error.Cancelled;
+    switch (posix.errno(posix.system.connect(fd, &address.any, address_len))) {
+        .SUCCESS => {},
+        .INPROGRESS, .INTR => {
+            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+            while (true) {
+                if (isCancelled(cancel)) return error.Cancelled;
+                const slice = timeoutUntil(io, deadline, internal_io_slice_ms) orelse return error.Timeout;
+                const wait_ms: i32 = @intCast(@max(1, slice.duration.raw.toMilliseconds()));
+                const rc = posix.system.poll(&fds, 1, wait_ms);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => if (rc != 0) break,
+                    .INTR => continue,
+                    else => return error.TransportFailure,
+                }
+            }
+            var pending: i32 = 0;
+            var len: posix.socklen_t = @sizeOf(i32);
+            const rc = posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&pending), &len);
+            if (posix.errno(rc) != .SUCCESS or pending != 0 or fds[0].revents & posix.POLL.OUT == 0) return error.Unreachable;
+        },
+        else => return error.Unreachable,
+    }
+    // Threaded stream operations expect the original descriptor flags.
+    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, flags)) != .SUCCESS) return error.TransportFailure;
+    return .{ .socket = socket };
+}
+
+const doh_media_type = "application/dns-message";
+
+fn writeTlsRequest(
+    client: *std.crypto.tls.Client,
+    request: *const ExchangeRequest,
+    identity: TlsIdentity,
+) std.Io.Writer.Error!void {
+    if (request.transport == .doh) {
+        // Both interpolated fields were bounded and validated before connect.
+        const port = request.endpoint.bootstrap.port;
+        try client.writer.print("POST {s} HTTP/1.1\r\nHost: {s}", .{ request.endpoint.http_path, identity.server_name });
+        if (port != 443) try client.writer.print(":{d}", .{port});
+        try client.writer.print("\r\nAccept: " ++ doh_media_type ++ "\r\n" ++
+            "Accept-Encoding: identity\r\nContent-Type: " ++ doh_media_type ++ "\r\n" ++
+            "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{request.payload.len});
+    }
+    try client.writer.writeAll(request.payload);
+    // TLS flushes cleartext into its encrypted output writer, not the socket.
+    try client.writer.flush();
+    try client.output.flush();
+}
+
+fn readDotResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
+    try readExactTls(reader, out[0..wire.tcp_length_prefix_len]);
+    const frame_len = wire.tcpLengthFromPrefix(out[0..2].*);
+    if (frame_len < wire.header_len) return error.MalformedFrame;
+    const total = wire.tcp_length_prefix_len + @as(usize, frame_len);
+    if (total > out.len) return error.ResponseTooLarge;
+    try readExactTls(reader, out[wire.tcp_length_prefix_len..total]);
+    return total;
+}
+
+fn readExactTls(reader: *std.Io.Reader, out: []u8) TransportError!void {
+    reader.readSliceAll(out) catch |err| switch (err) {
+        error.EndOfStream => return error.MalformedFrame,
+        error.ReadFailed => return error.TransportFailure,
+    };
+}
+
+/// Read one HTTP/1.x response from an authenticated, single-use stream.
+/// The returned range is the raw DNS body. A close-delimited response needs
+/// authenticated EOF (the TLS client requires close_notify by default).
+pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
+    var http = DohReader{ .reader = reader };
+    const status = try http.line();
+    const http11 = std.mem.startsWith(u8, status, "HTTP/1.1 200 ");
+    if (!http11 and !std.mem.startsWith(u8, status, "HTTP/1.0 200 ")) return error.MalformedFrame;
+
+    var has_type = false;
+    var has_encoding = false;
+    var content_length: ?usize = null;
+    var chunked = false;
+    while (try http.header()) |field| {
+        if (field.is("Content-Type")) {
+            if (has_type) return error.MalformedFrame;
+            const end = std.mem.findScalar(u8, field.value, ';') orelse field.value.len;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, field.value[0..end], " \t"), doh_media_type) or
+                !validHttpParameters(field.value[end..], false)) return error.MalformedFrame;
+            has_type = true;
+        } else if (field.is("Content-Length")) {
+            if (content_length != null or chunked) return error.MalformedFrame;
+            content_length = try httpLength(field.value, 10);
+        } else if (field.is("Transfer-Encoding")) {
+            if (!http11 or chunked or content_length != null or
+                !std.ascii.eqlIgnoreCase(field.value, "chunked")) return error.MalformedFrame;
+            chunked = true;
+        } else if (field.is("Content-Encoding")) {
+            if (has_encoding or !std.ascii.eqlIgnoreCase(field.value, "identity")) return error.MalformedFrame;
+            has_encoding = true;
+        } else if (field.is("Content-Range")) {
+            return error.MalformedFrame;
+        }
+    }
+    if (!has_type) return error.MalformedFrame;
+
+    const body = out[0..@min(out.len, wire.max_message_len)];
+    const len = if (content_length) |n| fixed: {
+        if (n > body.len) return error.ResponseTooLarge;
+        try readExactTls(reader, body[0..n]);
+        break :fixed n;
+    } else if (chunked) try http.readChunks(body) else closed: {
+        const n = reader.readSliceShort(body) catch return error.TransportFailure;
+        if (n == body.len) {
+            // A full buffer alone is not proof that the message ended.
+            var extra: [1]u8 = undefined;
+            if ((reader.readSliceShort(&extra) catch return error.TransportFailure) != 0) return error.ResponseTooLarge;
+        }
+        break :closed n;
+    };
+    if (len < wire.header_len or reader.bufferedLen() != 0) return error.MalformedFrame;
+    return len;
+}
+
+const DohReader = struct {
+    reader: *std.Io.Reader,
+    // One budget for the status, headers, chunk framing and trailers. This
+    // bounds overhead even when the peer sends many tiny chunks.
+    remaining: usize = 8192,
+    line_buf: [2048]u8 = undefined,
+
+    fn line(self: *DohReader) TransportError![]const u8 {
+        if (self.remaining == 0) return error.ResponseTooLarge;
+        const reader = self.reader;
+        const limit = @min(self.remaining, self.line_buf.len);
+        const buffered = reader.buffered();
+        const bytes = if (std.mem.findScalar(u8, buffered[0..@min(limit, buffered.len)], '\n')) |n| direct: {
+            reader.toss(n + 1);
+            break :direct buffered[0..n];
+        } else split: {
+            // Consume fragments before reading the next TLS record, so even
+            // a maximum-sized record can always fit in the TLS read buffer.
+            var writer = std.Io.Writer.fixed(&self.line_buf);
+            _ = reader.streamDelimiterLimit(&writer, '\n', .limited(limit)) catch |err| switch (err) {
+                error.ReadFailed => return error.TransportFailure,
+                error.StreamTooLong => return error.ResponseTooLarge,
+                error.WriteFailed => unreachable, // writer capacity >= limit
+            };
+            if (reader.bufferedLen() == 0) return error.MalformedFrame;
+            reader.toss(1);
+            break :split writer.buffered();
+        };
+        self.remaining -= bytes.len + 1;
+        if (bytes.len == 0 or bytes[bytes.len - 1] != '\r') return error.MalformedFrame;
+        const text = bytes[0 .. bytes.len - 1];
+        for (text) |c| {
+            if ((c < 0x20 and c != '\t') or c > 0x7e) return error.MalformedFrame;
+        }
+        return text;
+    }
+
+    const Header = struct {
+        name: []const u8,
+        value: []const u8,
+
+        fn is(self: Header, name: []const u8) bool {
+            return std.ascii.eqlIgnoreCase(self.name, name);
+        }
+    };
+
+    fn header(self: *DohReader) TransportError!?Header {
+        const text = try self.line();
+        if (text.len == 0) return null;
+        const end = httpTokenLen(text);
+        if (end == 0 or end == text.len or text[end] != ':') return error.MalformedFrame;
+        return .{ .name = text[0..end], .value = std.mem.trim(u8, text[end + 1 ..], " \t") };
+    }
+
+    fn readChunks(self: *DohReader, body: []u8) TransportError!usize {
+        var used: usize = 0;
+        while (true) {
+            const size_line = try self.line();
+            const digits = if (std.mem.findScalar(u8, size_line, ';')) |end| extended: {
+                if (!validHttpParameters(size_line[end..], true)) return error.MalformedFrame;
+                break :extended std.mem.trimEnd(u8, size_line[0..end], " \t");
+            } else size_line;
+            const size = try httpLength(digits, 16);
+            if (size == 0) break;
+            if (size > body.len - used) return error.ResponseTooLarge;
+            try readExactTls(self.reader, body[used..][0..size]);
+            used += size;
+            if ((try self.line()).len != 0) return error.MalformedFrame;
+        }
+        while (try self.header()) |trailer| {
+            if (trailer.is("Content-Length") or trailer.is("Transfer-Encoding") or
+                trailer.is("Content-Type") or trailer.is("Content-Encoding") or
+                trailer.is("Content-Range") or trailer.is("Connection") or trailer.is("Host"))
+                return error.MalformedFrame;
+        }
+        return used;
+    }
+};
+
+fn httpLength(digits: []const u8, comptime base: u8) TransportError!usize {
+    if (digits.len == 0) return error.MalformedFrame;
+    var value: usize = 0;
+    for (digits) |c| {
+        const digit = std.fmt.charToDigit(c, base) catch return error.MalformedFrame;
+        value = value * base + digit;
+        if (value > wire.max_message_len) return error.ResponseTooLarge;
+    }
+    return value;
+}
+
+fn httpTokenLen(text: []const u8) usize {
+    for (text, 0..) |c, i| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return i;
+    }
+    return text.len;
+}
+
+// Media type parameters require values. Chunk extensions can be flags.
+fn validHttpParameters(text: []const u8, allow_flags: bool) bool {
+    var rest = text;
+    while (rest.len > 0) {
+        if (rest[0] != ';') return false;
+        rest = std.mem.trimStart(u8, rest[1..], " \t");
+        const name_len = httpTokenLen(rest);
+        if (name_len == 0) return false;
+        rest = std.mem.trimStart(u8, rest[name_len..], " \t");
+        if (allow_flags and (rest.len == 0 or rest[0] == ';')) continue;
+        if (rest.len == 0 or rest[0] != '=') return false;
+        rest = std.mem.trimStart(u8, rest[1..], " \t");
+        if (rest.len == 0) return false;
+        if (rest[0] == '"') {
+            var i: usize = 1;
+            while (i < rest.len and rest[i] != '"') : (i += 1) {
+                if (rest[i] == '\\') i += 1;
+            }
+            if (i >= rest.len) return false;
+            rest = rest[i + 1 ..];
+        } else {
+            const value_len = httpTokenLen(rest);
+            if (value_len == 0) return false;
+            rest = rest[value_len..];
+        }
+        rest = std.mem.trimStart(u8, rest, " \t");
+    }
+    return true;
+}
 
 const TlsInput = struct {
     interface: std.Io.Reader,

@@ -118,7 +118,8 @@ Give `dnsd` a stable address per intended listener. On the host/firewall:
 2. Permit `dnsd` to reach only the configured router DNS endpoints and public
    upstreams, including their configured ports. Router plaintext DNS is only
    for explicitly configured LAN endpoints; public upstreams use authenticated
-   DNS-over-TLS with explicit bootstrap and certificate identity.
+   encrypted DNS (DoT or DoH) with explicit bootstrap and certificate identity,
+   and never cleartext fallback.
 3. Prevent router DNS interception, source NAT and proxying from collapsing
    distinct client source addresses. If clients share one proxy address,
    reporting must show one clearly labelled aggregate, not fake per-host data.
@@ -128,6 +129,27 @@ Give `dnsd` a stable address per intended listener. On the host/firewall:
 5. Keep the old resolver reachable during transition. A second advertised
    resolver must enforce equivalent filtering and local routes, or filtering
    will be inconsistent.
+
+### Encrypted public upstream selection (FDN example)
+
+Use exactly one encrypted public transport per deployment. The checked-in
+[`fdn-dot.config.json`](fdn-dot.config.json) selects DoT to `ns0.fdn.fr`
+(`80.67.169.12:853`); `ns1.fdn.fr` (`80.67.169.40:853`) is the documented
+alternate address/SNI. Validate the selected configuration and route offline
+before binding any listener:
+
+```sh
+dnsd validate-config --config dnsd/docs/fdn-dot.config.json
+dnsd explain-route --config dnsd/docs/fdn-dot.config.json \
+  --source 127.0.0.1 --listener-id 1 --qname example.org --qtype A
+```
+
+DoH is implemented over HTTP/1.1 POST over TLS with a bounded response parser;
+FDN's DoH endpoint requires HTTP/2 with ALPN `h2`, which the standard-library
+TLS client does not offer, so FDN deployments must use DoT. DoQ has contract
+and validation support only and fails closed at runtime because no QUIC stack
+is present. Never configure a cleartext fallback for an encrypted public
+upstream.
 
 ## 5. Direct router and dnsd validation
 

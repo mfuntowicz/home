@@ -1725,12 +1725,9 @@ pub fn buildTruncatedResponse(query_message: []const u8, out: []u8) !usize {
 }
 
 pub fn responseCode(transport: types.Transport, bytes: []const u8) !types.ResponseCode {
-    const offset: usize = switch (transport) {
-        .udp => 0,
-        .tcp, .tls => 2,
-    };
+    const offset: usize = if (transport.isFramed()) 2 else 0;
     if (bytes.len < offset + 12) return error.TruncatedResponse;
-    if (transport != .udp) {
+    if (offset != 0) {
         const declared = getU16(bytes, 0);
         if (@as(usize, declared) + 2 > bytes.len) return error.TruncatedResponse;
     }
@@ -2049,6 +2046,7 @@ pub const FakeDnsCluster = struct {
                         response_len = try target.sendTls(frame_buf[0 .. 2 + query_len], actual_meta, actual_meta.tls, out);
                     }
                 },
+                .doh, .doq => return error.UnsupportedTransport,
             }
         }
         const actual_rcode = if (destination == types.endpoint_none)
@@ -2220,7 +2218,7 @@ pub fn runNegativeControls(cluster: *FakeDnsCluster) !NegativeControlReport {
     var snapshot_buf: [128]u8 = undefined;
     const snapshot_len = try Snapshot.encode("known-good", &snapshot_buf);
     snapshot_buf[snapshot_len - 1] ^= 0x01;
-    const snapshot_detected = detectedError(error.BadSnapshotChecksum, Snapshot.validate(snapshot_buf[0..snapshot_len]) );
+    const snapshot_detected = detectedError(error.BadSnapshotChecksum, Snapshot.validate(snapshot_buf[0..snapshot_len]));
 
     const samples = [_]u64{ 1, 2, 3, 500 };
     var scratch: [4]u64 = undefined;

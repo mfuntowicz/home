@@ -12,6 +12,7 @@ const policy = @import("policy");
 const cache = @import("cache");
 const stats = @import("stats");
 const types = @import("types");
+const dns_upstream = @import("upstream");
 
 // ---------------------------------------------------------------------------
 // Bounds
@@ -361,6 +362,7 @@ pub const UpstreamConfig = struct {
     address: routes.IpAddress,
     port: u16 = 853,
     transport: types.Transport = .tls,
+    http_path: []const u8 = dns_upstream.default_doh_path,
     bootstrap: []const BootstrapAddress = &.{},
     cert_identity: ?CertIdentity = null,
     is_public_default: bool = false,
@@ -439,6 +441,7 @@ pub const CompiledUpstream = struct {
     address: routes.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
     port: u16 = 0,
     transport: types.Transport = .udp,
+    http_path: BoundedPath = .{},
     bootstrap: [max_bootstrap_addresses]BootstrapAddress = @splat(.{}),
     bootstrap_count: usize = 0,
     cert_identity: ?CertIdentity = null,
@@ -689,7 +692,7 @@ pub const CompiledConfig = struct {
 
         i = 0;
         while (i < self.upstream_count) : (i += 1) {
-            const upstream = self.upstreams[i];
+            const upstream = &self.upstreams[i];
             var addr_buf: [64]u8 = undefined;
             const addr_text = try formatAddress(upstream.address, &addr_buf);
             try writer.print(
@@ -901,9 +904,10 @@ fn validateBootstrap(
 }
 
 fn validateCertIdentity(identity: CertIdentity) ConfigError!void {
-    if (!identity.verify_hostname) return error.InvalidCertIdentity;
-    if (identity.server_name.labelCount() < 2) return error.InvalidCertIdentity;
-    if (identity.server_name.isBareLabel()) return error.InvalidCertIdentity;
+    const name = &identity.server_name;
+    if (!identity.verify_hostname or name.len == 0 or name.len > name.bytes.len) return error.InvalidCertIdentity;
+    // routes.DomainName stores a canonical trailing dot, unlike an SNI name.
+    if (name.bytes[name.len - 1] != '.' or !dns_upstream.validServerName(name.bytes[0 .. name.len - 1])) return error.InvalidCertIdentity;
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,11 +1180,14 @@ pub fn compileConfigWithPrevious(
             .is_public_default = upstream.is_public_default,
         };
 
-        if (upstream.transport == .tls) {
+        if (upstream.transport.isEncrypted()) {
             const identity = upstream.cert_identity orelse return error.MissingCertIdentity;
             try validateCertIdentity(identity);
             if (upstream.bootstrap.len == 0) return error.MissingBootstrap;
             try validateBootstrap(upstream, input.listeners, &record);
+            if (!dns_upstream.validDohPath(upstream.http_path)) return error.InvalidPath;
+            @memcpy(record.http_path.bytes[0..upstream.http_path.len], upstream.http_path);
+            record.http_path.len = @intCast(upstream.http_path.len);
         } else {
             if (upstream.is_public_default) return error.PublicUpstreamRequiresTls;
             if (!upstream.explicit_plaintext_lan) return error.PlaintextNotExplicitLan;

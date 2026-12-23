@@ -1375,6 +1375,14 @@ fn endpointIsSelfTargetConfig(config: *const Config, endpoint: Endpoint) bool {
     return false;
 }
 
+fn explicitUnicastConfig(address: IpAddress) bool {
+    if (address.isUnspecified()) return false;
+    return switch (address) {
+        .v4 => |b| b[0] < 224,
+        .v6 => |b| b[0] != 0xff,
+    };
+}
+
 fn viewAllowsDestinationIndexConfig(config: *const Config, view_index: u8, dest_index: u8) bool {
     const view = &config.views[@as(usize, view_index)];
     if (maskHas(view.visible_mask, dest_index)) return true;
@@ -1449,7 +1457,7 @@ fn validateConfig(config: *const Config) Error!void {
     if (config.public_upstream_set) {
         if (config.public_name.isEmpty()) return error.InvalidConfiguration;
         if (config.public_upstream.port == 0) return error.InvalidPort;
-        if (config.public_upstream.address.isUnspecified()) return error.InvalidEndpoint;
+        if (!explicitUnicastConfig(config.public_upstream.address)) return error.InvalidEndpoint;
         if (endpointIsSelfTargetConfig(config, config.public_upstream)) return error.SelfTarget;
     }
 
@@ -1856,7 +1864,7 @@ pub const RouteTable = struct {
         const key = LoopKey{
             .view = decision.view orelse ShortName{},
             .name = canonical,
-            .qtype = @intFromEnum(question.qtype),
+            .qtype = @backingInt(question.qtype),
         };
         switch (guard.begin(key)) {
             .started => return .{ .decision = decision, .key = key, .health_event = false },

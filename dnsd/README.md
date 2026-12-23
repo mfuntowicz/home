@@ -37,6 +37,34 @@ See:
   validation. It uses only the Python standard library and the adjacent
   stdlib-only `tools/gate.py` validator.
 
+## Encrypted public upstreams
+
+Public forwarding supports DNS-over-TLS (`transport: "tls"` / `"dot"`,
+normally port 853) and DNS-over-HTTPS (`transport: "doh"`, default path
+`/dns-query`). Both require an explicit IP bootstrap address and
+`tls_server_name`; certificate and hostname verification use the system CA
+bundle. `doh` currently uses HTTP/1.1 POST over TLS (bounded response parser);
+peers that require HTTP/2 with ALPN `h2` (for example FDN's `/dns-query`
+service) reject this client and should use DoT instead.
+
+DNS-over-QUIC is represented in the transport/configuration contract as
+`transport: "doq"` with the same encrypted validation and length-prefixed
+framing rules, but this build contains no QUIC stack: runtime attempts fail
+closed with `unsupported_transport`, never falling back to UDP, TCP or DoT.
+
+The checked-in [`docs/fdn-dot.config.json`](docs/fdn-dot.config.json) selects
+the single supported FDN transport: DoT to `ns0.fdn.fr`
+(`80.67.169.12:853`). `ns1.fdn.fr` (`80.67.169.40:853`) and the FDN DoH
+endpoints are documented alternatives; select exactly one encrypted path per
+deployment. Validate and inspect the route before starting a listener:
+
+```sh
+zig build dnsd -Doptimize=ReleaseFast
+zig-out/bin/dnsd validate-config --config dnsd/docs/fdn-dot.config.json
+zig-out/bin/dnsd explain-route --config dnsd/docs/fdn-dot.config.json \
+  --source 127.0.0.1 --listener-id 1 --qname example.org --qtype A
+```
+
 ## Gate interface
 
 Only `PASS` satisfies a gate. `FAIL`, `BLOCKED`, and `NOT RUN` are retained as
