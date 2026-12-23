@@ -22,7 +22,7 @@ Source plan: `/mnt/c/Users/momo-/Downloads/Ventuno-Omni-Plan.md`
 | G4 — Native text inference | complete (host + ARM64) | Exact zztok tokenizer/template, Q4_0/Q8_0 LFM3 text prefill/decode, logits/token goldens, 1/2/4-thread parity and allocation-free session tests; final full engine suite 116/116 on Ventuno |
 | G4W — Wake-word model (late gate) | pending | Deferred from G0/G1; candidate openWakeWord `hey_jarvis_v0.1.onnx` + shared mel/embedding models; offline export only and CC BY-NC-SA weight review required |
 | G4V — Silero VAD model (late gate) | partial; native model + Iterator green | Pinned Silero v6.3 MIT, offline ONNX→GGUF converter, native 16 kHz inference matching ONNX at 1e-4, VADIterator endpoint/hysteresis/padding; real speech/capture edge cases pending |
-| G5 — Native speech input | partial; preprocessing/encoder/VAD green | Omni mel + causal audio encoder/projector pass Q8_0/Q4_0 pinned oracles; native Silero VAD model + VADIterator endpointing pass reference; waits real recordings, mute/USB reconnect and 40-case end-to-end replay |
+| G5 — Native speech input | partial; preprocessing/encoder/VAD/bridge green | Omni mel + causal audio encoder/projector pass Q8_0/Q4_0 pinned oracles; native Silero VAD + VADIterator pass reference; `prefillEmbeddings` injects audio rows with token parity; waits recordings, mute/USB and 40-case replay |
 | G6 — Native speech output | partial; depth/codec/speech orchestration green | MaskGIT frame sampler, EOS/feedback, LiquidCodec streaming and bounded playback queue/cancellation landed; intelligibility fixtures and real-time optimization pending |
 | G7 — Production backend selection | pending; capability probe recorded | CPU/Vulkan/NPU comparison; Vulkan enumerates only llvmpipe software because `/dev/dri/renderD128` is permission-denied, FastRPC devices deny `O_RDWR` (no `render`/`fastrpc` group) |
 | G8 — Shadow operation | pending | Locked corpus + 72-hour soak |
@@ -251,6 +251,13 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - No-model run verified: skips model stages, still measures mel and Q4/Q8 matvecs, `SUMMARY measured=3 skipped=7`, RC=0. `--help` exits 0; unknown option prints `ERROR options (UnknownOption)` and exits 1. Configured Q4_0 runs passed on host and Ventuno.
 - Still blocked for G3 exit: microphone/acoustic capture and disconnected-boot run; current board user lacks `audio` group access.
 
+## G5 audio embedding bridge (code slice)
+
+- Added `lfm3_text.Session.prefillEmbeddings(embeddings, logits_out)` in `src/engine/lfm3_text.zig`: appends consecutive 2048-wide rows at current positions through the same layer/RoPE/KV/position path as token prefill, with strict shape/alias/nonfinite validation, prefix preservation on rejected input, turn reset/wipe on execution failure, and no hot-path allocations. `prefill` and `prefillEmbeddings` share `stepEmbedding`; final output norm/logits projection is identical.
+- Opt-in Q4_0 backbone test verifies bit-exact logits vs token prefill using `token_embd.embed`, mixed audio-style embedding continuation, rejected-prefix continuation, cancellation reset/wipe and unchanged allocator counters. Host `zig test src/engine/lfm3_text.zig` → **59/59 passed**; Ventuno ReleaseFast filtered bridge test → **2/2 passed** (20.31 s); host engine suite with Silero+Q8 mmproj/tokenizer → **114 passed, 3 skipped (backbone-absent tests)**, RC=0.
+- Review trail: **DeepSeek-1214 PASS** and **Kimi-K3.1 PASS**; no findings.
+- Remaining for G5 end-to-end: buffered utterance assembly around `vad_stream.Iterator`, exact LFM3 chat/tool prompt with audio markers, real speech recordings, mute/USB reconnect tests and 40-case scored replay.
+
 ## G4V native Silero VAD (model package green)
 
 - Pinned `Silero VAD v6.3` tag commit `63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01`, MIT license, ONNX `2,204,103` bytes SHA-256 `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31`.
@@ -282,3 +289,4 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `298a1b9` `feat: optimize x86_64 quantized matvec kernels` — x86_64-only strict-order SIMD with AArch64 scalar fallback and before/after benchmarks.
 - `fc63e41` `feat: add native Silero VAD model package` — pinned Silero v6.3 ONNX/GGUF, offline converter, native allocation-free 16 kHz inference, ONNX reference fixture and dual review sign-off.
 - `953c743` `feat: add streaming Silero VAD endpoint iterator` — official VADIterator hysteresis, min-silence and padded start/end coordinates with reset/overflow tests and Ventuno 116/116 verification.
+- Next: `feat: add LFM3 audio embedding prefill bridge` — shared token/embedding backbone path with bit-exact parity, rejection/cancellation tests and ARM64 filtered verification.

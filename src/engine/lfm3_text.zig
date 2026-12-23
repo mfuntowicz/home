@@ -115,6 +115,69 @@ test "LFM3 pinned backbone reset reproduces serial logits bit-for-bit with 1/2/4
     try testing.expectEqual(deallocations, counter.deallocations);
 }
 
+test "LFM3 pinned backbone embedding prefill matches tokens, preserves rejected prefixes and wipes cancelled turns" {
+    const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
+    const prompt = [_]u32{ 124894, 4215 };
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const allocator = counter.allocator();
+    var model = try Model.init(allocator, testing.io, path, .{});
+    defer model.deinit();
+    const expected = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(expected);
+    const logits = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(logits);
+    var session = try Session.init(allocator, &model, prompt.len + 2);
+    defer session.deinit();
+    const allocations = counter.allocations;
+    const deallocations = counter.deallocations;
+
+    var rows: [(prompt.len + 1) * width]f32 = undefined;
+    const embeddings = rows[0 .. prompt.len * width];
+    const audio = rows[prompt.len * width ..];
+    for (prompt, 0..) |id, i| try model.token_embd.embed(id, embeddings[i * width ..][0..width]);
+    for (audio, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 17)) / 16 - 0.5;
+    try session.prefill(&prompt, expected);
+    session.reset();
+    try session.prefillEmbeddings(embeddings, logits);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(logits));
+
+    try testing.expectError(error.EmptyPrompt, session.prefillEmbeddings(&.{}, logits));
+    try testing.expectError(error.InvalidShape, session.prefillEmbeddings(embeddings[1..], logits));
+    try testing.expectError(error.InvalidShape, session.prefillEmbeddings(audio, logits[1..]));
+    try testing.expectError(error.SequenceTooLong, session.prefillEmbeddings(&rows, logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(logits[1..][0..width], logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(session.storage[0..width], logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(&session.scratch.hidden, logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(model.output_norm, logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(audio, session.storage[0..vocab_size]));
+    // The entire batch must be checked before its first row updates the caches.
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        embeddings[embeddings.len - 1] = bad;
+        try testing.expectError(error.NonFinite, session.prefillEmbeddings(embeddings, logits));
+    }
+    try testing.expectEqual(prompt.len, session.next_position);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(logits));
+
+    // A continuation after rejection must match one on a clean token prefix.
+    try session.prefillEmbeddings(audio, logits);
+    for (logits) |value| try testing.expect(std.math.isFinite(value));
+    session.reset();
+    try session.prefill(&prompt, expected);
+    try session.prefillEmbeddings(audio, expected);
+    try testing.expectEqual(prompt.len + 1, session.next_position);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(logits));
+
+    var cancel: @import("threadpool.zig").CancelToken = .{};
+    cancel.cancel();
+    session.exec.cancel = &cancel;
+    try testing.expectError(error.Cancelled, session.prefillEmbeddings(audio, logits));
+    try testing.expectEqual(0, session.next_position);
+    try testing.expect(std.mem.allEqual(f32, session.storage, 0));
+    try testing.expect(std.mem.allEqual(f32, logits, 0));
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(deallocations, counter.deallocations);
+}
+
 test "LFM3 full attention uses split halves, full frequency spacing and a masked tail" {
     var phases: [pairs]ops.Rope.Phase = undefined;
     var head: [head_dim]f32 = @splat(0);
@@ -508,33 +571,74 @@ pub const Session = struct {
     }
 
     /// Append to the current prefix, returning only the final token's logits.
-    /// Invalid requests preserve the prefix. On execution failure (including
-    /// cancellation) discard logits; the entire turn is reset after jobs drain.
+    /// Invalid requests preserve the prefix and logits. On execution failure
+    /// (including cancellation) reset the turn and wipe logits after jobs drain.
     pub fn prefill(self: *Session, tokens: []const u32, logits_out: []f32) Error!void {
-        if (tokens.len == 0) return error.EmptyPrompt;
-        if (tokens.len > self.max_seq - self.next_position) return error.SequenceTooLong;
-        if (logits_out.len != vocab_size) return error.InvalidShape;
+        try self.checkPrefill(tokens.len, logits_out);
         for (tokens) |id| if (id >= vocab_size) return error.InvalidToken;
         try disjoint(logits_out, std.mem.sliceAsBytes(tokens));
-        try disjoint(logits_out, std.mem.sliceAsBytes(self.storage));
-        try disjoint(logits_out, std.mem.asBytes(self.scratch));
-        try disjoint(logits_out, self.model.file.mapping);
 
-        errdefer self.reset();
-        for (tokens) |id| {
-            try self.step(id);
-            self.next_position += 1;
+        errdefer self.abortPrefill(logits_out);
+        for (tokens) |id| try self.step(id);
+        try self.projectLogits(logits_out);
+    }
+
+    /// Append consecutive, row-major 2048-wide embeddings (e.g. audio positions)
+    /// with the same position, logits and failure semantics as token prefill.
+    pub fn prefillEmbeddings(self: *Session, embeddings: []const f32, logits_out: []f32) Error!void {
+        if (embeddings.len % width != 0) return error.InvalidShape;
+        const count = embeddings.len / width;
+        try self.checkPrefill(count, logits_out);
+        try disjoint(logits_out, std.mem.sliceAsBytes(embeddings));
+        try self.checkExternal(embeddings);
+        for (embeddings) |value| if (!std.math.isFinite(value)) return error.NonFinite;
+
+        errdefer self.abortPrefill(logits_out);
+        for (0..count) |i| {
+            if (self.exec.cancel) |cancel| try cancel.check();
+            @memcpy(&self.scratch.hidden, embeddings[i * width ..][0..width]);
+            try self.stepEmbedding();
         }
+        try self.projectLogits(logits_out);
+    }
+
+    fn checkPrefill(self: *const Session, count: usize, logits_out: []f32) Error!void {
+        if (count == 0) return error.EmptyPrompt;
+        if (count > self.max_seq - self.next_position) return error.SequenceTooLong;
+        if (logits_out.len != vocab_size) return error.InvalidShape;
+        try self.checkExternal(logits_out);
+    }
+
+    fn checkExternal(self: *const Session, values: []const f32) Error!void {
+        // disjoint only compares addresses, including for read-only embeddings.
+        const buffer = @constCast(values);
+        try disjoint(buffer, std.mem.asBytes(self));
+        try disjoint(buffer, std.mem.sliceAsBytes(self.storage));
+        try disjoint(buffer, std.mem.asBytes(self.scratch));
+        try disjoint(buffer, std.mem.asBytes(self.model));
+        try disjoint(buffer, self.model.file.mapping);
+    }
+
+    fn abortPrefill(self: *Session, logits_out: []f32) void {
+        self.reset();
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(logits_out));
+    }
+
+    fn projectLogits(self: *Session, logits_out: []f32) Error!void {
         const s = self.scratch;
         try ops.rmsNorm(&s.hidden, &s.branch, width, self.model.output_norm);
         try self.model.token_embd.project(self.exec, &s.branch, logits_out);
     }
 
     fn step(self: *Session, id: u32) Error!void {
+        if (self.exec.cancel) |cancel| try cancel.check();
+        try self.model.token_embd.embed(id, &self.scratch.hidden);
+        try self.stepEmbedding();
+    }
+
+    fn stepEmbedding(self: *Session) Error!void {
         @setFloatMode(.strict);
         const s = self.scratch;
-        if (self.exec.cancel) |cancel| try cancel.check();
-        try self.model.token_embd.embed(id, &s.hidden);
         const full = try fullPhases(self.next_position, &s.full);
         const sliding = try sliding_rope.precompute(self.next_position, &s.sliding);
         for (&self.model.layers, &self.states) |*layer, *state| {
@@ -563,6 +667,7 @@ pub const Session = struct {
             try layer.ffn_down.project(self.exec, &f.up, &s.branch);
             try s.residual(layer.post_ffw_norm);
         }
+        self.next_position += 1;
     }
 
     fn attend(self: *Session, a: *const Attention, cache: *ops.KVCache, table: ops.Rope.Table) Error!void {
