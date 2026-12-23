@@ -153,7 +153,7 @@ const Bench = struct {
         if (help) {
             const usage = std.fmt.comptimePrint(
                 \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
-                \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] (1..{d} MiB, default {d})
+                \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] (1..{d} MiB, default {d}; adds q8_0_native_matvec/matmul)
                 \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
                 \\         --gpu-software permits a software ICD when no GPU is visible
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
@@ -260,6 +260,10 @@ const Bench = struct {
         try benchProduct(self, .Q4_0, 1);
         if (matmul) {
             inline for (.{ .Q8_0, .Q4_0, .Q6_K, .F32 }) |dtype| try benchProduct(self, dtype, 8);
+        }
+        if (q8_npu) {
+            try benchNativeProduct(self, 1);
+            try benchNativeProduct(self, 8);
         }
         if (self.exec.gpu_backend) |vk| {
             self.current = "gpu_close";
@@ -563,6 +567,38 @@ fn benchProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptime n: u
         };
     }
     try b.finishWeights(measureProduct(b, dtype, name, weights, shape, n));
+}
+
+fn benchNativeProduct(b: *Bench, comptime n: usize) !void {
+    const name = if (n == 1) "q8_0_native_matvec" else "q8_0_native_matmul";
+    const shape: engine.kernels.Shape = .{ .m = 256, .k = 2048, .n = n };
+    b.current = name;
+    const stride = try engine.quant.Layout(.Q8_0).rowBytes(shape.k);
+    const weights = try allocator.alloc(u8, shape.m * stride);
+    defer allocator.free(weights);
+    for (weights, 0..) |*byte, i| byte.* = switch (i % engine.quant.Layout(.Q8_0).block_bytes) {
+        0 => 0,
+        1 => 0x28, // little-endian binary16 scale 1/32
+        else => @truncate(i),
+    };
+    try b.finishWeights(measureNativeProduct(b, name, weights, shape, n));
+}
+
+fn measureNativeProduct(b: *Bench, name: []const u8, weights: []const u8, shape: engine.kernels.Shape, comptime n: usize) !void {
+    const backend = b.exec.q8_backend orelse return error.Unavailable;
+    var input: [2048 * n]f32 = undefined;
+    fillInput(&input);
+    const bytes = try hexagon.nativeInputBytes(shape.k, n);
+    var native_input: [2048 / 32 * 8 * hexagon.native_block_bytes]u8 align(4) = undefined;
+    try hexagon.packNativeInput(&input, n, native_input[0..bytes]);
+    var output: [256 * n]f32 = undefined;
+    for (b.times) |*ns| {
+        const begin = b.start(name);
+        try backend.matmulNativeCancelable(weights, native_input[0..bytes], &output, shape, null);
+        ns.* = try b.elapsed(begin);
+        try checkFinite(&output);
+    }
+    try b.report(name, b.times, null, shape);
 }
 
 fn measureProduct(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: anytype, shape: engine.kernels.Shape, comptime n: usize) !void {

@@ -21,6 +21,9 @@ pub const Error = quant.Error || workers.CancelError || error{
 pub const Shape = struct { m: usize, k: usize, n: usize };
 pub const Mode = enum(u32) { scalar = 0, hvx128 = 1 };
 pub const max_cache_bytes = 3 << 30;
+pub const native_block_bytes = 36;
+pub const native_max_tokens = 16;
+pub const max_native_input = 4 << 20;
 pub const Config = struct {
     mode: Mode = .hvx128,
     /// LRU budget for up to 256 packed DMA buffers, charged in 4 KiB pages.
@@ -49,7 +52,7 @@ const supported = builtin.os.tag == .linux and !builtin.single_threaded and
 const domain = 3;
 const uri = "file:///libhome_q8_skel.so?home_q8_skel_handle_invoke&_modver=1.0&_dom=cdsp";
 const product_sc = 0x02030100;
-const version = 2;
+const version = 3;
 const max_weights = 512 << 20;
 const max_floats = 16 << 20;
 const max_macs = 1 << 32;
@@ -155,12 +158,37 @@ const Sizes = struct {
         if (bytes > max_weights) return error.UnsupportedShape;
         return .{ .weights = bytes, .input = x * 4, .output = @sizeOf(Reply) + y * 4 };
     }
+
+    fn checkedNative(weights: []const u8, input: []const u8, output: []f32, s: Shape) Error!Sizes {
+        if (s.m == 0 or s.k == 0 or s.k % 32 != 0) return error.InvalidShape;
+        const w = try std.math.mul(usize, s.m, try Q8.rowBytes(s.k));
+        const input_bytes = try nativeInputBytes(s.k, s.n);
+        const elements = try std.math.mul(usize, s.k, s.n);
+        const y = try std.math.mul(usize, s.m, s.n);
+        const macs = try std.math.mul(usize, y, s.k);
+
+        if (weights.len != w or input.len != input_bytes or output.len != y) return error.InvalidShape;
+        if (w > max_weights or input_bytes > max_native_input or elements > max_floats or y > max_floats or @as(u64, macs) > max_macs)
+            return error.UnsupportedShape;
+        try quant.disjoint(output, weights);
+        try quant.disjoint(output, input);
+        const bytes = std.mem.alignForward(usize, s.m, 32) * (s.k / 32) * 36;
+        if (bytes > max_weights) return error.UnsupportedShape;
+        return .{ .weights = bytes, .input = input_bytes, .output = @sizeOf(Reply) + y * 4 };
+    }
 };
 
 fn validateScales(src: []const u8) Error!void {
     var i: usize = 1;
     while (i < src.len) : (i += Q8.block_bytes) {
         if (src[i] & 0x7c == 0x7c) return error.NonFinite;
+    }
+}
+fn validateNativeScales(input: []const u8) Error!void {
+    var offset: usize = native_block_bytes - @sizeOf(f32);
+    while (offset < input.len) : (offset += native_block_bytes) {
+        const bits = std.mem.readInt(u32, input[offset..][0..@sizeOf(f32)], .little);
+        if (!std.math.isFinite(@as(f32, @bitCast(bits)))) return error.NonFinite;
     }
 }
 
@@ -184,6 +212,37 @@ fn packWeights(dst: []u8, src: []const u8, s: Shape, mode: Mode) void {
                     tile[(i + 1) * 128 + j * 4 ..][0..4].* = block[2 + 4 * i ..][0..4].*;
                 }
             }
+        }
+    }
+}
+
+pub fn nativeInputBytes(k: usize, n: usize) Error!usize {
+    if (k == 0 or k % 32 != 0 or n == 0 or n > native_max_tokens) return error.InvalidShape;
+    const bytes = try std.math.mul(usize, try std.math.mul(usize, k / 32, n), native_block_bytes);
+    if (bytes > max_native_input) return error.UnsupportedShape;
+    return bytes;
+}
+
+/// Pack a token-major `input[n, k]` activation matrix into DSP-native Q8
+/// blocks. The destination is block-major and token-minor: each 36-byte
+/// block holds 32 signed codes in K order followed by a little-endian f32
+/// activation scale.
+pub fn packNativeInput(input: []const f32, n: usize, dst: []u8) Error!void {
+    if (n == 0 or n > native_max_tokens) return error.InvalidShape;
+    if (input.len % n != 0) return error.InvalidShape;
+    const k = input.len / n;
+    if (dst.len != try nativeInputBytes(k, n)) return error.InvalidShape;
+    const blocks = k / 32;
+    var block: [32]f32 = undefined;
+    for (0..blocks) |b| {
+        for (0..n) |t| {
+            for (0..32) |i| block[i] = input[t * k + b * 32 + i];
+            const activation = try quant.Activation.pack(&block);
+            const out = dst[(b * n + t) * native_block_bytes ..][0..native_block_bytes];
+            inline for (0..2) |h| {
+                inline for (0..16) |i| out[h * 16 + i] = @bitCast(activation.codes[h][i]);
+            }
+            std.mem.writeInt(u32, out[32..][0..4], @bitCast(activation.d), .little);
         }
     }
 }
@@ -491,6 +550,10 @@ pub const Backend = struct {
         return if (self.worker) |w| w.caps else null;
     }
 
+    pub fn supportsNative(self: *const Backend) bool {
+        return if (self.worker) |w| w.config.mode != .scalar else true;
+    }
+
     pub fn close(self: *Backend) Error!void {
         if (self.busy.swap(true, .acq_rel)) return error.Busy;
         defer self.busy.store(false, .release);
@@ -607,6 +670,51 @@ pub const Backend = struct {
         @memcpy(output, results);
         if (cancel) |token| try token.check();
     }
+
+    pub fn matmulNativeCancelable(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
+        if (self.busy.swap(true, .acq_rel)) return error.Busy;
+        defer self.busy.store(false, .release);
+        if (cancel) |token| try token.check();
+        const mode = if (self.worker) |w| w.config.mode else Mode.hvx128;
+        if (mode == .scalar or shape.n < 1 or shape.n > native_max_tokens) return error.UnsupportedShape;
+        const sizes = try Sizes.checkedNative(weights, input, output, shape);
+        try validateNativeScales(input);
+        const key = WeightKey.init(weights, shape);
+        const cached = if (self.worker) |w| w.cache.find(key) else null;
+        if (cached == null) try validateScales(weights);
+        const w = self.worker orelse return error.Unavailable;
+        if (std.mem.alignForward(usize, sizes.weights, page) > w.config.cache_bytes) return error.UnsupportedShape;
+        const timeout = w.deadline(cancel);
+        w.key = key;
+        w.sizes = sizes;
+        w.slot = cached;
+        if (cached == null or w.input.bytes.len < sizes.input or w.output.bytes.len < sizes.output)
+            try self.submit(.prepare, timeout, cancel);
+        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, shape, mode);
+        @memcpy(w.input.bytes[0..sizes.input], input);
+        w.sequence +%= 1;
+        w.request = .{
+            .version = version,
+            .flags = 2,
+            .sequence = w.sequence,
+            .m = @intCast(shape.m),
+            .k = @intCast(shape.k),
+            .n = @intCast(shape.n),
+        };
+        try self.submit(.invoke, timeout, cancel);
+        if (cancel) |token| try token.check();
+        const reply: *const Reply = @ptrCast(@alignCast(w.output.bytes.ptr));
+        if (reply.version != version or reply.sequence != w.sequence or reply.flags != 2 or reply.status > 2) {
+            self.abandon();
+            return error.InvalidReply;
+        }
+        if (reply.status == 1) return error.NonFinite;
+        if (reply.status == 2) return error.Unavailable;
+        const results = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(w.output.bytes[@sizeOf(Reply)..sizes.output])));
+        for (results) |value| if (!std.math.isFinite(value)) return error.NonFinite;
+        @memcpy(output, results);
+        if (cancel) |token| try token.check();
+    }
 };
 
 test "invalid shapes, overlap and nonfinite source data fail before any DMA" {
@@ -676,6 +784,95 @@ test "optional cDSP HVX exact matvec and batched products across tiles" {
     }
     try backend.clearWeights();
     try backend.close();
+}
+
+test "packNativeInput packs block-major token-minor Q8 activation blocks" {
+    const k = 64;
+    inline for (.{ 1, 5, 9, 16 }) |n| {
+        var input: [k * n]f32 = undefined;
+        for (0..n) |t| {
+            for (0..k) |i| {
+                const raw: f32 = @floatFromInt(@as(i32, @intCast((i * 17 + t * 29) % 53)) - 26);
+                input[t * k + i] = if (t == 0 and i < 32) 0 else if ((i + t) % 3 == 0) -raw / 7.0 else raw / 5.0;
+            }
+        }
+        const bytes = try nativeInputBytes(k, n);
+        try std.testing.expectEqual((k / 32) * n * native_block_bytes, bytes);
+        var dst: [k / 32 * n * native_block_bytes]u8 align(4) = undefined;
+        try packNativeInput(&input, n, dst[0..]);
+        for (0..k / 32) |b| {
+            for (0..n) |t| {
+                var block: [32]f32 = undefined;
+                for (0..32) |i| block[i] = input[t * k + b * 32 + i];
+                const expected = try quant.Activation.pack(&block);
+                const offset = (b * n + t) * native_block_bytes;
+                inline for (0..16) |i| {
+                    try std.testing.expectEqual(expected.codes[0][i], @as(i8, @bitCast(dst[offset + i])));
+                    try std.testing.expectEqual(expected.codes[1][i], @as(i8, @bitCast(dst[offset + 16 + i])));
+                }
+                try std.testing.expectEqual(@as(u32, @bitCast(expected.d)), std.mem.readInt(u32, dst[offset + 32 ..][0..4], .little));
+            }
+        }
+        input[0] = std.math.nan(f32);
+        try std.testing.expectError(error.NonFinite, packNativeInput(&input, n, dst[0..]));
+        input[0] = -std.math.inf(f32);
+        try std.testing.expectError(error.NonFinite, packNativeInput(&input, n, dst[0..]));
+    }
+}
+
+test "optional cDSP native HVX matches CPU integer dot for n=1..16" {
+    if (!supported) return error.SkipZigTest;
+    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
+    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
+    errdefer backend.close() catch {};
+    var w: [35 * 68]u8 = undefined;
+    for (0..70) |b| {
+        const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
+        std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
+        for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
+    }
+    errdefer backend.clearWeights() catch {};
+    // Strict and native calls share the HVX-packed weight entry; the second
+    // call must hit the cache instead of repacking the same source bytes.
+    var x1: [64]f32 = undefined;
+    for (&x1, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
+    var y1: [35]f32 = undefined;
+    try backend.matmul(&w, &x1, &y1, .{ .m = 35, .k = 64, .n = 1 });
+    inline for (1..17) |n| {
+        var x: [64 * n]f32 = undefined;
+        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
+        var native_input: [2 * 16 * native_block_bytes]u8 align(4) = undefined;
+        try packNativeInput(&x, n, native_input[0 .. 2 * n * native_block_bytes]);
+        var y: [35 * n]f32 = undefined;
+        try backend.matmulNativeCancelable(&w, native_input[0 .. 2 * n * native_block_bytes], &y, .{ .m = 35, .k = 64, .n = n }, null);
+        for (y, 0..) |v, i| {
+            const row = w[i / n * 68 ..][0..68];
+            try std.testing.expectEqual(@as(u32, @bitCast(try nativeDot(row, &x, i % n, n))), @as(u32, @bitCast(v)));
+        }
+    }
+    try backend.clearWeights();
+    try backend.close();
+}
+
+fn nativeDot(row: []const u8, input: []const f32, col: usize, n: usize) !f32 {
+    _ = n;
+    @setFloatMode(.strict);
+    var sum: f32 = 0;
+    for (0..2) |b| {
+        const block = row[b * Q8.block_bytes ..][0..Q8.block_bytes];
+        var column: [32]f32 = undefined;
+        for (0..32) |i| column[i] = input[col * 64 + b * 32 + i];
+        const activation = try quant.Activation.pack(&column);
+        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+        var dot: i32 = 0;
+        inline for (0..2) |half| {
+            inline for (0..16) |lane| {
+                dot += @as(i32, @as(i8, @bitCast(block[2 + half * 16 + lane]))) * @as(i32, activation.codes[half][lane]);
+            }
+        }
+        sum += @as(f32, @floatFromInt(dot)) * (d * activation.d);
+    }
+    return sum;
 }
 
 fn strictDot(row: []const u8, input: []const f32, col: usize, n: usize) !f32 {

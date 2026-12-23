@@ -43,6 +43,13 @@ static float scale_f32(uint16_t h) {
     return f.value;
 }
 
+static float read_f32_le(const uint8_t *p) {
+    union { uint32_t bits; float value; } v;
+    v.bits = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+             ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return v.value;
+}
+
 /* Independent scalar reference: strict (d * code) * X, ordered by K. */
 static int scalar(const home_q8_request *r, const uint8_t *w, const float *x, float *y) {
     uint32_t blocks = r->k / 32;
@@ -130,40 +137,149 @@ int hvx(const home_q8_request *r, const void *tiles, const float *x, float *y) {
     if (r->n == 1) return hvx_tile(r, tiles, x, y, 1);
     return hvx_tile(r, tiles, x, y, 4);
 }
+
+/* Model-native integer dot: one signed int32 dot of 32 codes per row lane,
+ * then dotf * (weight scale * activation scale), accumulated in ascending
+ * block order. One noinline specialist per token count keeps sum[N] in
+ * HVX registers; the token and group loops are fully unrolled. */
+#define DEFINE_HVX_NATIVE(N)                                                   \
+static __attribute__((noinline))                                               \
+int hvx_native_##N(const home_q8_request *r, const HVX_Vector *tiles,         \
+                   const uint8_t *a, float *y) {                              \
+    const uint32_t blocks = r->k / 32;                                        \
+    for (uint32_t row = 0; row < r->m; row += 32, tiles += blocks * 9) {      \
+        const unsigned rows = r->m - row < 32 ? r->m - row : 32;              \
+        HVX_Vector sum[N];                                                    \
+        _Pragma("clang loop unroll(full)")                                    \
+        for (unsigned t = 0; t < (unsigned)N; ++t) sum[t] = Q6_V_vzero();     \
+        for (uint32_t b = 0; b < blocks; ++b) {                               \
+            const HVX_Vector *p = tiles + b * 9;                              \
+            _Pragma("clang loop unroll(full)")                                \
+            for (unsigned t = 0; t < (unsigned)N; ++t) {                      \
+                const uint8_t *ab = a + ((size_t)b * (unsigned)N + t) * HOME_Q8_NATIVE_BLOCK_BYTES; \
+                HVX_Vector acc = Q6_Vw_vrmpy_VbVb(p[1], Q6_V_vsplat_R(*(const int *)ab)); \
+                _Pragma("clang loop unroll(full)")                            \
+                for (unsigned g = 1; g < 8; ++g) {                            \
+                    acc = Q6_Vw_vrmpyacc_VwVbVb(acc, p[1 + g],               \
+                        Q6_V_vsplat_R(*(const int *)(ab + 4 * g)));          \
+                }                                                             \
+                HVX_Vector dotf = Q6_Vsf_equals_Vw(acc);                       \
+                HVX_Vector factor = Q6_Vsf_vmpy_VsfVsf(                       \
+                    p[0], broadcast(*(const float *)(ab + 32)));              \
+                sum[t] = Q6_Vsf_vadd_VsfVsf(sum[t],                            \
+                    Q6_Vsf_vmpy_VsfVsf(dotf, factor));                        \
+            }                                                                  \
+        }                                                                      \
+        _Pragma("clang loop unroll(full)")                                     \
+        for (unsigned t = 0; t < (unsigned)N; ++t) {                           \
+            union { HVX_Vector vec; float lane[32]; } result = { .vec = sum[t] }; \
+            for (unsigned i = 0; i < rows; ++i)                                \
+                if (!__builtin_isfinite(result.lane[i])) return HOME_Q8_NONFINITE; \
+            for (unsigned i = 0; i < rows; ++i)                                \
+                y[(row + i) * r->n + t] = result.lane[i];                       \
+        }                                                                      \
+    }                                                                          \
+    return HOME_Q8_OK;                                                         \
+}
+
+DEFINE_HVX_NATIVE(1)
+DEFINE_HVX_NATIVE(2)
+DEFINE_HVX_NATIVE(3)
+DEFINE_HVX_NATIVE(4)
+DEFINE_HVX_NATIVE(5)
+DEFINE_HVX_NATIVE(6)
+DEFINE_HVX_NATIVE(7)
+DEFINE_HVX_NATIVE(8)
+DEFINE_HVX_NATIVE(9)
+DEFINE_HVX_NATIVE(10)
+DEFINE_HVX_NATIVE(11)
+DEFINE_HVX_NATIVE(12)
+DEFINE_HVX_NATIVE(13)
+DEFINE_HVX_NATIVE(14)
+DEFINE_HVX_NATIVE(15)
+DEFINE_HVX_NATIVE(16)
+
+static __attribute__((noinline))
+int hvx_native(const home_q8_request *r, const void *tiles, const uint8_t *a, float *y) {
+    switch (r->n) {
+    case 1: return hvx_native_1(r, (const HVX_Vector *)tiles, a, y);
+    case 2: return hvx_native_2(r, (const HVX_Vector *)tiles, a, y);
+    case 3: return hvx_native_3(r, (const HVX_Vector *)tiles, a, y);
+    case 4: return hvx_native_4(r, (const HVX_Vector *)tiles, a, y);
+    case 5: return hvx_native_5(r, (const HVX_Vector *)tiles, a, y);
+    case 6: return hvx_native_6(r, (const HVX_Vector *)tiles, a, y);
+    case 7: return hvx_native_7(r, (const HVX_Vector *)tiles, a, y);
+    case 8: return hvx_native_8(r, (const HVX_Vector *)tiles, a, y);
+    case 9: return hvx_native_9(r, (const HVX_Vector *)tiles, a, y);
+    case 10: return hvx_native_10(r, (const HVX_Vector *)tiles, a, y);
+    case 11: return hvx_native_11(r, (const HVX_Vector *)tiles, a, y);
+    case 12: return hvx_native_12(r, (const HVX_Vector *)tiles, a, y);
+    case 13: return hvx_native_13(r, (const HVX_Vector *)tiles, a, y);
+    case 14: return hvx_native_14(r, (const HVX_Vector *)tiles, a, y);
+    case 15: return hvx_native_15(r, (const HVX_Vector *)tiles, a, y);
+    case 16: return hvx_native_16(r, (const HVX_Vector *)tiles, a, y);
+    default: return HOME_Q8_UNAVAILABLE;
+    }
+}
 #endif
 
 static int product(remote_arg *a) {
     if (!valid_buffer(a[0], sizeof(home_q8_request), 4)) return INVALID;
     const home_q8_request req = *(const home_q8_request *)a[0].buf.pv;
-    if (req.version != HOME_Q8_VERSION || req.flags > HOME_Q8_HVX128 ||
+    if (req.version != HOME_Q8_VERSION || req.flags > HOME_Q8_NATIVE ||
         !req.m || !req.n || !req.k || req.k % 32) return INVALID;
     uint64_t blocks = (uint64_t)req.m * (req.k / 32);
     uint64_t inputs = (uint64_t)req.k * req.n, outputs = (uint64_t)req.m * req.n;
+    uint64_t native_bytes = (uint64_t)(req.k / 32) * req.n * HOME_Q8_NATIVE_BLOCK_BYTES;
+    if (req.flags == HOME_Q8_NATIVE &&
+        (req.n > 16 || native_bytes > HOME_Q8_MAX_NATIVE_INPUT)) return INVALID;
     if (blocks > HOME_Q8_MAX_WEIGHTS / 34 || inputs > HOME_Q8_MAX_FLOATS ||
         outputs > HOME_Q8_MAX_FLOATS || blocks * 32 * req.n > HOME_Q8_MAX_MACS) return INVALID;
     uint64_t padded_rows = (req.m + 31u) & ~31u;
     uint64_t w_bytes = req.flags ? padded_rows * (req.k / 32) * 36 : 34 * blocks;
     if (w_bytes > HOME_Q8_MAX_WEIGHTS || !valid_buffer(a[1], (size_t)w_bytes, req.flags ? 128 : 1) ||
-        !valid_buffer(a[2], 4 * (uint32_t)inputs, 4) ||
+        !(req.flags == HOME_Q8_NATIVE
+            ? valid_buffer(a[2], (size_t)native_bytes, 4)
+            : valid_buffer(a[2], 4 * (uint32_t)inputs, 4)) ||
         !valid_buffer(a[3], sizeof(home_q8_reply) + 4 * (uint32_t)outputs, 4)) return INVALID;
     for (unsigned i = 0; i < 3; ++i) if (overlaps(a[i], a[3])) return INVALID;
 
     const uint8_t *w = a[1].buf.pv;
-    const float *x = a[2].buf.pv;
+    const uint8_t *native_input = a[2].buf.pv;
+    const float *x = (const float *)a[2].buf.pv;
     home_q8_reply *reply = a[3].buf.pv;
     float *y = (float *)(reply + 1);
     *reply = (home_q8_reply){ HOME_Q8_VERSION, req.flags, req.sequence, HOME_Q8_NONFINITE };
-    for (uint32_t i = 0; i < inputs; ++i) if (!__builtin_isfinite(x[i])) return 0;
+    if (req.flags == HOME_Q8_NATIVE) {
+        for (uint32_t b = 0; b < req.k / 32; ++b) {
+            for (uint32_t t = 0; t < req.n; ++t) {
+                const uint8_t *block = native_input +
+                    ((size_t)b * req.n + t) * HOME_Q8_NATIVE_BLOCK_BYTES;
+                if (!__builtin_isfinite(read_f32_le(block + 32))) return 0;
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < inputs; ++i) if (!__builtin_isfinite(x[i])) return 0;
+    }
 
     if (!req.flags) {
         for (uint32_t i = 0; i < blocks; ++i)
             if ((w[i * 34 + 1] & 0x7c) == 0x7c) return 0;
         reply->status = scalar(&req, w, x, y);
-    } else {
+    } else if (req.flags == HOME_Q8_HVX128) {
         reply->status = HOME_Q8_UNAVAILABLE;
 #ifdef __hexagon__
         if (qurt_hvx_lock(1) == 0) {
             int status = hvx(&req, w, x, y);
+            if (qurt_hvx_unlock() != 0) return INVALID;
+            reply->status = status;
+        }
+#endif
+    } else {
+        reply->status = HOME_Q8_UNAVAILABLE;
+#ifdef __hexagon__
+        if (qurt_hvx_lock(1) == 0) {
+            int status = hvx_native(&req, w, native_input, y);
             if (qurt_hvx_unlock() != 0) return INVALID;
             reply->status = status;
         }

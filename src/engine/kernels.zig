@@ -468,6 +468,8 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 groups: [(max_tokens / 4) * max_blocks]quant.Quartet,
                 tail: [@min(max_tokens, 3) * max_blocks]quant.Activation,
                 pairs: [max_blocks / 2]quant.DecodePair,
+                native: [max_tokens * max_blocks * hexagon.native_block_bytes]u8,
+                native_out: [max_tokens * max_width]f32,
             },
         },
 
@@ -482,10 +484,21 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             if (k > max_width) return error.InvalidShape;
             try quant.disjoint(@constCast(input), std.mem.asBytes(self));
             if (exec.cancel) |cancel| try cancel.check();
+            const native_capable = if (exec.q8_backend) |backend| backend.supportsNative() else false;
+            const native_requested = dtype == .Q8_0 and exec.q8_backend != null and
+                exec.gpu_backend == null and exec.model_precision == .native and
+                native_capable and quant.has_dotprod and n <= hexagon.native_max_tokens and k % 32 == 0;
+            const native_bytes: ?usize = if (native_requested) blk: {
+                break :blk hexagon.nativeInputBytes(k, n) catch |err| switch (err) {
+                    error.UnsupportedShape => null,
+                    else => return err,
+                };
+            } else null;
             const packed_stride: ?usize = if (quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null)
                 switch (dtype) {
                     .Q4_0 => try Q4.rowBytes(k),
-                    inline .Q6_K, .Q8_0 => |kind| if (kind == .Q6_K or exec.q8_backend == null) try quant.Layout(kind).rowBytes(k) else null,
+                    .Q6_K => try Q6.rowBytes(k),
+                    .Q8_0 => if (exec.q8_backend == null or native_bytes != null) try Q8.rowBytes(k) else null,
                     else => null,
                 }
             else
@@ -513,7 +526,12 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 self.work = .{ .dense = undefined };
                 transpose(input, self.work.dense.rhs[0..input.len], n, k);
             }
-            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .packed_stride = packed_stride };
+            var native_input: ?[]const u8 = null;
+            if (native_bytes) |bytes| {
+                try hexagon.packNativeInput(input, n, self.work.sdot.native[0..bytes]);
+                native_input = self.work.sdot.native[0..bytes];
+            }
+            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .packed_stride = packed_stride, .native_input = native_input };
         }
 
         const Bound = struct {
@@ -524,6 +542,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             k: usize,
             dtype: DataType,
             packed_stride: ?usize,
+            native_input: ?[]const u8,
 
             pub fn project(self: Bound, matrix: anytype, output: []f32) Error!void {
                 if (matrix.dtype != self.dtype or output.len == 0 or output.len % self.n != 0) return error.InvalidShape;
@@ -534,6 +553,22 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 try quant.disjoint(output, weights);
                 try quant.disjoint(output, std.mem.asBytes(self.batch));
                 const shape: Shape = .{ .m = m, .k = self.k, .n = self.n };
+                if (self.dtype == .Q8_0 and self.exec.q8_backend != null and self.exec.q8_fallback == .cpu)
+                    self.exec.q8_fallback.cpu.* = null;
+                if (self.native_input) |native| {
+                    const backend = self.exec.q8_backend.?;
+                    const native_out = if (self.n == 1) output else self.batch.work.sdot.native_out[0..output.len];
+                    if (backend.matmulNativeCancelable(weights, native, native_out, shape, self.exec.cancel)) |_| {
+                        if (self.n > 1) transpose(native_out, output, m, self.n);
+                        return;
+                    } else |err| switch (err) {
+                        error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (self.exec.q8_fallback) {
+                            .fail => return err,
+                            .cpu => |reason| reason.* = err,
+                        },
+                        else => return err,
+                    }
+                }
                 if (quant.has_dotprod and self.packed_stride != null) {
                     const blocks = self.k / 32;
                     const stride = self.packed_stride.?;
@@ -608,6 +643,85 @@ test "model Q8 activation products recover signed integer rows across packed tok
         }
         data[1] = 0x7c;
         try std.testing.expectError(error.NonFinite, batch.project(.{}, n, matrix, &input, &actual));
+    }
+}
+
+test "Batch Q8 native attempt falls back to CPU packed products when the NPU is unavailable" {
+    if (!quant.has_dotprod) return error.SkipZigTest;
+    const m = 5;
+    const n = 5;
+    const k = 64;
+    var batch: Batch(n, k) = undefined;
+    var input: [n * k]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
+    var storage: [1 + m * 2 * q8_block_bytes]u8 align(4) = undefined;
+    const weights = storage[1..];
+    for (weights, 0..) |*b, i| b.* = @truncate(i * 19 + i / 7);
+    for (0..m * 2) |i| {
+        const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x4bad };
+        std.mem.writeInt(u16, weights[i * q8_block_bytes ..][0..2], scales[i % scales.len], .little);
+    }
+    const matrix: Matrix = .{ .dtype = .Q8_0, .data = weights };
+    var reference: [n * m]f32 = undefined;
+    try batch.project(.{ .model_precision = .native }, n, matrix, &input, &reference);
+    var backend: hexagon.Backend = .{};
+    var exec: Execution = .{ .q8_backend = &backend };
+    var actual: [n * m]f32 = @splat(42);
+    try std.testing.expectError(error.Unavailable, batch.project(exec, n, matrix, &input, &actual));
+    try std.testing.expectEqualSlices(f32, &.{ 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42 }, &actual);
+    var reason: ?hexagon.Error = null;
+    exec.q8_fallback = .{ .cpu = &reason };
+    try batch.project(exec, n, matrix, &input, &actual);
+    try std.testing.expectEqual(error.Unavailable, reason.?);
+    try std.testing.expectEqualSlices(f32, &reference, &actual);
+
+    var wide_batch: Batch(17, k) = undefined;
+    var wide_input: [17 * k]f32 = undefined;
+    for (&wide_input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
+    var wide_output: [17 * m]f32 = @splat(7);
+    const fail_exec: Execution = .{ .q8_backend = &backend };
+    try std.testing.expectError(error.Unavailable, wide_batch.project(fail_exec, 17, matrix, &wide_input, &wide_output));
+    const untouched: [17 * m]f32 = @splat(7);
+    try std.testing.expectEqualSlices(f32, &untouched, &wide_output);
+}
+
+test "optional cDSP Batch Q8 native and scalar backend paths match CPU" {
+    if (!quant.has_dotprod) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("HOME_TEST_HVX") == null) return error.SkipZigTest;
+    const m = 5;
+    const n = 5;
+    const k = 64;
+    var input: [n * k]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
+    var storage: [1 + m * 2 * q8_block_bytes]u8 align(4) = undefined;
+    const weights = storage[1..];
+    for (weights, 0..) |*b, i| b.* = @truncate(i * 19 + i / 7);
+    for (0..m * 2) |i| {
+        const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x4bad };
+        std.mem.writeInt(u16, weights[i * q8_block_bytes ..][0..2], scales[i % scales.len], .little);
+    }
+    const matrix: Matrix = .{ .dtype = .Q8_0, .data = weights };
+
+    var native_batch: Batch(n, k) = undefined;
+    var native_ref: [n * m]f32 = undefined;
+    try native_batch.project(.{ .model_precision = .native }, n, matrix, &input, &native_ref);
+    {
+        var backend = try hexagon.Backend.open(.{});
+        defer backend.close() catch {};
+        var actual: [n * m]f32 = undefined;
+        try native_batch.project(.{ .q8_backend = &backend }, n, matrix, &input, &actual);
+        try std.testing.expectEqualSlices(f32, &native_ref, &actual);
+    }
+
+    var strict_batch: Batch(n, k) = undefined;
+    var strict_ref: [n * m]f32 = undefined;
+    try strict_batch.project(.{ .model_precision = .strict }, n, matrix, &input, &strict_ref);
+    {
+        var backend = try hexagon.Backend.open(.{ .mode = .scalar });
+        defer backend.close() catch {};
+        var actual: [n * m]f32 = undefined;
+        try strict_batch.project(.{ .q8_backend = &backend }, n, matrix, &input, &actual);
+        try std.testing.expectEqualSlices(f32, &strict_ref, &actual);
     }
 }
 
