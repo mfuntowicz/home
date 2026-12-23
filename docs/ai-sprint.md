@@ -267,4 +267,4 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `30f32fd` `chore: include zztok golden corpus fixture` — upstream differential corpus fixture for the vendored tokenizer.
 - `4a332e0` `docs: record G1-G6 evidence and ARM64 engine verification` — gate status, review trail, Ventuno probe and test evidence.
 - `5d5bd2c` `feat: add LFM3 speech output orchestration and stage benchmark` — MaskGIT sampler/EOS/feedback, bounded Playback queue/cancellation, omni-bench, Ventuno probes/PCM evidence.
-- Next commit: `feat: optimize x86_64 quantized matvec kernels` — x86_64-only strict-order SIMD with AArch64 scalar fallback and before/after benchmarks.
+- `298a1b9` `feat: optimize x86_64 quantized matvec kernels` — x86_64-only strict-order SIMD with AArch64 scalar fallback and before/after benchmarks.
