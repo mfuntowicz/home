@@ -1,10 +1,19 @@
 //! Allocation-free CPU reference products. All matrices are row-major.
+//! Products use weights[m,k] (one row per output feature), input[k,n]
+//! (one column per example) and output[m,n]. A matvec is the n=1 case.
+//! GGUF rows are contiguous whole blocks, with no row padding or alignment
+//! requirement. Output must be disjoint from all operands, including bias.
 //! Each cell is reduced left-to-right by one worker. On any failure discard
 //! the entire output: even cancelled jobs have drained, but can be partial.
 const std = @import("std");
 const workers = @import("threadpool.zig");
+const DataType = @import("tensor.zig").DataType;
+const quant = @import("quant.zig");
+const Q4 = quant.Layout(.Q4_0);
+const Q6 = quant.Layout(.Q6_K);
+const Q8 = quant.Layout(.Q8_0);
 
-pub const Error = workers.RunError || error{ InvalidShape, Overflow, AliasedOutput, NonFinite };
+pub const Error = workers.RunError || quant.Error;
 pub const Execution = struct {
     pool: ?*workers.Pool = null,
     cancel: ?*const workers.CancelToken = null,
@@ -14,8 +23,12 @@ pub const Shape = struct { m: usize, k: usize, n: usize };
 // Initial scheduling policy in multiply-accumulates, not target measurements.
 pub const parallel_min_macs = 32 * 1024;
 pub const target_tile_macs = 2048;
-pub const q8_block_len = 32;
-pub const q8_block_bytes = 2 + q8_block_len;
+pub const q4_block_len = Q4.block_len;
+pub const q4_block_bytes = Q4.block_bytes;
+pub const q6_block_len = Q6.block_len;
+pub const q6_block_bytes = Q6.block_bytes;
+pub const q8_block_len = Q8.block_len;
+pub const q8_block_bytes = Q8.block_bytes;
 
 /// weights[output.len, input.len] x input[input.len]
 pub fn matvecF32(exec: Execution, weights: []const f32, input: []const f32, output: []f32) Error!void {
@@ -24,152 +37,133 @@ pub fn matvecF32(exec: Execution, weights: []const f32, input: []const f32, outp
 
 /// lhs[m,k] x rhs[k,n] -> output[m,n]. Output cannot alias either operand.
 pub fn matmulF32(exec: Execution, lhs: []const f32, rhs: []const f32, output: []f32, shape: Shape) Error!void {
-    if (shape.m == 0 or shape.k == 0 or shape.n == 0) return error.InvalidShape;
-    const left_count = try std.math.mul(usize, shape.m, shape.k);
-    const right_count = try std.math.mul(usize, shape.k, shape.n);
-    const out_count = try std.math.mul(usize, shape.m, shape.n);
-    if (lhs.len != left_count or rhs.len != right_count or output.len != out_count) return error.InvalidShape;
-    try disjoint(output, std.mem.sliceAsBytes(lhs));
-    try disjoint(output, std.mem.sliceAsBytes(rhs));
-    var job = Product{
-        .operands = .{ .dense = .{ .lhs = lhs, .rhs = rhs, .k = shape.k, .n = shape.n } },
-        .output = output,
-    };
-    try job.run(exec, shape.k);
+    return matmulF32WithBias(exec, lhs, rhs, output, shape, null);
+}
+
+/// Broadcast bias[m] across the n columns, after the strict f32 reduction.
+pub fn matmulF32WithBias(exec: Execution, lhs: []const f32, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!void {
+    return Product(.F32).run(exec, lhs, rhs, output, shape, bias);
+}
+
+pub fn matvecQ4_0(exec: Execution, weights: []const u8, input: []const f32, output: []f32) Error!void {
+    return matmulQ4_0(exec, weights, input, output, .{ .m = output.len, .k = input.len, .n = 1 });
+}
+
+pub fn matvecQ6_K(exec: Execution, weights: []const u8, input: []const f32, output: []f32) Error!void {
+    return matmulQ6_K(exec, weights, input, output, .{ .m = output.len, .k = input.len, .n = 1 });
 }
 
 /// GGUF Q8_0 weights are borrowed bytes, including the little-endian f16
 /// scale before each group of 32 signed codes. No aligned cast or row copy.
 pub fn matvecQ8_0(exec: Execution, weights: []const u8, input: []const f32, output: []f32) Error!void {
-    const stride = try rowBytes(input.len);
-    const weight_bytes = try std.math.mul(usize, stride, output.len);
-    if (output.len == 0 or weights.len != weight_bytes) return error.InvalidShape;
-    try disjoint(output, weights);
-    try disjoint(output, std.mem.sliceAsBytes(input));
-    var job = Product{
-        .operands = .{ .quantized = .{ .weights = weights, .input = input, .stride = stride } },
-        .output = output,
-    };
-    try job.run(exec, input.len);
+    return matmulQ8_0(exec, weights, input, output, .{ .m = output.len, .k = input.len, .n = 1 });
+}
+
+pub fn matmulQ4_0(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
+    return Product(.Q4_0).run(exec, weights, rhs, output, shape, null);
+}
+
+pub fn matmulQ6_K(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
+    return Product(.Q6_K).run(exec, weights, rhs, output, shape, null);
+}
+
+pub fn matmulQ8_0(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
+    return Product(.Q8_0).run(exec, weights, rhs, output, shape, null);
+}
+
+pub fn dotQ4_0(row: []const u8, input: []const f32) Error!f32 {
+    return Q4.dot(row, input);
+}
+
+pub fn dotQ6_K(row: []const u8, input: []const f32) Error!f32 {
+    return Q6.dot(row, input);
 }
 
 pub fn dotQ8_0(row: []const u8, input: []const f32) Error!f32 {
-    if (row.len != try rowBytes(input.len)) return error.InvalidShape;
-    const sum = dotUnchecked(row, input);
-    if (!std.math.isFinite(sum)) return error.NonFinite;
-    return sum;
+    return Q8.dot(row, input);
+}
+
+pub fn dequantizeQ4_0(row: []const u8, output: []f32) Error!void {
+    return Q4.dequantize(row, output);
+}
+
+pub fn dequantizeQ6_K(row: []const u8, output: []f32) Error!void {
+    return Q6.dequantize(row, output);
 }
 
 pub fn dequantizeQ8_0(row: []const u8, output: []f32) Error!void {
-    if (row.len != try rowBytes(output.len)) return error.InvalidShape;
-    try disjoint(output, row);
-    var offset: usize = 0;
-    for (0..row.len / q8_block_bytes) |i| {
-        const block = row[i * q8_block_bytes ..][0..q8_block_bytes];
-        const scale = blockScale(block);
-        if (!std.math.isFinite(scale)) return error.NonFinite;
-        for (block[2..], output[offset..][0..q8_block_len]) |code, *value| value.* = decode(scale, code);
-        offset += q8_block_len;
-    }
+    return Q8.dequantize(row, output);
 }
 
-fn rowBytes(elements: usize) Error!usize {
-    if (elements == 0 or elements % q8_block_len != 0) return error.InvalidShape;
-    return std.math.mul(usize, elements / q8_block_len, q8_block_bytes);
-}
+fn Product(comptime dtype: DataType) type {
+    return struct {
+        const Self = @This();
+        const Weight = if (dtype == .F32) f32 else u8;
 
-fn disjoint(output: []f32, input: []const u8) error{AliasedOutput}!void {
-    const a = @intFromPtr(output.ptr);
-    const b = @intFromPtr(input.ptr);
-    const overlap = if (a <= b) b - a < std.mem.sliceAsBytes(output).len else a - b < input.len;
-    if (overlap) return error.AliasedOutput;
-}
+        lhs: []const Weight,
+        rhs: []const f32,
+        output: []f32,
+        bias: ?[]const f32,
+        stride: usize,
+        n: usize,
+        invalid: std.atomic.Value(bool) = .init(false),
 
-fn blockScale(block: *const [q8_block_bytes]u8) f32 {
-    const scale: f16 = @bitCast(std.mem.readInt(u16, block[0..2], .little));
-    return @floatCast(scale);
-}
+        fn run(exec: Execution, lhs: []const Weight, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!void {
+            if (shape.m == 0 or shape.k == 0 or shape.n == 0) return error.InvalidShape;
+            const stride = if (dtype == .F32) shape.k else try quant.Layout(dtype).rowBytes(shape.k);
+            const left_count = try std.math.mul(usize, shape.m, stride);
+            const right_count = try std.math.mul(usize, shape.k, shape.n);
+            const count = try std.math.mul(usize, shape.m, shape.n);
+            const macs = try std.math.mul(usize, count, shape.k);
+            if (lhs.len != left_count or rhs.len != right_count or output.len != count) return error.InvalidShape;
+            try quant.disjoint(output, std.mem.sliceAsBytes(lhs));
+            try quant.disjoint(output, std.mem.sliceAsBytes(rhs));
+            if (bias) |b| {
+                if (b.len != shape.m) return error.InvalidShape;
+                try quant.disjoint(output, std.mem.sliceAsBytes(b));
+            }
 
-fn decode(scale: f32, code: u8) f32 {
-    const signed: i8 = @bitCast(code);
-    return scale * @as(f32, @floatFromInt(signed));
-}
-
-fn dotUnchecked(row: []const u8, input: []const f32) f32 {
-    @setFloatMode(.strict);
-    var sum: f32 = 0;
-    var offset: usize = 0;
-    for (0..row.len / q8_block_bytes) |i| {
-        const block = row[i * q8_block_bytes ..][0..q8_block_bytes];
-        const scale = blockScale(block);
-        for (block[2..], input[offset..][0..q8_block_len]) |code, x| sum += decode(scale, code) * x;
-        offset += q8_block_len;
-    }
-    return sum;
-}
-
-const Dense = struct {
-    lhs: []const f32,
-    rhs: []const f32,
-    k: usize,
-    n: usize,
-
-    fn cell(self: *const Dense, index: usize) f32 {
-        @setFloatMode(.strict);
-        const start = (index / self.n) * self.k;
-        const column = index % self.n;
-        var sum: f32 = 0;
-        for (self.lhs[start..][0..self.k], 0..) |x, i| sum += x * self.rhs[i * self.n + column];
-        return sum;
-    }
-};
-
-const Quantized = struct {
-    weights: []const u8,
-    input: []const f32,
-    stride: usize,
-
-    fn cell(self: *const Quantized, index: usize) f32 {
-        return dotUnchecked(self.weights[index * self.stride ..][0..self.stride], self.input);
-    }
-};
-
-const Product = struct {
-    operands: union(enum) { dense: Dense, quantized: Quantized },
-    output: []f32,
-    invalid: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *Product, exec: Execution, k: usize) Error!void {
-        const count = self.output.len;
-        const macs = try std.math.mul(usize, count, k);
-        const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / k);
-        if (exec.pool) |pool| {
-            try pool.run(count, grain, self, tile, exec.cancel);
-        } else {
-            try workers.runSerial(count, grain, self, tile, exec.cancel);
+            var job = Self{ .lhs = lhs, .rhs = rhs, .output = output, .bias = bias, .stride = stride, .n = shape.n };
+            const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / shape.k);
+            if (exec.pool) |pool| {
+                try pool.run(count, grain, &job, tile, exec.cancel);
+            } else {
+                try workers.runSerial(count, grain, &job, tile, exec.cancel);
+            }
+            if (job.invalid.load(.monotonic)) return error.NonFinite;
         }
-        if (self.invalid.load(.monotonic)) return error.NonFinite;
-    }
 
-    fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
-        const self: *Product = @ptrCast(@alignCast(raw));
-        if (self.invalid.load(.monotonic)) return;
-        switch (self.operands) {
-            inline else => |*op| {
-                for (begin..end) |i| {
-                    const value = op.cell(i);
-                    // Strict arithmetic propagates an invalid operand through
-                    // the dot, so the final check covers inputs and overflow.
-                    if (!std.math.isFinite(value)) {
-                        self.invalid.store(true, .monotonic);
-                        return;
-                    }
-                    self.output[i] = value;
+        fn cell(self: *const Self, index: usize) f32 {
+            @setFloatMode(.strict);
+            const row = index / self.n;
+            const lhs = self.lhs[row * self.stride ..][0..self.stride];
+            const column = self.rhs[index % self.n ..];
+            var sum: f32 = 0;
+            if (dtype == .F32) {
+                for (lhs, 0..) |x, i| sum += x * column[i * self.n];
+            } else {
+                sum = quant.Layout(dtype).dotColumnUnchecked(lhs, column, self.n);
+            }
+            if (self.bias) |b| sum += b[row];
+            return sum;
+        }
+
+        fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (self.invalid.load(.monotonic)) return;
+            for (begin..end) |i| {
+                const value = self.cell(i);
+                // Strict arithmetic propagates an invalid operand through
+                // the dot, so the final check covers inputs and overflow.
+                if (!std.math.isFinite(value)) {
+                    self.invalid.store(true, .monotonic);
+                    return;
                 }
-            },
+                self.output[i] = value;
+            }
         }
-    }
-};
+    };
+}
 
 test "row-major F32 products preserve sign, zero and column order" {
     const weights = [_]f32{ 1, -2, 3, 4, 0, -1 };
@@ -317,4 +311,161 @@ test "1/2/4-thread F32 and Q8_0 agree bit for bit over repeated scratch rewinds"
     try std.testing.expectEqual(1, counter.allocations);
     try std.testing.expectEqual(0, counter.deallocations);
     try std.testing.expect(!counter.has_induced_failure);
+}
+
+test "F32 bias is added per output row after the complete dot" {
+    const shape: Shape = .{ .m = 2, .k = 2, .n = 3 };
+    const lhs = [_]f32{ 16777216, -16777216, 1, 2 };
+    const rhs = [_]f32{ 1, 1, 1, 1, 0, -1 };
+    var output: [6]f32 = @splat(7);
+    try std.testing.expectError(error.InvalidShape, matmulF32WithBias(.{}, &lhs, &rhs, &output, shape, &.{1}));
+    try std.testing.expectError(error.AliasedOutput, matmulF32WithBias(.{}, &lhs, &rhs, &output, shape, output[3..5]));
+    try std.testing.expectEqualSlices(f32, &.{ 7, 7, 7, 7, 7, 7 }, &output);
+    try matmulF32WithBias(.{}, &lhs, &rhs, &output, shape, &.{ 1, -4 });
+    try std.testing.expectEqualSlices(f32, &.{ 1, 16777216, 33554432, -1, -3, -5 }, &output);
+    try std.testing.expectError(error.NonFinite, matmulF32WithBias(.{}, &lhs, &rhs, &output, shape, &.{ 1, std.math.nan(f32) }));
+    const max = std.math.floatMax(f32);
+    try std.testing.expectError(error.NonFinite, matmulF32WithBias(.{}, &.{max}, &.{1}, output[0..1], .{ .m = 1, .k = 1, .n = 1 }, &.{max}));
+}
+
+const quantized_cases = .{
+    .{ .dtype = DataType.Q4_0, .dot = dotQ4_0, .dequantize = dequantizeQ4_0, .matvec = matvecQ4_0, .matmul = matmulQ4_0 },
+    .{ .dtype = DataType.Q6_K, .dot = dotQ6_K, .dequantize = dequantizeQ6_K, .matvec = matvecQ6_K, .matmul = matmulQ6_K },
+    .{ .dtype = DataType.Q8_0, .dot = dotQ8_0, .dequantize = dequantizeQ8_0, .matvec = matvecQ8_0, .matmul = matmulQ8_0 },
+};
+
+test "unaligned quantized rows preserve block scales and strided RHS columns" {
+    inline for (quantized_cases) |case| {
+        const layout = quant.Layout(case.dtype);
+        const k = 2 * layout.block_len;
+        var storage: [1 + 4 * layout.block_bytes]u8 align(4) = @splat(0);
+        const weights = storage[1..];
+        // Every block stores -4 in the first half, +2 in the second.
+        // The two rows have block scales (0.5, -2) and (0, 1).
+        for ([_]u8{ 0x38, 0xc0, 0, 0x3c }, 0..) |scale, i| {
+            const block = weights[i * layout.block_bytes ..][0..layout.block_bytes];
+            switch (case.dtype) {
+                .Q4_0 => @memset(block[2..], 0xa4),
+                .Q6_K => {
+                    @memset(block[0..64], 0xcc);
+                    @memset(block[64..128], 0x22);
+                    @memset(block[128..160], 0x55);
+                    @memset(block[160..192], 0xaa);
+                    @memset(block[192..208], 1);
+                },
+                .Q8_0 => {
+                    @memset(block[2..18], 0xfc);
+                    @memset(block[18..34], 2);
+                },
+                else => unreachable,
+            }
+            block[if (case.dtype == .Q6_K) 209 else 1] = scale;
+        }
+        var input: [k]f32 = @splat(0);
+        var rhs: [k * 2]f32 = @splat(0);
+        for ([_]usize{ 0, k / 2 - 1, k / 2, k - 1 }, [_]f32{ 1, 2, 3, 4 }, [_]f32{ -3, 1, 1, -1 }) |i, a, b| {
+            input[i] = a;
+            rhs[i * 2] = a;
+            rhs[i * 2 + 1] = b;
+        }
+        var output: [4]f32 = undefined;
+        try std.testing.expectEqual(8.0, try case.dot(weights[0 .. 2 * layout.block_bytes], &input));
+        try case.matvec(.{}, weights, &input, output[0..2]);
+        try std.testing.expectEqualSlices(f32, &.{ 8, -4 }, output[0..2]);
+        try case.matmul(.{}, weights, &rhs, &output, .{ .m = 2, .k = k, .n = 2 });
+        try std.testing.expectEqualSlices(f32, &.{ 8, 19, -4, -6 }, &output);
+    }
+}
+
+test "quantized products reject partial rows, overflow, overlap and cancellation before writing" {
+    var token: workers.CancelToken = .{};
+    token.cancel();
+    inline for (quantized_cases) |case| {
+        const layout = quant.Layout(case.dtype);
+        const k = layout.block_len;
+        const weights: [2 * layout.block_bytes]u8 = @splat(0);
+        var input: [k]f32 = @splat(1);
+        var output = [_]f32{ 11, 12 };
+        try std.testing.expectError(error.InvalidShape, case.matvec(.{}, weights[1..], &input, &output));
+        try std.testing.expectError(error.InvalidShape, case.matvec(.{}, &weights, input[0 .. k - 1], &output));
+        try std.testing.expectError(error.InvalidShape, case.matmul(.{}, &weights, &input, &output, .{ .m = 2, .k = k / 2, .n = 2 }));
+        try std.testing.expectError(error.InvalidShape, case.matmul(.{}, &weights, &input, &output, .{ .m = 2, .k = k, .n = 0 }));
+        try std.testing.expectError(error.Overflow, case.matmul(.{}, &weights, &input, &output, .{ .m = std.math.maxInt(usize), .k = k, .n = 1 }));
+        try std.testing.expectError(error.AliasedOutput, case.matvec(.{}, &weights, &input, input[k - 2 ..]));
+        var shared: [k]f32 = @splat(5);
+        const bytes = std.mem.asBytes(&shared);
+        try std.testing.expectError(error.AliasedOutput, case.matvec(.{}, bytes[1..][0..weights.len], &input, shared[0..2]));
+        try std.testing.expectError(error.AliasedOutput, case.dequantize(bytes[1..][0..layout.block_bytes], &shared));
+        try std.testing.expectError(error.Cancelled, case.matvec(.{ .cancel = &token }, &weights, &input, &output));
+        try std.testing.expectEqualSlices(f32, &.{ 11, 12 }, &output);
+        try std.testing.expectEqual(5.0, shared[0]);
+        try std.testing.expectEqual(1.0, input[k - 1]);
+    }
+}
+
+test "quantized products reject nonfinite scales, inputs and sums without storing them" {
+    inline for (quantized_cases) |case| {
+        const layout = quant.Layout(case.dtype);
+        const d = if (case.dtype == .Q6_K) 208 else 0;
+        var block: [layout.block_bytes]u8 = @splat(0x11);
+        var input: [layout.block_len]f32 = @splat(1);
+        var output = [_]f32{42};
+        for ([_]u16{ 0x7e00, 0xfc00 }) |bad| {
+            std.mem.writeInt(u16, block[d..][0..2], bad, .little);
+            try std.testing.expectError(error.NonFinite, case.dequantize(&block, &input));
+            try std.testing.expectError(error.NonFinite, case.dot(&block, &input));
+            try std.testing.expectError(error.NonFinite, case.matvec(.{}, &block, &input, &output));
+        }
+        std.mem.writeInt(u16, block[d..][0..2], 0, .little);
+        input[0] = std.math.inf(f32);
+        try std.testing.expectError(error.NonFinite, case.dot(&block, &input));
+        try std.testing.expectError(error.NonFinite, case.matvec(.{}, &block, &input, &output));
+        std.mem.writeInt(u16, block[d..][0..2], 0x3c00, .little);
+        input[0] = std.math.floatMax(f32);
+        try std.testing.expectError(error.NonFinite, case.dot(&block, &input));
+        try std.testing.expectError(error.NonFinite, case.matvec(.{}, &block, &input, &output));
+        try std.testing.expectEqual(42.0, output[0]);
+    }
+}
+
+test "1/2/4-thread quantized products match strict dense reductions bit for bit" {
+    const m = 129;
+    const k = 256;
+    const n = 3;
+    const shape: Shape = .{ .m = m, .k = k, .n = n };
+    var rhs: [k * n]f32 = undefined;
+    for (&rhs, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 29)) - 14) / 11;
+    var dense: [m * k]f32 = undefined;
+    var vector: [m]f32 = undefined;
+    var matrix: [m * n]f32 = undefined;
+    var output: [m * n]f32 = undefined;
+    inline for (quantized_cases) |case| {
+        const layout = quant.Layout(case.dtype);
+        const stride = (k / layout.block_len) * layout.block_bytes;
+        const d = if (case.dtype == .Q6_K) 208 else 0;
+        var weights: [m * stride]u8 = undefined;
+        for (&weights, 0..) |*byte, i| byte.* = @truncate(i * 73 + i / 19);
+        for (0..weights.len / layout.block_bytes) |i| {
+            const start = i * layout.block_bytes + d;
+            std.mem.writeInt(u16, weights[start..][0..2], @intCast(0x3001 + i), .little);
+        }
+        for (0..m) |i| try case.dequantize(weights[i * stride ..][0..stride], dense[i * k ..][0..k]);
+        try matvecF32(.{}, &dense, rhs[0..k], &vector);
+        try matmulF32(.{}, &dense, &rhs, &matrix, shape);
+        for ([_]usize{ 1, 2, 4 }) |threads| {
+            var pool: workers.Pool = undefined;
+            try pool.init(std.testing.io, threads);
+            defer pool.deinit();
+            const exec: Execution = .{ .pool = &pool };
+            try case.matvec(exec, &weights, rhs[0..k], output[0..m]);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&vector), std.mem.sliceAsBytes(output[0..m]));
+            try case.matmul(exec, &weights, &rhs, &output, shape);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&matrix), std.mem.asBytes(&output));
+            var token: workers.CancelToken = .{};
+            token.cancel();
+            @memset(&output, 47);
+            try std.testing.expectError(error.Cancelled, case.matmul(.{ .pool = &pool, .cancel = &token }, &weights, &rhs, &output, shape));
+            for (output) |value| try std.testing.expectEqual(47.0, value);
+        }
+    }
 }

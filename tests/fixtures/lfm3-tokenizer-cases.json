@@ -1,0 +1,32 @@
+{
+  "cases": [
+    {
+      "text": "Allume la liseuse du salon.",
+      "ids": [4215, 2494, 443, 308, 845, 1969, 992, 45873, 22],
+      "decode": "Allume la liseuse du salon."
+    },
+    {
+      "text": "Éteins la lumière de la cuisine.",
+      "ids": [5148, 91636, 443, 46924, 324, 443, 26883, 22],
+      "decode": "Éteins la lumière de la cuisine."
+    },
+    {
+      "text": "Bonjour, quelle température fait-il ici ?",
+      "ids": [34432, 12642, 20, 36234, 46713, 5566, 24725, 28581, 4718],
+      "decode": "Bonjour, quelle température fait-il ici ?"
+    },
+    {
+      "text": "<tool_call>\n<function=set_light>\n<parameter=area>\na1\n</parameter>\n<parameter=state>\non\n</parameter>\n</function>\n</tool_call>",
+      "ids": [125019, 207, 125021, 1889, 71, 4601, 703, 125023, 11712, 703, 73, 25, 207, 125024, 207, 125023, 6397, 703, 271, 207, 125024, 207, 125022, 207, 125020],
+      "decode": "<tool_call>\n<function=set_light>\n<parameter=area>\na1\n</parameter>\n<parameter=state>\non\n</parameter>\n</function>\n</tool_call>"
+    }
+  ],
+  "chatml_tools_ids": [
+    124894, 124899, 23630, 207, 13961, 3667, 91, 414, 9155, 63908, 125017, 207,
+    38184, 2554, 6380, 496, 1889, 71, 4601, 1377, 496, 19021, 6380, 496, 5148,
+    559, 2661, 28581, 50007, 496, 29701, 6380, 36579, 5882, 6380, 496, 7022,
+    1377, 496, 34503, 6380, 34564, 11712, 1377, 496, 6397, 13328, 10703, 38184,
+    2554, 6380, 496, 1767, 66436, 125018, 124900, 207, 124899, 5922, 207, 4215,
+    2494, 31354, 28581, 1979, 4849, 124900, 207, 124899, 63514, 207, 124901, 124902
+  ]
+}

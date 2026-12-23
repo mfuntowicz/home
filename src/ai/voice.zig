@@ -211,16 +211,18 @@ pub const Turn = struct {
     read: ReadState = .unknown,
     current: ?Event = null,
     deadline_mono_ms: u64 = 0,
-    room: u8 = 0,
+    room: ?u8 = null,
     candidates: CandidateSet = @splat(null),
     request: Request = undefined,
     selected: u8 = 0,
 
-    pub fn begin(self: *Turn, event: Event, deadline_mono_ms: u64, room: u8, exposed: []const Candidate) Error!void {
+    pub fn begin(self: *Turn, event: Event, deadline_mono_ms: u64, room: ?u8, exposed: []const Candidate) Error!void {
         const stamp = event.stamp;
         if (stamp.session == 0 or stamp.turn == 0 or stamp.endpoint == 0 or stamp.topology_rev == 0 or stamp.policy_rev == 0)
             return error.InvalidRequest;
-        if (room == 0 or room > max_candidates) return error.InvalidTarget;
+        if (room) |area| {
+            if (area == 0 or area > max_candidates) return error.InvalidTarget;
+        }
         if (deadline_mono_ms <= event.now_ms or deadline_mono_ms - event.now_ms > max_turn_ms) return error.InvalidTimeout;
         if (self.current) |previous| {
             if (stamp.session != previous.stamp.session or stamp.endpoint != previous.stamp.endpoint or
@@ -272,7 +274,7 @@ pub const Turn = struct {
         self.read = .unknown;
     }
 
-    fn defaultArea(self: *const Turn) u8 {
+    fn defaultArea(self: *const Turn) ?u8 {
         return if (self.state == .awaiting_clarification) self.request.area else self.room;
     }
 
@@ -282,7 +284,12 @@ pub const Turn = struct {
         try self.check(event);
         if (self.state != .proposing and self.state != .awaiting_clarification) return error.InvalidTransition;
         var writer = std.Io.Writer.fixed(buffer);
-        writer.print("{s}\nDefault: a{d}\n", .{ tools, self.defaultArea() }) catch return error.OversizedPrompt;
+        writer.writeAll(tools) catch return error.OversizedPrompt;
+        if (self.defaultArea()) |area| {
+            writer.print("\nDefault: a{d}\n", .{area}) catch return error.OversizedPrompt;
+        } else {
+            writer.writeAll("\nDefault: none\n") catch return error.OversizedPrompt;
+        }
         for (&self.candidates) |slot| {
             const item = slot orelse continue;
             if (self.state == .awaiting_clarification and !self.request.matches(item)) continue;
@@ -306,15 +313,19 @@ pub const Turn = struct {
         return self.resolve(bytes);
     }
 
+    // Without a bound area there is no safe placement-only follow-up.
+    fn askNewTurn(self: *Turn) Decision {
+        self.state = .idle;
+        return .ask;
+    }
+
     fn resolve(self: *Turn, bytes: []const u8) Error!Decision {
         errdefer self.reject();
         const follow_up = self.state == .awaiting_clarification;
         const request: Request = switch (try parseIntent(bytes)) {
             .ask => {
                 if (follow_up) return error.AmbiguousTarget;
-                // No action to bind. A generic question needs a new turn.
-                self.state = .idle;
-                return .ask;
+                return self.askNewTurn();
             },
             .decline => {
                 self.reject();
@@ -322,10 +333,13 @@ pub const Turn = struct {
             },
             .set_light => |light| .{
                 .action = .{ .set_capability = light.state == .on },
-                .area = light.area orelse self.defaultArea(),
+                .area = light.area orelse self.defaultArea() orelse return self.askNewTurn(),
                 .placement = light.placement,
             },
-            .read_temperature => |sensor| .{ .action = .read_temperature, .area = sensor.area orelse self.defaultArea() },
+            .read_temperature => |sensor| .{
+                .action = .read_temperature,
+                .area = sensor.area orelse self.defaultArea() orelse return self.askNewTurn(),
+            },
         };
         if (follow_up and (!std.meta.eql(request.action, self.request.action) or request.area != self.request.area))
             return error.ClarificationMismatch;

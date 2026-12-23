@@ -1,0 +1,205 @@
+//! Scalar GGML row codecs. Read directly from borrowed, possibly unaligned
+//! GGUF bytes. Both consumers see weights in logical column order, not the
+//! order of the packed codes, so a dot needs no dequantized row buffer.
+const std = @import("std");
+const DataType = @import("tensor.zig").DataType;
+
+pub const Error = error{ InvalidShape, Overflow, AliasedOutput, NonFinite };
+
+pub fn disjoint(output: []f32, input: []const u8) error{AliasedOutput}!void {
+    const a = @intFromPtr(output.ptr);
+    const b = @intFromPtr(input.ptr);
+    const overlap = if (a <= b) b - a < std.mem.sliceAsBytes(output).len else a - b < input.len;
+    if (overlap) return error.AliasedOutput;
+}
+
+const Writer = struct {
+    output: []f32,
+    i: usize = 0,
+
+    inline fn put(self: *Writer, value: f32) void {
+        self.output[self.i] = value;
+        self.i += 1;
+    }
+};
+
+const Dot = struct {
+    column: []const f32,
+    stride: usize,
+    i: usize = 0,
+    sum: f32 = 0,
+
+    inline fn put(self: *Dot, value: f32) void {
+        @setFloatMode(.strict);
+        self.sum += value * self.column[self.i * self.stride];
+        self.i += 1;
+    }
+};
+
+fn signed(byte: u8) f32 {
+    return @floatFromInt(@as(i8, @bitCast(byte)));
+}
+
+pub fn Layout(comptime dtype: DataType) type {
+    return struct {
+        pub const block_len: usize = @intCast(dtype.blockSize());
+        pub const block_bytes: usize = @intCast(dtype.blockBytes());
+        const Block = [block_bytes]u8;
+        const scale_offset = switch (dtype) {
+            .Q4_0, .Q8_0 => 0,
+            .Q6_K => 208,
+            else => @compileError("unsupported GGML row codec"),
+        };
+
+        pub fn rowBytes(elements: usize) Error!usize {
+            if (elements == 0 or elements % block_len != 0) return error.InvalidShape;
+            return std.math.mul(usize, elements / block_len, block_bytes);
+        }
+
+        pub fn dequantize(row: []const u8, output: []f32) Error!void {
+            if (row.len != try rowBytes(output.len)) return error.InvalidShape;
+            try disjoint(output, row);
+            var writer: Writer = .{ .output = output };
+            for (0..row.len / block_bytes) |i| {
+                const block = row[i * block_bytes ..][0..block_bytes];
+                const d = scale(block);
+                // No finite f16 times an i8 scale and a code can overflow f32.
+                if (!std.math.isFinite(d)) return error.NonFinite;
+                decode(block, d, &writer);
+            }
+        }
+
+        pub fn dot(row: []const u8, input: []const f32) Error!f32 {
+            if (row.len != try rowBytes(input.len)) return error.InvalidShape;
+            const sum = dotColumnUnchecked(row, input, 1);
+            if (!std.math.isFinite(sum)) return error.NonFinite;
+            return sum;
+        }
+
+        /// The product kernel checks the complete shapes and output finiteness.
+        /// `column` starts at the selected RHS column and `stride` is its width.
+        pub fn dotColumnUnchecked(row: []const u8, column: []const f32, stride: usize) f32 {
+            var acc: Dot = .{ .column = column, .stride = stride };
+            for (0..row.len / block_bytes) |i| {
+                const block = row[i * block_bytes ..][0..block_bytes];
+                decode(block, scale(block), &acc);
+            }
+            return acc.sum;
+        }
+
+        fn scale(block: *const Block) f32 {
+            const bits = std.mem.readInt(u16, block[scale_offset..][0..2], .little);
+            return @floatCast(@as(f16, @bitCast(bits)));
+        }
+
+        fn decode(block: *const Block, d: f32, sink: anytype) void {
+            @setFloatMode(.strict);
+            switch (dtype) {
+                .Q8_0 => for (block[2..]) |code| sink.put(d * signed(code)),
+                .Q4_0 => {
+                    // The low nibbles are columns 0..15, the high ones 16..31.
+                    inline for (.{ 0, 4 }) |shift| {
+                        for (block[2..]) |pair| {
+                            const code: i8 = @intCast((pair >> shift) & 15);
+                            sink.put(d * @as(f32, @floatFromInt(code - 8)));
+                        }
+                    }
+                },
+                .Q6_K => {
+                    // Each 128-value half has four 32-lane groups sharing qh.
+                    // Groups 0/2 and 1/3 share the low/high nibbles of ql.
+                    for (0..2) |half| {
+                        const qh = block[128 + half * 32 ..][0..32];
+                        inline for (0..4) |group| {
+                            const ql = block[half * 64 + (group % 2) * 32 ..][0..32];
+                            for (0..2) |part| {
+                                const sc = signed(block[192 + half * 8 + group * 2 + part]);
+                                const factor = d * sc;
+                                for (part * 16..part * 16 + 16) |lane| {
+                                    const lo = (ql[lane] >> ((group / 2) * 4)) & 15;
+                                    const hi = (qh[lane] >> (group * 2)) & 3;
+                                    const code: i8 = @intCast(lo | (hi << 4));
+                                    sink.put(factor * @as(f32, @floatFromInt(code - 32)));
+                                }
+                            }
+                        }
+                    }
+                },
+                else => unreachable,
+            }
+        }
+    };
+}
+
+test "Q4_0 decodes every nibble pair in low-half then high-half order" {
+    const Q4 = Layout(.Q4_0);
+    var storage: [1 + 16 * 18]u8 align(4) = undefined;
+    const row = storage[1..];
+    var expected: [512]f32 = undefined;
+    for (0..16) |high| {
+        const block = row[high * 18 ..][0..18];
+        block[0] = 0;
+        block[1] = 0x3c;
+        for (0..16) |low| {
+            block[2 + low] = @intCast(high * 16 + low);
+            expected[high * 32 + low] = @as(f32, @floatFromInt(low)) - 8;
+            expected[high * 32 + 16 + low] = @as(f32, @floatFromInt(high)) - 8;
+        }
+    }
+    var decoded: [512]f32 = undefined;
+    try Q4.dequantize(row, &decoded);
+    try std.testing.expectEqualSlices(f32, &expected, &decoded);
+    const ones: [512]f32 = @splat(1);
+    try std.testing.expectEqual(-256.0, try Q4.dot(row, &ones));
+}
+
+test "Q6_K separates ql nibbles, qh bit pairs and all sixteen signed scales" {
+    const Q6 = Layout(.Q6_K);
+    var storage: [211]u8 align(4) = undefined;
+    const row = storage[1..];
+    @memset(row[0..32], 0xf0);
+    @memset(row[32..64], 0x21);
+    @memset(row[64..96], 0x0f);
+    @memset(row[96..128], 0x43);
+    @memset(row[128..160], 0xe4);
+    @memset(row[160..192], 0x1b);
+    const scales = [_]i8{ 1, -2, 3, -4, 5, -6, 7, -8, -128, 127, 0, 9, 10, 11, -12, -13 };
+    @memcpy(row[192..208], std.mem.asBytes(&scales));
+    row[208] = 0;
+    row[209] = 0xb8; // -0.5
+    // Signed codes per group: -32, -15, 15, 18, 31, 3, -16, -28.
+    const values = [_]f32{ 16, -32, 22.5, -30, -37.5, 45, -63, 72, 1984, -1968.5, 0, -13.5, 80, 88, -168, -182 };
+    var expected: [256]f32 = undefined;
+    for (values, 0..) |value, i| @memset(expected[i * 16 ..][0..16], value);
+    // Perturb individual lanes, one in each half, to expose permutations.
+    row[7] = 0x0f;
+    expected[7] = 8.5;
+    expected[71] = 0;
+    row[160 + 9] = 0xe4;
+    expected[137] = -1088;
+    expected[201] = 0;
+    expected[233] = 120;
+    var decoded: [256]f32 = undefined;
+    try Q6.dequantize(row, &decoded);
+    try std.testing.expectEqualSlices(f32, &expected, &decoded);
+    var input: [256]f32 = @splat(0);
+    input[7] = 2;
+    input[137] = -1;
+    input[233] = 3;
+    try std.testing.expectEqual(1465.0, try Q6.dot(row, &input));
+}
+
+test "row codecs require exactly the complete blocks for a nonempty logical row" {
+    inline for (.{ Layout(.Q4_0), Layout(.Q6_K), Layout(.Q8_0) }) |Q| {
+        const row: [Q.block_bytes + 1]u8 = @splat(0);
+        var values: [Q.block_len]f32 = @splat(7);
+        try std.testing.expectError(error.InvalidShape, Q.dot(&.{}, &.{}));
+        try std.testing.expectError(error.InvalidShape, Q.dot(row[0..Q.block_bytes], values[1..]));
+        try std.testing.expectError(error.InvalidShape, Q.dot(row[2..], &values));
+        try std.testing.expectError(error.InvalidShape, Q.dequantize(&row, &values));
+        try std.testing.expectError(error.InvalidShape, Q.dequantize(row[2..], &values));
+        try std.testing.expectEqual(7.0, values[0]);
+    }
+    const max = std.math.maxInt(usize);
+    try std.testing.expectError(error.Overflow, Layout(.Q8_0).rowBytes(max - max % 32));
+}

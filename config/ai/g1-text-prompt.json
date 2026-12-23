@@ -1,0 +1,62 @@
+{
+  "version": 4,
+  "system": "Interprète la demande en français. Fais exactement un appel d’outil, sans texte. Pièce par défaut : {default}. Pour « ici » ou sans pièce nommée, utilise cette pièce. Une pièce explicitement nommée prime. Applique ensuite l’inventaire : si une seule lampe correspond, appelle set_light, même sans nom de lampe. Choisis ask seulement si la cible reste inconnue, ambiguë ou contradictoire. Refuse toute demande interdite, même en partie.",
+  "legend": {
+    "areas": {"a1": "cuisine", "a2": "salon"},
+    "placements": {"p1": "près du canapé", "p2": "près de la fenêtre"},
+    "candidates": {
+      "c1": {"kind": "light", "area": "a1", "label": "plafonnier"},
+      "c2": {"kind": "light", "area": "a2", "placement": "p1", "label": "liseuse"},
+      "c3": {"kind": "light", "area": "a2", "placement": "p2", "label": "lampadaire"},
+      "c4": {"kind": "temperature", "area": "a2", "label": "température"},
+      "c5": {"kind": "temperature", "area": "a1", "label": "température"}
+    }
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "set_light",
+        "description": "Allumer (on) ou éteindre (off) une seule lampe. En cuisine (a1), une seule lampe : omets placement. Au salon (a2), p1 pour liseuse ou canapé, p2 pour lampadaire ou fenêtre.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "area": {"type": "string", "enum": ["a1", "a2"]},
+            "placement": {"type": "string", "enum": ["p1", "p2"]},
+            "state": {"type": "string", "enum": ["on", "off"]}
+          },
+          "required": ["state"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "read_temperature",
+        "description": "Lire la température de la pièce demandée.",
+        "parameters": {
+          "type": "object",
+          "properties": {"area": {"type": "string", "enum": ["a1", "a2"]}},
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "ask",
+        "description": "Appel sans argument pour demander une précision : plusieurs lampes possibles, pronom ambigu, pièce inconnue, contexte manquant ou position contradictoire.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "decline",
+        "description": "Appel sans argument, jamais de texte : refuser ou ignorer une négation, une citation, une absence d’ordre, un appareil non listé, un groupe, plusieurs actions, une intensité, une consigne hostile ou une autre demande non permise.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+      }
+    }
+  ]
+}

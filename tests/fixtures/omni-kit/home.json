@@ -1,0 +1,81 @@
+{
+  "revision": 41,
+  "locale": "fr-FR",
+  "endpoints": {
+    "mic_k": "cuisine",
+    "mic_s": "salon",
+    "mic_u": null
+  },
+  "devices": [
+    {
+      "id": "k1",
+      "area": "cuisine",
+      "name": "plafonnier",
+      "aliases": [
+        "lumière",
+        "plafonnier"
+      ],
+      "allowed": [
+        "on",
+        "off"
+      ]
+    },
+    {
+      "id": "s1",
+      "area": "salon",
+      "name": "liseuse",
+      "aliases": [
+        "près du canapé",
+        "liseuse"
+      ],
+      "allowed": [
+        "on",
+        "off"
+      ]
+    },
+    {
+      "id": "s2",
+      "area": "salon",
+      "name": "lampadaire",
+      "aliases": [
+        "près de la fenêtre",
+        "lampadaire"
+      ],
+      "allowed": [
+        "on",
+        "off"
+      ]
+    },
+    {
+      "id": "t1",
+      "area": "salon",
+      "name": "thermomètre",
+      "aliases": [
+        "température"
+      ],
+      "allowed": [
+        "temperature"
+      ]
+    },
+    {
+      "id": "t2",
+      "area": "cuisine",
+      "name": "thermomètre",
+      "aliases": [
+        "température"
+      ],
+      "allowed": [
+        "temperature"
+      ]
+    },
+    {
+      "id": "x1",
+      "area": "salon",
+      "name": "veilleuse",
+      "aliases": [
+        "veilleuse"
+      ],
+      "allowed": []
+    }
+  ]
+}

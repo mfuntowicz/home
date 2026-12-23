@@ -1,0 +1,860 @@
+//! Allocation-free scalar references over borrowed row-major f32 slices.
+//! Reductions run left to right. Discard output and scratch on error; recurrent
+//! state only changes on success. Use init to bind exclusive cache storage.
+const std = @import("std");
+
+pub const Error = error{
+    InvalidShape,
+    InvalidParameter,
+    Overflow,
+    AliasedOutput,
+    NonFinite,
+    EmptyMask,
+    PositionUnavailable,
+};
+
+fn finite(x: f32) Error!f32 {
+    if (!std.math.isFinite(x)) return error.NonFinite;
+    return x;
+}
+
+fn checkFinite(values: []const f32) Error!void {
+    for (values) |v| _ = try finite(v);
+}
+
+fn disjoint(a: anytype, b: anytype) Error!void {
+    const left = std.mem.sliceAsBytes(a);
+    const right = std.mem.sliceAsBytes(b);
+    if (left.len == 0 or right.len == 0) return;
+    const x = @intFromPtr(left.ptr);
+    const y = @intFromPtr(right.ptr);
+    const overlap = if (x <= y) y - x < left.len else x - y < right.len;
+    if (overlap) return error.AliasedOutput;
+}
+
+fn checkPointwise(input: []const f32, output: []f32) Error!void {
+    if (input.len == 0 or input.len != output.len) return error.InvalidShape;
+    if (input.ptr != output.ptr) try disjoint(output, input);
+}
+
+pub fn exp(x: f32) Error!f32 {
+    @setFloatMode(.strict);
+    return finite(@exp(try finite(x)));
+}
+
+pub fn rsqrt(x: f32) Error!f32 {
+    @setFloatMode(.strict);
+    if (try finite(x) <= 0) return error.InvalidParameter;
+    return 1.0 / @sqrt(x);
+}
+
+pub fn clamp(x: f32, lower: f32, upper: f32) Error!f32 {
+    @setFloatMode(.strict);
+    if (try finite(lower) > try finite(upper)) return error.InvalidParameter;
+    return std.math.clamp(try finite(x), lower, upper);
+}
+
+pub fn sigmoid(x: f32) Error!f32 {
+    @setFloatMode(.strict);
+    const tail = @exp(-@abs(try finite(x)));
+    return if (x < 0) tail / (1.0 + tail) else 1.0 / (1.0 + tail);
+}
+
+pub fn silu(x: f32) Error!f32 {
+    @setFloatMode(.strict);
+    return x * try sigmoid(x);
+}
+
+/// x * (1 + erf(x / sqrt(2))) / 2, not the tanh approximation. Zig 0.17
+/// has no std.math.erf. Evaluate the equivalent normal CDF in f64; compute
+/// the small tail directly so large negative inputs don't lose it to rounding.
+pub fn geluErf(x: f32) Error!f32 {
+    @setFloatMode(.strict);
+    const a: f64 = @abs(try finite(x));
+    const square = a * a;
+    const density = @exp(-0.5 * square) / @sqrt(2.0 * std.math.pi);
+    const tail = if (a < 3) central: {
+        // Integral from 0 to a divided by density: a + a^3/3 + a^5/15 + ...
+        var term = a;
+        var sum = a;
+        for (1..25) |i| {
+            term *= square / @as(f64, @floatFromInt(2 * i + 1));
+            if (sum + term == sum) break;
+            sum += term;
+        }
+        break :central 0.5 - density * sum;
+    } else tail_fraction: {
+        // Laplace continued fraction for the Mills ratio, evaluated backwards.
+        var fraction: f64 = 0;
+        var i: usize = 24;
+        while (i != 0) : (i -= 1) fraction = @as(f64, @floatFromInt(i)) / (a + fraction);
+        break :tail_fraction density / (a + fraction);
+    };
+    return @floatCast(@as(f64, x) * (if (x < 0) tail else 1.0 - tail));
+}
+
+/// Normalize each consecutive width independently, e.g. [token, head, width].
+/// A weight row broadcasts to all heads; a bank of rows repeats per token.
+/// Exact in-place normalization is supported, partial overlap is not.
+pub fn rmsNorm(input: []const f32, output: []f32, width: usize, weight: ?[]const f32) Error!void {
+    return normalize(false, input, output, width, weight, null, 1e-5);
+}
+
+/// Center before computing population variance. Affine layout as in rmsNorm.
+pub fn layerNorm(input: []const f32, output: []f32, width: usize, weight: ?[]const f32, bias: ?[]const f32, epsilon: f32) Error!void {
+    return normalize(true, input, output, width, weight, bias, epsilon);
+}
+
+fn normalize(comptime center: bool, input: []const f32, output: []f32, width: usize, weight: ?[]const f32, bias: ?[]const f32, epsilon: f32) Error!void {
+    @setFloatMode(.strict);
+    try checkPointwise(input, output);
+    if (width == 0 or input.len % width != 0) return error.InvalidShape;
+    if (try finite(epsilon) <= 0) return error.InvalidParameter;
+    for ([_]?[]const f32{ weight, bias }) |param| {
+        if (param) |p| {
+            if (p.len == 0 or p.len % width != 0 or input.len % p.len != 0) return error.InvalidShape;
+            try disjoint(output, p);
+        }
+    }
+    const n: f32 = @floatFromInt(width);
+    var start: usize = 0;
+    while (start < input.len) : (start += width) {
+        const row = input[start..][0..width];
+        var mean: f32 = 0;
+        if (center) {
+            for (row) |v| mean += v;
+            mean = try finite(mean / n);
+        }
+        var squares: f32 = 0;
+        for (row) |v| {
+            const delta = v - mean;
+            squares += delta * delta;
+        }
+        const variance = try finite(squares / n);
+        const scale = try finite(try rsqrt(variance + epsilon));
+        const gamma = if (weight) |w| w[start % w.len ..] else null;
+        const beta = if (bias) |b| b[start % b.len ..] else null;
+        for (row, 0..) |v, i| {
+            var y = (v - mean) * scale;
+            if (gamma) |w| y *= w[i];
+            if (beta) |b| y += b[i];
+            output[start + i] = try finite(y);
+        }
+    }
+}
+
+/// Stable FP32 softmax for one row, optionally in place. True means allowed.
+/// All logits must be finite; use the mask, not -inf, for excluded entries.
+pub fn softmax(input: []const f32, output: []f32, mask: ?[]const bool) Error!void {
+    @setFloatMode(.strict);
+    try checkPointwise(input, output);
+    if (mask) |m| {
+        if (m.len != input.len) return error.InvalidShape;
+        try disjoint(output, m);
+    }
+    var maximum = -std.math.inf(f32);
+    for (input, 0..) |x, i| {
+        _ = try finite(x);
+        if (mask == null or mask.?[i]) maximum = @max(maximum, x);
+    }
+    if (maximum == -std.math.inf(f32)) return error.EmptyMask;
+    var sum: f32 = 0;
+    for (input, output, 0..) |x, *y, i| {
+        y.* = if (mask == null or mask.?[i]) @exp(x - maximum) else 0;
+        sum += y.*;
+    }
+    // At least the maximum contributes 1; each other term is in [0, 1].
+    const inverse = 1.0 / sum;
+    for (output) |*y| y.* *= inverse;
+}
+
+/// For i in [0, n_rot/2), the angle is position * theta^(-2*i/n_rot).
+/// Rotate (a,b) to (a*cos - b*sin, a*sin + b*cos). Layout names describe
+/// actual indices rather than backend enum numbers:
+///   pairwise    : (a,b) = (head[2*i], head[2*i+1]) (even/odd pairs)
+///   rotate_half : (a,b) = (head[i], head[i+n_rot/2]) (split halves)
+/// The suffix head[n_rot..] never participates, even for partial RoPE.
+pub const Rope = struct {
+    n_rot: usize,
+    theta: f32,
+    layout: enum { pairwise, rotate_half },
+
+    pub const Phase = struct { cos: f32, sin: f32 };
+    pub const Table = struct {
+        first: usize,
+        n_rot: usize,
+        theta: f32,
+        entries: []const Phase,
+    };
+
+    fn validate(self: Rope) Error!void {
+        @setFloatMode(.strict);
+        if (self.n_rot == 0 or self.n_rot % 2 != 0) return error.InvalidShape;
+        if (try finite(self.theta) <= 0) return error.InvalidParameter;
+    }
+
+    fn frequency(self: Rope, pair: usize) f64 {
+        @setFloatMode(.strict);
+        const exponent = -@as(f64, @floatFromInt(pair)) / @as(f64, @floatFromInt(self.n_rot / 2));
+        return std.math.pow(f64, self.theta, exponent);
+    }
+
+    fn phase(freq: f64, position: usize) Phase {
+        @setFloatMode(.strict);
+        const angle = @as(f64, @floatFromInt(position)) * freq;
+        return .{ .cos = @floatCast(@cos(angle)), .sin = @floatCast(@sin(angle)) };
+    }
+
+    /// Fill a caller-owned [positions, n_rot/2] table starting at an absolute
+    /// position. The same frequencies serve either layout and every Q/K head.
+    pub fn precompute(self: Rope, first: usize, storage: []Phase) Error!Table {
+        try self.validate();
+        const pairs = self.n_rot / 2;
+        if (storage.len == 0 or storage.len % pairs != 0) return error.InvalidShape;
+        const rows = storage.len / pairs;
+        _ = try std.math.add(usize, first, rows - 1);
+        for (0..pairs) |i| {
+            const freq = self.frequency(i);
+            for (0..rows) |row| storage[row * pairs + i] = phase(freq, first + row);
+        }
+        return .{ .first = first, .n_rot = self.n_rot, .theta = self.theta, .entries = storage };
+    }
+
+    /// Rotate one head in place. Never reduce position modulo a KV ring size.
+    pub fn apply(self: Rope, head: []f32, position: usize, table: ?Table) Error!void {
+        @setFloatMode(.strict);
+        try self.validate();
+        if (head.len < self.n_rot) return error.InvalidShape;
+        const pairs = self.n_rot / 2;
+        const row: ?[]const Phase = if (table) |t| lookup: {
+            if (t.n_rot != self.n_rot or t.theta != self.theta) return error.InvalidParameter;
+            if (t.entries.len % pairs != 0) return error.InvalidShape;
+            if (position < t.first or position - t.first >= t.entries.len / pairs) return error.PositionUnavailable;
+            try disjoint(head, t.entries);
+            break :lookup t.entries[(position - t.first) * pairs ..][0..pairs];
+        } else null;
+        try checkFinite(head[self.n_rot..]);
+        for (0..pairs) |i| {
+            const p = if (row) |r| r[i] else phase(self.frequency(i), position);
+            const left = if (self.layout == .pairwise) 2 * i else i;
+            const right = if (self.layout == .pairwise) left + 1 else i + pairs;
+            const a = head[left];
+            const b = head[right];
+            head[left] = try finite(a * p.cos - b * p.sin);
+            head[right] = try finite(a * p.sin + b * p.cos);
+        }
+    }
+};
+
+/// Depthwise cross-correlation with kernel[channel, tap], tap 0 oldest,
+/// final tap current. History contains exactly the preceding K-1 bx rows
+/// in chronological order, initially left-padded with zeroes.
+pub const ShortConv = struct {
+    channels: usize,
+    kernel_size: usize,
+    kernel: []const f32,
+    history: []f32,
+
+    pub fn init(channels: usize, kernel_size: usize, kernel: []const f32, history: []f32) Error!ShortConv {
+        if (channels == 0 or (kernel_size != 3 and kernel_size != 7)) return error.InvalidShape;
+        const count = try std.math.mul(usize, channels, kernel_size);
+        if (kernel.len != count or history.len != count - channels) return error.InvalidShape;
+        try disjoint(history, kernel);
+        try checkFinite(kernel);
+        @memset(history, 0);
+        return .{ .channels = channels, .kernel_size = kernel_size, .kernel = kernel, .history = history };
+    }
+
+    pub fn reset(self: *ShortConv) void {
+        @memset(self.history, 0);
+    }
+
+    /// Borrowed until the next mutation. Copy into caller-owned storage for rollback.
+    pub fn read(self: *const ShortConv) []const f32 {
+        return self.history;
+    }
+
+    pub fn rollback(self: *ShortConv, checkpoint: []const f32) Error!void {
+        if (checkpoint.len != self.history.len) return error.InvalidShape;
+        try disjoint(self.history, checkpoint);
+        try checkFinite(checkpoint);
+        @memcpy(self.history, checkpoint);
+    }
+
+    pub fn step(self: *ShortConv, bx: []const f32, output: []f32) Error!void {
+        if (bx.len != self.channels) return error.InvalidShape;
+        return self.block(bx, output);
+    }
+
+    /// bx and output are [tokens, channels], with disjoint storage.
+    pub fn block(self: *ShortConv, bx: []const f32, output: []f32) Error!void {
+        return self.convolve(false, bx, output);
+    }
+
+    /// bcx[t] = concat(b, c, x); output[t] = c * conv(b * x)[t].
+    pub fn glu(self: *ShortConv, bcx: []const f32, output: []f32) Error!void {
+        return self.convolve(true, bcx, output);
+    }
+
+    fn writeBx(self: *const ShortConv, bcx: []const f32, dest: []f32) void {
+        @setFloatMode(.strict);
+        const width = self.channels;
+        var start: usize = 0;
+        while (start < dest.len) : (start += width) {
+            const row = bcx[3 * start ..];
+            for (0..width) |i| dest[start + i] = row[i] * row[2 * width + i];
+        }
+    }
+
+    fn convolve(self: *ShortConv, comptime gated: bool, input: []const f32, output: []f32) Error!void {
+        @setFloatMode(.strict);
+        const width = self.channels;
+        if (output.len == 0 or output.len % width != 0) return error.InvalidShape;
+        const input_len = if (gated) try std.math.mul(usize, output.len, 3) else output.len;
+        if (input.len != input_len) return error.InvalidShape;
+        try disjoint(output, input);
+        try disjoint(output, self.kernel);
+        try disjoint(output, self.history);
+        try disjoint(input, self.history);
+
+        // Work backwards: output can hold bx until its final use, and history
+        // stays intact until every result (including the gate) has succeeded.
+        if (gated) self.writeBx(input, output);
+        const bx: []const f32 = if (gated) output else input;
+        const past = self.kernel_size - 1;
+        var t = output.len / width;
+        while (t != 0) {
+            t -= 1;
+            const from_history = past -| t;
+            const first = (t -| past) * width;
+            const start = t * width;
+            for (0..width) |ch| {
+                const taps = self.kernel[ch * self.kernel_size ..][0..self.kernel_size];
+                var sum: f32 = 0;
+                for (taps[0..from_history], 0..) |w, i| sum += w * self.history[(t + i) * width + ch];
+                for (taps[from_history..], 0..) |w, i| sum += w * bx[first + i * width + ch];
+                if (gated) sum *= input[3 * start + width + ch];
+                output[start + ch] = try finite(sum);
+            }
+        }
+
+        // Commit just the suffix needed for the next call, never the gates.
+        const count = @min(self.history.len, output.len);
+        const keep = self.history.len - count;
+        if (keep != 0) std.mem.copyForwards(f32, self.history[0..keep], self.history[count..]);
+        if (gated) {
+            self.writeBx(input[input.len - 3 * count ..], self.history[keep..]);
+        } else {
+            @memcpy(self.history[keep..], input[input.len - count ..]);
+        }
+    }
+};
+
+pub fn kvHead(query_head: usize, query_heads: usize, kv_heads: usize) Error!usize {
+    if (query_head >= query_heads or kv_heads == 0 or query_heads % kv_heads != 0) return error.InvalidShape;
+    return query_head / (query_heads / kv_heads);
+}
+
+pub fn scaledDot(query: []const f32, key: []const f32, scale: f32) Error!f32 {
+    @setFloatMode(.strict);
+    if (query.len == 0 or query.len != key.len) return error.InvalidShape;
+    var sum: f32 = 0;
+    for (query, key) |q, k| sum += q * k;
+    return finite(sum * scale);
+}
+
+fn firstAllowed(query: usize, width: ?usize) Error!usize {
+    const w = width orelse return 0;
+    if (w == 0) return error.InvalidParameter;
+    return query -| (w - 1);
+}
+
+/// A sliding window counts the current token. Null denotes full causal attention.
+pub fn causalAllowed(query: usize, key: usize, width: ?usize) Error!bool {
+    const first = try firstAllowed(query, width);
+    return first <= key and key <= query;
+}
+
+/// Bounded [slot, kv_head, head_dim] ring. Positions are absolute and start at
+/// zero. Full attention must provision the entire prefix; evicted context is
+/// an error, never an implicit change from full to sliding attention.
+pub const KVCache = struct {
+    keys: []f32,
+    values: []f32,
+    kv_heads: usize,
+    head_dim: usize,
+    capacity: usize,
+    next_position: usize = 0,
+
+    pub const Entry = struct { key: []const f32, value: []const f32 };
+    pub const Window = struct { first: usize, end: usize };
+
+    pub fn init(kv_heads: usize, head_dim: usize, keys: []f32, values: []f32) Error!KVCache {
+        if (kv_heads == 0 or head_dim == 0) return error.InvalidShape;
+        const stride = try std.math.mul(usize, kv_heads, head_dim);
+        if (keys.len == 0 or keys.len != values.len or keys.len % stride != 0) return error.InvalidShape;
+        try disjoint(keys, values);
+        return .{ .keys = keys, .values = values, .kv_heads = kv_heads, .head_dim = head_dim, .capacity = keys.len / stride };
+    }
+
+    pub fn reset(self: *KVCache) void {
+        @memset(self.keys, 0);
+        @memset(self.values, 0);
+        self.next_position = 0;
+    }
+
+    fn checkExternal(self: *const KVCache, data: []const f32) Error!void {
+        try disjoint(self.keys, data);
+        try disjoint(self.values, data);
+    }
+
+    /// Append all KV heads for one token, returning its absolute position.
+    /// A failed append leaves even the oldest slot intact.
+    pub fn append(self: *KVCache, key: []const f32, value: []const f32) Error!usize {
+        const stride = self.kv_heads * self.head_dim;
+        if (key.len != stride or value.len != stride) return error.InvalidShape;
+        const position = self.next_position;
+        const next = try std.math.add(usize, position, 1);
+        try self.checkExternal(key);
+        try self.checkExternal(value);
+        try checkFinite(key);
+        try checkFinite(value);
+        const start = (position % self.capacity) * stride;
+        @memcpy(self.keys[start..][0..stride], key);
+        @memcpy(self.values[start..][0..stride], value);
+        self.next_position = next;
+        return position;
+    }
+
+    fn entry(self: *const KVCache, position: usize, head: usize) Entry {
+        const start = ((position % self.capacity) * self.kv_heads + head) * self.head_dim;
+        return .{ .key = self.keys[start..][0..self.head_dim], .value = self.values[start..][0..self.head_dim] };
+    }
+
+    /// Returned slices are borrowed only until the next append or reset.
+    pub fn read(self: *const KVCache, position: usize, head: usize) Error!Entry {
+        if (head >= self.kv_heads) return error.InvalidShape;
+        if (position < self.next_position -| self.capacity or position >= self.next_position) return error.PositionUnavailable;
+        return self.entry(position, head);
+    }
+
+    /// Half-open absolute range [first, end), independent of physical wrap.
+    pub fn window(self: *const KVCache, position: usize, width: ?usize) Error!Window {
+        const first = try firstAllowed(position, width);
+        if (first < self.next_position -| self.capacity or position >= self.next_position) return error.PositionUnavailable;
+        return .{ .first = first, .end = position + 1 };
+    }
+
+    /// Attend one token's [query_head, head_dim] queries to cached keys and
+    /// values, including the already appended current token. Scratch needs only
+    /// one score per visible position, reused head by head. Output, scratch,
+    /// query and cache writes must not overlap.
+    pub fn attention(self: *const KVCache, query: []const f32, position: usize, scale: f32, width: ?usize, scratch: []f32, output: []f32) Error!void {
+        @setFloatMode(.strict);
+        const dim = self.head_dim;
+        if (query.len == 0 or query.len % dim != 0 or output.len != query.len) return error.InvalidShape;
+        const heads = query.len / dim;
+        const range = try self.window(position, width);
+        const count = range.end - range.first;
+        if (scratch.len < count) return error.InvalidShape;
+        const scores = scratch[0..count];
+        try self.checkExternal(scores);
+        try self.checkExternal(output);
+        try disjoint(output, query);
+        try disjoint(scores, query);
+        try disjoint(scores, output);
+        for (0..heads) |h| {
+            const kv = try kvHead(h, heads, self.kv_heads);
+            const q = query[h * dim ..][0..dim];
+            const out = output[h * dim ..][0..dim];
+            for (range.first..range.end, scores) |p, *score| {
+                score.* = try scaledDot(q, self.entry(p, kv).key, scale);
+            }
+            try softmax(scores, scores, null);
+            @memset(out, 0);
+            for (range.first..range.end, scores) |p, probability| {
+                const values = self.entry(p, kv).value;
+                for (out, values) |*y, v| y.* += probability * v;
+            }
+            try checkFinite(out);
+        }
+    }
+};
+
+fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, tolerance);
+}
+
+test "RMSNorm separates heads and broadcasts either a shared or per-head affine" {
+    const input = [_]f32{ 3, 4, -1, 1, 0.001, 0, 0, 0 };
+    var result: [8]f32 = undefined;
+    try rmsNorm(&input, &result, 2, null);
+    try expectClose(&.{ 0.8485278, 1.1313704, -0.999995, 0.999995, 0.3086067, 0, 0, 0 }, &result, 1e-6);
+    try rmsNorm(&input, &result, 2, &.{ 2, -0.5 });
+    try expectClose(&.{ 1.6970556, -0.5656852, -1.99999, -0.4999975, 0.6172134, 0, 0, 0 }, &result, 1e-6);
+    var inplace = input;
+    try rmsNorm(&inplace, &inplace, 2, &.{ 2, -0.5, 0.25, 3 });
+    try expectClose(&.{ 1.6970556, -0.5656852, -0.24999875, 2.999985, 0.6172134, 0, 0, 0 }, &inplace, 1e-6);
+}
+
+test "LayerNorm uses population variance, projector epsilon and bias after scaling" {
+    var input = [_]f32{ 1, 3, 9, 9 };
+    try layerNorm(&input, &input, 2, &.{ 2, -3 }, &.{ 0.5, 1 }, 1e-6);
+    try expectClose(&.{ -1.499999, -1.9999985, 0.5, 1 }, &input, 5e-7);
+    try layerNorm(&.{ 0, 0.002 }, input[0..2], 2, null, null, 1e-6);
+    try expectClose(&.{ -0.7071068, 0.7071068 }, input[0..2], 1e-6);
+}
+
+test "normalization rejects torn rows, invalid affine, epsilon, overlap and overflow" {
+    var data = [_]f32{ 1, 2, 3, 4 };
+    try std.testing.expectError(error.InvalidShape, rmsNorm(&data, &data, 0, null));
+    try std.testing.expectError(error.InvalidShape, rmsNorm(&data, &data, 3, null));
+    try std.testing.expectError(error.InvalidShape, rmsNorm(&data, &data, 2, &.{1}));
+    try std.testing.expectError(error.InvalidShape, layerNorm(&data, &data, 2, null, &.{}, 1e-6));
+    try std.testing.expectError(error.InvalidParameter, layerNorm(&data, &data, 2, null, null, 0));
+    try std.testing.expectError(error.AliasedOutput, rmsNorm(data[0..2], data[1..3], 2, null));
+    try std.testing.expectError(error.AliasedOutput, layerNorm(&data, &data, 2, null, data[0..2], 1e-6));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &data);
+    try std.testing.expectError(error.NonFinite, rmsNorm(&.{std.math.floatMax(f32)}, data[0..1], 1, null));
+    try std.testing.expectError(error.NonFinite, rmsNorm(&.{1}, data[0..1], 1, &.{std.math.nan(f32)}));
+}
+
+test "finite rows with overflowing moments fail before normalization writes zeros" {
+    const max = std.math.floatMax(f32);
+    var out = [_]f32{ 7, -9 };
+    // At max each square overflows. At 1.5e19 the squares are finite
+    // individually but their sum overflows. Both rows have mean zero.
+    for ([_]f32{ max, 1.5e19 }) |x| {
+        const row = [_]f32{ x, -x };
+        try std.testing.expectError(error.NonFinite, rmsNorm(&row, &out, 2, null));
+        try std.testing.expectError(error.NonFinite, layerNorm(&row, &out, 2, null, null, 1e-6));
+    }
+    // A constant row would have zero variance, but its FP32 mean sum overflows.
+    try std.testing.expectError(error.NonFinite, layerNorm(&.{ max, max }, &out, 2, null, null, 1e-6));
+    try std.testing.expectEqualSlices(f32, &.{ 7, -9 }, &out);
+}
+
+test "softmax subtracts only an allowed maximum and writes exact zeros for exclusions" {
+    var scores = [_]f32{ 1000, 1001, 5000 };
+    try softmax(&scores, &scores, &.{ true, true, false });
+    try expectClose(&.{ 0.26894142, 0.73105858, 0 }, &scores, 1e-7);
+    try std.testing.expectEqual(0.0, scores[2]);
+    try softmax(&.{ -1000, -1000, -2000 }, &scores, null);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0 }, &scores);
+    try std.testing.expectError(error.EmptyMask, softmax(&scores, &scores, &.{ false, false, false }));
+    try std.testing.expectError(error.InvalidShape, softmax(&scores, &scores, &.{false}));
+    try std.testing.expectError(error.InvalidShape, softmax(&scores, scores[0..2], null));
+    try std.testing.expectError(error.AliasedOutput, softmax(scores[0..2], scores[1..], null));
+    try std.testing.expectError(error.NonFinite, softmax(&.{ 1, std.math.inf(f32), 2 }, &scores, &.{ true, false, true }));
+}
+
+test "sigmoid, SiLU and Gaussian CDF GELU including the negative tail" {
+    try std.testing.expectEqual(0.5, try sigmoid(0));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.26894142), try sigmoid(-1), 1e-7);
+    try std.testing.expectEqual(0.0, try sigmoid(-1000));
+    try std.testing.expectEqual(1.0, try sigmoid(1000));
+    try std.testing.expectApproxEqAbs(@as(f32, -0.23840584), try silu(-2), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.76159416), try silu(2), 2e-7);
+    const x = [_]f32{ -5, -3, -1, 0, 1, 3, 5 };
+    const expected = [_]f32{ -1.43325786e-6, -0.0040496941, -0.15865525, 0, 0.84134475, 2.9959503, 4.99999857 };
+    for (x, expected) |v, e| try std.testing.expectApproxEqAbs(e, try geluErf(v), 1e-6 * @abs(e));
+    try std.testing.expectEqual(0.0, try geluErf(-1000));
+    try std.testing.expectEqual(1000.0, try geluErf(1000));
+}
+
+test "checked scalar domains and saturating clamp" {
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.e), try exp(1), 3e-7);
+    try std.testing.expectEqual(0.5, try rsqrt(4));
+    try std.testing.expectEqual(-2.0, try clamp(-8, -2, 4));
+    try std.testing.expectEqual(4.0, try clamp(9, -2, 4));
+    try std.testing.expectEqual(0.25, try clamp(0.25, -2, 4));
+    try std.testing.expectError(error.InvalidParameter, clamp(0, 1, -1));
+    try std.testing.expectError(error.InvalidParameter, rsqrt(0));
+    try std.testing.expectError(error.InvalidParameter, rsqrt(-1));
+    try std.testing.expectError(error.NonFinite, exp(1000));
+    try std.testing.expectError(error.NonFinite, clamp(std.math.nan(f32), -1, 1));
+    inline for (.{ exp, sigmoid, silu, geluErf, rsqrt }) |op| {
+        try std.testing.expectError(error.NonFinite, op(-std.math.inf(f32)));
+        try std.testing.expectError(error.NonFinite, op(std.math.nan(f32)));
+    }
+}
+
+test "pairwise RoPE at absolute positions on both sides of the sliding boundary" {
+    // Two unit pairs, with angles p and p / 100. No position modulo the window.
+    const rope: Rope = .{ .n_rot = 4, .theta = 10_000, .layout = .pairwise };
+    const positions = [_]usize{ 0, 1, 255, 256, 1000 };
+    const expected = [_][4]f32{
+        .{ 1, 0, 1, 0 },
+        .{ 0.54030231, 0.84147098, 0.99995000, 0.00999983 },
+        .{ -0.86230361, -0.50639163, -0.83005354, 0.55768372 },
+        .{ -0.03979076, -0.99920803, -0.83558878, 0.54935544 },
+        .{ 0.56237908, 0.82687954, -0.83907153, -0.54402111 },
+    };
+    for (positions, expected) |pos, reference| {
+        var head = [_]f32{ 1, 0, 1, 0 };
+        try rope.apply(&head, pos, null);
+        try expectClose(&reference, &head, 1e-6);
+    }
+    var odd = [_]f32{ 0, 1, 0, -2 };
+    try rope.apply(&odd, 1, null);
+    try expectClose(&.{ -0.84147098, 0.54030231, 0.01999967, -1.9999 }, &odd, 1e-6);
+}
+
+test "rotate-half RoPE uses n_rot for pairing and frequencies and preserves the suffix" {
+    const rope: Rope = .{ .n_rot = 4, .theta = 1e6, .layout = .rotate_half };
+    var storage: [4]Rope.Phase = undefined;
+    const table = try rope.precompute(255, &storage);
+    const expected = [_][4]f32{
+        .{ 0.50639163, 0.96766330, -0.86230361, 0.25224541 },
+        .{ 0.99920803, 0.96741057, -0.03979076, 0.25321295 },
+    };
+    for (expected, 255..) |reference, pos| {
+        var head = [_]f32{ 0, 1, 1, 0, 2, -9, 4, 7 };
+        var direct = head;
+        try rope.apply(&head, pos, table);
+        try rope.apply(&direct, pos, null);
+        try std.testing.expectEqualSlices(f32, &direct, &head);
+        try expectClose(&reference, head[0..4], 1e-6);
+        try std.testing.expectEqualSlices(f32, &.{ 2, -9, 4, 7 }, head[4..]);
+    }
+}
+
+test "RoPE rejects torn or mismatched tables, invalid angles and nonfinite tails" {
+    var rope: Rope = .{ .n_rot = 4, .theta = 10_000, .layout = .pairwise };
+    var memory: [4]Rope.Phase = undefined;
+    var head = [_]f32{ 1, 2, 3, 4, std.math.nan(f32) };
+    try std.testing.expectError(error.Overflow, rope.precompute(std.math.maxInt(usize), &memory));
+    try std.testing.expectError(error.InvalidShape, rope.precompute(0, memory[0..3]));
+    const table = try rope.precompute(1, &memory);
+    try std.testing.expectError(error.PositionUnavailable, rope.apply(head[0..4], 0, table));
+    try std.testing.expectError(error.PositionUnavailable, rope.apply(head[0..4], 3, table));
+    try std.testing.expectError(error.InvalidShape, rope.apply(head[0..3], 1, table));
+    try std.testing.expectError(error.NonFinite, rope.apply(&head, 1, table));
+    memory[0].cos = std.math.inf(f32);
+    try std.testing.expectError(error.NonFinite, rope.apply(head[0..4], 1, table));
+    rope.theta = 1e6;
+    try std.testing.expectError(error.InvalidParameter, rope.apply(head[0..4], 1, table));
+    rope.theta = 0;
+    try std.testing.expectError(error.InvalidParameter, rope.apply(head[0..4], 1, null));
+    rope.theta = std.math.nan(f32);
+    try std.testing.expectError(error.NonFinite, rope.apply(head[0..4], 1, null));
+    rope.theta = 10_000;
+    rope.n_rot = 3;
+    try std.testing.expectError(error.InvalidShape, rope.apply(head[0..4], 1, null));
+}
+
+test "causal kernel 3 uses per-channel oldest-to-current weights and a two-token history" {
+    var history: [4]f32 = undefined;
+    var conv = try ShortConv.init(2, 3, &.{ 1, 2, 3, -1, 0, 2 }, &history);
+    const bx = [_]f32{ 2, -1, 3, 6, -4, 1, 8, 4 };
+    var out: [8]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, conv.read());
+    try conv.step(bx[0..2], out[0..2]);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 2, -1 }, conv.read());
+    try conv.block(bx[2..6], out[2..6]);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 6, -4, 1 }, conv.read());
+    try conv.step(bx[6..], out[6..]);
+    try std.testing.expectEqualSlices(f32, &.{ 6, -2, 13, 12, -4, 3, 19, 2 }, &out);
+    try std.testing.expectEqualSlices(f32, &.{ -4, 1, 8, 4 }, conv.read());
+}
+
+test "kernel 7 prefill, uneven chunks, rollback and reset preserve the same causal prefix" {
+    var history: [6]f32 = undefined;
+    var conv = try ShortConv.init(1, 7, &.{ 1, -2, 3, -4, 5, -6, 7 }, &history);
+    const input = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    var prefill: [10]f32 = undefined;
+    try conv.block(&input, &prefill);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 8, 14, 16, 21, 24, 28, 32, 36, 40 }, &prefill);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8, 9, 10 }, conv.read());
+    conv.reset();
+    var decoded: [10]f32 = undefined;
+    try conv.block(input[0..3], decoded[0..3]);
+    var checkpoint: [6]f32 = undefined;
+    @memcpy(&checkpoint, conv.read());
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0, 1, 2, 3 }, &checkpoint);
+    try conv.block(&.{ -1, -2, -3, -4, -5, -6, -7 }, decoded[3..]);
+    try conv.rollback(&checkpoint);
+    try conv.block(input[3..9], decoded[3..9]);
+    try conv.step(input[9..], decoded[9..]);
+    try std.testing.expectEqualSlices(f32, &prefill, &decoded);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8, 9, 10 }, conv.read());
+}
+
+test "shortconv GLU splits each token into b,c,x and caches b*x, not c*conv" {
+    var history: [4]f32 = undefined;
+    var conv = try ShortConv.init(2, 3, &.{ 1, 2, 3, -1, 0, 2 }, &history);
+    const bcx = [_]f32{
+        2,  -1, 3,   2,  1, 1,
+        1,  3,  1,   -2, 3, 2,
+        -2, 1,  -1,  1,  2, 1,
+        4,  2,  0.5, 3,  2, 2,
+    };
+    var out: [8]f32 = undefined;
+    try conv.glu(&bcx, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 18, -4, 13, -24, 4, 3, 9.5, 6 }, &out);
+    conv.reset();
+    var chunked: [8]f32 = undefined;
+    try conv.glu(bcx[0..18], chunked[0..6]);
+    try conv.glu(bcx[18..], chunked[6..]);
+    try std.testing.expectEqualSlices(f32, &out, &chunked);
+    try std.testing.expectEqualSlices(f32, &.{ -4, 1, 8, 4 }, conv.read());
+}
+
+test "shortconv malformed geometry and aliases fail before state mutation" {
+    var history = [_]f32{ 9, 8 };
+    var out = [_]f32{ 3, 4, 5 };
+    try std.testing.expectError(error.Overflow, ShortConv.init(std.math.maxInt(usize), 7, &out, &history));
+    try std.testing.expectError(error.InvalidShape, ShortConv.init(1, 2, &out, &history));
+    try std.testing.expectError(error.InvalidShape, ShortConv.init(1, 3, &out, history[0..1]));
+    try std.testing.expectError(error.AliasedOutput, ShortConv.init(1, 3, &out, out[1..]));
+    try std.testing.expectError(error.NonFinite, ShortConv.init(1, 3, &.{ 1, std.math.nan(f32), 0 }, &history));
+    try std.testing.expectEqualSlices(f32, &.{ 9, 8 }, &history);
+    var conv = try ShortConv.init(1, 3, &.{ 1, 1, 2 }, &history);
+    try conv.step(&.{3}, out[0..1]);
+    try std.testing.expectError(error.InvalidShape, conv.step(&.{ 1, 2 }, out[0..2]));
+    try std.testing.expectError(error.InvalidShape, conv.glu(&.{ 1, 2 }, out[0..1]));
+    try std.testing.expectError(error.AliasedOutput, conv.block(&out, &out));
+    try std.testing.expectError(error.AliasedOutput, conv.step(history[0..1], out[0..1]));
+    try std.testing.expectError(error.AliasedOutput, conv.rollback(conv.read()));
+    try std.testing.expectError(error.InvalidShape, conv.rollback(&.{1}));
+    try std.testing.expectEqualSlices(f32, &.{ 0, 3 }, conv.read());
+}
+
+test "nonfinite samples, products, gates and checkpoints never commit a partial block" {
+    var history: [2]f32 = undefined;
+    var conv = try ShortConv.init(1, 3, &.{ 1, 1, 2 }, &history);
+    var out: [3]f32 = undefined;
+    try conv.block(&.{ 1, 2 }, out[0..2]);
+    const max = std.math.floatMax(f32);
+    try std.testing.expectError(error.NonFinite, conv.block(&.{ 3, 4, std.math.nan(f32) }, &out));
+    try std.testing.expectError(error.NonFinite, conv.step(&.{max}, out[0..1]));
+    try std.testing.expectError(error.NonFinite, conv.glu(&.{ max, 0, 2 }, out[0..1]));
+    try std.testing.expectError(error.NonFinite, conv.glu(&.{ 1, max, 1 }, out[0..1]));
+    try std.testing.expectError(error.NonFinite, conv.rollback(&.{ 0, std.math.inf(f32) }));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, conv.read());
+    try conv.step(&.{3}, out[0..1]);
+    try std.testing.expectEqual(9.0, out[0]);
+}
+
+test "GQA repeats each KV head in adjacent groups for text and depth dimensions" {
+    inline for (.{ 16, 32 }) |heads| {
+        const kv = heads / 4;
+        var keys: [kv]f32 = undefined;
+        var values: [kv]f32 = undefined;
+        var cache = try KVCache.init(kv, 1, &keys, &values);
+        const key: [kv]f32 = @splat(1);
+        var value: [kv]f32 = undefined;
+        for (&value, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+        try std.testing.expectEqual(0, try cache.append(&key, &value));
+        var scores: [1]f32 = undefined;
+        const queries: [heads]f32 = @splat(0);
+        var out: [heads]f32 = undefined;
+        try cache.attention(&queries, 0, 1, null, &scores, &out);
+        for (out, 0..) |v, i| {
+            try std.testing.expectEqual(i / 4, try kvHead(i, heads, kv));
+            try std.testing.expectEqual(value[i / 4], v);
+        }
+    }
+    try std.testing.expectError(error.InvalidShape, kvHead(16, 16, 4));
+    try std.testing.expectError(error.InvalidShape, kvHead(0, 15, 4));
+    try std.testing.expectError(error.InvalidShape, kvHead(0, 16, 0));
+}
+
+test "causal masks include self and precisely window-1 predecessors at any position" {
+    for ([_]usize{ 256, 32, 30 }) |width| {
+        try std.testing.expect(try causalAllowed(0, 0, width));
+        try std.testing.expect(try causalAllowed(width - 1, 0, width));
+        try std.testing.expect(!try causalAllowed(width, 0, width));
+        try std.testing.expect(try causalAllowed(width, 1, width));
+        try std.testing.expect(!try causalAllowed(width, width + 1, width));
+        const max = std.math.maxInt(usize);
+        try std.testing.expect(try causalAllowed(max, max - width + 1, width));
+        try std.testing.expect(!try causalAllowed(max, max - width, width));
+    }
+    try std.testing.expect(try causalAllowed(1000, 0, null));
+    try std.testing.expect(!try causalAllowed(1, 2, null));
+    try std.testing.expectError(error.InvalidParameter, causalAllowed(0, 0, 0));
+}
+
+test "scaled dot and causal GQA use chronological values, ignore future rows and repeat exactly" {
+    try std.testing.expectEqual(-1.5, try scaledDot(&.{ 1, -2 }, &.{ 3, 3 }, 0.5));
+    var keys: [12]f32 = undefined;
+    var values: [12]f32 = undefined;
+    var cache = try KVCache.init(2, 2, &keys, &values);
+    _ = try cache.append(&.{ 0, 0, 0, 0 }, &.{ 1, 10, 9, -1 });
+    _ = try cache.append(&.{ 2, 0, 0, 2 }, &.{ 3, 20, 2, 4 });
+    _ = try cache.append(&.{ 800, 800, 800, 800 }, &.{ -50, -50, -50, -50 });
+    const query = [_]f32{ 1, 0, 0, 1, 0, 1, 1, 0 };
+    var scores: [2]f32 = undefined;
+    var result: [8]f32 = undefined;
+    try cache.attention(&query, 1, 0.5, null, &scores, &result);
+    try expectClose(&.{ 2.4621172, 17.310586, 2, 15, 3.88259, 2.655293, 5.5, 1.5 }, &result, 2e-6);
+    var again: [8]f32 = undefined;
+    try cache.attention(&query, 1, 0.5, null, &scores, &again);
+    try std.testing.expectEqualSlices(f32, &result, &again);
+    try cache.attention(&query, 1, 0.5, 1, scores[0..1], &again);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 20, 3, 20, 2, 4, 2, 4 }, &again);
+}
+
+test "wrapped KV windows never substitute a stale slot or silently shorten attention" {
+    inline for (.{ 256, 32, 30 }) |width| {
+        var keys: [width]f32 = undefined;
+        var values: [width]f32 = undefined;
+        var scores: [width]f32 = undefined;
+        var cache = try KVCache.init(1, 1, &keys, &values);
+        for (0..2 * width + 1) |i| {
+            const v: f32 = @floatFromInt(i);
+            try std.testing.expectEqual(i, try cache.append(&.{-v}, &.{v}));
+        }
+        const range = try cache.window(2 * width, width);
+        try std.testing.expectEqual(width + 1, range.first);
+        try std.testing.expectEqual(2 * width + 1, range.end);
+        const oldest = try cache.read(width + 1, 0);
+        try std.testing.expectEqual(-@as(f32, width + 1), oldest.key[0]);
+        try std.testing.expectEqual(@as(f32, width + 1), oldest.value[0]);
+        try std.testing.expectError(error.PositionUnavailable, cache.read(width, 0));
+        try std.testing.expectError(error.PositionUnavailable, cache.read(2 * width + 1, 0));
+        try std.testing.expectError(error.PositionUnavailable, cache.window(2 * width, null));
+        try std.testing.expectError(error.PositionUnavailable, cache.window(2 * width, width + 1));
+        var out: [1]f32 = undefined;
+        try cache.attention(&.{0}, 2 * width, 1, width, &scores, &out);
+        const expected_mean = @as(f32, 3 * width + 1) / 2.0;
+        try std.testing.expectApproxEqAbs(expected_mean, out[0], 2e-4);
+        cache.reset();
+        try std.testing.expectError(error.PositionUnavailable, cache.read(0, 0));
+        try std.testing.expectEqual(0, try cache.append(&.{0}, &.{7}));
+        try cache.attention(&.{1}, 0, 1, null, &scores, &out);
+        try std.testing.expectEqual(7.0, out[0]);
+    }
+}
+
+test "KV and GQA reject missing history, malformed heads, aliases and nonfinite operands" {
+    var keys: [4]f32 = undefined;
+    var values: [4]f32 = undefined;
+    var out: [2]f32 = undefined;
+    var scores: [2]f32 = undefined;
+    try std.testing.expectError(error.Overflow, KVCache.init(std.math.maxInt(usize), 2, &keys, &values));
+    try std.testing.expectError(error.InvalidShape, KVCache.init(1, 3, &keys, &values));
+    try std.testing.expectError(error.AliasedOutput, KVCache.init(1, 2, &keys, &keys));
+    var cache = try KVCache.init(1, 2, &keys, &values);
+    const query = [_]f32{ 1, 2 };
+    try std.testing.expectError(error.PositionUnavailable, cache.attention(&query, 0, 1, null, &scores, &out));
+    try std.testing.expectError(error.InvalidShape, cache.append(&query, &.{2}));
+    try std.testing.expectError(error.AliasedOutput, cache.append(values[0..2], &query));
+    try std.testing.expectError(error.NonFinite, cache.append(&query, &.{ 3, std.math.nan(f32) }));
+    try std.testing.expectEqual(0, try cache.append(&query, &query));
+    _ = try cache.append(&query, &query);
+    try std.testing.expectError(error.NonFinite, cache.append(&.{ std.math.inf(f32), 2 }, &query));
+    try std.testing.expectEqualSlices(f32, &query, (try cache.read(0, 0)).key);
+    try std.testing.expectError(error.InvalidShape, cache.read(0, 1));
+    try std.testing.expectError(error.InvalidShape, cache.attention(&query, 1, 1, null, scores[0..1], &out));
+    try std.testing.expectError(error.AliasedOutput, cache.attention(&query, 1, 1, null, &out, &out));
+    try std.testing.expectError(error.AliasedOutput, cache.attention(&query, 1, 1, null, keys[0..2], &out));
+    try std.testing.expectError(error.AliasedOutput, cache.attention(&query, 1, 1, null, &scores, values[2..]));
+    try std.testing.expectError(error.NonFinite, cache.attention(&query, 1, std.math.inf(f32), null, &scores, &out));
+    try std.testing.expectError(error.InvalidShape, scaledDot(&query, &.{1}, 0.5));
+    try std.testing.expectError(error.NonFinite, scaledDot(&.{std.math.floatMax(f32)}, &.{2}, 1));
+    cache.next_position = std.math.maxInt(usize);
+    try std.testing.expectError(error.Overflow, cache.append(&query, &query));
+}

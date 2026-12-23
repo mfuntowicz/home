@@ -350,6 +350,57 @@ fn addInvalidRegistryBuild(
     test_step.dependOn(&probe.step);
 }
 
+fn createZztokModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) *std.Build.Module {
+    // Keep host and -Dcpu features out of the dispatcher and every lower tier.
+    // Only the separately compiled objects may use their advertised ISA.
+    var query = target.query;
+    query.cpu_model = .baseline;
+    query.cpu_features_add = .empty;
+    query.cpu_features_sub = .empty;
+    const baseline = b.resolveTargetQuery(query);
+    const module = b.createModule(.{
+        .root_source_file = b.path("vendor/zztok/src/root.zig"),
+        .target = baseline,
+        .optimize = optimize,
+    });
+
+    const Tier = struct {
+        name: []const u8,
+        features: std.Target.Cpu.Feature.Set = .empty,
+    };
+    const tiers: []const Tier = switch (target.result.cpu.arch) {
+        .x86_64 => &.{
+            .{ .name = "sse2" },
+            .{ .name = "avx2", .features = std.Target.x86.featureSet(&.{.avx2}) },
+            .{ .name = "avx512", .features = std.Target.x86.featureSet(&.{ .avx512f, .avx512bw, .avx512vl, .avx512dq }) },
+        },
+        .aarch64 => &.{
+            .{ .name = "scalar" },
+            .{ .name = "neon", .features = std.Target.aarch64.featureSet(&.{.neon}) },
+            .{ .name = "sve", .features = std.Target.aarch64.featureSet(&.{.sve}) },
+            .{ .name = "sve2", .features = std.Target.aarch64.featureSet(&.{ .sve, .sve2 }) },
+        },
+        else => &.{.{ .name = "scalar" }},
+    };
+    for (tiers) |tier| {
+        query.cpu_features_add = tier.features;
+        module.addObject(b.addObject(.{
+            .name = b.fmt("zztok_{s}", .{tier.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("vendor/zztok/src/simd/tier_{s}.zig", .{tier.name})),
+                .target = if (tier.features.isEmpty()) baseline else b.resolveTargetQuery(query),
+                .optimize = optimize,
+                .pic = true,
+            }),
+        }));
+    }
+    return module;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -390,6 +441,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    engine_mod.addImport("zztok", createZztokModule(b, target, optimize));
     const discovery_mod = b.addModule("discovery", .{
         .root_source_file = b.path("src/discovery/root.zig"),
         .target = target,
@@ -552,6 +604,26 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_module,
     });
     b.installArtifact(exe);
+
+    const voice_sim_mod = b.createModule(.{
+        .root_source_file = b.path("src/voice_sim/sim.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    voice_sim_mod.addImport("home", home_mod);
+    voice_sim_mod.addImport("ai", ai_mod);
+    const voice_sim_main = b.createModule(.{
+        .root_source_file = b.path("src/voice_sim/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    voice_sim_main.addImport("voice_sim", voice_sim_mod);
+    const voice_sim_exe = b.addExecutable(.{ .name = "voice-sim", .root_module = voice_sim_main });
+    const voice_sim_run = b.addRunArtifact(voice_sim_exe);
+    voice_sim_run.addPassthruArgs();
+    voice_sim_run.stdio = .inherit;
+    const voice_sim_step = b.step("voice-sim", "Replay the G2 synthetic home kit (-- --kit-dir DIR --out PATH)");
+    voice_sim_step.dependOn(&voice_sim_run.step);
 
     const engine_bench_exe = b.addExecutable(.{
         .name = "engine-bench",
@@ -914,12 +986,43 @@ pub fn build(b: *std.Build) void {
     voice_test_module.addImport("home", home_mod);
     voice_test_module.addImport("ai", ai_mod);
     const voice_tests = b.addTest(.{ .name = "voice_tests", .root_module = voice_test_module });
-    test_step.dependOn(&b.addRunArtifact(voice_tests).step);
+    const voice_test_step = b.step("test-voice", "Run voice authority and G2 simulator tests");
+    voice_test_step.dependOn(&b.addRunArtifact(voice_tests).step);
 
-    const engine_unit_tests = b.addTest(.{ .name = "engine_unit_tests", .root_module = engine_mod });
+    const g2_kit_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/g2_kit_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    g2_kit_test_module.addImport("voice_sim", voice_sim_mod);
+    const g2_kit_tests = b.addTest(.{ .name = "g2_kit_tests", .root_module = g2_kit_test_module });
+    const g2_kit_run = b.addRunArtifact(g2_kit_tests);
+    g2_kit_run.setEnvironmentVariable("HOME_PROJECT_ROOT", repo_root);
+    g2_kit_run.addFileInput(b.path("tests/fixtures/omni-kit/home.json"));
+    g2_kit_run.addFileInput(b.path("tests/fixtures/omni-kit/cases.fr.jsonl"));
+    voice_test_step.dependOn(&g2_kit_run.step);
+    test_step.dependOn(voice_test_step);
+
+    // LLVM/LLD preserve zztok's weak Linux pthread references without linking libc.
+    const engine_llvm: ?bool = if (target.result.os.tag == .linux) true else null;
+    const engine_unit_tests = b.addTest(.{
+        .name = "engine_unit_tests",
+        .root_module = engine_mod,
+        .use_llvm = engine_llvm,
+        .use_lld = engine_llvm,
+    });
     const engine_test_run = b.addRunArtifact(engine_unit_tests);
+    engine_test_run.setCwd(b.path("."));
     engine_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
-    test_step.dependOn(&engine_test_run.step);
+    engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-tokenizer-cases.json"));
+    engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-audio-ref.json"));
+    for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ" }) |key| {
+        const path = b.graph.environ_map.get(key) orelse continue;
+        engine_test_run.addFileInput(if (std.fs.path.isAbsolute(path)) b.graph.cwdRelativePath(path) else b.path(path));
+    }
+    const engine_test_step = b.step("test-engine", "Run engine and LFM3 text and audio tests");
+    engine_test_step.dependOn(&engine_test_run.step);
+    test_step.dependOn(engine_test_step);
 
     // Runtime tests compile a separate runtime module against the fixture
     // registry so driver lifecycle, adapters and transports are exercised.

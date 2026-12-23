@@ -190,6 +190,37 @@ test "clarification displays and resolves the requested area rather than the end
     }
 }
 
+test "unplaced endpoints never infer an area from a unique light, placement or sensor" {
+    var buffer: [2048]u8 = undefined;
+    for ([_][]const u8{ call("set_light", on), light, read }) |tool| {
+        var turn = voice.Turn{};
+        try turn.begin(event, deadline, null, &.{ lamp, sensor });
+        const prompt = try turn.modelInput(event, &buffer);
+        try testing.expect(std.mem.find(u8, prompt, "Default: a") == null);
+        try testing.expect((try turn.propose(event, tool)) == .ask);
+        try testing.expectError(error.InvalidTransition, turn.clarify(event, light));
+    }
+
+    var invalid = voice.Turn{};
+    try testing.expectError(error.InvalidTarget, invalid.begin(event, deadline, 0, &exposed));
+    try testing.expectError(error.InvalidTarget, invalid.begin(event, deadline, voice.max_candidates + 1, &exposed));
+}
+
+test "explicit areas resolve for an unplaced endpoint and remain bound for clarification" {
+    var lights = voice.Turn{};
+    try lights.begin(event, deadline, null, &exposed);
+    try testing.expect((try lights.propose(event, call("set_light", a1 ++ on))) == .ask);
+    var buffer: [2048]u8 = undefined;
+    const prompt = try lights.modelInput(event, &buffer);
+    try testing.expect(std.mem.find(u8, prompt, "Default: a1\n") != null);
+    try testing.expectEqualDeep(lamp.target, (try lights.clarify(event, light)).submit.target);
+
+    var temperature = voice.Turn{};
+    try temperature.begin(event, deadline, null, &exposed);
+    const request = try temperature.propose(event, call("read_temperature", a1));
+    try testing.expectEqualDeep(sensor.target, request.submit.target);
+}
+
 test "multiple temperature sensors in one area reject without asking" {
     const second = voice.Candidate{ .target = target(6, .temperature), .area = 1 };
     var turn = voice.Turn{};
