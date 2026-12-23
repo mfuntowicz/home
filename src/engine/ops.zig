@@ -1,7 +1,22 @@
-//! Allocation-free scalar references over borrowed row-major f32 slices.
+//! Allocation-free vector and scalar operations over borrowed row-major f32 slices.
 //! Reductions run left to right. Discard output and scratch on error; recurrent
 //! state only changes on success. Use init to bind exclusive cache storage.
 const std = @import("std");
+const F4 = @Vector(4, f32);
+
+inline fn load4(data: []const f32, i: usize) F4 {
+    return data[i..][0..4].*;
+}
+
+inline fn finite4(x: F4) Error!F4 {
+    if (!@reduce(.And, @abs(x) <= @as(F4, @splat(std.math.floatMax(f32))))) return error.NonFinite;
+    return x;
+}
+
+inline fn sum4(sum: f32, x: F4) f32 {
+    @setFloatMode(.strict);
+    return sum + x[0] + x[1] + x[2] + x[3];
+}
 
 pub const Error = error{
     InvalidShape,
@@ -19,7 +34,9 @@ fn finite(x: f32) Error!f32 {
 }
 
 fn checkFinite(values: []const f32) Error!void {
-    for (values) |v| _ = try finite(v);
+    var i: usize = 0;
+    while (values.len - i >= 4) : (i += 4) _ = try finite4(load4(values, i));
+    for (values[i..]) |v| _ = try finite(v);
 }
 
 fn disjoint(a: anytype, b: anytype) Error!void {
@@ -35,6 +52,14 @@ fn disjoint(a: anytype, b: anytype) Error!void {
 fn checkPointwise(input: []const f32, output: []f32) Error!void {
     if (input.len == 0 or input.len != output.len) return error.InvalidShape;
     if (input.ptr != output.ptr) try disjoint(output, input);
+}
+
+pub fn add(target: []f32, update: []const f32) Error!void {
+    @setFloatMode(.strict);
+    try checkPointwise(update, target);
+    var i: usize = 0;
+    while (target.len - i >= 4) : (i += 4) target[i..][0..4].* = try finite4(load4(target, i) + load4(update, i));
+    while (i < target.len) : (i += 1) target[i] = try finite(target[i] + update[i]);
 }
 
 pub fn exp(x: f32) Error!f32 {
@@ -65,6 +90,33 @@ pub fn silu(x: f32) Error!f32 {
     return x * try sigmoid(x);
 }
 
+pub fn siluArray(values: []f32) Error!void {
+    return activate(values, null);
+}
+
+/// Fuse SiLU(gate) with the up projection, without a temporary vector.
+pub fn swiGlu(up: []f32, gate: []const f32) Error!void {
+    try checkPointwise(gate, up);
+    return activate(up, gate);
+}
+
+fn activate(values: []f32, gate: ?[]const f32) Error!void {
+    @setFloatMode(.strict);
+    const source: []const f32 = gate orelse values;
+    const ones: F4 = @splat(1);
+    var i: usize = 0;
+    while (values.len - i >= 4) : (i += 4) {
+        const x = load4(source, i);
+        const tail = @exp(-@abs(x));
+        const y = x * (@select(f32, x < @as(F4, @splat(0)), tail, ones) / (ones + tail));
+        values[i..][0..4].* = try finite4(if (gate == null) y else load4(values, i) * y);
+    }
+    while (i < values.len) : (i += 1) {
+        const y = try silu(source[i]);
+        values[i] = if (gate == null) y else try finite(values[i] * y);
+    }
+}
+
 /// x * (1 + erf(x / sqrt(2))) / 2, not the tanh approximation. Zig 0.17
 /// has no std.math.erf. Evaluate the equivalent normal CDF in f64; compute
 /// the small tail directly so large negative inputs don't lose it to rounding.
@@ -91,6 +143,36 @@ pub fn geluErf(x: f32) Error!f32 {
         break :tail_fraction density / (a + fraction);
     };
     return @floatCast(@as(f64, x) * (if (x < 0) tail else 1.0 - tail));
+}
+
+/// Evaluate the central CDF series in pairs by Horner's rule. Keep the
+/// direct small-tail evaluation for large magnitudes and mixed pairs.
+pub fn geluArray(values: []f32) Error!void {
+    @setFloatMode(.strict);
+    const V = @Vector(2, f64);
+    const one: V = @splat(1);
+    var i: usize = 0;
+    while (values.len - i >= 2) : (i += 2) {
+        const pair: @Vector(2, f32) = values[i..][0..2].*;
+        const x: V = @floatCast(pair);
+        const a = @abs(x);
+        if (!@reduce(.And, a < @as(V, @splat(3)))) {
+            values[i] = try geluErf(pair[0]);
+            values[i + 1] = try geluErf(pair[1]);
+            continue;
+        }
+        const square = a * a;
+        const density = @exp(@as(V, @splat(-0.5)) * square) / @as(V, @splat(@sqrt(2.0 * std.math.pi)));
+        var series = one;
+        inline for (0..24) |j| {
+            const reciprocal = 1.0 / @as(f64, @floatFromInt(2 * (24 - j) + 1));
+            series = one + square * @as(V, @splat(reciprocal)) * series;
+        }
+        const tail = @as(V, @splat(0.5)) - density * (a * series);
+        const y: @Vector(2, f32) = @floatCast(x * @select(f64, x < @as(V, @splat(0)), tail, one - tail));
+        values[i..][0..2].* = y;
+    }
+    if (i < values.len) values[i] = try geluErf(values[i]);
 }
 
 /// Normalize each consecutive width independently, e.g. [token, head, width].
@@ -126,7 +208,13 @@ fn normalize(comptime center: bool, input: []const f32, output: []f32, width: us
             mean = try finite(mean / n);
         }
         var squares: f32 = 0;
-        for (row) |v| {
+        const means: F4 = @splat(mean);
+        var j: usize = 0;
+        while (width - j >= 4) : (j += 4) {
+            const delta = load4(row, j) - means;
+            squares = sum4(squares, delta * delta);
+        }
+        for (row[j..]) |v| {
             const delta = v - mean;
             squares += delta * delta;
         }
@@ -134,7 +222,14 @@ fn normalize(comptime center: bool, input: []const f32, output: []f32, width: us
         const scale = try finite(try rsqrt(variance + epsilon));
         const gamma = if (weight) |w| w[start % w.len ..] else null;
         const beta = if (bias) |b| b[start % b.len ..] else null;
-        for (row, 0..) |v, i| {
+        j = 0;
+        while (width - j >= 4) : (j += 4) {
+            var y = (load4(row, j) - means) * @as(F4, @splat(scale));
+            if (gamma) |w| y *= load4(w, j);
+            if (beta) |b| y += load4(b, j);
+            output[start + j ..][0..4].* = try finite4(y);
+        }
+        for (row[j..], j..) |v, i| {
             var y = (v - mean) * scale;
             if (gamma) |w| y *= w[i];
             if (beta) |b| y += b[i];
@@ -153,13 +248,27 @@ pub fn softmax(input: []const f32, output: []f32, mask: ?[]const bool) Error!voi
         try disjoint(output, m);
     }
     var maximum = -std.math.inf(f32);
-    for (input, 0..) |x, i| {
+    var j: usize = 0;
+    if (mask == null and input.len >= 4) {
+        var maxima: F4 = @splat(maximum);
+        while (input.len - j >= 4) : (j += 4) maxima = @max(maxima, try finite4(load4(input, j)));
+        maximum = @reduce(.Max, maxima);
+    }
+    for (input[j..], j..) |x, i| {
         _ = try finite(x);
         if (mask == null or mask.?[i]) maximum = @max(maximum, x);
     }
     if (maximum == -std.math.inf(f32)) return error.EmptyMask;
     var sum: f32 = 0;
-    for (input, output, 0..) |x, *y, i| {
+    j = 0;
+    if (mask == null) {
+        while (input.len - j >= 4) : (j += 4) {
+            const values = @exp(load4(input, j) - @as(F4, @splat(maximum)));
+            output[j..][0..4].* = values;
+            sum = sum4(sum, values);
+        }
+    }
+    for (input[j..], output[j..], j..) |x, *y, i| {
         y.* = if (mask == null or mask.?[i]) @exp(x - maximum) else 0;
         sum += y.*;
     }
@@ -234,7 +343,23 @@ pub const Rope = struct {
             break :lookup t.entries[(position - t.first) * pairs ..][0..pairs];
         } else null;
         try checkFinite(head[self.n_rot..]);
-        for (0..pairs) |i| {
+        var pair: usize = 0;
+        if (row != null and self.layout == .rotate_half) {
+            const phases = row.?;
+            while (pairs - pair >= 4) : (pair += 4) {
+                var cos: F4 = undefined;
+                var sin: F4 = undefined;
+                inline for (0..4) |j| {
+                    cos[j] = phases[pair + j].cos;
+                    sin[j] = phases[pair + j].sin;
+                }
+                const a = load4(head, pair);
+                const b = load4(head, pair + pairs);
+                head[pair..][0..4].* = try finite4(a * cos - b * sin);
+                head[pair + pairs ..][0..4].* = try finite4(a * sin + b * cos);
+            }
+        }
+        for (pair..pairs) |i| {
             const p = if (row) |r| r[i] else phase(self.frequency(i), position);
             const left = if (self.layout == .pairwise) 2 * i else i;
             const right = if (self.layout == .pairwise) left + 1 else i + pairs;
@@ -302,7 +427,9 @@ pub const ShortConv = struct {
         var start: usize = 0;
         while (start < dest.len) : (start += width) {
             const row = bcx[3 * start ..];
-            for (0..width) |i| dest[start + i] = row[i] * row[2 * width + i];
+            var j: usize = 0;
+            while (width - j >= 4) : (j += 4) dest[start + j ..][0..4].* = load4(row, j) * load4(row, 2 * width + j);
+            for (j..width) |i| dest[start + i] = row[i] * row[2 * width + i];
         }
     }
 
@@ -328,7 +455,22 @@ pub const ShortConv = struct {
             const from_history = past -| t;
             const first = (t -| past) * width;
             const start = t * width;
-            for (0..width) |ch| {
+            var channel: usize = 0;
+            while (width - channel >= 4) : (channel += 4) {
+                var sum: F4 = @splat(0);
+                for (0..self.kernel_size) |i| {
+                    var weights: F4 = undefined;
+                    inline for (0..4) |lane| weights[lane] = self.kernel[(channel + lane) * self.kernel_size + i];
+                    const x = if (i < from_history)
+                        load4(self.history, (t + i) * width + channel)
+                    else
+                        load4(bx, first + (i - from_history) * width + channel);
+                    sum += weights * x;
+                }
+                if (gated) sum *= load4(input, 3 * start + width + channel);
+                output[start + channel ..][0..4].* = try finite4(sum);
+            }
+            for (channel..width) |ch| {
                 const taps = self.kernel[ch * self.kernel_size ..][0..self.kernel_size];
                 var sum: f32 = 0;
                 for (taps[0..from_history], 0..) |w, i| sum += w * self.history[(t + i) * width + ch];
@@ -359,7 +501,9 @@ pub fn scaledDot(query: []const f32, key: []const f32, scale: f32) Error!f32 {
     @setFloatMode(.strict);
     if (query.len == 0 or query.len != key.len) return error.InvalidShape;
     var sum: f32 = 0;
-    for (query, key) |q, k| sum += q * k;
+    var i: usize = 0;
+    while (query.len - i >= 4) : (i += 4) sum = sum4(sum, load4(query, i) * load4(key, i));
+    for (query[i..], key[i..]) |q, k| sum += q * k;
     return finite(sum * scale);
 }
 
@@ -463,18 +607,30 @@ pub const KVCache = struct {
         try disjoint(output, query);
         try disjoint(scores, query);
         try disjoint(scores, output);
+        const stride = self.kv_heads * dim;
+        const first_slot = range.first % self.capacity;
         for (0..heads) |h| {
             const kv = try kvHead(h, heads, self.kv_heads);
             const q = query[h * dim ..][0..dim];
             const out = output[h * dim ..][0..dim];
-            for (range.first..range.end, scores) |p, *score| {
-                score.* = try scaledDot(q, self.entry(p, kv).key, scale);
+            var slot = first_slot;
+            for (scores) |*score| {
+                const start = slot * stride + kv * dim;
+                score.* = try scaledDot(q, self.keys[start..][0..dim], scale);
+                slot += 1;
+                if (slot == self.capacity) slot = 0;
             }
             try softmax(scores, scores, null);
             @memset(out, 0);
-            for (range.first..range.end, scores) |p, probability| {
-                const values = self.entry(p, kv).value;
-                for (out, values) |*y, v| y.* += probability * v;
+            slot = first_slot;
+            for (scores) |probability| {
+                const start = slot * stride + kv * dim;
+                const values = self.values[start..][0..dim];
+                var j: usize = 0;
+                while (dim - j >= 4) : (j += 4) out[j..][0..4].* = load4(out, j) + @as(F4, @splat(probability)) * load4(values, j);
+                for (out[j..], values[j..]) |*y, v| y.* += probability * v;
+                slot += 1;
+                if (slot == self.capacity) slot = 0;
             }
             try checkFinite(out);
         }
@@ -484,6 +640,28 @@ pub const KVCache = struct {
 fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, tolerance);
+}
+
+test "vector nonlinearities, split RoPE and causal convolution retain scalar lane order" {
+    const xs = [_]f32{ -5, -2.999, -2, -1.5, 0, 0.125, 1, 2, 3, 5, 1.5 };
+    var values = xs;
+    try geluArray(&values);
+    for (xs, values) |x, y| try std.testing.expectApproxEqAbs(try geluErf(x), y, 1e-7);
+    values = xs;
+    try swiGlu(&values, &xs);
+    for (xs, values) |x, y| try std.testing.expectEqual(x * try silu(x), y);
+    const rope: Rope = .{ .n_rot = 10, .theta = 10000, .layout = .rotate_half };
+    var phases: [5]Rope.Phase = undefined;
+    var direct = xs;
+    values = xs;
+    try rope.apply(&direct, 41, null);
+    try rope.apply(&values, 41, try rope.precompute(41, &phases));
+    try std.testing.expectEqualSlices(f32, &direct, &values);
+    var history: [10]f32 = undefined;
+    var conv = try ShortConv.init(5, 3, &.{ 1, 2, 3, 1, 3, 5, 2, 3, 4, -1, 2, 1, 1, 1, 1 }, &history);
+    var out: [15]f32 = undefined;
+    try conv.block(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 46, 83, 82, 28, 30 }, out[10..]);
 }
 
 test "RMSNorm separates heads and broadcasts either a shared or per-head affine" {

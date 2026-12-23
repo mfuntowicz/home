@@ -23,15 +23,15 @@ pub const Mode = enum(u32) { scalar = 0, hvx128 = 1 };
 pub const max_cache_bytes = 3 << 30;
 pub const Config = struct {
     mode: Mode = .hvx128,
-    /// FIFO budget for up to 256 packed DMA buffers, charged in 4 KiB pages.
-    /// Default covers the pinned Q8_0 text working set (~1.75 GiB) and the
-    /// 265.625 MiB 128000x2048 output projection. Each matrix is limited to
+    /// LRU budget for up to 256 packed DMA buffers, charged in 4 KiB pages.
+    /// Default covers the pinned Q8_0 text working set, including the
+    /// 281.25 MiB HVX-packed 128000x2048 output projection. Each matrix is limited to
     /// 512 MiB. This is not a reservation: the DMA heap or cDSP session may
     /// run out sooner, especially with static maps. Input/output scratch is
     /// separate from this budget.
     cache_bytes: usize = 2048 << 20,
     timeout_ms: u32 = 5000,
-    /// Require explicit STATIC mappings rather than FastRPC's per-call maps.
+    /// Require persistent STATIC mappings for both weights and I/O scratch.
     pre_map: bool = false,
     /// Use native callback jobs only on drivers advertising async support.
     async_invoke: bool = false,
@@ -49,7 +49,7 @@ const supported = builtin.os.tag == .linux and !builtin.single_threaded and
 const domain = 3;
 const uri = "file:///libhome_q8_skel.so?home_q8_skel_handle_invoke&_modver=1.0&_dom=cdsp";
 const product_sc = 0x02030100;
-const version = 1;
+const version = 2;
 const max_weights = 512 << 20;
 const max_floats = 16 << 20;
 const max_macs = 1 << 32;
@@ -149,8 +149,9 @@ const Sizes = struct {
             return error.UnsupportedShape;
         try quant.disjoint(output, weights);
         try quant.disjoint(output, std.mem.sliceAsBytes(input));
-        const blocks = w / Q8.block_bytes;
-        const bytes = if (mode == .scalar) w else std.mem.alignForward(usize, blocks * 32, 128) + 2 * blocks;
+        // HVX lanes own rows. Each 32x32 tile has 32 f32 scales and
+        // eight vectors of four adjacent codes per lane.
+        const bytes = if (mode == .scalar) w else std.mem.alignForward(usize, s.m, 32) * (s.k / 32) * 36;
         if (bytes > max_weights) return error.UnsupportedShape;
         return .{ .weights = bytes, .input = x * 4, .output = @sizeOf(Reply) + y * 4 };
     }
@@ -163,22 +164,26 @@ fn validateScales(src: []const u8) Error!void {
     }
 }
 
-fn packWeights(dst: []u8, src: []const u8, mode: Mode) void {
+fn packWeights(dst: []u8, src: []const u8, s: Shape, mode: Mode) void {
     if (mode == .scalar) {
         @memcpy(dst, src);
         return;
     }
-    const blocks = src.len / Q8.block_bytes;
-    const scales = dst[dst.len - 2 * blocks ..];
-    var b: usize = 0;
-    while (b < blocks) : (b += 4) {
-        const group = dst[b * 32 ..][0..128];
-        const count = @min(4, blocks - b);
-        if (count < 4) @memset(group, 0);
-        for (0..count) |j| {
-            const block = src[(b + j) * Q8.block_bytes ..][0..Q8.block_bytes];
-            scales[(b + j) * 2 ..][0..2].* = block[0..2].*;
-            for (block[2..], 0..) |code, i| group[4 * i + j] = code;
+    const blocks = s.k / 32;
+    var row: usize = 0;
+    while (row < s.m) : (row += 32) {
+        const count = @min(32, s.m - row);
+        for (0..blocks) |b| {
+            const tile = dst[(row / 32 * blocks + b) * 1152 ..][0..1152];
+            if (count < 32) @memset(tile, 0);
+            for (0..count) |j| {
+                const block = src[((row + j) * blocks + b) * Q8.block_bytes ..][0..Q8.block_bytes];
+                const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+                std.mem.writeInt(u32, tile[j * 4 ..][0..4], @bitCast(d), .little);
+                inline for (0..8) |i| {
+                    tile[(i + 1) * 128 + j * 4 ..][0..4].* = block[2 + 4 * i ..][0..4].*;
+                }
+            }
         }
     }
 }
@@ -215,8 +220,9 @@ const Buffer = struct {
 
     fn grow(self: *Buffer, w: *Worker, size: usize) Error!void {
         if (self.bytes.len >= size) return;
+        try self.unmap(w);
         self.free(w);
-        try self.allocate(w, size, false);
+        try self.allocate(w, size, w.config.pre_map);
     }
 
     fn arg(self: Buffer, size: usize) RemoteArg {
@@ -225,31 +231,49 @@ const Buffer = struct {
 };
 
 const Cache = struct {
-    const Entry = struct { key: WeightKey, buffer: Buffer };
+    const Entry = struct { key: WeightKey, buffer: Buffer, stamp: u64 };
     entries: [256]Entry = undefined,
     count: usize = 0,
-    first: usize = 0,
+    next: usize = 0,
+    clock: u64 = 0,
     bytes: usize = 0,
 
-    fn index(self: *const Cache, offset: usize) usize {
-        return (self.first + offset) % self.entries.len;
+    fn touch(self: *Cache, slot: usize) void {
+        self.clock +%= 1;
+        self.entries[slot].stamp = self.clock;
+        self.next = if (slot + 1 < self.count) slot + 1 else 0;
     }
 
-    fn find(self: *const Cache, key: WeightKey) ?usize {
-        for (0..self.count) |offset| {
-            const i = self.index(offset);
-            if (self.entries[i].key.eql(key)) return i;
+    fn find(self: *Cache, key: WeightKey) ?usize {
+        // Decode revisits the same projections in insertion order. Predict
+        // the next slot, without assuming that order after an eviction.
+        var i = self.next;
+        for (0..self.count) |_| {
+            if (self.entries[i].key.eql(key)) {
+                self.touch(i);
+                return i;
+            }
+            i = if (i + 1 < self.count) i + 1 else 0;
         }
         return null;
     }
 
-    fn evict(self: *Cache, w: *Worker) Error!void {
-        const buf = &self.entries[self.first].buffer;
+    fn oldest(self: *const Cache) usize {
+        var index: usize = 0;
+        for (self.entries[0..self.count], 0..) |entry, i| {
+            if (self.clock -% entry.stamp > self.clock -% self.entries[index].stamp) index = i;
+        }
+        return index;
+    }
+
+    fn evict(self: *Cache, w: *Worker, index: usize) Error!void {
+        const buf = &self.entries[index].buffer;
         try buf.unmap(w);
         self.bytes -= buf.bytes.len;
         buf.free(w);
-        self.first = self.index(1);
         self.count -= 1;
+        if (index != self.count) self.entries[index] = self.entries[self.count];
+        self.next = 0;
     }
 
     fn insert(self: *Cache, w: *Worker, key: WeightKey, size: usize) Error!usize {
@@ -257,13 +281,14 @@ const Cache = struct {
         // matmulCancelable checks the page-rounded matrix fits before DMA.
         // Subtract first so the admission check cannot overflow.
         const remaining = w.config.cache_bytes - len;
-        while (self.count == self.entries.len or self.bytes > remaining) try self.evict(w);
-        const slot = self.index(self.count);
+        while (self.count == self.entries.len or self.bytes > remaining) try self.evict(w, self.oldest());
+        const slot = self.count;
         var buffer: Buffer = .{};
         try buffer.allocate(w, len, w.config.pre_map);
-        self.entries[slot] = .{ .key = key, .buffer = buffer };
+        self.entries[slot] = .{ .key = key, .buffer = buffer, .stamp = undefined };
         self.bytes += len;
         self.count += 1;
+        self.touch(slot);
         return slot;
     }
 };
@@ -346,14 +371,20 @@ const Worker = struct {
 
     fn unload(self: *Worker) Error!void {
         var failed = false;
-        for (0..self.cache.count) |offset| {
-            self.cache.entries[self.cache.index(offset)].buffer.unmap(self) catch {
+        self.input.unmap(self) catch {
+            failed = true;
+        };
+        self.output.unmap(self) catch {
+            failed = true;
+        };
+        for (self.cache.entries[0..self.cache.count]) |*entry| {
+            entry.buffer.unmap(self) catch {
                 failed = true;
             };
         }
         // Session teardown also removes any mapping the driver did not unmap.
         if (self.api.remote_handle64_close(self.handle) != 0) failed = true;
-        for (0..self.cache.count) |offset| self.cache.entries[self.cache.index(offset)].buffer.free(self);
+        for (self.cache.entries[0..self.cache.count]) |*entry| entry.buffer.free(self);
         self.input.free(self);
         self.output.free(self);
         self.lib.close();
@@ -367,7 +398,7 @@ const Worker = struct {
     }
 
     fn clear(self: *Worker) Error!void {
-        while (self.cache.count != 0) try self.cache.evict(self);
+        while (self.cache.count != 0) try self.cache.evict(self, self.cache.count - 1);
     }
 
     fn completed(_: u64, ctx: *anyopaque, result: c_int) callconv(.c) void {
@@ -484,13 +515,24 @@ pub const Backend = struct {
     fn waitDone(self: *Backend, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
         const w = self.worker.?;
         errdefer self.abandon();
-        w.done.waitTimeout(w.sync.io(), timeout) catch |err| {
-            if (cancel) |token| try token.check();
-            return switch (err) {
-                error.Timeout => error.RpcTimeout,
-                error.Canceled => error.Cancelled,
+        const io = w.sync.io();
+        while (true) {
+            // A cancellation flag cannot wake a blocking FastRPC call. Only
+            // cancellable callers need a bounded poll; leave DMA with the
+            // quarantined worker until the real invocation has drained.
+            const poll = cancel != null and timeout.toDurationFromNow(io).?.raw.nanoseconds > 2_000_000;
+            const interval: Io.Timeout = if (poll)
+                .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) } }
+            else
+                timeout;
+            w.done.waitTimeout(io, interval) catch |err| {
+                if (cancel) |token| try token.check();
+                if (err == error.Canceled) return error.Cancelled;
+                if (poll) continue;
+                return error.RpcTimeout;
             };
-        };
+            break;
+        }
         w.done.reset();
         return w.response;
     }
@@ -510,6 +552,7 @@ pub const Backend = struct {
         if (self.busy.swap(true, .acq_rel)) return error.Busy;
         defer self.busy.store(false, .release);
         const w = self.worker orelse return error.Unavailable;
+        if (w.cache.count == 0) return;
         try self.submit(.clear, w.deadline(null), null);
     }
 
@@ -539,7 +582,7 @@ pub const Backend = struct {
         w.slot = cached;
         if (cached == null or w.input.bytes.len < sizes.input or w.output.bytes.len < sizes.output)
             try self.submit(.prepare, timeout, cancel);
-        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, mode);
+        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, shape, mode);
         @memcpy(w.input.bytes[0..sizes.input], std.mem.sliceAsBytes(input));
         w.sequence +%= 1;
         w.request = .{
@@ -584,20 +627,64 @@ test "invalid shapes, overlap and nonfinite source data fail before any DMA" {
     try std.testing.expectEqual(23.0, output[0]);
 }
 
-test "HVX block packing preserves little endian scales, signed codes and partial groups" {
-    var storage: [1 + 5 * 34]u8 align(4) = undefined;
+test "HVX tiles preserve scale bits, signed codes, K order and partial rows" {
+    const shape = Shape{ .m = 35, .k = 64, .n = 1 };
+    var storage: [1 + 70 * 34]u8 align(4) = undefined;
     const src = storage[1..];
-    for ([_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 }, 0..) |scale, b| {
-        std.mem.writeInt(u16, src[b * 34 ..][0..2], scale, .little);
-        for (0..32) |i| src[b * 34 + 2 + i] = @truncate(128 + b * 32 + i);
+    const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
+    for (0..70) |b| {
+        std.mem.writeInt(u16, src[b * 34 ..][0..2], scales[b % scales.len], .little);
+        for (0..32) |i| src[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
     }
-    var dst: [266]u8 align(128) = undefined;
-    packWeights(&dst, src, .hvx128);
-    for (0..5) |b| {
-        try std.testing.expectEqualSlices(u8, src[b * 34 ..][0..2], dst[256 + b * 2 ..][0..2]);
-        for (0..32) |i| try std.testing.expectEqual(src[b * 34 + 2 + i], dst[b / 4 * 128 + i * 4 + b % 4]);
+    var dst: [4 * 1152]u8 align(128) = undefined;
+    packWeights(&dst, src, shape, .hvx128);
+    for (0..64) |r| {
+        for (0..2) |k| {
+            const offset = (r / 32 * 2 + k) * 1152 + r % 32 * 4;
+            const b = r * 2 + k;
+            const d: f32 = if (r < shape.m) @floatCast(@as(f16, @bitCast(scales[b % scales.len]))) else 0;
+            try std.testing.expectEqual(@as(u32, @bitCast(d)), std.mem.readInt(u32, dst[offset..][0..4], .little));
+            for (0..32) |i| {
+                const code = if (r < shape.m) src[b * 34 + 2 + i] else 0;
+                try std.testing.expectEqual(code, dst[offset + 128 * (1 + i / 4) + i % 4]);
+            }
+        }
     }
-    for (0..32) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, dst[129 + i * 4 ..][0..3]);
+}
+
+test "optional cDSP HVX exact matvec and batched products across tiles" {
+    if (!supported) return error.SkipZigTest;
+    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
+    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
+    errdefer backend.close() catch {};
+    var w: [35 * 68]u8 = undefined;
+    for (0..70) |b| {
+        const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
+        std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
+        for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
+    }
+    errdefer backend.clearWeights() catch {};
+    inline for (.{ 1, 5 }) |n| {
+        var x: [64 * n]f32 = undefined;
+        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
+        var y: [35 * n]f32 = undefined;
+        try backend.matmul(&w, &x, &y, .{ .m = 35, .k = 64, .n = n });
+        for (y, 0..) |v, i| {
+            const row = w[i / n * 68 ..][0..68];
+            try std.testing.expectEqual(try strictDot(row, &x, i % n, n), v);
+        }
+    }
+    try backend.clearWeights();
+    try backend.close();
+}
+
+fn strictDot(row: []const u8, input: []const f32, col: usize, n: usize) !f32 {
+    @setFloatMode(.strict);
+    var weights: [64]f32 = undefined;
+    try Q8.dequantize(row, &weights);
+    var sum: f32 = 0;
+    for (weights, 0..) |d, i| sum += d * input[i * n + col];
+    return sum;
 }
 
 test "weight identity includes both matrix axes but not batch width" {

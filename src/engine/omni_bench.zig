@@ -1,12 +1,15 @@
 //! CPU stage benchmark: --warmup 1 --iterations 3 --threads 4.
 //! Opt into Q8_0 cDSP products with --q8-npu. Set DSP_LIBRARY_PATH to
 //! the trusted directory containing libhome_q8_skel.so before launch.
+//! --gpu requires hardware Vulkan; --gpu-software permits a CPU ICD for
+//! validation. No benchmark silently falls back on accelerator failure.
 //! Set HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and/or HOME_LFM3_TOKENIZER
 //! to local model files. Unset paths skip only the dependent stages.
 //! Use --json for a single record consumable by tools/ai/bench_compare.py.
 const std = @import("std");
 const engine = @import("engine");
 const hexagon = engine.kernels.hexagon;
+const vulkan = engine.vulkan;
 const tokenizer = engine.tokenizer;
 const text = engine.lfm3_text;
 const mel = engine.mel;
@@ -14,8 +17,8 @@ const audio = engine.lfm3_audio;
 const depth = engine.lfm3_depth;
 const codec = engine.liquid_codec;
 const allocator = std.heap.smp_allocator;
-// Cover the pinned Q8_0 text working set (~1.75 GiB), including the
-// 128000 x 2048 output projection (265.625 MiB), without repeated repacking.
+// Covers the pinned Q8_0 text working set, including the 281.25 MiB
+// HVX-packed output projection, without repeated repacking.
 const default_cache_mb = 2048;
 const max_cache_mb = hexagon.max_cache_bytes >> 20;
 
@@ -71,10 +74,15 @@ const Bench = struct {
         _ = args.next();
         var placement: engine.threadpool.Pool.Placement = .highest_capacity;
         var q8_npu = false;
+        var pre_map = false;
+        var gpu = false;
+        var gpu_config: vulkan.Config = .{};
+        var gpu_options = false;
+        var matmul = false;
         var cache_mb: ?usize = null;
         // All fields are fixed benchmark metadata, never file paths or prompts.
         // Keep the entire object private until all measurements succeed.
-        var buffer: [4096]u8 = undefined;
+        var buffer: [8192]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         var json: std.json.Stringify = .{ .writer = &out, .options = .{ .emit_null_optional_fields = false } };
         var help = false;
@@ -93,6 +101,35 @@ const Bench = struct {
             }
             if (std.mem.eql(u8, arg, "--q8-npu")) {
                 q8_npu = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--q8-pre-map")) {
+                pre_map = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--gpu") or std.mem.eql(u8, arg, "--gpu-software")) {
+                gpu = true;
+                if (std.mem.eql(u8, arg, "--gpu-software")) gpu_config.allow_software = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--gpu-cache-mb")) {
+                const value = args.next() orelse return error.MissingValue;
+                const mb = std.fmt.parseInt(usize, value, 10) catch return error.InvalidGpuCacheMB;
+                if (mb == 0 or mb > vulkan.max_cache_bytes >> 20) return error.InvalidGpuCacheMB;
+                gpu_config.cache_bytes = mb << 20;
+                gpu_options = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--gpu-timeout-ms")) {
+                const value = args.next() orelse return error.MissingValue;
+                const ms = std.fmt.parseInt(u32, value, 10) catch return error.InvalidGpuTimeout;
+                if (ms == 0 or ms > 120_000) return error.InvalidGpuTimeout;
+                gpu_config.timeout_ms = ms;
+                gpu_options = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--matmul")) {
+                matmul = true;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--q8-cache-mb")) {
@@ -116,7 +153,10 @@ const Bench = struct {
         if (help) {
             const usage = std.fmt.comptimePrint(
                 \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
-                \\         --q8-npu [--q8-cache-mb N] (1..{d} MiB, default {d})
+                \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] (1..{d} MiB, default {d})
+                \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
+                \\         --gpu-software permits a software ICD when no GPU is visible
+                \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
                 \\For Q8_0 cDSP: set DSP_LIBRARY_PATH to the directory containing libhome_q8_skel.so
                 \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
             , .{ max_cache_mb, default_cache_mb });
@@ -127,6 +167,9 @@ const Bench = struct {
         }
         if (self.iterations == 0) return error.InvalidIterations;
         if (cache_mb != null and !q8_npu) return error.Q8CacheRequiresQ8Npu;
+        if (pre_map and !q8_npu) return error.PreMapRequiresQ8Npu;
+        if (gpu_options and !gpu) return error.GpuOptionRequiresGpu;
+        if (gpu and q8_npu) return error.ConflictingAccelerators;
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
         self.exec.pool = &self.pool;
@@ -134,6 +177,7 @@ const Bench = struct {
             .mode = .hvx128,
             .cache_bytes = (cache_mb orelse default_cache_mb) << 20,
             .timeout_ms = 30_000,
+            .pre_map = pre_map,
         };
         var backend: hexagon.Backend = undefined;
         if (q8_npu) {
@@ -142,7 +186,17 @@ const Bench = struct {
             self.exec.q8_backend = &backend;
         }
         errdefer if (self.exec.q8_backend) |q8| q8.close() catch {};
-        const backend_name: []const u8 = if (q8_npu) "cpu+q8-cdsp" else "cpu";
+        var gpu_backend: vulkan.Backend = .{};
+        if (gpu) {
+            self.current = "Vulkan open (check libvulkan.so.1, ICD and render permissions)";
+            gpu_backend = try vulkan.Backend.open(gpu_config);
+            self.exec.gpu_backend = &gpu_backend;
+        }
+        errdefer if (self.exec.gpu_backend) |vk| vk.close() catch {};
+        const gpu_caps = gpu_backend.capabilities();
+        const backend_name: []const u8 = if (gpu_caps) |info|
+            (if (info.software) "cpu+vulkan-software" else "cpu+vulkan")
+        else if (q8_npu) "cpu+q8-cdsp" else "cpu";
         const caps = if (q8_npu) backend.capabilities() else null;
         self.current = "benchmark setup";
         self.times = try allocator.alloc(u64, self.warmup + self.iterations);
@@ -164,8 +218,12 @@ const Bench = struct {
                     .mode = config.mode,
                     .cache_bytes = config.cache_bytes,
                     .timeout_ms = config.timeout_ms,
+                    .pre_map = config.pre_map,
                     .capabilities = capabilities,
                 },
+            });
+            if (gpu_caps) |capabilities| try writeFields(&json, .{
+                .gpu = .{ .config = gpu_config, .capabilities = capabilities },
             });
             try json.objectField("stages");
             try json.beginArray();
@@ -174,9 +232,12 @@ const Bench = struct {
                 backend_name,                                                                                                   self.threads, self.warmup, self.iterations,
                 if (self.pool.placementApplied()) "highest_capacity" else if (placement == .default) "default" else "fallback",
             });
-            if (caps) |capabilities| try self.line("q8_mode={s} cache_bytes={d} timeout_ms={d} unsigned_pd={} hvx128_units={d} async_invoke_supported={} static_mapping_supported={}", .{
-                @tagName(config.mode),     config.cache_bytes,        config.timeout_ms,           capabilities.unsigned_pd,
+            if (caps) |capabilities| try self.line("q8_mode={s} cache_bytes={d} timeout_ms={d} pre_map={} unsigned_pd={} hvx128_units={d} async_invoke_supported={} static_mapping_supported={}", .{
+                @tagName(config.mode),     config.cache_bytes,        config.timeout_ms,           config.pre_map, capabilities.unsigned_pd,
                 capabilities.hvx128_units, capabilities.async_invoke, capabilities.static_mapping,
+            });
+            if (gpu_caps) |info| try self.line("vulkan_device={s} software={} vendor={x} device={x} api={x} driver={x} queue={d} cache_bytes={d} timeout_ms={d}", .{
+                info.device_name, info.software, info.vendor_id, info.device_id, info.api_version, info.driver_version, info.queue_family, gpu_config.cache_bytes, gpu_config.timeout_ms,
             });
         }
 
@@ -195,8 +256,16 @@ const Bench = struct {
             try self.benchModel(depth.Model, .lfm3_depth, path, benchDepth, .{});
             try self.benchModel(codec.Model, .liquid_codec, path, benchCodec, .{});
         } else try self.skip("HOME_LFM3_MMPROJ", &.{ "lfm3_audio", "lfm3_depth_pass", "lfm3_depth_feedback", "liquid_codec" });
-        try benchMatvec(self, .Q8_0);
-        try benchMatvec(self, .Q4_0);
+        try benchProduct(self, .Q8_0, 1);
+        try benchProduct(self, .Q4_0, 1);
+        if (matmul) {
+            inline for (.{ .Q8_0, .Q4_0, .Q6_K, .F32 }) |dtype| try benchProduct(self, dtype, 8);
+        }
+        if (self.exec.gpu_backend) |vk| {
+            self.current = "gpu_close";
+            try vk.close();
+            self.exec.gpu_backend = null;
+        }
         if (self.exec.q8_backend) |q8| {
             self.current = "q8_npu_close";
             self.exec.q8_backend = null;
@@ -216,7 +285,7 @@ const Bench = struct {
     }
 
     fn line(self: *const Bench, comptime fmt: []const u8, args: anytype) !void {
-        var buffer: [512]u8 = undefined;
+        var buffer: [1024]u8 = undefined;
         const message = try std.fmt.bufPrint(&buffer, fmt ++ "\n", args);
         try std.Io.File.stdout().writeStreamingAll(self.io, message);
     }
@@ -254,7 +323,7 @@ const Bench = struct {
             .load_ns = ns,
             .dtype = switch (stage) {
                 .tokenizer => null,
-                .lfm3_text => @tagName(model.layers[0].ffn_up.dtype),
+                .lfm3_text => @tagName(model.layers[0].up.dtype),
                 .lfm3_audio => @tagName(model.pre_encode.weight.dtype),
                 .lfm3_depth => @tagName(model.out_embd.dtype),
                 .liquid_codec => @tagName(model.input.weight.dtype),
@@ -275,9 +344,14 @@ const Bench = struct {
     // mapping. Preserve the measurement error if it also disabled the backend.
     fn finishWeights(self: *Bench, result: anytype) !void {
         const cleared = if (self.exec.q8_backend) |q8| q8.clearWeights() else {};
+        const gpu_cleared = if (self.exec.gpu_backend) |vk| vk.clearWeights() else {};
         try result;
         cleared catch |err| {
             self.current = "q8_npu_clear_weights";
+            return err;
+        };
+        gpu_cleared catch |err| {
+            self.current = "gpu_clear_weights";
             return err;
         };
     }
@@ -463,32 +537,50 @@ fn fillInput(values: []f32) void {
     for (values, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 31)) - 15.0) / 16.0;
 }
 
-fn benchMatvec(b: *Bench, comptime dtype: engine.tensor.DataType) !void {
-    const layout = engine.quant.Layout(dtype);
-    const name = if (dtype == .Q8_0) "q8_0_matvec" else "q4_0_matvec";
-    b.current = name;
-    var input: [2048]f32 = undefined;
-    var output: [256]f32 = undefined;
-    const weights = try allocator.alloc(u8, output.len * (try layout.rowBytes(input.len)));
-    defer allocator.free(weights);
-    for (weights, 0..) |*byte, i| byte.* = switch (i % layout.block_bytes) {
-        0 => 0,
-        1 => 0x28, // little-endian binary16 scale 1/32
-        else => @truncate(i),
+fn benchProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptime n: usize) !void {
+    const prefix = switch (dtype) {
+        .Q8_0 => "q8_0",
+        .Q4_0 => "q4_0",
+        .Q6_K => "q6_k",
+        .F32 => "f32",
+        else => unreachable,
     };
-    fillInput(&input);
-    const result = measureMatvec(b, dtype, name, weights, &input, &output);
-    if (dtype == .Q8_0) return b.finishWeights(result);
-    return result;
+    const name = prefix ++ (if (n == 1) "_matvec" else "_matmul");
+    const shape: engine.kernels.Shape = .{ .m = 256, .k = 2048, .n = n };
+    const Weight = if (dtype == .F32) f32 else u8;
+    b.current = name;
+    const stride = if (dtype == .F32) shape.k else try engine.quant.Layout(dtype).rowBytes(shape.k);
+    const weights = try allocator.alloc(Weight, shape.m * stride);
+    defer allocator.free(weights);
+    if (dtype == .F32) {
+        fillInput(weights);
+    } else {
+        const scale: usize = if (dtype == .Q6_K) 208 else 0;
+        for (weights, 0..) |*byte, i| byte.* = switch (i % engine.quant.Layout(dtype).block_bytes) {
+            scale => 0,
+            scale + 1 => 0x28, // little-endian binary16 scale 1/32
+            else => @truncate(i),
+        };
+    }
+    try b.finishWeights(measureProduct(b, dtype, name, weights, shape, n));
 }
 
-fn measureMatvec(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: []const u8, input: []const f32, output: []f32) !void {
-    const matvec = if (dtype == .Q8_0) engine.kernels.matvecQ8_0 else engine.kernels.matvecQ4_0;
+fn measureProduct(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: anytype, shape: engine.kernels.Shape, comptime n: usize) !void {
+    var input: [2048 * n]f32 = undefined;
+    var output: [256 * n]f32 = undefined;
+    fillInput(&input);
+    const product = switch (dtype) {
+        .Q8_0 => engine.kernels.matmulQ8_0,
+        .Q4_0 => engine.kernels.matmulQ4_0,
+        .Q6_K => engine.kernels.matmulQ6_K,
+        .F32 => engine.kernels.matmulF32,
+        else => unreachable,
+    };
     for (b.times) |*ns| {
         const begin = b.start(name);
-        try matvec(b.exec, weights, input, output);
+        try product(b.exec, weights, &input, &output, shape);
         ns.* = try b.elapsed(begin);
-        try checkFinite(output);
+        try checkFinite(&output);
     }
-    try b.report(name, b.times, null, .{ .m = output.len, .k = input.len, .n = 1 });
+    try b.report(name, b.times, null, shape);
 }

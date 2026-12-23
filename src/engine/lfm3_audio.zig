@@ -248,8 +248,8 @@ test "LFM3 pinned Q8 or Q4 audio projection matches llama.cpp at both positions"
     var output: [2 * embedding_length]f32 = undefined;
     const encoded = try session.encode(features, &output);
     try testing.expectEqual(expected.len, encoded.positions);
-    // The oracle rounds to four decimals and llama.cpp quantizes activations;
-    // the scalar path keeps them in f32. Require both bounds on EACH row.
+    // The oracle rounds to four decimals and llama.cpp quantizes activations.
+    // Require both bounds on EACH row, with either native or strict projections.
     var accepted = true;
     for (expected, 0..) |*row, i| {
         const score = try projectionMetrics(row, encoded.values[i * embedding_length ..][0..embedding_length]);
@@ -321,7 +321,6 @@ const flat_size = spec.flat_size;
 const kernel_size = spec.kernel_size;
 const strides = spec.strides;
 const width = spec.width;
-const ffn_width = spec.ffn_width;
 const heads = spec.heads;
 const kv_heads = spec.kv_heads;
 const head_dim = spec.head_dim;
@@ -367,7 +366,7 @@ const required_metadata = [_]gguf.Entry{
     .{ .key = "clip.audio.block_count", .value = .{ .uint32 = block_count } },
     .{ .key = "clip.audio.num_mel_bins", .value = .{ .uint32 = mel_bins } },
     .{ .key = "clip.audio.embedding_length", .value = .{ .uint32 = width } },
-    .{ .key = "clip.audio.feed_forward_length", .value = .{ .uint32 = ffn_width } },
+    .{ .key = "clip.audio.feed_forward_length", .value = .{ .uint32 = spec.ffn_width } },
     .{ .key = "clip.audio.projection_dim", .value = .{ .uint32 = embedding_length } },
     .{ .key = "clip.audio.attention.head_count", .value = .{ .uint32 = heads } },
     .{ .key = "clip.audio.attention.head_count_kv", .value = .{ .uint32 = kv_heads } },
@@ -388,37 +387,8 @@ fn checkFinite(values: []const f32) Error!void {
     for (values) |value| if (!std.math.isFinite(value)) return error.NonFinite;
 }
 
-fn add(target: []f32, update: []const f32) Error!void {
-    @setFloatMode(.strict);
-    for (target, update) |*value, delta| {
-        value.* += delta;
-        if (!std.math.isFinite(value.*)) return error.NonFinite;
-    }
-}
-
-const Matrix = struct {
-    dtype: tensor.DataType,
-    data: []const u8,
-
-    fn project(self: Matrix, exec: kernels.Execution, input: []const f32, output: []f32) Error!void {
-        return switch (self.dtype) {
-            .F32 => kernels.matvecF32(exec, floats(self.data), input, output),
-            .Q4_0 => kernels.matvecQ4_0(exec, self.data, input, output),
-            .Q8_0 => kernels.matvecQ8_0(exec, self.data, input, output),
-            else => unreachable,
-        };
-    }
-};
-
-const Linear = struct {
-    weight: Matrix,
-    bias: []const f32,
-
-    fn forward(self: Linear, exec: kernels.Execution, input: []const f32, output: []f32) Error!void {
-        try self.weight.project(exec, input, output);
-        try add(output, self.bias);
-    }
-};
+const Matrix = kernels.Matrix;
+const Linear = kernels.Linear;
 
 const Affine = struct { weight: []const f32, bias: []const f32 };
 const Triplet = [kernel_size]?[]const f32;
@@ -455,7 +425,7 @@ const Stage = struct {
         if (self.pointwise) |point| {
             try kernels.matmulF32WithBias(exec, point.weight, spatial, output, .{ .m = count, .k = count, .n = bins }, point.bias);
         }
-        for (output) |*value| value.* = try ops.silu(value.*);
+        try ops.siluArray(output);
     }
 };
 
@@ -644,9 +614,8 @@ const Downsampler = struct {
     first: Columns(channels * (mel_bins / strides[0])),
     second: Columns(channels * (mel_bins / strides[1])),
     depth: [channels * (mel_bins / strides[1])]f32,
-    flat: [flat_size]f32,
 
-    fn advance(self: *Downsampler, exec: kernels.Execution, stages: *const [strides.len]Stage, frames: usize, flush: bool) Error!bool {
+    fn advance(self: *Downsampler, exec: kernels.Execution, stages: *const [strides.len]Stage, frames: usize, flush: bool, dest: *[flat_size]f32) Error!bool {
         if (emit(frames, strides[0], flush)) {
             try stages[0].forward(exec, self.input.tail(frames), &.{}, self.first.at((frames - 1) / strides[0]));
         }
@@ -656,28 +625,19 @@ const Downsampler = struct {
         if (!emit(frames, strides[2], flush)) return false;
         // Processing a single time column already gives the transpose of
         // GGML's [time, frequency * channel], with frequency fastest here.
-        try stages[2].forward(exec, self.second.tail(ceilDiv(frames, strides[1])), &self.depth, &self.flat);
+        try stages[2].forward(exec, self.second.tail(ceilDiv(frames, strides[1])), &self.depth, dest);
         return true;
     }
 };
 
 const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
+const tile_size = 16;
 const Scratch = struct {
-    hidden: [width]f32,
-    branch: [width]f32,
-    phases: [head_dim / 2]ops.Rope.Phase,
-    work: union {
-        conv: struct { bcx: [spec.conv_width]f32, y: [width]f32 },
-        attention: struct {
-            q: [width]f32,
-            k: [kv_width]f32,
-            v: [kv_width]f32,
-            scores: [window]f32,
-            attended: [width]f32,
-        },
-        ffn: struct { up: [ffn_width]f32, gate: [ffn_width]f32 },
-        projected: [embedding_length]f32,
-    },
+    flat: [tile_size * flat_size]f32,
+    hidden: [tile_size * width]f32,
+    phases: [tile_size * (head_dim / 2)]ops.Rope.Phase,
+    projected: [tile_size * embedding_length]f32,
+    graph: kernels.CausalBatch(spec, tile_size, flat_size, window),
 };
 
 const Storage = struct {
@@ -807,6 +767,7 @@ pub const Session = struct {
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(values));
         }
         const start = self.num_positions;
+        var pending: usize = 0;
         for (0..features.frames) |t| {
             const dest = self.storage.down.input.at(self.num_frames);
             switch (layout) {
@@ -816,9 +777,14 @@ pub const Session = struct {
                 .frame_major => @memcpy(dest, features.values[t * mel_bins ..][0..mel_bins]),
             }
             self.num_frames += 1;
-            try self.advance(false, values[(self.num_positions - start) * embedding_length ..]);
+            if (try self.advance(false, pending)) pending += 1;
+            if (pending == tile_size) {
+                try self.encodeTile(pending, values[(self.num_positions - start) * embedding_length ..][0 .. pending * embedding_length]);
+                pending = 0;
+            }
         }
-        if (final) try self.advance(true, values[(self.num_positions - start) * embedding_length ..]);
+        if (final and try self.advance(true, pending)) pending += 1;
+        if (pending != 0) try self.encodeTile(pending, values[(self.num_positions - start) * embedding_length ..]);
         if (self.exec.cancel) |cancel| try cancel.check();
         std.debug.assert(self.num_positions - start == count);
         if (final) {
@@ -828,67 +794,29 @@ pub const Session = struct {
         return .{ .positions = count, .values = values };
     }
 
-    fn advance(self: *Session, flush: bool, output: []f32) Error!void {
+    fn advance(self: *Session, flush: bool, pending: usize) Error!bool {
         if (self.exec.cancel) |cancel| try cancel.check();
-        if (!try self.storage.down.advance(self.exec, &self.model.stages, self.num_frames, flush)) return;
-        try self.step(output[0..embedding_length]);
-        self.num_positions += 1;
+        const dest = self.storage.scratch.flat[pending * flat_size ..][0..flat_size];
+        return self.storage.down.advance(self.exec, &self.model.stages, self.num_frames, flush, dest);
     }
 
-    fn step(self: *Session, output: *[embedding_length]f32) Error!void {
-        @setFloatMode(.strict);
+    fn encodeTile(self: *Session, n: usize, output: []f32) Error!void {
         const s = &self.storage.scratch;
-        try self.model.pre_encode.forward(self.exec, &self.storage.down.flat, &s.hidden);
-        const table = try rope.precompute(self.num_positions, &s.phases);
+        const batch = &s.graph.batch;
+        const hidden = s.hidden[0 .. n * width];
+        const branch = s.graph.branch[0..hidden.len];
+        try self.model.pre_encode.forward(batch, self.exec, n, s.flat[0 .. n * flat_size], hidden);
+        const table = try rope.precompute(self.num_positions, s.phases[0 .. n * (head_dim / 2)]);
         for (&self.model.layers, &self.states) |*layer, *state| {
-            try ops.rmsNorm(&s.hidden, &s.branch, width, layer.ln1);
-            switch (layer.op) {
-                .conv => |*conv| {
-                    s.work = .{ .conv = undefined };
-                    const c = &s.work.conv;
-                    try conv.input.project(self.exec, &s.branch, &c.bcx);
-                    try state.conv.glu(&c.bcx, &c.y);
-                    try conv.output.project(self.exec, &c.y, &s.branch);
-                },
-                .attention => |*a| try self.attend(a, &state.attention, table),
-            }
-            try add(&s.hidden, &s.branch);
-            try ops.rmsNorm(&s.hidden, &s.branch, width, layer.ln2);
-            s.work = .{ .ffn = undefined };
-            const f = &s.work.ffn;
-            try layer.up.project(self.exec, &s.branch, &f.up);
-            try layer.gate.project(self.exec, &s.branch, &f.gate);
-            for (&f.up, f.gate) |*up, gate| {
-                up.* *= try ops.silu(gate);
-                if (!std.math.isFinite(up.*)) return error.NonFinite;
-            }
-            try layer.down.project(self.exec, &f.up, &s.branch);
-            try add(&s.hidden, &s.branch);
+            try s.graph.runLayer(self.exec, hidden, layer, state, rope, table, window);
         }
-        try ops.rmsNorm(&s.hidden, &s.hidden, width, self.model.post_ln);
+        try ops.rmsNorm(hidden, hidden, width, self.model.post_ln);
         const norm = self.model.projector_norm;
-        try ops.layerNorm(&s.hidden, &s.branch, width, norm.weight, norm.bias, spec.projector_eps);
-        s.work = .{ .projected = undefined };
-        try self.model.projector_in.forward(self.exec, &s.branch, &s.work.projected);
-        for (&s.work.projected) |*value| value.* = try ops.geluErf(value.*);
-        try self.model.projector_out.forward(self.exec, &s.work.projected, output);
-    }
-
-    fn attend(self: *Session, a: *const Attention, cache: *ops.KVCache, table: ops.Rope.Table) Error!void {
-        const s = &self.storage.scratch;
-        s.work = .{ .attention = undefined };
-        const w = &s.work.attention;
-        try a.q.project(self.exec, &s.branch, &w.q);
-        try a.k.project(self.exec, &s.branch, &w.k);
-        try a.v.project(self.exec, &s.branch, &w.v);
-        try ops.rmsNorm(&w.q, &w.q, head_dim, a.q_norm);
-        try ops.rmsNorm(&w.k, &w.k, head_dim, a.k_norm);
-        const position = self.num_positions;
-        for (0..heads) |i| try rope.apply(w.q[i * head_dim ..][0..head_dim], position, table);
-        for (0..kv_heads) |i| try rope.apply(w.k[i * head_dim ..][0..head_dim], position, table);
-        if (try cache.append(&w.k, &w.v) != position) return error.PositionUnavailable;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-        try cache.attention(&w.q, position, scale, window, &w.scores, &w.attended);
-        try a.output.project(self.exec, &w.attended, &s.branch);
+        try ops.layerNorm(hidden, branch, width, norm.weight, norm.bias, spec.projector_eps);
+        const projected = s.projected[0 .. n * embedding_length];
+        try self.model.projector_in.forward(batch, self.exec, n, branch, projected);
+        try ops.geluArray(projected);
+        try self.model.projector_out.forward(batch, self.exec, n, projected, output);
+        self.num_positions += n;
     }
 };

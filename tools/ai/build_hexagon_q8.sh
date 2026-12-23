@@ -14,7 +14,7 @@ mkdir -p -- "$out"
 obj=$(mktemp -- "$out/home_q8.XXXXXX.o")
 trap 'rm -f -- "$obj"' EXIT
 # Only the explicitly locked path may emit HVX instructions.
-"$clang" --target=hexagon -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b \
+"$clang" --target=hexagon -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhvx-ieee-fp \
     -ffreestanding -O3 -fPIC -G0 -fno-fast-math -ffp-contract=off \
     -fno-vectorize -fno-slp-vectorize -fvisibility=hidden \
     -c "$root/dsp/hexagon/home_q8.c" -o "$obj"

@@ -37,7 +37,8 @@ test "depth masked slots ignore their IDs; revealed slots and logits share codeb
     try testing.expect(std.mem.allEqual(f32, hidden[1..11], 1));
     try testing.expectEqual(-7.0, hidden[11]);
     var logits: [vocab_size]f32 = undefined;
-    try table.book(11).project(.{}, &.{2}, &logits);
+    var batch: kernels.Batch(1, 32) = undefined;
+    try batch.project(.{}, 1, table.book(11), &.{2}, &logits);
     try testing.expectEqual(-18.0, logits[eos_code]);
     try testing.expectEqual(0.0, logits[0]);
 }
@@ -53,14 +54,14 @@ test "depth attention sees the final position from the first and gates each grou
     a.values[11][0] = 24;
     a.values[11][head_dim] = -12;
     a.gate[3] = @log(@as(f32, 3));
-    try a.mix();
+    try a.mix(0);
     try testing.expectApproxEqAbs(1.0, a.attended[0], 1e-6);
     try testing.expectApproxEqAbs(1.5, a.attended[3 * head_dim], 1e-6);
     try testing.expectApproxEqAbs(-0.5, a.attended[4 * head_dim], 1e-6);
     try testing.expectEqual(0.0, a.attended[5 * head_dim + 1]);
     a.query[0] = @sqrt(@as(f32, head_dim));
     a.keys[11][0] = @log(@as(f32, 11));
-    try a.mix();
+    try a.mix(0);
     // Final key now has half the probability mass, before the 0.5 gate.
     try testing.expectApproxEqAbs(6.0, a.attended[0], 2e-6);
 }
@@ -271,26 +272,9 @@ fn checkFinite(values: []const f32) Error!void {
     for (values) |value| if (!std.math.isFinite(value)) return error.NonFinite;
 }
 
-fn add(target: []f32, update: []const f32) Error!void {
-    @setFloatMode(.strict);
-    for (target, update) |*value, delta| {
-        value.* += delta;
-        if (!std.math.isFinite(value.*)) return error.NonFinite;
-    }
-}
-
 const Matrix = struct {
     dtype: tensor.DataType,
     data: []const u8,
-
-    fn project(self: Matrix, exec: kernels.Execution, input: []const f32, output: []f32) Error!void {
-        return switch (self.dtype) {
-            .F32 => kernels.matvecF32(exec, floats(self.data), input, output),
-            .Q4_0 => kernels.matvecQ4_0(exec, self.data, input, output),
-            .Q8_0 => kernels.matvecQ8_0(exec, self.data, input, output),
-            else => unreachable,
-        };
-    }
 
     // Both tables pack codebook-major rows: cb * vocab_size + code.
     fn book(self: Matrix, cb: usize) Matrix {
@@ -314,7 +298,7 @@ const Matrix = struct {
     fn addInputs(self: Matrix, codes: *const Codes, mask: *const Mask, masked: []const f32, hidden: []f32, scratch: []f32) Error!void {
         for (codes, mask, 0..) |code, reveal, cb| {
             const embedding = if (reveal == 1) try self.book(cb).row(code, scratch) else masked;
-            try add(hidden[cb * masked.len ..][0..masked.len], embedding);
+            try ops.add(hidden[cb * masked.len ..][0..masked.len], embedding);
         }
     }
 };
@@ -449,24 +433,24 @@ pub const Model = struct {
 const Attention = struct {
     keys: [codebooks][kv_width]f32,
     values: [codebooks][kv_width]f32,
-    query: [width]f32,
-    gate: [heads]f32,
+    query: [codebooks * width]f32,
+    gate: [codebooks * heads]f32,
     scores: [codebooks]f32,
-    attended: [width]f32,
+    attended: [codebooks * width]f32,
 
     // All keys participate, including later and unrevealed codebooks. The
     // reveal mask selects input embeddings; it is not an attention mask.
-    fn mix(self: *Attention) Error!void {
+    fn mix(self: *Attention, position: usize) Error!void {
         @setFloatMode(.strict);
         const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-        for (self.gate, 0..) |gate, h| {
+        for (self.gate[position * heads ..][0..heads], 0..) |gate, h| {
             const start = try ops.kvHead(h, heads, kv_heads) * head_dim;
-            const q = self.query[h * head_dim ..][0..head_dim];
+            const q = self.query[position * width + h * head_dim ..][0..head_dim];
             for (&self.keys, &self.scores) |*key, *score| {
                 score.* = try ops.scaledDot(q, key[start..][0..head_dim], scale);
             }
             try ops.softmax(&self.scores, &self.scores, null);
-            const out = self.attended[h * head_dim ..][0..head_dim];
+            const out = self.attended[position * width + h * head_dim ..][0..head_dim];
             @memset(out, 0);
             for (&self.values, self.scores) |*value, probability| {
                 for (out, value[start..][0..head_dim]) |*y, v| y.* += probability * v;
@@ -486,10 +470,11 @@ fn normalizeAndRotate(values: []f32, weight: []const f32, position: usize, table
 const Storage = struct {
     hidden: [codebooks * width]f32,
     normalized: [codebooks * width]f32,
+    batch: kernels.Batch(codebooks, ffn_width),
     work: union {
         row: [embedding_length]f32,
         attention: Attention,
-        ffn: struct { up: [ffn_width]f32, gate: [ffn_width]f32 },
+        ffn: struct { up: [codebooks * ffn_width]f32, gate: [codebooks * ffn_width]f32 },
     },
 
     fn runLayer(self: *Storage, exec: kernels.Execution, layer: *const Layer, table: ops.Rope.Table) Error!void {
@@ -498,35 +483,27 @@ const Storage = struct {
         self.work = .{ .attention = undefined };
         const a = &self.work.attention;
         // Finish projecting every K/V before updating any residual row.
+        const norm = try self.batch.bind(exec, codebooks, layer.q.dtype, &self.normalized);
+        try norm.project(layer.k, @as(*[codebooks * kv_width]f32, @ptrCast(&a.keys)));
+        try norm.project(layer.v, @as(*[codebooks * kv_width]f32, @ptrCast(&a.values)));
+        try norm.project(layer.q, &a.query);
+        try norm.project(layer.attn_gate, &a.gate);
+        for (0..codebooks) |pos| try normalizeAndRotate(&a.keys[pos], layer.k_norm, pos, table);
         for (0..codebooks) |pos| {
-            const x = self.normalized[pos * width ..][0..width];
-            try layer.k.project(exec, x, &a.keys[pos]);
-            try layer.v.project(exec, x, &a.values[pos]);
-            try normalizeAndRotate(&a.keys[pos], layer.k_norm, pos, table);
+            try normalizeAndRotate(a.query[pos * width ..][0..width], layer.q_norm, pos, table);
+            try a.mix(pos);
         }
-        for (0..codebooks) |pos| {
-            const x = self.normalized[pos * width ..][0..width];
-            try layer.q.project(exec, x, &a.query);
-            try layer.attn_gate.project(exec, x, &a.gate);
-            try normalizeAndRotate(&a.query, layer.q_norm, pos, table);
-            try a.mix();
-            try layer.attn_out.project(exec, &a.attended, x);
-            try add(self.hidden[pos * width ..][0..width], x);
-        }
+        try self.batch.project(exec, codebooks, layer.attn_out, &a.attended, &self.normalized);
+        try ops.add(&self.hidden, &self.normalized);
         try ops.rmsNorm(&self.hidden, &self.normalized, width, layer.ln2);
         self.work = .{ .ffn = undefined };
         const f = &self.work.ffn;
-        for (0..codebooks) |pos| {
-            const x = self.normalized[pos * width ..][0..width];
-            try layer.up.project(exec, x, &f.up);
-            try layer.gate.project(exec, x, &f.gate);
-            for (&f.up, f.gate) |*up, gate| {
-                up.* *= try ops.silu(gate);
-                if (!std.math.isFinite(up.*)) return error.NonFinite;
-            }
-            try layer.down.project(exec, &f.up, x);
-            try add(self.hidden[pos * width ..][0..width], x);
-        }
+        const x = try self.batch.bind(exec, codebooks, layer.up.dtype, &self.normalized);
+        try x.project(layer.up, &f.up);
+        try x.project(layer.gate, &f.gate);
+        try ops.swiGlu(&f.up, &f.gate);
+        try self.batch.project(exec, codebooks, layer.down, &f.up, &self.normalized);
+        try ops.add(&self.hidden, &self.normalized);
     }
 };
 
@@ -583,8 +560,8 @@ pub const Session = struct {
         }
         const s = self.storage;
         const model = self.model;
-        try model.projection.project(self.exec, h_state, &s.hidden);
-        try add(&s.hidden, model.bias);
+        try s.batch.project(self.exec, 1, model.projection, h_state, &s.hidden);
+        try ops.add(&s.hidden, model.bias);
         s.work = .{ .row = undefined };
         try model.embd.addInputs(codes, mask, model.mask_embd, &s.hidden, s.work.row[0..width]);
         const table: ops.Rope.Table = .{ .first = 0, .n_rot = head_dim, .theta = rope.theta, .entries = &model.phases };
@@ -592,7 +569,7 @@ pub const Session = struct {
         try ops.rmsNorm(&s.hidden, &s.hidden, width, model.output_norm);
         try ops.rmsNorm(&s.hidden, &s.hidden, width, model.head_norm);
         for (logits_out, 0..) |*row, cb| {
-            try model.embd.book(cb).project(self.exec, s.hidden[cb * width ..][0..width], row);
+            try s.batch.project(self.exec, 1, model.embd.book(cb), s.hidden[cb * width ..][0..width], row);
         }
         if (self.exec.cancel) |cancel| try cancel.check();
     }
@@ -612,7 +589,7 @@ pub const Session = struct {
         for (codes, 0..) |code, cb| {
             if (self.exec.cancel) |cancel| try cancel.check();
             const row = try self.model.out_embd.book(cb).row(code, &self.storage.work.row);
-            try add(out, row);
+            try ops.add(out, row);
         }
         if (self.exec.cancel) |cancel| try cancel.check();
     }

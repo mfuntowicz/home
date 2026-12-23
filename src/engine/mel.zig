@@ -1,4 +1,4 @@
-//! Scalar LFM3-Omni front end. Input is mono 16 kHz f32 PCM, not centered.
+//! LFM3-Omni front end. Input is mono 16 kHz f32 PCM, not centered.
 //! Each result borrows just the written prefix of the caller's output buffer.
 //! Discard output on error; the stream can retry the same chunk unchanged.
 const std = @import("std");
@@ -100,19 +100,60 @@ pub const Tables = struct {
         return result;
     }
 
-    // Real, unnormalized 400-point DFT. Accumulate in f64 to limit cancellation
-    // in quiet bins, then store power in the model's f32 format. Missing input
-    // at the right of a final window contributes zero to every bin.
-    fn powerSpectrum(self: *const Tables, signal: []const f32, power: *[spectrum_bins]f32) Error!void {
+    const Complex = @Vector(2, f64);
+
+    inline fn twiddle(self: *const Tables, x: Complex, index: usize) Complex {
+        const re: Complex = @splat(self.cos[index]);
+        const im = Complex{ self.sin[index], -self.sin[index] };
+        return x * re + @shuffle(f64, x, undefined, @Vector(2, i32){ 1, 0 }) * im;
+    }
+
+    // 400 = 2^4 * 5^2. The strided radix-five leaves read directly from the
+    // window. The radix-two stages combine disjoint halves in place.
+    fn fft(self: *const Tables, comptime n: usize, input: []const f32, out: *[n]Complex) void {
         @setFloatMode(.strict);
-        for (power, 0..) |*bin, k| {
-            var re: f64 = 0;
-            var im: f64 = 0;
-            for (signal, 0..) |x, n| {
-                const phase = (k * n) % window_size;
-                re += x * self.cos[phase];
-                im -= x * self.sin[phase];
+        const stride = window_size / n;
+        if (n == 5) {
+            for (out, 0..) |*bin, k| {
+                var sum: Complex = @splat(0);
+                inline for (0..5) |i| {
+                    const phase = ((k * i) % 5) * stride;
+                    sum += @as(Complex, @splat(input[i * stride])) * Complex{ self.cos[phase], -self.sin[phase] };
+                }
+                bin.* = sum;
             }
+            return;
+        }
+        if (n == 25) {
+            var parts: [5][5]Complex = undefined;
+            for (&parts, 0..) |*part, i| self.fft(5, input[i * stride ..], part);
+            for (out, 0..) |*bin, k| {
+                var sum = parts[0][k % 5];
+                inline for (1..5) |i| sum += self.twiddle(parts[i][k % 5], ((k * i) % n) * stride);
+                bin.* = sum;
+            }
+            return;
+        }
+        const half = n / 2;
+        self.fft(half, input, out[0..half]);
+        self.fft(half, input[stride..], out[half..]);
+        for (0..half) |k| {
+            const even = out[k];
+            const odd = self.twiddle(out[k + half], k * stride);
+            out[k] = even + odd;
+            out[k + half] = even - odd;
+        }
+    }
+
+    // Accumulate in f64 to limit cancellation in quiet bins, then store
+    // just the non-redundant power spectrum in the model's f32 format.
+    fn powerSpectrum(self: *const Tables, signal: *const [window_size]f32, power: *[spectrum_bins]f32) Error!void {
+        @setFloatMode(.strict);
+        var spectrum: [window_size]Complex = undefined;
+        self.fft(window_size, signal, &spectrum);
+        for (power, spectrum[0..spectrum_bins]) |*bin, value| {
+            const re = value[0];
+            const im = value[1];
             const squared = re * re + im * im;
             if (!(squared <= std.math.floatMax(f32))) return error.NonFinite;
             bin.* = @floatCast(squared);
@@ -124,14 +165,13 @@ pub const Tables = struct {
         var signal: [window_size]f32 = undefined;
         var used: usize = 0;
         for ([_][]const f32{ prefix, suffix }) |part| {
-            for (part) |sample| {
-                signal[used] = sample * self.hann[used];
-                used += 1;
-            }
+            const dest = signal[used..][0..part.len];
+            for (dest, part, self.hann[used..][0..part.len]) |*y, sample, w| y.* = sample * w;
+            used += part.len;
         }
-        while (used > 0 and signal[used - 1] == 0) used -= 1;
+        @memset(signal[used..], 0);
         var power: [spectrum_bins]f32 = undefined;
-        try self.powerSpectrum(signal[0..used], &power);
+        try self.powerSpectrum(&signal, &power);
         for (self.filters, 0..) |filter, m| {
             const weights = self.weights[filter.offset..][0..filter.len];
             const bins = power[filter.first..][0..filter.len];
@@ -255,6 +295,24 @@ test "periodic Hann and unscaled real DFT power of an impulse and a 4 kHz tone" 
     for (power, 0..) |value, k| {
         const want: f32 = if (k == 100) 40_000 else 0;
         try std.testing.expectApproxEqAbs(want, value, 1e-7);
+    }
+}
+
+test "mixed-radix power matches the direct DFT for unequal, non-periodic samples" {
+    const tables = Tables.init();
+    var signal: [window_size]f32 = undefined;
+    for (&signal, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 43 + i / 7) % 101)) / 101.0 - 0.5;
+    var power: [spectrum_bins]f32 = undefined;
+    try tables.powerSpectrum(&signal, &power);
+    for (power, 0..) |value, k| {
+        var re: f64 = 0;
+        var im: f64 = 0;
+        for (signal, 0..) |x, i| {
+            const phase = (k * i) % window_size;
+            re += x * tables.cos[phase];
+            im -= x * tables.sin[phase];
+        }
+        try std.testing.expectApproxEqRel(@as(f32, @floatCast(re * re + im * im)), value, 2e-6);
     }
 }
 

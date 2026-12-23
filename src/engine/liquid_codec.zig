@@ -207,7 +207,7 @@ test "LiquidCodec pinned Q4 or Q8 known codes match llama.cpp GEN_WAV through fl
     var model = try Model.init(testing.allocator, testing.io, path, .{});
     defer model.deinit();
     const dtype = model.input.weight.dtype;
-    // llama.cpp quantizes activations while the native path keeps f32.
+    // Compare both native Q8-activation and strict f32 projections to the oracle.
     const expected: CodecParity = switch (dtype) {
         .Q4_0 => .{ .pcm = &ref.q4_0, .min_cosine = 0.99, .max_relative_l2 = 0.12 },
         .Q8_0 => .{ .pcm = &ref.q8_0, .min_cosine = 0.995, .max_relative_l2 = 0.05 },
@@ -309,9 +309,7 @@ const levels = spec.fsq_levels.len;
 const fsq_width = spec.fsq_width;
 const quant_width = spec.quant_width;
 const width = spec.width;
-const ffn_width = spec.ffn_width;
 const block_count = spec.layers.len;
-const heads = spec.heads;
 const kv_heads = spec.kv_heads;
 const head_dim = spec.head_dim;
 const kv_width = spec.kv_width;
@@ -343,37 +341,8 @@ fn floats(bytes: []const u8) []const f32 {
     return @alignCast(std.mem.bytesAsSlice(f32, bytes));
 }
 
-fn add(target: []f32, update: []const f32) Error!void {
-    @setFloatMode(.strict);
-    for (target, update) |*x, delta| {
-        x.* += delta;
-        if (!std.math.isFinite(x.*)) return error.NonFinite;
-    }
-}
-
-const Matrix = struct {
-    dtype: tensor.DataType,
-    data: []const u8,
-
-    fn project(self: Matrix, exec: kernels.Execution, input: []const f32, output: []f32) Error!void {
-        return switch (self.dtype) {
-            .F32 => kernels.matvecF32(exec, floats(self.data), input, output),
-            .Q4_0 => kernels.matvecQ4_0(exec, self.data, input, output),
-            .Q8_0 => kernels.matvecQ8_0(exec, self.data, input, output),
-            else => unreachable,
-        };
-    }
-};
-
-const Linear = struct {
-    weight: Matrix,
-    bias: []const f32,
-
-    fn forward(self: Linear, exec: kernels.Execution, input: []const f32, output: []f32) Error!void {
-        try self.weight.project(exec, input, output);
-        try add(output, self.bias);
-    }
-};
+const Matrix = kernels.Matrix;
+const Linear = kernels.Linear;
 
 const Attention = struct {
     q: Matrix,
@@ -532,30 +501,14 @@ fn gather(codebook: []const f32, codes: Codes12, result: *[fsq_width]f32) Error!
 
 const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
 const Scratch = struct {
-    frame: [width]f32,
-    hidden: [width]f32,
-    branch: [width]f32,
+    hidden: [frame_stack * width]f32,
     phases: [frame_stack * (head_dim / 2)]ops.Rope.Phase,
-    polar: [polar_width]f32,
+    polar: [frame_stack * polar_width]f32,
+    graph: kernels.CausalBatch(spec, frame_stack, spec.ffn_width, window),
     work: union {
         quant: struct { codes: [fsq_width]f32, projected: [quant_width]f32 },
-        conv: struct { bcx: [spec.conv_width]f32, y: [width]f32 },
-        attention: struct {
-            q: [width]f32,
-            k: [kv_width]f32,
-            v: [kv_width]f32,
-            gate: [heads]f32,
-            scores: [window]f32,
-            attended: [width]f32,
-        },
-        ffn: struct { up: [ffn_width]f32, gate: [ffn_width]f32 },
         fft: Transform,
     },
-
-    fn residual(self: *Scratch, weight: []const f32) Error!void {
-        try ops.rmsNorm(&self.branch, &self.branch, width, weight);
-        try add(&self.hidden, &self.branch);
-    }
 };
 
 const Storage = struct {
@@ -637,17 +590,24 @@ pub const Session = struct {
             self.reset();
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(pcm));
         }
-        try self.model.quant_proj.forward(self.exec, &q.codes, &q.projected);
-        try self.model.input.forward(self.exec, &q.projected, &s.frame);
+        const batch = &s.graph.batch;
+        try self.model.quant_proj.forward(batch, self.exec, 1, &q.codes, &q.projected);
+        try self.model.input.forward(batch, self.exec, 1, &q.projected, s.hidden[0..width]);
+        // Repeat the projected input, not the decoder output. The stack is
+        // one causal tile; only the overlap-add synthesis must stream out.
+        for (1..frame_stack) |i| @memcpy(s.hidden[i * width ..][0..width], s.hidden[0..width]);
         const base = self.num_frames * frame_stack;
         const table = try rope.precompute(base, &s.phases);
+        for (&self.model.layers, &self.states) |*layer, *state| {
+            try s.graph.runLayer(self.exec, &s.hidden, layer, state, rope, table, window);
+        }
+        try ops.rmsNorm(&s.hidden, &s.graph.branch, width, self.model.output_norm);
+        try self.model.output.forward(batch, self.exec, frame_stack, &s.graph.branch, &s.polar);
+        s.work = .{ .fft = undefined };
         var written: usize = 0;
-        for (base..base + frame_stack) |position| {
-            // Nearest-exact upsampling repeats the input, not the decoder output.
-            @memcpy(&s.hidden, &s.frame);
-            try self.step(position, table);
-            s.work = .{ .fft = undefined };
-            written += try self.storage.synthesis.push(&self.model.tables, &s.work.fft, &s.polar, position, pcm[written..]);
+        for (0..frame_stack) |i| {
+            const polar = s.polar[i * polar_width ..][0..polar_width];
+            written += try self.storage.synthesis.push(&self.model.tables, &s.work.fft, polar, base + i, pcm[written..]);
         }
         if (self.exec.cancel) |cancel| try cancel.check();
         std.debug.assert(written == pcm.len);
@@ -665,61 +625,6 @@ pub const Session = struct {
         try self.storage.synthesis.tail(pcm[0..tail_samples]);
         if (self.exec.cancel) |cancel| try cancel.check();
         return pcm.len;
-    }
-
-    fn step(self: *Session, position: usize, table: ops.Rope.Table) Error!void {
-        @setFloatMode(.strict);
-        const s = &self.storage.scratch;
-        for (&self.model.layers, &self.states) |*layer, *state| {
-            try ops.rmsNorm(&s.hidden, &s.branch, width, layer.ln1);
-            switch (layer.op) {
-                .conv => |*conv| {
-                    s.work = .{ .conv = undefined };
-                    const c = &s.work.conv;
-                    try conv.input.project(self.exec, &s.branch, &c.bcx);
-                    try state.conv.glu(&c.bcx, &c.y);
-                    try conv.output.project(self.exec, &c.y, &s.branch);
-                },
-                .attention => |*a| try self.attend(a, &state.attention, position, table),
-            }
-            try s.residual(layer.post_attention);
-            try ops.rmsNorm(&s.hidden, &s.branch, width, layer.ln2);
-            s.work = .{ .ffn = undefined };
-            const f = &s.work.ffn;
-            try layer.up.project(self.exec, &s.branch, &f.up);
-            try layer.gate.project(self.exec, &s.branch, &f.gate);
-            for (&f.up, f.gate) |*up, gate| {
-                up.* *= try ops.silu(gate);
-                if (!std.math.isFinite(up.*)) return error.NonFinite;
-            }
-            try layer.down.project(self.exec, &f.up, &s.branch);
-            try s.residual(layer.post_ffn);
-        }
-        try ops.rmsNorm(&s.hidden, &s.branch, width, self.model.output_norm);
-        try self.model.output.forward(self.exec, &s.branch, &s.polar);
-    }
-
-    fn attend(self: *Session, a: *const Attention, cache: *ops.KVCache, position: usize, table: ops.Rope.Table) Error!void {
-        @setFloatMode(.strict);
-        const s = &self.storage.scratch;
-        s.work = .{ .attention = undefined };
-        const w = &s.work.attention;
-        try a.q.project(self.exec, &s.branch, &w.q);
-        try a.k.project(self.exec, &s.branch, &w.k);
-        try a.v.project(self.exec, &s.branch, &w.v);
-        try ops.rmsNorm(&w.q, &w.q, head_dim, a.q_norm);
-        try ops.rmsNorm(&w.k, &w.k, head_dim, a.k_norm);
-        for (0..heads) |i| try rope.apply(w.q[i * head_dim ..][0..head_dim], position, table);
-        for (0..kv_heads) |i| try rope.apply(w.k[i * head_dim ..][0..head_dim], position, table);
-        if (try cache.append(&w.k, &w.v) != position) return error.PositionUnavailable;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-        try cache.attention(&w.q, position, scale, window, &w.scores, &w.attended);
-        try a.gate.project(self.exec, &s.branch, &w.gate);
-        for (w.gate, 0..) |gate, i| {
-            const multiplier = try ops.sigmoid(gate);
-            for (w.attended[i * head_dim ..][0..head_dim]) |*value| value.* *= multiplier;
-        }
-        try a.output.project(self.exec, &w.attended, &s.branch);
     }
 };
 

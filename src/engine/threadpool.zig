@@ -59,7 +59,9 @@ pub const Pool = struct {
     // Both futex words reserve their high bit for a possible sleeper.
     // Registering on the word itself closes the check-to-sleep race.
     const waiting: u32 = 1 << 31;
-    const spin_count = 512;
+    // Keep an ARM worker hot across a projection's activation packing or
+    // normalization. Longer waits still park on the generation futex.
+    const spin_count = if (@import("builtin").cpu.arch == .aarch64) 2048 else 512;
 
     const Job = struct {
         total: usize,
@@ -136,10 +138,10 @@ pub const Pool = struct {
         if (self.spawned == 0 or total <= grain) return runSerial(total, grain, ctx, kernel, cancel);
         if (cancel) |token| try token.check();
 
-        // Amortize counter contention when there's a batch per possible
-        // participant. Check before multiplying, even for near-max grains.
-        const batch_tiles = 4;
-        const batch = if (grain <= total / (batch_tiles * max_threads)) grain * batch_tiles else grain;
+        // Leave several batches per worker for load balancing, particularly
+        // for the short, wide KV projections on heterogeneous cores.
+        const tiles_per_thread = total / grain / (self.spawned + 1);
+        const batch = if (tiles_per_thread >= 16) 4 * grain else if (tiles_per_thread >= 8) 2 * grain else grain;
         self.job = .{ .total = total, .grain = grain, .batch = batch, .ctx = ctx, .kernel = kernel, .cancel = cancel };
         self.next.store(grain, .monotonic);
         self.pending.store(self.spawned, .monotonic);
@@ -207,14 +209,22 @@ pub const Pool = struct {
 
     fn steal(self: *Pool, id: usize) void {
         const job = &self.job;
-        var begin = self.next.load(.monotonic);
-        while (begin < job.total) {
-            // Clamp before adding. Unlike an unconditional fetchAdd, the
-            // counter can never wrap and reissue a tile near maxInt(usize).
-            const end = begin + @min(job.batch, job.total - begin);
-            if (self.next.cmpxchgWeak(begin, end, .monotonic, .monotonic)) |observed| {
-                begin = observed;
-                continue;
+        // One final speculative claim per participant plus the rounded-up
+        // last batch. With this headroom an atomic add cannot wrap. For huge
+        // ranges retain a saturating CAS so no tile can ever be reissued.
+        const tickets = job.batch <= (std.math.maxInt(usize) - job.total) / (max_threads + 1);
+        while (true) {
+            var begin: usize = undefined;
+            var end: usize = undefined;
+            if (tickets) {
+                begin = self.next.fetchAdd(job.batch, .monotonic);
+                if (begin >= job.total) return;
+                end = @min(begin + job.batch, job.total);
+            } else {
+                begin = self.next.load(.monotonic);
+                if (begin >= job.total) return;
+                end = begin + @min(job.batch, job.total - begin);
+                if (self.next.cmpxchgWeak(begin, end, .monotonic, .monotonic) != null) continue;
             }
             while (begin < end) {
                 if (!job.active()) return;
@@ -222,7 +232,6 @@ pub const Pool = struct {
                 job.kernel(job.ctx, id, begin, tile_end);
                 begin = tile_end;
             }
-            begin = self.next.load(.monotonic);
         }
     }
 };

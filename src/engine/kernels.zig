@@ -1,21 +1,24 @@
-//! Allocation-free CPU reference products and opt-in Q8 cDSP dispatch.
+//! Allocation-free CPU products and opt-in Vulkan / Q8 cDSP dispatch.
 //! All matrices are row-major.
 //! Products use weights[m,k] (one row per output feature), input[k,n]
 //! (one column per example) and output[m,n]. A matvec is the n=1 case.
 //! GGUF rows are contiguous whole blocks, with no row padding or alignment
 //! requirement. Output must be disjoint from all operands, including bias.
-//! Each cell is reduced left-to-right by one worker. On any failure discard
-//! the entire output: even cancelled jobs have drained, but can be partial.
+//! Public products reduce each cell left-to-right on one worker. Model-only
+//! Batch projections can use Q8 activations on dotprod CPUs. On any failure
+//! discard the entire output: even cancelled jobs have drained, but can be partial.
 const std = @import("std");
 const workers = @import("threadpool.zig");
 const DataType = @import("tensor.zig").DataType;
 const quant = @import("quant.zig");
+const ops = @import("ops.zig");
 const Q4 = quant.Layout(.Q4_0);
 const Q6 = quant.Layout(.Q6_K);
 const Q8 = quant.Layout(.Q8_0);
 
 pub const hexagon = @import("hexagon/fastrpc.zig");
-pub const Error = workers.RunError || hexagon.Error;
+pub const vulkan = @import("vulkan/backend.zig");
+pub const Error = workers.RunError || hexagon.Error || vulkan.Error;
 pub const Shape = hexagon.Shape;
 
 pub const Q8Fallback = union(enum) {
@@ -25,15 +28,26 @@ pub const Q8Fallback = union(enum) {
     cpu: *?hexagon.Error,
 };
 
+pub const GpuFallback = union(enum) {
+    fail,
+    /// Record the reason for continuing to the next configured backend.
+    cpu: *?vulkan.Error,
+};
+
 pub const Execution = struct {
     pool: ?*workers.Pool = null,
     cancel: ?*const workers.CancelToken = null,
     /// Cached weights must stay immutable until clearWeights() or close().
     q8_backend: ?*hexagon.Backend = null,
     q8_fallback: Q8Fallback = .fail,
+    gpu_backend: ?*vulkan.Backend = null,
+    gpu_fallback: GpuFallback = .fail,
+    /// Only graph projections may quantize the activations. Public matvec,
+    /// matmul and dot always use f32 activations on CPU.
+    model_precision: enum { native, strict } = .native,
 };
 
-// Initial scheduling policy in multiply-accumulates, not target measurements.
+// Bound work between cancellation checks; keep SIMD row groups intact.
 pub const parallel_min_macs = 32 * 1024;
 pub const target_tile_macs = 2048;
 pub const q4_block_len = Q4.block_len;
@@ -81,18 +95,6 @@ pub fn matmulQ6_K(exec: Execution, weights: []const u8, rhs: []const f32, output
 }
 
 pub fn matmulQ8_0(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
-    if (exec.q8_backend) |backend| {
-        if (exec.q8_fallback == .cpu) exec.q8_fallback.cpu.* = null;
-        if (backend.matmulCancelable(weights, rhs, output, shape, exec.cancel)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (exec.q8_fallback) {
-                .fail => return err,
-                .cpu => |reason| reason.* = err,
-            },
-            else => return err,
-        }
-    }
     return Product(.Q8_0).run(exec, weights, rhs, output, shape, null);
 }
 
@@ -120,11 +122,64 @@ pub fn dequantizeQ8_0(row: []const u8, output: []f32) Error!void {
     return Q8.dequantize(row, output);
 }
 
+const F4 = @Vector(4, f32);
+
+fn transpose4(a: F4, b: F4, c: F4, d: F4) [4]F4 {
+    const lo = @Vector(4, i32){ 0, -1, 1, -2 };
+    const hi = @Vector(4, i32){ 2, -3, 3, -4 };
+    const ac0 = @shuffle(f32, a, c, lo);
+    const ac1 = @shuffle(f32, a, c, hi);
+    const bd0 = @shuffle(f32, b, d, lo);
+    const bd1 = @shuffle(f32, b, d, hi);
+    return .{
+        @shuffle(f32, ac0, bd0, lo), @shuffle(f32, ac0, bd0, hi),
+        @shuffle(f32, ac1, bd1, lo), @shuffle(f32, ac1, bd1, hi),
+    };
+}
+
+fn transpose(src: []const f32, dest: []f32, rows: usize, cols: usize) void {
+    var i: usize = 0;
+    while (rows - i >= 4) : (i += 4) {
+        var j: usize = 0;
+        while (cols - j >= 4) : (j += 4) {
+            const base = i * cols + j;
+            const block = transpose4(src[base..][0..4].*, src[base + cols ..][0..4].*, src[base + 2 * cols ..][0..4].*, src[base + 3 * cols ..][0..4].*);
+            inline for (0..4) |r| dest[(j + r) * rows + i ..][0..4].* = block[r];
+        }
+        while (j < cols) : (j += 1) {
+            inline for (0..4) |r| dest[j * rows + i + r] = src[(i + r) * cols + j];
+        }
+    }
+    while (i < rows) : (i += 1) {
+        for (0..cols) |j| dest[j * rows + i] = src[i * cols + j];
+    }
+}
+
+fn dotF32Rows(rows: []const f32, input: []const f32) [4]f32 {
+    @setFloatMode(.strict);
+    const stride = input.len;
+    var sum: F4 = @splat(0);
+    var i: usize = 0;
+    while (stride - i >= 4) : (i += 4) {
+        const block = transpose4(rows[i..][0..4].*, rows[stride + i ..][0..4].*, rows[2 * stride + i ..][0..4].*, rows[3 * stride + i ..][0..4].*);
+        inline for (0..4) |j| sum += block[j] * @as(F4, @splat(input[i + j]));
+    }
+    while (i < stride) : (i += 1) {
+        inline for (0..4) |r| sum[r] += rows[r * stride + i] * input[i];
+    }
+    return sum;
+}
+
+fn schedule(exec: Execution, total: usize, grain: usize, job: *anyopaque, tile: workers.Kernel) Error!void {
+    if (exec.pool) |pool| return pool.run(total, grain, job, tile, exec.cancel);
+    return workers.runSerial(total, grain, job, tile, exec.cancel);
+}
+
 fn Product(comptime dtype: DataType) type {
     return struct {
         const Self = @This();
         const Weight = if (dtype == .F32) f32 else u8;
-        const dot_rows: usize = if (dtype == .F32) 1 else quant.Layout(dtype).dot_rows;
+        const dot_rows: usize = if (dtype == .F32) 4 else quant.Layout(dtype).dot_rows;
 
         lhs: []const Weight,
         rhs: []const f32,
@@ -135,6 +190,8 @@ fn Product(comptime dtype: DataType) type {
         invalid: std.atomic.Value(bool) = .init(false),
 
         fn run(exec: Execution, lhs: []const Weight, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!void {
+            if (exec.gpu_backend != null and exec.gpu_fallback == .cpu) exec.gpu_fallback.cpu.* = null;
+            if (dtype == .Q8_0 and exec.q8_backend != null and exec.q8_fallback == .cpu) exec.q8_fallback.cpu.* = null;
             if (shape.m == 0 or shape.k == 0 or shape.n == 0) return error.InvalidShape;
             const stride = if (dtype == .F32) shape.k else try quant.Layout(dtype).rowBytes(shape.k);
             const left_count = try std.math.mul(usize, shape.m, stride);
@@ -149,23 +206,54 @@ fn Product(comptime dtype: DataType) type {
                 try quant.disjoint(output, std.mem.sliceAsBytes(b));
             }
 
+            if (exec.gpu_backend) |backend| {
+                if (bias) |b| for (b) |v| {
+                    if (!std.math.isFinite(v)) return error.NonFinite;
+                };
+                if (backend.matmulCancelable(std.mem.sliceAsBytes(lhs), rhs, output, shape, exec.cancel)) |_| {
+                    if (bias) |b| for (b, 0..) |v, row| {
+                        for (output[row * shape.n ..][0..shape.n]) |*y| {
+                            y.* += v;
+                            if (!std.math.isFinite(y.*)) return error.NonFinite;
+                        }
+                    };
+                    if (exec.cancel) |cancel| try cancel.check();
+                    return;
+                } else |err| switch (err) {
+                    error.Unavailable, error.UnsupportedShape, error.DeviceLost, error.RpcFailure, error.RpcTimeout, error.InvalidReply, error.OutOfMemory => switch (exec.gpu_fallback) {
+                        .fail => return err,
+                        .cpu => |reason| reason.* = err,
+                    },
+                    else => return err,
+                }
+            }
+            if (dtype == .Q8_0) {
+                if (exec.q8_backend) |backend| {
+                    if (backend.matmulCancelable(lhs, rhs, output, shape, exec.cancel)) |_| {
+                        return;
+                    } else |err| switch (err) {
+                        error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (exec.q8_fallback) {
+                            .fail => return err,
+                            .cpu => |reason| reason.* = err,
+                        },
+                        else => return err,
+                    }
+                }
+            }
             var job = Self{ .lhs = lhs, .rhs = rhs, .output = output, .bias = bias, .stride = stride, .n = shape.n };
-            // Tile contiguous matvecs in whole SIMD groups. On heterogeneous
-            // ARM cores, forcing wide rows into four-row tiles can leave too
-            // few batches to steal. Keep single-row tiles in that case.
-            var group = if (shape.n == 1 and shape.m >= dot_rows) dot_rows else 1;
-            if (@import("builtin").cpu.arch == .aarch64 and dot_rows > 1 and shape.k > target_tile_macs / dot_rows) {
+            var group: usize = if (shape.n == 1) dot_rows else @min(shape.n, 64);
+            // Four-row NEON dots interleave the codes before widening. For
+            // small banks of wide Q4/Q8 rows this leaves too few independent
+            // tiles to steal. Use contiguous products and finer grains there.
+            if (@import("builtin").cpu.arch == .aarch64 and (dtype == .Q4_0 or dtype == .Q8_0) and
+                dot_rows > 1 and shape.n == 1 and shape.k > target_tile_macs / dot_rows)
+            {
                 if (exec.pool) |pool| {
-                    const min_groups_per_thread = 32;
-                    if (pool.spawned != 0 and shape.m / dot_rows < min_groups_per_thread * (pool.spawned + 1)) group = 1;
+                    if (pool.spawned != 0 and shape.m / dot_rows < 32 * (pool.spawned + 1)) group = 1;
                 }
             }
             const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / shape.k / group) * group;
-            if (exec.pool) |pool| {
-                try pool.run(count, grain, &job, tile, exec.cancel);
-            } else {
-                try workers.runSerial(count, grain, &job, tile, exec.cancel);
-            }
+            try schedule(exec, count, grain, &job, if (shape.n == 1) &vectorTile else &matrixTile);
             if (job.invalid.load(.monotonic)) return error.NonFinite;
         }
 
@@ -184,6 +272,30 @@ fn Product(comptime dtype: DataType) type {
             return sum;
         }
 
+        fn columns(self: *Self, comptime lanes: usize, index: usize) bool {
+            @setFloatMode(.strict);
+            const V = @Vector(lanes, f32);
+            const row = index / self.n;
+            const lhs = self.lhs[row * self.stride ..][0..self.stride];
+            const rhs = self.rhs[index % self.n ..];
+            var sum: V = @splat(0);
+            if (dtype == .F32) {
+                for (lhs, 0..) |x, i| {
+                    const values: V = rhs[i * self.n ..][0..lanes].*;
+                    sum += @as(V, @splat(x)) * values;
+                }
+            } else {
+                sum = quant.Layout(dtype).dotColumnsUnchecked(lanes, lhs, rhs, self.n);
+            }
+            if (self.bias) |b| sum += @as(V, @splat(b[row]));
+            if (!@reduce(.And, @abs(sum) <= @as(V, @splat(std.math.floatMax(f32))))) {
+                self.invalid.store(true, .monotonic);
+                return false;
+            }
+            self.output[index..][0..lanes].* = sum;
+            return true;
+        }
+
         fn store(self: *Self, index: usize, value: f32) bool {
             // Strict arithmetic propagates an invalid operand through
             // the dot, so the final check covers inputs and overflow.
@@ -195,24 +307,429 @@ fn Product(comptime dtype: DataType) type {
             return true;
         }
 
-        fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+        fn matrixTile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
             const self: *Self = @ptrCast(@alignCast(raw));
             if (self.invalid.load(.monotonic)) return;
             var i = begin;
-            if (dot_rows > 1 and self.n == 1 and self.bias == null) {
+            while (i < end) {
+                const stop = i + @min(end - i, self.n - i % self.n);
+                inline for (.{ 8, 4, 2 }) |lanes| {
+                    while (stop - i >= lanes) : (i += lanes) {
+                        if (!self.columns(lanes, i)) return;
+                    }
+                }
+                if (i < stop) {
+                    if (!self.store(i, self.cell(i))) return;
+                    i += 1;
+                }
+            }
+        }
+
+        fn vectorTile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (self.invalid.load(.monotonic)) return;
+            var i = begin;
+            if (dot_rows > 1 and self.bias == null) {
                 while (end - i >= dot_rows) : (i += dot_rows) {
                     const rows = self.lhs[i * self.stride ..];
-                    const values = quant.Layout(dtype).dotRowsUnchecked(rows, self.rhs, self.stride);
+                    const values = if (dtype == .F32) dotF32Rows(rows, self.rhs) else quant.Layout(dtype).dotRowsUnchecked(rows, self.rhs, self.stride);
                     for (values, 0..) |value, lane| {
                         if (!self.store(i + lane, value)) return;
                     }
                 }
             }
             while (i < end) : (i += 1) {
-                if (!self.store(i, self.cell(i))) return;
+                const value = if (dtype == .F32)
+                    self.cell(i)
+                else
+                    quant.Layout(dtype).dotColumnUnchecked(self.lhs[i * self.stride ..][0..self.stride], self.rhs, 1);
+                if (!self.store(i, value)) return;
             }
         }
     };
+}
+
+pub const Matrix = struct { dtype: DataType, data: []const u8 };
+const GraphError = Error || ops.Error;
+
+pub const Linear = struct {
+    weight: Matrix,
+    bias: []const f32,
+
+    pub fn forward(self: Linear, batch: anytype, exec: Execution, n: usize, input: []const f32, output: []f32) GraphError!void {
+        if (n == 0 or self.bias.len == 0 or output.len != try std.math.mul(usize, n, self.bias.len)) return error.InvalidShape;
+        try quant.disjoint(output, std.mem.sliceAsBytes(self.bias));
+        try batch.project(exec, n, self.weight, input, output);
+        for (0..n) |i| try ops.add(output[i * self.bias.len ..][0..self.bias.len], self.bias);
+    }
+};
+
+/// Shared static layer schedule for the causal LFM graphs. Project a whole
+/// token tile at once, but append and attend in position order: appending the
+/// whole tile first could evict keys needed by its earliest sliding windows.
+pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_width: usize, comptime score_count: usize) type {
+    return struct {
+        const Self = @This();
+        const width = spec.width;
+        const dim = spec.head_dim;
+        const kv = spec.kv_width;
+        batch: Batch(capacity, max_width),
+        branch: [capacity * width]f32,
+        work: union {
+            conv: struct { bcx: [capacity * 3 * width]f32, y: [capacity * width]f32 },
+            attention: struct {
+                q: [capacity * width]f32,
+                k: [capacity * kv]f32,
+                v: [capacity * kv]f32,
+                gates: [capacity * spec.heads]f32,
+                scores: [score_count]f32,
+                attended: [capacity * width]f32,
+            },
+            ffn: struct { up: [capacity * spec.ffn_width]f32, gate: [capacity * spec.ffn_width]f32 },
+        },
+
+        pub fn runLayer(self: *Self, exec: Execution, hidden: []f32, layer: anytype, state: anytype, rope: ops.Rope, table: ops.Rope.Table, window: ?usize) GraphError!void {
+            const n = hidden.len / width;
+            const branch = self.branch[0..hidden.len];
+            try ops.rmsNorm(hidden, branch, width, layer.ln1);
+            switch (layer.op) {
+                .conv => |*conv| {
+                    self.work = .{ .conv = undefined };
+                    const bcx = self.work.conv.bcx[0 .. 3 * hidden.len];
+                    const y = self.work.conv.y[0..hidden.len];
+                    try self.batch.project(exec, n, conv.input, branch, bcx);
+                    try state.conv.glu(bcx, y);
+                    try self.batch.project(exec, n, conv.output, y, branch);
+                },
+                .attention => |*a| {
+                    self.work = .{ .attention = undefined };
+                    const w = &self.work.attention;
+                    const q = w.q[0..hidden.len];
+                    const k = w.k[0 .. n * kv];
+                    const v = w.v[0 .. n * kv];
+                    const attended = w.attended[0..hidden.len];
+                    const x = try self.batch.bind(exec, n, a.q.dtype, branch);
+                    try x.project(a.q, q);
+                    try x.project(a.k, k);
+                    try x.project(a.v, v);
+                    const gated = @hasField(@TypeOf(a.*), "gate");
+                    if (gated) try x.project(a.gate, w.gates[0 .. n * spec.heads]);
+                    try ops.rmsNorm(q, q, dim, a.q_norm);
+                    try ops.rmsNorm(k, k, dim, a.k_norm);
+                    const cache = &state.attention;
+                    const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
+                    for (0..n) |t| {
+                        if (exec.cancel) |cancel| try cancel.check();
+                        const position = table.first + t;
+                        const query = q[t * width ..][0..width];
+                        const key = k[t * kv ..][0..kv];
+                        for (0..spec.heads) |i| try rope.apply(query[i * dim ..][0..dim], position, table);
+                        for (0..spec.kv_heads) |i| try rope.apply(key[i * dim ..][0..dim], position, table);
+                        if (try cache.append(key, v[t * kv ..][0..kv]) != position) return error.PositionUnavailable;
+                        const y = attended[t * width ..][0..width];
+                        try cache.attention(query, position, scale, window, &w.scores, y);
+                        if (gated) {
+                            for (w.gates[t * spec.heads ..][0..spec.heads], 0..) |gate, i| {
+                                const multiplier = try ops.sigmoid(gate);
+                                for (y[i * dim ..][0..dim]) |*value| value.* *= multiplier;
+                            }
+                        }
+                    }
+                    try self.batch.project(exec, n, a.output, attended, branch);
+                },
+            }
+            if (spec.sandwich_norm) try ops.rmsNorm(branch, branch, width, layer.post_attention);
+            try ops.add(hidden, branch);
+            try ops.rmsNorm(hidden, branch, width, layer.ln2);
+            self.work = .{ .ffn = undefined };
+            const up = self.work.ffn.up[0 .. n * spec.ffn_width];
+            const gate = self.work.ffn.gate[0..up.len];
+            const x = try self.batch.bind(exec, n, layer.up.dtype, branch);
+            try x.project(layer.up, up);
+            try x.project(layer.gate, gate);
+            try ops.swiGlu(up, gate);
+            try self.batch.project(exec, n, layer.down, up, branch);
+            if (spec.sandwich_norm) try ops.rmsNorm(branch, branch, width, layer.post_ffn);
+            try ops.add(hidden, branch);
+        }
+    };
+}
+
+/// Bounded scratch for projections between token-major graph tensors. Bind
+/// once for a fan-out (Q/K/V, up/gate); a new bind invalidates that binding.
+/// The backend receives immutable original weights, never a transient copy.
+pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
+    return struct {
+        const Self = @This();
+        const max_blocks = max_width / 32;
+        work: union {
+            dense: struct { rhs: [max_tokens * max_width]f32, out: [max_tokens * max_width]f32 },
+            sdot: struct {
+                groups: [((max_tokens + 3) / 4) * max_blocks]quant.Quartet,
+                tail: [3 * max_blocks]quant.Activation,
+            },
+        },
+
+        pub fn project(self: *Self, exec: Execution, n: usize, matrix: anytype, input: []const f32, output: []f32) Error!void {
+            const x = try self.bind(exec, n, matrix.dtype, input);
+            return x.project(matrix, output);
+        }
+
+        pub fn bind(self: *Self, exec: Execution, n: usize, dtype: DataType, input: []const f32) Error!Bound {
+            if (n == 0 or n > max_tokens or input.len == 0 or input.len % n != 0) return error.InvalidShape;
+            const k = input.len / n;
+            if (k > max_width) return error.InvalidShape;
+            try quant.disjoint(@constCast(input), std.mem.asBytes(self));
+            if (exec.cancel) |cancel| try cancel.check();
+            const integer = quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null and
+                (dtype == .Q4_0 or (dtype == .Q8_0 and exec.q8_backend == null));
+            if (integer) {
+                if (k % 32 != 0) return error.InvalidShape;
+                const blocks = k / 32;
+                self.work = .{ .sdot = undefined };
+                const groups = n / 4;
+                for (0..groups) |group| {
+                    const start = group * 4 * k;
+                    for (0..blocks) |i| self.work.sdot.groups[group * blocks + i] = try quant.Quartet.pack(input[start + i * 32 ..], k, 4);
+                }
+                // Keep the remaining tokens contiguous, including n=1 decode.
+                // Do not spend a full quartet of SDOTs on a partial group.
+                const tail = input[groups * 4 * k ..];
+                for (0..tail.len / 32) |i| self.work.sdot.tail[i] = try quant.Activation.pack(tail[i * 32 ..][0..32]);
+            } else if (n > 1) {
+                self.work = .{ .dense = undefined };
+                transpose(input, self.work.dense.rhs[0..input.len], n, k);
+            }
+            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .integer = integer };
+        }
+
+        const Bound = struct {
+            batch: *Self,
+            exec: Execution,
+            input: []const f32,
+            n: usize,
+            k: usize,
+            dtype: DataType,
+            integer: bool,
+
+            pub fn project(self: Bound, matrix: anytype, output: []f32) Error!void {
+                if (matrix.dtype != self.dtype or output.len == 0 or output.len % self.n != 0) return error.InvalidShape;
+                const m = output.len / self.n;
+                if (self.n > 1 and m > max_width) return error.InvalidShape;
+                const weights: []const u8 = matrix.data;
+                try quant.disjoint(output, std.mem.sliceAsBytes(self.input));
+                try quant.disjoint(output, weights);
+                try quant.disjoint(output, std.mem.asBytes(self.batch));
+                const shape: Shape = .{ .m = m, .k = self.k, .n = self.n };
+                if (quant.has_dotprod and self.integer) {
+                    const blocks = self.k / 32;
+                    const stride = blocks * (if (self.dtype == .Q4_0) @as(usize, q4_block_bytes) else q8_block_bytes);
+                    if (weights.len != try std.math.mul(usize, m, stride)) return error.InvalidShape;
+                    var job: PackedJob = .{
+                        .lhs = weights,
+                        .output = output,
+                        .stride = stride,
+                        .shape = shape,
+                        .groups = self.batch.work.sdot.groups[0 .. blocks * (self.n / 4)],
+                        .tail = self.batch.work.sdot.tail[0 .. blocks * (self.n % 4)],
+                    };
+                    const grain = job.grainSize();
+                    const kernel = if (self.dtype == .Q4_0) PackedJob.tile(.Q4_0) else PackedJob.tile(.Q8_0);
+                    try schedule(self.exec, m, grain, &job, kernel);
+                    if (job.invalid.load(.monotonic)) return error.NonFinite;
+                    return;
+                }
+                const rhs = if (self.n == 1) self.input else self.batch.work.dense.rhs[0..self.input.len];
+                const out = if (self.n == 1) output else self.batch.work.dense.out[0..output.len];
+                switch (self.dtype) {
+                    .F32 => {
+                        if (weights.len % @sizeOf(f32) != 0 or @intFromPtr(weights.ptr) % @alignOf(f32) != 0) return error.InvalidShape;
+                        try matmulF32(self.exec, @alignCast(std.mem.bytesAsSlice(f32, weights)), rhs, out, shape);
+                    },
+                    .Q4_0 => try matmulQ4_0(self.exec, weights, rhs, out, shape),
+                    .Q6_K => try matmulQ6_K(self.exec, weights, rhs, out, shape),
+                    .Q8_0 => try matmulQ8_0(self.exec, weights, rhs, out, shape),
+                    else => return error.UnsupportedShape,
+                }
+                if (self.n > 1) transpose(out, output, m, self.n);
+            }
+        };
+    };
+}
+
+test "model Q8 activation products recover signed integer rows across packed token quartets" {
+    const m = 5;
+    const n = 11;
+    const k = 64;
+    var batch: Batch(n, k) = undefined;
+    var input: [n * k]f32 = undefined;
+    for (0..n) |t| {
+        const scale: f32 = @floatFromInt(t + 1);
+        for (0..k) |i| {
+            const code: f32 = if (i % 32 == 0) -127 else @as(f32, @floatFromInt((i * 13 + t) % 191)) - 95;
+            input[t * k + i] = scale * code;
+        }
+    }
+    var actual: [n * m]f32 = undefined;
+    var reference: [n * m]f32 = undefined;
+    inline for (.{ DataType.Q4_0, DataType.Q8_0 }) |dtype| {
+        const bytes = quant.Layout(dtype).block_bytes;
+        var data: [m * 2 * bytes]u8 = undefined;
+        for (&data, 0..) |*b, i| b.* = switch (i % bytes) {
+            0 => 0,
+            1 => if (i / bytes % 2 == 0) 0x38 else 0xbc,
+            else => @truncate(i * 3 + i / 11),
+        };
+        const matrix: Matrix = .{ .dtype = dtype, .data = &data };
+        for (0..n) |t| {
+            try batch.project(.{ .model_precision = .strict }, 1, matrix, input[t * k ..][0..k], reference[t * m ..][0..m]);
+        }
+        for (1..n + 1) |count| {
+            try batch.project(.{}, count, matrix, input[0 .. count * k], actual[0 .. count * m]);
+            try std.testing.expectEqualSlices(f32, reference[0 .. count * m], actual[0 .. count * m]);
+        }
+        data[1] = 0x7c;
+        try std.testing.expectError(error.NonFinite, batch.project(.{}, n, matrix, &input, &actual));
+    }
+}
+
+const PackedJob = struct {
+    lhs: []const u8,
+    output: []f32,
+    stride: usize,
+    shape: Shape,
+    groups: []const quant.Quartet,
+    tail: []const quant.Activation,
+    invalid: std.atomic.Value(bool) = .init(false),
+
+    fn grainSize(self: *const PackedJob) usize {
+        const s = self.shape;
+        if (s.m *| s.k *| s.n < parallel_min_macs) return s.m;
+        // Stream larger contiguous spans for the vocabulary projection, but
+        // leave at least 128 tiles when possible for heterogeneous workers.
+        // Pool checks cancellation between tiles, including inside a ticket.
+        const macs: usize = if (s.m >= 16 * 1024) 128 * 1024 else 32 * 1024;
+        return 4 * @max(1, @min(s.m / (128 * 4), macs / s.k / s.n / 4));
+    }
+
+    fn tile(comptime dtype: DataType) workers.Kernel {
+        return struct {
+            fn compute(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+                const self: *PackedJob = @ptrCast(@alignCast(raw));
+                if (self.invalid.load(.monotonic)) return;
+                var row = begin;
+                while (end - row >= 4) : (row += 4) {
+                    if (end - row >= 8) {
+                        // Seed the next four streams without crossing a tile
+                        // or touching memory outside the borrowed GGUF view.
+                        inline for (0..4) |r| @prefetch(&self.lhs[(row + 4 + r) * self.stride], .{ .locality = 2 });
+                    }
+                    self.rows(dtype, 4, row);
+                }
+                while (row < end) : (row += 1) self.rows(dtype, 1, row);
+            }
+        }.compute;
+    }
+
+    fn rows(self: *PackedJob, comptime dtype: DataType, comptime nr: usize, first: usize) void {
+        const layout = quant.Layout(dtype);
+        const lhs = self.lhs[first * self.stride ..];
+        const blocks = self.shape.k / 32;
+        const groups = self.shape.n / 4;
+        for (0..groups) |group| {
+            const sums = layout.dotPacked(false, nr, lhs, self.stride, self.groups[group * blocks ..][0..blocks]);
+            if (nr == 4) {
+                const columns = transpose4(sums[0], sums[1], sums[2], sums[3]);
+                inline for (0..4) |lane| self.store4((4 * group + lane) * self.shape.m + first, columns[lane]);
+            } else {
+                inline for (0..4) |lane| self.store((4 * group + lane) * self.shape.m + first, sums[0][lane]);
+            }
+        }
+        const tail_count = self.shape.n % 4;
+        if (nr == 4) {
+            inline for (1..4) |tokens| {
+                if (tail_count == tokens) {
+                    const sums = layout.dotTail4(tokens, lhs, self.stride, self.tail);
+                    inline for (0..tokens) |t| self.store4((4 * groups + t) * self.shape.m + first, sums[t]);
+                }
+            }
+        } else {
+            for (0..tail_count) |t| {
+                const sums = layout.dotPacked(true, 1, lhs, self.stride, self.tail[t * blocks ..][0..blocks]);
+                self.store((4 * groups + t) * self.shape.m + first, sums[0][0]);
+            }
+        }
+    }
+
+    inline fn store4(self: *PackedJob, i: usize, values: F4) void {
+        if (!@reduce(.And, @abs(values) <= @as(F4, @splat(std.math.floatMax(f32))))) {
+            self.invalid.store(true, .monotonic);
+        } else self.output[i..][0..4].* = values;
+    }
+
+    inline fn store(self: *PackedJob, i: usize, value: f32) void {
+        if (!std.math.isFinite(value)) {
+            self.invalid.store(true, .monotonic);
+        } else self.output[i] = value;
+    }
+};
+
+test "GPU fallback is explicit, preserves bias and precedes Q8 NPU fallback" {
+    var gpu: vulkan.Backend = .{};
+    var npu: hexagon.Backend = .{};
+    var exec: Execution = .{ .gpu_backend = &gpu, .q8_backend = &npu };
+    var out = [_]f32{19};
+    try std.testing.expectError(error.Unavailable, matvecF32(exec, &.{2}, &.{3}, &out));
+    try std.testing.expectEqual(19.0, out[0]);
+    var reason: ?vulkan.Error = null;
+    exec.gpu_fallback = .{ .cpu = &reason };
+    try matmulF32WithBias(exec, &.{2}, &.{3}, &out, .{ .m = 1, .n = 1, .k = 1 }, &.{1});
+    try std.testing.expectEqual(7.0, out[0]);
+    try std.testing.expectEqual(error.Unavailable, reason.?);
+    const weights: [q8_block_bytes]u8 = @splat(0);
+    const x: [32]f32 = @splat(1);
+    try std.testing.expectError(error.Unavailable, matvecQ8_0(exec, &weights, &x, &out));
+    var npu_reason: ?hexagon.Error = null;
+    exec.q8_fallback = .{ .cpu = &npu_reason };
+    try matvecQ8_0(exec, &weights, &x, &out);
+    try std.testing.expectEqual(error.Unavailable, reason.?);
+    try std.testing.expectEqual(error.Unavailable, npu_reason.?);
+    try std.testing.expectEqual(0.0, out[0]);
+    try std.testing.expectError(error.InvalidShape, matvecQ8_0(exec, weights[1..], &x, &out));
+    try std.testing.expect(reason == null and npu_reason == null);
+}
+
+test "batched graph projections match individual rows through token and output tails" {
+    const n = 7;
+    const m = 5;
+    const k = 256;
+    var batch: Batch(n, k) = undefined;
+    var x: [n * k]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = if (i < 32) 0 else (@as(f32, @floatFromInt(i % 23)) - 11.0) / 13.0;
+    var out: [n * m]f32 = undefined;
+    var single: [m]f32 = undefined;
+    inline for (quantized_cases) |case| {
+        const layout = quant.Layout(case.dtype);
+        var weights: [m * (k / layout.block_len) * layout.block_bytes]u8 = undefined;
+        for (&weights, 0..) |*v, i| v.* = @truncate(i * 19 + i / 3);
+        for (0..weights.len / layout.block_bytes) |i| {
+            const offset = (i + 1) * layout.block_bytes - (if (case.dtype == .Q6_K) 2 else layout.block_bytes);
+            std.mem.writeInt(u16, weights[offset..][0..2], @intCast(0x2c00 + i), .little);
+        }
+        const matrix = .{ .dtype = case.dtype, .data = &weights };
+        inline for (.{ Execution{ .model_precision = .strict }, Execution{} }) |exec| {
+            try batch.project(exec, n, matrix, &x, &out);
+            for (0..n) |t| {
+                const row = x[t * k ..][0..k];
+                try batch.project(exec, 1, matrix, row, &single);
+                try std.testing.expectEqualSlices(f32, &single, out[t * m ..][0..m]);
+                if (exec.model_precision == .strict) {
+                    try case.matvec(.{}, &weights, row, &single);
+                    try std.testing.expectEqualSlices(f32, &single, out[t * m ..][0..m]);
+                }
+            }
+        }
+    }
 }
 
 test "Q8 offload requires explicit CPU fallback and reports placement failures" {
@@ -458,6 +975,8 @@ test "contiguous Q4_0 and Q8_0 rows match strict strided dots through the final 
     try checkContiguousRows(9, 3);
     // Wide rows cross the parallel threshold with only a few groups.
     try checkContiguousRows(17, 65);
+    // Two rows per strict 2048-MAC tile, then one unpaired final row.
+    try checkContiguousRows(127, 32);
 }
 
 test "four-worker Q4_0 and Q8_0 row groups match serial and scalar dots bit for bit" {

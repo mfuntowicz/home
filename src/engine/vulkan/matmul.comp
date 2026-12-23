@@ -1,0 +1,73 @@
+#version 450
+// Regenerate: glslang -V --target-env vulkan1.2 -S comp -o matmul.spv matmul.comp
+// One invocation owns an output; no subgroup size assumption, atomics or
+// reassociation across K. Specialize the packed layout once per pipeline.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint format_id = 0;
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Tile {
+    uint rows, k, n, first_row, byte_offset;
+} tile;
+
+uint u8at(uint i) {
+    return bitfieldExtract(weights[i >> 2], int(i & 3u) * 8, 8);
+}
+int i8at(uint i) {
+    return bitfieldExtract(int(weights[i >> 2]), int(i & 3u) * 8, 8);
+}
+// Even byte offsets only. Explicitly widen binary16 subnormals rather than
+// depending on the device's half-precision denormal mode. Host rejects Inf/NaN.
+float scale(uint i) {
+    uint h = (weights[i >> 2] >> ((i & 2u) * 8u)) & 65535u;
+    if ((h & 0x7c00u) == 0u)
+        return float(h & 1023u) * ((h & 32768u) == 0u ? 5.9604644775390625e-8 : -5.9604644775390625e-8);
+    return uintBitsToFloat(((h & 32768u) << 16) | (((h & 32767u) + (112u << 10)) << 13));
+}
+
+void main() {
+    uint id = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (id >= tile.rows * tile.n) return;
+    uint row = id / tile.n;
+    uint col = id % tile.n;
+    precise float sum = 0.0;
+    if (format_id == 0u) { // F32
+        uint base = (tile.byte_offset >> 2) + row * tile.k;
+        for (uint i = 0; i < tile.k; ++i)
+            sum += uintBitsToFloat(weights[base + i]) * x[i * tile.n + col];
+    } else if (format_id == 1u || format_id == 2u) { // Q8_0 and Q4_0
+        uint stride = format_id == 1u ? 34u : 18u;
+        uint p = tile.byte_offset + row * (tile.k >> 5) * stride;
+        for (uint b = 0; b < tile.k; b += 32, p += stride) {
+            float d = scale(p);
+            for (uint i = 0; i < 32; ++i) {
+                int code;
+                if (format_id == 1u) code = i8at(p + 2 + i);
+                else code = int((u8at(p + 2 + (i & 15u)) >> ((i >> 4) * 4)) & 15u) - 8;
+                precise float w = d * float(code);
+                sum += w * x[(b + i) * tile.n + col];
+            }
+        }
+    } else { // Q6_K: 128 low bytes, 64 high bytes, 16 i8 factors and d
+        uint p = tile.byte_offset + row * (tile.k >> 8) * 210u;
+        for (uint b = 0; b < tile.k; b += 256, p += 210) {
+            float d = scale(p + 208);
+            for (uint part = 0; part < 16; ++part) {
+                precise float factor = d * float(i8at(p + 192 + part));
+                uint section = part >> 3;
+                uint group = (part >> 1) & 3u;
+                uint low = p + section * 64 + (group & 1u) * 32;
+                uint high = p + 128 + section * 32;
+                for (uint j = 0; j < 16; ++j) {
+                    uint lane = (part & 1u) * 16 + j;
+                    uint lo = (u8at(low + lane) >> ((group >> 1) * 4)) & 15u;
+                    uint hi = (u8at(high + lane) >> (group * 2)) & 3u;
+                    precise float w = factor * float(int(lo | (hi << 4)) - 32);
+                    sum += w * x[(b + part * 16 + j) * tile.n + col];
+                }
+            }
+        }
+    }
+    y[tile.first_row * tile.n + id] = sum;
+}

@@ -3,8 +3,8 @@
 #ifdef __hexagon__
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
-#if !defined(__HVX__) || __HVX_LENGTH__ != 128 || __HVX_ARCH__ < 73
-#error "home_q8 requires 128-byte HVX and integer-to-single conversion"
+#if !defined(__HVX_IEEE_FP__) || __HVX_LENGTH__ != 128 || __HVX_ARCH__ < 73
+#error "home_q8 requires 128-byte HVX, IEEE single arithmetic and integer-to-single conversion"
 #endif
 extern int qurt_hvx_lock(int mode);
 extern int qurt_hvx_unlock(void);
@@ -63,49 +63,61 @@ static int scalar(const home_q8_request *r, const uint8_t *w, const float *x, fl
 }
 
 #ifdef __hexagon__
-/* Each lane computes a signed integer (at most 2047*128, exact in f32).
- * Multiplication by the remaining power of two only moves the exponent;
- * even the smallest nonzero binary16 subnormal becomes a normal binary32.
- * Do not use QFloat, narrow X, fuse multiply-add or reorder the reduction.
- * Acceptance target: zero ULP vs strict CPU, including cancellation cases;
- * verify the target scalar FP environment (especially underflow) on hardware. */
-static inline HVX_Vector decode(HVX_Vector group, unsigned slot, uint16_t h) {
-    int exp = (h >> 10) & 31;
-    int significand = (h & 1023) + (exp ? 1024 : 0);
-    if (h & 0x8000) significand = -significand;
-    int multiplier = (int)((uint32_t)(uint16_t)significand * 0x10001u);
-    int bias = ((exp ? exp : 1) - 25) * 0x800000;
-    HVX_Vector codes = Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(group, 24 - 8 * slot), 24);
-    HVX_Vector product = Q6_Vw_vmpyi_VwRh(codes, multiplier);
-    HVX_Vector scaled = Q6_Vw_vadd_VwVw(Q6_Vsf_equals_Vw(product), Q6_V_vsplat_R(bias));
-    HVX_Vector signs = Q6_V_vxor_VV(codes, Q6_V_vsplat_R((int)((uint32_t)(h & 0x8000) << 16)));
-    HVX_Vector zero = Q6_V_vand_VV(signs, Q6_V_vsplat_R((int)0x80000000u));
-    return Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(product, Q6_V_vzero()), zero, scaled);
+/* A vector lane owns one output row for the entire reduction. Never
+ * accumulate in QFloat or horizontally reduce K: preserve the scalar
+ * order including the rounding between the two multiplies and the add.
+ * All scales arrived exactly widened from binary16. */
+static inline HVX_Vector broadcast(float x) {
+    union { float value; int bits; } word = { .value = x };
+    return Q6_V_vsplat_R(word.bits);
 }
 
-/* Specialize the common matvec. For batches amortize each vector unpack
- * across a tile of independent output columns, including a partial tile. */
 static inline __attribute__((always_inline))
-int hvx_tile(const home_q8_request *r, const HVX_Vector *groups, const uint8_t *scales,
+int hvx_tile(const home_q8_request *r, const HVX_Vector *tiles,
              const float *x, float *y, unsigned width) {
-    uint32_t blocks = r->k / 32;
-    for (uint32_t row = 0; row < r->m; ++row) {
+    const uint32_t blocks = r->k / 32;
+    for (uint32_t row = 0; row < r->m; row += 32, tiles += blocks * 9) {
+        const unsigned rows = r->m - row < 32 ? r->m - row : 32;
+        /* Any non-finite scale has a larger absolute bit pattern than
+         * every finite one. Check all lanes in the first RHS tile. */
+        HVX_Vector max_scale = Q6_V_vzero();
         for (uint32_t col = 0; col < r->n; col += width) {
             unsigned count = r->n - col < width ? r->n - col : width;
-            float sum[8];
-            for (unsigned j = 0; j < count; ++j) sum[j] = 0;
+            HVX_Vector sum[4];
+            for (unsigned j = 0; j < width; ++j) sum[j] = Q6_V_vzero();
+            uint32_t offset = col;
             for (uint32_t b = 0; b < blocks; ++b) {
-                uint32_t t = row * blocks + b;
-                union { HVX_Vector vec; float lane[32]; } d;
-                d.vec = decode(groups[t / 4], t % 4, read_scale(scales + 2 * t));
-                for (unsigned i = 0; i < 32; ++i) {
-                    const float *input = x + (32 * b + i) * r->n + col;
-                    for (unsigned j = 0; j < count; ++j) sum[j] += d.lane[i] * input[j];
+                const HVX_Vector *p = tiles + b * 9;
+                HVX_Vector d = p[0];
+                if (!col) max_scale = Q6_Vw_vmax_VwVw(max_scale, Q6_V_vand_VV(d, Q6_V_vsplat_R(0x7fffffff)));
+                for (unsigned group = 1; group <= 8; ++group) {
+                    HVX_Vector bytes = p[group];
+#pragma clang loop unroll(full)
+                    for (unsigned byte = 0; byte < 4; ++byte) {
+                        HVX_Vector code = Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(bytes, 24 - 8 * byte), 24);
+                        HVX_Vector w = Q6_Vsf_vmpy_VsfVsf(d, Q6_Vsf_equals_Vw(code));
+#pragma clang loop unroll(full)
+                        for (unsigned j = 0; j < width; ++j) {
+                            /* Only the last tile of a batch may be short. */
+                            HVX_Vector v = broadcast(x[offset + (j < count ? j : 0)]);
+                            sum[j] = Q6_Vsf_vadd_VsfVsf(sum[j], Q6_Vsf_vmpy_VsfVsf(w, v));
+                        }
+                        offset += r->n;
+                    }
                 }
             }
+            if (!col) {
+                union { HVX_Vector vec; uint32_t bits[32]; } magnitude = { .vec = max_scale };
+                for (unsigned i = 0; i < 32; ++i)
+                    if (magnitude.bits[i] >= 0x7f800000u) return HOME_Q8_NONFINITE;
+            }
+            /* Just one vector-to-memory transfer per 32 completed dots. */
             for (unsigned j = 0; j < count; ++j) {
-                if (!__builtin_isfinite(sum[j])) return HOME_Q8_NONFINITE;
-                y[row * r->n + col + j] = sum[j];
+                union { HVX_Vector vec; float lane[32]; } result = { .vec = sum[j] };
+                for (unsigned i = 0; i < rows; ++i) {
+                    if (!__builtin_isfinite(result.lane[i])) return HOME_Q8_NONFINITE;
+                    y[(row + i) * r->n + col + j] = result.lane[i];
+                }
             }
         }
     }
@@ -114,10 +126,9 @@ int hvx_tile(const home_q8_request *r, const HVX_Vector *groups, const uint8_t *
 
 /* Keep all vector instructions (including spills) between lock and unlock. */
 static __attribute__((noinline))
-int hvx(const home_q8_request *r, const void *groups, const uint8_t *scales,
-        const float *x, float *y) {
-    if (r->n == 1) return hvx_tile(r, groups, scales, x, y, 1);
-    return hvx_tile(r, groups, scales, x, y, 8);
+int hvx(const home_q8_request *r, const void *tiles, const float *x, float *y) {
+    if (r->n == 1) return hvx_tile(r, tiles, x, y, 1);
+    return hvx_tile(r, tiles, x, y, 4);
 }
 #endif
 
@@ -130,30 +141,29 @@ static int product(remote_arg *a) {
     uint64_t inputs = (uint64_t)req.k * req.n, outputs = (uint64_t)req.m * req.n;
     if (blocks > HOME_Q8_MAX_WEIGHTS / 34 || inputs > HOME_Q8_MAX_FLOATS ||
         outputs > HOME_Q8_MAX_FLOATS || blocks * 32 * req.n > HOME_Q8_MAX_MACS) return INVALID;
-    uint32_t code_bytes = ((uint32_t)blocks + 3) / 4 * 128;
-    uint32_t w_bytes = req.flags ? code_bytes + 2 * (uint32_t)blocks : 34 * (uint32_t)blocks;
-    if (w_bytes > HOME_Q8_MAX_WEIGHTS || !valid_buffer(a[1], w_bytes, req.flags ? 128 : 1) ||
+    uint64_t padded_rows = (req.m + 31u) & ~31u;
+    uint64_t w_bytes = req.flags ? padded_rows * (req.k / 32) * 36 : 34 * blocks;
+    if (w_bytes > HOME_Q8_MAX_WEIGHTS || !valid_buffer(a[1], (size_t)w_bytes, req.flags ? 128 : 1) ||
         !valid_buffer(a[2], 4 * (uint32_t)inputs, 4) ||
         !valid_buffer(a[3], sizeof(home_q8_reply) + 4 * (uint32_t)outputs, 4)) return INVALID;
     for (unsigned i = 0; i < 3; ++i) if (overlaps(a[i], a[3])) return INVALID;
 
     const uint8_t *w = a[1].buf.pv;
-    const uint8_t *scales = req.flags ? w + code_bytes : w;
     const float *x = a[2].buf.pv;
     home_q8_reply *reply = a[3].buf.pv;
     float *y = (float *)(reply + 1);
     *reply = (home_q8_reply){ HOME_Q8_VERSION, req.flags, req.sequence, HOME_Q8_NONFINITE };
-    for (uint32_t i = 0; i < blocks; ++i)
-        if ((scales[i * (req.flags ? 2 : 34) + 1] & 0x7c) == 0x7c) return 0;
     for (uint32_t i = 0; i < inputs; ++i) if (!__builtin_isfinite(x[i])) return 0;
 
     if (!req.flags) {
+        for (uint32_t i = 0; i < blocks; ++i)
+            if ((w[i * 34 + 1] & 0x7c) == 0x7c) return 0;
         reply->status = scalar(&req, w, x, y);
     } else {
         reply->status = HOME_Q8_UNAVAILABLE;
 #ifdef __hexagon__
         if (qurt_hvx_lock(1) == 0) {
-            int status = hvx(&req, w, scales, x, y);
+            int status = hvx(&req, w, x, y);
             if (qurt_hvx_unlock() != 0) return INVALID;
             reply->status = status;
         }

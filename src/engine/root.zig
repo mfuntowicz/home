@@ -5,6 +5,7 @@ pub const cpu_topology = @import("cpu_topology.zig");
 pub const threadpool = @import("threadpool.zig");
 pub const quant = @import("quant.zig");
 pub const kernels = @import("kernels.zig");
+pub const vulkan = @import("vulkan/backend.zig");
 pub const ops = @import("ops.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const chat_templates = @import("chat_templates.zig");
@@ -29,6 +30,8 @@ test {
     _ = threadpool;
     _ = quant;
     _ = kernels;
+    _ = kernels.hexagon;
+    _ = vulkan;
     _ = ops;
     _ = tokenizer;
     _ = chat_templates;

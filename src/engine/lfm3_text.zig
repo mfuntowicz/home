@@ -63,9 +63,9 @@ test "LFM3 pinned backbone prefill, greedy ranks on reference prefixes, reset an
         const predicted: u32 = @intCast(best);
         if (i == shared_prefix.len) {
             // Q8 step 5: llama.cpp's top logprobs are 612=-2.93624 and
-            // 414=-2.94124. It quantizes activations to Q8_0; our matvec
-            // keeps them in f32. Allow only these two winners, then feed
-            // 612 so the remaining exact comparisons use the same prefix.
+            // 414=-2.94124. Native dotprod projections use GGML Q8_0
+            // activations, strict projections f32. Allow only these two
+            // winners, then feed 612 to compare on the same prefix.
             try testing.expect(predicted == reference_id or predicted == 414);
         } else {
             try testing.expectEqual(reference_id, predicted);
@@ -103,6 +103,10 @@ test "LFM3 pinned backbone reset reproduces serial logits bit-for-bit with 1/2/4
     // Two tokens exercise both KV and convolution history. Replay on the
     // same session to catch stale history or positions after reset.
     try session.prefill(&prompt, serial);
+    session.reset();
+    try session.forwardToken(prompt[0], 0, parallel);
+    try session.forwardToken(prompt[1], 1, parallel);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(serial), std.mem.sliceAsBytes(parallel));
     for ([_]usize{ 1, 2, 4 }) |threads| {
         var pool: workers.Pool = undefined;
         try pool.init(testing.io, threads);
@@ -150,7 +154,8 @@ test "LFM3 pinned backbone embedding prefill matches tokens, preserves rejected 
     try testing.expectError(error.SequenceTooLong, session.prefillEmbeddings(&rows, logits));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(logits[1..][0..width], logits));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(session.storage[0..width], logits));
-    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(&session.scratch.hidden, logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(session.scratch.hidden[0..width], logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(session.scratch.hidden[(tile_size - 1) * width ..], logits));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(model.output_norm, logits));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(audio, session.storage[0..vocab_size]));
     // The entire batch must be checked before its first row updates the caches.
@@ -378,16 +383,6 @@ const Matrix = struct {
     dtype: tensor.DataType,
     data: []const u8,
 
-    fn project(self: Matrix, exec: kernels.Execution, input: []const f32, output: []f32) Error!void {
-        return switch (self.dtype) {
-            .F32 => kernels.matvecF32(exec, floats(self.data), input, output),
-            .Q4_0 => kernels.matvecQ4_0(exec, self.data, input, output),
-            .Q6_K => kernels.matvecQ6_K(exec, self.data, input, output),
-            .Q8_0 => kernels.matvecQ8_0(exec, self.data, input, output),
-            else => unreachable, // checked by Loader.matrix
-        };
-    }
-
     // Only the selected row of the tied vocabulary matrix is decoded.
     fn embed(self: Matrix, id: u32, output: *[width]f32) Error!void {
         const stride = self.data.len / vocab_size;
@@ -414,13 +409,13 @@ const Attention = struct {
 };
 
 const Layer = struct {
-    attn_norm: []const f32,
-    post_attention_norm: []const f32,
-    ffn_norm: []const f32,
-    post_ffw_norm: []const f32,
-    ffn_gate: Matrix,
-    ffn_up: Matrix,
-    ffn_down: Matrix,
+    ln1: []const f32,
+    post_attention: []const f32,
+    ln2: []const f32,
+    post_ffn: []const f32,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
     op: union(enum) {
         conv: struct { input: Matrix, kernel: []const f32, output: Matrix },
         attention: Attention,
@@ -470,13 +465,13 @@ const Loader = struct {
         const kind = spec.layers[index];
         const weights = spec.block;
         return .{
-            .attn_norm = try self.fixed(weights.attn_norm),
-            .post_attention_norm = try self.fixed(weights.post_attention_norm),
-            .ffn_norm = try self.fixed(weights.ffn_norm),
-            .post_ffw_norm = try self.fixed(weights.post_ffw_norm),
-            .ffn_gate = try self.matrix(weights.ffn_gate),
-            .ffn_up = try self.matrix(weights.ffn_up),
-            .ffn_down = try self.matrix(weights.ffn_down),
+            .ln1 = try self.fixed(weights.attn_norm),
+            .post_attention = try self.fixed(weights.post_attention_norm),
+            .ln2 = try self.fixed(weights.ffn_norm),
+            .post_ffn = try self.fixed(weights.post_ffw_norm),
+            .gate = try self.matrix(weights.ffn_gate),
+            .up = try self.matrix(weights.ffn_up),
+            .down = try self.matrix(weights.ffn_down),
             .op = if (kind == .conv) .{ .conv = .{
                 .input = try self.matrix(weights.shortconv_in_proj),
                 .kernel = try self.fixed(weights.shortconv_conv),
@@ -542,40 +537,22 @@ pub const Model = struct {
 
 // NEOX pairs i with i+64. The GGUF 1e30 factors encode the zero-frequency
 // tail, NOT a smaller n_rot: the active pairs still use the 128-wide schedule.
-fn fullPhases(position: usize, storage: *[pairs]ops.Rope.Phase) Error!ops.Rope.Table {
+fn fullPhases(position: usize, storage: []ops.Rope.Phase) Error!ops.Rope.Table {
     const table = try full_rope.precompute(position, storage);
-    @memset(storage[active_pairs..], .{ .cos = 1, .sin = 0 });
+    for (0..storage.len / pairs) |t| @memset(storage[t * pairs + active_pairs ..][0 .. pairs - active_pairs], .{ .cos = 1, .sin = 0 });
     return table;
 }
 
 const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
 
+// Bound scratch independently of context length. The tile spans ordinary
+// short prompts; longer turns carry exactly the same KV and bx state across it.
+const tile_size = 16;
 const Scratch = struct {
-    hidden: [width]f32,
-    branch: [width]f32,
-    full: [pairs]ops.Rope.Phase,
-    sliding: [pairs]ops.Rope.Phase,
-    work: union {
-        conv: struct { bcx: [spec.conv_width]f32, y: [width]f32 },
-        attention: struct {
-            q: [width]f32,
-            k: [kv_width]f32,
-            v: [kv_width]f32,
-            gate: [heads]f32,
-            scores: [max_seq]f32,
-            attended: [width]f32,
-        },
-        ffn: struct { up: [ffn_width]f32, gate: [ffn_width]f32 },
-    },
-
-    fn residual(self: *Scratch, weight: []const f32) Error!void {
-        @setFloatMode(.strict);
-        try ops.rmsNorm(&self.branch, &self.branch, width, weight);
-        for (&self.hidden, self.branch) |*value, update| {
-            value.* += update;
-            if (!std.math.isFinite(value.*)) return error.NonFinite;
-        }
-    }
+    hidden: [tile_size * width]f32,
+    full: [tile_size * pairs]ops.Rope.Phase,
+    sliding: [tile_size * pairs]ops.Rope.Phase,
+    graph: kernels.CausalBatch(spec, tile_size, ffn_width, max_seq),
 };
 
 pub const Session = struct {
@@ -683,14 +660,30 @@ pub const Session = struct {
         }
 
         errdefer self.abortPrefill(logits_out);
-        for (prefix) |id| try self.step(id);
-        for (0..rows) |i| {
+        var offset: usize = 0;
+        while (offset < count) {
             if (self.exec.cancel) |cancel| try cancel.check();
-            @memcpy(&self.scratch.hidden, embeddings[i * width ..][0..width]);
-            try self.stepEmbedding();
+            const n: usize = @min(tile_size, count - offset);
+            const hidden = self.scratch.hidden[0 .. n * width];
+            for (0..n) |i| {
+                const index = offset + i;
+                const dest = hidden[i * width ..][0..width];
+                if (index >= prefix.len and index < prefix.len + rows) {
+                    @memcpy(dest, embeddings[(index - prefix.len) * width ..][0..width]);
+                } else {
+                    const id = if (index < prefix.len) prefix[index] else suffix[index - prefix.len - rows];
+                    try self.model.token_embd.embed(id, dest);
+                }
+            }
+            try self.runTile(hidden);
+            offset += n;
+            if (offset == count) {
+                const graph = &self.scratch.graph;
+                const last = hidden[hidden.len - width ..];
+                try ops.rmsNorm(last, graph.branch[0..width], width, self.model.output_norm);
+                try graph.batch.project(self.exec, 1, self.model.token_embd, graph.branch[0..width], logits_out);
+            }
         }
-        for (suffix) |id| try self.step(id);
-        try self.projectLogits(logits_out);
     }
 
     fn checkExternal(self: *const Session, values: []const f32) Error!void {
@@ -708,74 +701,18 @@ pub const Session = struct {
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(logits_out));
     }
 
-    fn projectLogits(self: *Session, logits_out: []f32) Error!void {
+    fn runTile(self: *Session, hidden: []f32) Error!void {
         const s = self.scratch;
-        try ops.rmsNorm(&s.hidden, &s.branch, width, self.model.output_norm);
-        try self.model.token_embd.project(self.exec, &s.branch, logits_out);
-    }
-
-    fn step(self: *Session, id: u32) Error!void {
-        if (self.exec.cancel) |cancel| try cancel.check();
-        try self.model.token_embd.embed(id, &self.scratch.hidden);
-        try self.stepEmbedding();
-    }
-
-    fn stepEmbedding(self: *Session) Error!void {
-        @setFloatMode(.strict);
-        const s = self.scratch;
-        const full = try fullPhases(self.next_position, &s.full);
-        const sliding = try sliding_rope.precompute(self.next_position, &s.sliding);
+        const n = hidden.len / width;
+        const full = try fullPhases(self.next_position, s.full[0 .. n * pairs]);
+        const sliding = try sliding_rope.precompute(self.next_position, s.sliding[0 .. n * pairs]);
         for (&self.model.layers, &self.states) |*layer, *state| {
-            try ops.rmsNorm(&s.hidden, &s.branch, width, layer.attn_norm);
-            switch (layer.op) {
-                .conv => |*conv| {
-                    s.work = .{ .conv = undefined };
-                    const c = &s.work.conv;
-                    try conv.input.project(self.exec, &s.branch, &c.bcx);
-                    try state.conv.glu(&c.bcx, &c.y);
-                    try conv.output.project(self.exec, &c.y, &s.branch);
-                },
-                .attention => |*a| try self.attend(a, &state.attention, if (a.window == null) full else sliding),
-            }
-            try s.residual(layer.post_attention_norm);
-
-            try ops.rmsNorm(&s.hidden, &s.branch, width, layer.ffn_norm);
-            s.work = .{ .ffn = undefined };
-            const f = &s.work.ffn;
-            try layer.ffn_up.project(self.exec, &s.branch, &f.up);
-            try layer.ffn_gate.project(self.exec, &s.branch, &f.gate);
-            for (&f.up, f.gate) |*up, gate| {
-                up.* *= try ops.silu(gate);
-                if (!std.math.isFinite(up.*)) return error.NonFinite;
-            }
-            try layer.ffn_down.project(self.exec, &f.up, &s.branch);
-            try s.residual(layer.post_ffw_norm);
+            const window = switch (layer.op) {
+                .attention => |*a| a.window,
+                .conv => null,
+            };
+            try s.graph.runLayer(self.exec, hidden, layer, state, if (window == null) full_rope else sliding_rope, if (window == null) full else sliding, window);
         }
-        self.next_position += 1;
-    }
-
-    fn attend(self: *Session, a: *const Attention, cache: *ops.KVCache, table: ops.Rope.Table) Error!void {
-        @setFloatMode(.strict);
-        const s = self.scratch;
-        s.work = .{ .attention = undefined };
-        const w = &s.work.attention;
-        try a.q.project(self.exec, &s.branch, &w.q);
-        try a.k.project(self.exec, &s.branch, &w.k);
-        try a.v.project(self.exec, &s.branch, &w.v);
-        try ops.rmsNorm(&w.q, &w.q, head_dim, a.q_norm);
-        try ops.rmsNorm(&w.k, &w.k, head_dim, a.k_norm);
-        const rope = if (a.window == null) full_rope else sliding_rope;
-        const position = self.next_position;
-        for (0..heads) |i| try rope.apply(w.q[i * head_dim ..][0..head_dim], position, table);
-        for (0..kv_heads) |i| try rope.apply(w.k[i * head_dim ..][0..head_dim], position, table);
-        if (try cache.append(&w.k, &w.v) != position) return error.PositionUnavailable;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-        try cache.attention(&w.q, position, scale, a.window, &w.scores, &w.attended);
-        try a.gate.project(self.exec, &s.branch, &w.gate);
-        for (w.gate, 0..) |gate, i| {
-            const multiplier = try ops.sigmoid(gate);
-            for (w.attended[i * head_dim ..][0..head_dim]) |*value| value.* *= multiplier;
-        }
-        try a.output.project(self.exec, &w.attended, &s.branch);
+        self.next_position += n;
     }
 };
