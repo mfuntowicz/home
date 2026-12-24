@@ -1431,16 +1431,47 @@ fn nextSourcePort(self: *Service) u16 {
     return @intCast(1_024 + (@as(u32, value) % span));
 }
 
+const edns_option_cookie: u16 = 10;
+const edns_option_padding: u16 = 12;
+
 fn cacheOptionsFromMessage(msg: *const wire.Message) cache.Options {
     if (msg.edns) |edns| {
-        const fingerprint = hashBytes(1469598103934665603, edns.options);
+        var fingerprint: u64 = 1469598103934665603;
+        var unmodeled = false;
+        var pos: usize = 0;
+        while (pos < edns.options.len) {
+            if (edns.options.len - pos < 4) {
+                unmodeled = true;
+                break;
+            }
+            const code: u16 = (@as(u16, edns.options[pos]) << 8) | edns.options[pos + 1];
+            const value_len: usize = (@as(usize, edns.options[pos + 2]) << 8) | edns.options[pos + 3];
+            const tlv_end = pos + 4 + value_len;
+            if (tlv_end > edns.options.len) {
+                unmodeled = true;
+                break;
+            }
+            switch (code) {
+                // RFC 7873 COOKIE and RFC 8467 PADDING are hop-by-hop between
+                // the stub and dnsd; they do not affect the upstream answer.
+                // Strip them from the shared cache/coalescing identity.
+                edns_option_cookie, edns_option_padding => {},
+                else => {
+                    // ECS (code 8) and every unknown option can change the
+                    // upstream answer or dnsd cannot prove it is hop-by-hop.
+                    fingerprint = hashBytes(fingerprint, edns.options[pos..tlv_end]);
+                    unmodeled = true;
+                },
+            }
+            pos = tlv_end;
+        }
         return .{
             .edns_present = true,
             .dnssec_ok = edns.doBit(),
             .edns_version = edns.version,
             .edns_udp_size = edns.udp_payload_size,
             .option_fingerprint = fingerprint,
-            .unmodeled = edns.options.len != 0,
+            .unmodeled = unmodeled,
         };
     }
     return .{};

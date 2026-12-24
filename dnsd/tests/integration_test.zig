@@ -1591,6 +1591,185 @@ test "CLI validate and explain route paths stay read-only and fail closed" {
     try testing.expectEqual(@as(usize, 0), env.cluster.totalPackets());
 }
 
+fn appendEdnsOption(out: []u8, pos: *usize, code: u16, value: []const u8) !void {
+    if (out.len - pos.* < 4 + value.len) return error.BufferTooSmall;
+    put16(out, pos.*, code);
+    put16(out, pos.* + 2, @intCast(value.len));
+    @memcpy(out[pos.* + 4 .. pos.* + 4 + value.len], value);
+    pos.* += 4 + value.len;
+}
+
+fn buildEdnsAQuery(out: []u8, id: u16, qname: []const u8, options: []const u8) !usize {
+    var len = try harness.buildQuery(out, id, .a, qname);
+    if (out.len - len < 11 + options.len) return error.BufferTooSmall;
+    put16(out, 10, 1); // ARCOUNT: one OPT record
+    out[len] = 0; // root owner name
+    len += 1;
+    put16(out, len, 41); // OPT
+    put16(out, len + 2, 1232); // requester UDP payload size
+    put32(out, len + 4, 0);
+    put16(out, len + 8, @intCast(options.len));
+    len += 10;
+    @memcpy(out[len .. len + options.len], options);
+    return len + options.len;
+}
+
+fn skipQueryName(message: []const u8, pos: usize) !usize {
+    var i = pos;
+    while (i < message.len) {
+        const len = message[i];
+        if (len == 0) return i + 1;
+        if (len & 0xc0 == 0xc0) {
+            if (message.len - i < 2) return error.TruncatedQuery;
+            return i + 2;
+        }
+        if (len & 0xc0 != 0) return error.InvalidQuery;
+        const next = i + 1 + len;
+        if (next > message.len) return error.TruncatedQuery;
+        i = next;
+    }
+    return error.TruncatedQuery;
+}
+
+fn queryOptRdataLen(message: []const u8) !?usize {
+    if (message.len < 12) return error.TruncatedQuery;
+    const qdcount = get16(message, 4);
+    const arcount = get16(message, 10);
+    var pos: usize = 12;
+    for (0..qdcount) |_| {
+        pos = try skipQueryName(message, pos);
+        if (message.len - pos < 4) return error.TruncatedQuery;
+        pos += 4;
+    }
+    for (0..arcount) |_| {
+        pos = try skipQueryName(message, pos);
+        if (message.len - pos < 10) return error.TruncatedQuery;
+        const rtype = get16(message, pos);
+        const rdlen = get16(message, pos + 8);
+        pos += 10;
+        if (rdlen > message.len - pos) return error.TruncatedQuery;
+        if (rtype == 41) return rdlen;
+        pos += rdlen;
+    }
+    return null;
+}
+
+fn submitRawEdns(env: *TestEnv, id: u16, wire: []const u8) !server.SubmitStatus {
+    return env.driver.submit(.{
+        .listener_id = viewListener(harness.view_home),
+        .source = viewSource(harness.view_home),
+        .source_port = 53_000 + id,
+        .transport = .udp,
+        .client_tag = id,
+        .wire = wire,
+    });
+}
+
+test "EDNS cookie and padding are hop-by-hop cache keys; ECS and unknown options stay unshareable" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    var query_buf: [512]u8 = undefined;
+    var options_buf: [128]u8 = undefined;
+
+    const cookie1 = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    const cookie2 = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02 };
+    const padding1 = [_]u8{ 0, 0, 0, 0 };
+    const padding2 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    var opt1_len: usize = 0;
+    try appendEdnsOption(&options_buf, &opt1_len, 10, &cookie1);
+    try appendEdnsOption(&options_buf, &opt1_len, 12, &padding1);
+    const q1_len = try buildEdnsAQuery(&query_buf, 0x1001, "www.example.com.", options_buf[0..opt1_len]);
+    var q1: [512]u8 = undefined;
+    @memcpy(q1[0..q1_len], query_buf[0..q1_len]);
+    try testing.expectEqual(server.SubmitStatus.replied, try submitRawEdns(env, 0x1001, q1[0..q1_len]));
+    var first = try env.pop();
+    defer first.deinit();
+    try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&first));
+    try testing.expect(!first.meta.explanation.cached);
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    try testing.expectEqual(@as(?usize, 0), try queryOptRdataLen(env.cluster.public.packetAt(0).?.payload()));
+
+    var opt2_len: usize = 0;
+    try appendEdnsOption(&options_buf, &opt2_len, 10, &cookie2);
+    try appendEdnsOption(&options_buf, &opt2_len, 12, &padding2);
+    const q2_len = try buildEdnsAQuery(&query_buf, 0x1002, "WWW.Example.COM.", options_buf[0..opt2_len]);
+    var q2: [512]u8 = undefined;
+    @memcpy(q2[0..q2_len], query_buf[0..q2_len]);
+    try testing.expectEqual(server.SubmitStatus.replied, try submitRawEdns(env, 0x1002, q2[0..q2_len]));
+    var second = try env.pop();
+    defer second.deinit();
+    try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&second));
+    try testing.expect(second.meta.explanation.cached);
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+
+    // A second distinct public query with different cookies must coalesce
+    // while the first upstream exchange is pending.
+    env.clearPackets();
+    env.transport.hold_next = true;
+    var opt3_len: usize = 0;
+    try appendEdnsOption(&options_buf, &opt3_len, 10, &cookie1);
+    const c1_len = try buildEdnsAQuery(&query_buf, 0x1003, "coalesce.example.com.", options_buf[0..opt3_len]);
+    var c1: [512]u8 = undefined;
+    @memcpy(c1[0..c1_len], query_buf[0..c1_len]);
+    try testing.expectEqual(server.SubmitStatus.pending, try submitRawEdns(env, 0x1003, c1[0..c1_len]));
+    var opt4_len: usize = 0;
+    try appendEdnsOption(&options_buf, &opt4_len, 10, &cookie2);
+    try appendEdnsOption(&options_buf, &opt4_len, 12, &padding2);
+    const c2_len = try buildEdnsAQuery(&query_buf, 0x1004, "Coalesce.Example.Com.", options_buf[0..opt4_len]);
+    var c2: [512]u8 = undefined;
+    @memcpy(c2[0..c2_len], query_buf[0..c2_len]);
+    try testing.expectEqual(server.SubmitStatus.pending, try submitRawEdns(env, 0x1004, c2[0..c2_len]));
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    try env.deliverPending();
+    var c_reply1 = try env.pop();
+    defer c_reply1.deinit();
+    var c_reply2 = try env.pop();
+    defer c_reply2.deinit();
+    try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&c_reply1));
+    try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&c_reply2));
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+
+    // ECS (code 8) and an unknown option remain unmodeled: no cache hit and no
+    // upstream coalescing. Hop-by-hop options are still stripped upstream.
+    env.clearPackets();
+    const ecs = [_]u8{ 0, 1, 0, 24, 192, 168, 10, 0 }; // family 1, source/scope prefix, IPv4
+    var opt5_len: usize = 0;
+    try appendEdnsOption(&options_buf, &opt5_len, 8, &ecs);
+    const e1_len = try buildEdnsAQuery(&query_buf, 0x1005, "ecs.example.com.", options_buf[0..opt5_len]);
+    var e1: [512]u8 = undefined;
+    @memcpy(e1[0..e1_len], query_buf[0..e1_len]);
+    try testing.expectEqual(server.SubmitStatus.replied, try submitRawEdns(env, 0x1005, e1[0..e1_len]));
+    var ecs_reply1 = try env.pop();
+    defer ecs_reply1.deinit();
+    const e2_len = try buildEdnsAQuery(&query_buf, 0x1006, "ecs.example.com.", options_buf[0..opt5_len]);
+    var e2: [512]u8 = undefined;
+    @memcpy(e2[0..e2_len], query_buf[0..e2_len]);
+    try testing.expectEqual(server.SubmitStatus.replied, try submitRawEdns(env, 0x1006, e2[0..e2_len]));
+    var ecs_reply2 = try env.pop();
+    defer ecs_reply2.deinit();
+    try testing.expect(!ecs_reply2.meta.explanation.cached);
+    try testing.expectEqual(@as(usize, 2), env.cluster.public.packetCount());
+    try testing.expectEqual(@as(?usize, 0), try queryOptRdataLen(env.cluster.public.packetAt(0).?.payload()));
+
+    var opt6_len: usize = 0;
+    try appendEdnsOption(&options_buf, &opt6_len, 65001, &.{ 1, 2, 3, 4 });
+    const unk1_len = try buildEdnsAQuery(&query_buf, 0x1007, "unknown.example.com.", options_buf[0..opt6_len]);
+    var unk1: [512]u8 = undefined;
+    @memcpy(unk1[0..unk1_len], query_buf[0..unk1_len]);
+    try testing.expectEqual(server.SubmitStatus.replied, try submitRawEdns(env, 0x1007, unk1[0..unk1_len]));
+    var unk_reply1 = try env.pop();
+    defer unk_reply1.deinit();
+    const unk2_len = try buildEdnsAQuery(&query_buf, 0x1008, "unknown.example.com.", options_buf[0..opt6_len]);
+    var unk2: [512]u8 = undefined;
+    @memcpy(unk2[0..unk2_len], query_buf[0..unk2_len]);
+    try testing.expectEqual(server.SubmitStatus.replied, try submitRawEdns(env, 0x1008, unk2[0..unk2_len]));
+    var unk_reply2 = try env.pop();
+    defer unk_reply2.deinit();
+    try testing.expect(!unk_reply2.meta.explanation.cached);
+    try testing.expectEqual(@as(usize, 4), env.cluster.public.packetCount());
+}
+
 test "F01 WAN outage leaves router names available and recovery needs no restart" {
     const env = try TestEnv.create(testing.allocator, &.{});
     defer env.destroy();
