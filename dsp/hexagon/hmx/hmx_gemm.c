@@ -936,20 +936,79 @@ uint32_t home_hvx_attention_init_locked(home_hvx_attention *j, const void *query
     return max_word(peak) < 0x7f800000u ? HOME_HMX_ISSUED : HOME_HMX_NONFINITE;
 }
 
+static int attention_read(home_hvx_bank *bank, uint32_t generation) {
+    if (bank->owner != BANK_P_VISIBLE || bank->generation != generation) return 0;
+    bank->owner = BANK_PV;
+    return 1;
+}
+
+static void attention_hold(uint32_t start, uint32_t us, uint32_t *begin, uint32_t *end) {
+    const uint32_t t = clock_us();
+    *begin = t - start;
+    uint32_t now;
+    do now = clock_us(); while (now - t < us);
+    *end = now - start;
+}
+
+/* The attempted read is made with logits still in P. Hold the writer
+ * before converting them to weights, not after publishing the weights. */
+static uint32_t attention_hold_writer(home_hvx_pipe *pipe, home_hvx_bank *bank,
+                                      const home_hvx_events *e) {
+    if (attention_read(bank, e->generation)) return HOME_HMX_BAD_LAYOUT;
+    pipe->reply->semantic.timeline.read_blocked = ++pipe->ordinal;
+    home_hvx_measured *m = &pipe->reply->measured;
+    attention_hold(pipe->start_us, pipe->write_us, &m->write_begin, &m->write_end);
+    return HOME_HMX_ISSUED;
+}
+
+/* The last group still owns V and P. Requesting the next generation here
+ * exercises the actual prefetch interlock. A stop forbids new tiles but
+ * cannot retire this pending reader or the other bank's DMA. */
+static uint32_t attention_begin_pv(home_hvx_pipe *pipe, unsigned index, unsigned kv) {
+    home_hvx_timeline *line = &pipe->reply->semantic.timeline;
+    home_hvx_events *e = &line->tiles[index];
+    home_hvx_bank *bank = &pipe->banks[e->bank];
+    hmx_syncht();
+    bank->owner = BANK_P_VISIBLE;
+    e->groups[kv].p_visible = ++pipe->ordinal;
+    if (!index && kv == 3 && pipe->read_us) {
+        if (home_hvx_claim(bank, e->generation + 1)) return HOME_HMX_BAD_LAYOUT;
+        line->reuse_blocked = ++pipe->ordinal;
+        if (pipe->stop) {
+            pipe->stopped = pipe->stop == 1 ? HOME_HVX_PIPE_CANCELLED : HOME_HVX_PIPE_RELEASE;
+            line->stop = ++pipe->ordinal;
+        }
+        home_hvx_measured *m = &pipe->reply->measured;
+        attention_hold(pipe->start_us, pipe->read_us, &m->read_begin, &m->read_end);
+    }
+    if (!attention_read(bank, e->generation)) return HOME_HMX_BAD_LAYOUT;
+    e->groups[kv].read = ++pipe->ordinal;
+    return HOME_HMX_ISSUED;
+}
+
 /* One grouped QK and PV reduction. Load each 128-lane key once for four
  * heads; each V vector likewise feeds four accumulators. The set-bit
  * traversal never evaluates a masked score, including on boundary tiles. */
-static __attribute__((target("hvx-ieee-fp")))
+static inline __attribute__((always_inline, target("hvx-ieee-fp")))
 uint32_t attention_group(home_hvx_attention *j, unsigned base, unsigned kv,
-                         uint32_t mask, home_hvx_trace *trace) {
+                         uint32_t mask, home_hvx_trace *trace, home_hvx_pipe *pipe, unsigned index) {
+    home_hvx_events *e = pipe ? &pipe->reply->semantic.timeline.tiles[index] : NULL;
+    home_hvx_stage *stage = pipe ? &pipe->reply->semantic.stages[index] : NULL;
+    home_hvx_bank *bank = pipe ? &pipe->banks[e->bank] : NULL;
+    const home_hvx_panel *panel = bank ? bank->panel : &j->panel;
+    home_hvx_poll *poll = pipe && !kv && index + 1 < pipe->count ?
+        &pipe->reply->measured.polls[index] : NULL;
     const hmx_vec *q = (const hmx_vec *)(j->query + base * 128);
     hmx_vec *out = (hmx_vec *)(j->out + base * 128);
     hmx_vec *dot = (hmx_vec *)j->dot;
-    float *scores = j->prob + base * 32;
+    float *scores = (bank ? bank->prob : j->prob) + base * 32;
     float peak[4], correction[4];
     for (uint32_t bits = mask; bits; bits &= bits - 1) {
         const unsigned i = __builtin_ctz(bits);
-        const hmx_vec *k = (const hmx_vec *)j->k[i][kv];
+        /* Memory clobbers bracket the first key load and all four scaled,
+         * extracted, checked and stored dots, never just the issue loop. */
+        if (poll && bits == mask) poll->before = home_hvx_dm_state();
+        const hmx_vec *k = (const hmx_vec *)panel->k[i][kv];
         const HVX_Vector k0 = k[0], k1 = k[1], k2 = k[2], k3 = k[3];
 #pragma clang loop unroll(full)
         for (unsigned h = 0; h < 4; ++h) {
@@ -971,8 +1030,19 @@ uint32_t attention_group(home_hvx_attention *j, unsigned base, unsigned kv,
             if (bits == mask || score.value > peak[h]) peak[h] = score.value;
         }
         trace->hvx_dots += 4;
+        if (pipe && !kv && bits == mask) {
+            if (poll) {
+                poll->after = home_hvx_dm_state();
+                poll->dots = 4;
+            }
+            e->first_four = ++pipe->ordinal;
+        }
     }
 
+    if (pipe && !index && kv == 3 && pipe->write_us) {
+        const uint32_t status = attention_hold_writer(pipe, bank, e);
+        if (status) return status;
+    }
     for (unsigned h = 0; h < 4; ++h) {
         const unsigned head = base + h;
         float mass = j->mass[head], maximum = peak[h];
@@ -990,15 +1060,23 @@ uint32_t attention_group(home_hvx_attention *j, unsigned base, unsigned kv,
             }
         }
         for (uint32_t bits = mask; bits; bits &= bits - 1) {
-            const unsigned index = h * 32 + __builtin_ctz(bits);
-            const float weight = attention_exp(scores[index] - maximum);
-            scores[index] = weight;
+            const unsigned lane = h * 32 + __builtin_ctz(bits);
+            const float weight = attention_exp(scores[lane] - maximum);
+            if (stage && !kv && !h) {
+                stage->logits[lane] = scores[lane];
+                stage->weights[lane] = weight;
+            }
+            scores[lane] = weight;
             mass += weight;
         }
         j->mass[head] = mass;
         j->maximum[head] = maximum;
     }
 
+    if (pipe) {
+        const uint32_t status = attention_begin_pv(pipe, index, kv);
+        if (status) return status;
+    }
     for (unsigned chunk = 0; chunk < 4; ++chunk) {
         HVX_Vector sum[4];
 #pragma clang loop unroll(full)
@@ -1007,15 +1085,26 @@ uint32_t attention_group(home_hvx_attention *j, unsigned base, unsigned kv,
                 attention_mul(out[h * 4 + chunk], attention_splat(correction[h]));
         for (uint32_t bits = mask; bits; bits &= bits - 1) {
             const unsigned i = __builtin_ctz(bits);
-            const HVX_Vector v = ((const hmx_vec *)j->v[i][kv])[chunk];
+            const HVX_Vector v = ((const hmx_vec *)panel->v[i][kv])[chunk];
 #pragma clang loop unroll(full)
             for (unsigned h = 0; h < 4; ++h) {
-                const HVX_Vector w = attention_splat(scores[h * 32 + i]);
+                const float weight = scores[h * 32 + i];
+                if (stage && kv == 3 && h == 3 && chunk == 3 && bits == mask) {
+                    stage->v_read = ((fp_bits){.bits = Q6_R_vextract_VR(v, 124)}).value;
+                    stage->p_read = weight;
+                }
+                const HVX_Vector w = attention_splat(weight);
                 sum[h] = attention_add(sum[h], attention_mul(w, v));
             }
         }
 #pragma clang loop unroll(full)
         for (unsigned h = 0; h < 4; ++h) out[h * 4 + chunk] = sum[h];
+    }
+    if (pipe) {
+        hmx_syncht();
+        e->completed_heads |= 15u << base;
+        e->groups[kv].done = ++pipe->ordinal;
+        bank->owner = BANK_QK;
     }
     return HOME_HMX_ISSUED;
 }
@@ -1027,10 +1116,29 @@ uint32_t home_hvx_attention_tile_locked(home_hvx_attention *j, const home_hvx_ti
         const uint32_t mask = tile->masks[row];
         if (!mask) continue; /* carry this row intact across another row's tile */
         for (unsigned kv = 0; kv < 4; ++kv) {
-            const uint32_t status = attention_group(j, row * 16 + kv * 4, kv, mask, trace);
+            const uint32_t status = attention_group(j, row * 16 + kv * 4, kv, mask, trace, NULL, 0);
             if (status) return status;
         }
     }
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hvx_pipe_tile_locked(home_hvx_attention *j, home_hvx_pipe *pipe, unsigned index) {
+    home_hvx_trace *trace = &pipe->reply->base.trace;
+    home_hvx_events *e = &pipe->reply->semantic.timeline.tiles[index];
+    home_hvx_bank *bank = &pipe->banks[e->bank];
+    if (bank->owner != BANK_QK || e->generation != bank->generation) return HOME_HMX_BAD_LAYOUT;
+    e->compute = ++pipe->ordinal;
+    const uint32_t mask = trace->tiles[index].masks[0];
+    for (unsigned kv = 0; kv < 4; ++kv) {
+        const uint32_t status = attention_group(j, kv * 4, kv, mask, trace, pipe, index);
+        if (status) return status;
+    }
+    hmx_syncht();
+    if (e->completed_heads != 0xffffu) return HOME_HMX_BAD_LAYOUT;
+    e->fenced = ++pipe->ordinal;
+    bank->owner = BANK_FREE;
     return HOME_HMX_ISSUED;
 }
 
