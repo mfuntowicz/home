@@ -8,7 +8,7 @@ pub const block_size = 32;
 pub const group_size = 2048;
 pub const activation_zero_point: u8 = 128;
 pub const Format = enum { q4_0, q8_0 };
-pub const Error = error{ InvalidShape, InvalidStride, Truncated, NonFinite, InvalidScale, Unsupported };
+pub const Error = error{ InvalidShape, InvalidStride, Truncated, NonFinite, InvalidScale, ScaleUnderflow, Unsupported };
 
 pub const GgufMatrix = struct {
     format: Format,
@@ -225,6 +225,39 @@ test "Q8_0 decodes signed bytes in order with a negative half scale" {
     }, &out);
 }
 
+test "GGUF dequantization matches the pinned GGML reference" {
+    const Reference = struct {
+        ggml_revision: []const u8,
+        cases: [4]struct {
+            format: Format,
+            bytes: []const u8,
+            dequantized_f32: [block_size]f32,
+        },
+    };
+    var buf: [8 * 1024]u8 = undefined;
+    const json = try std.Io.Dir.cwd().readFile(testing.io, "tests/fixtures/ggml-quant-reference.json", &buf);
+    const reference = try std.json.parseFromSlice(Reference, testing.allocator, json, .{ .ignore_unknown_fields = true });
+    defer reference.deinit();
+    try testing.expectEqualStrings("8642541b255bfb5dc39cd351a178be09013a55d6", reference.value.ggml_revision);
+
+    // Pin the original generator stdout, including its command and source digests.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(json, &digest, .{});
+    try testing.expectEqualStrings("8a7e1efedc0bc11b9463cd531a7132d8b4c50acca68cb7252e3a8fc881099b96", &std.fmt.bytesToHex(digest, .lower));
+    for (&reference.value.cases) |*case| {
+        var out: [block_size]f32 = undefined;
+        try dequantize(.{
+            .format = case.format,
+            .bytes = case.bytes,
+            .rows = 1,
+            .k = block_size,
+            .stride_bytes = case.bytes.len,
+        }, &out, block_size);
+        // Compare all f32 bits, including the sign of zero.
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&case.dequantized_f32), std.mem.asBytes(&out));
+    }
+}
+
 test "GGUF accepts strided rows and zero scales without touching guards" {
     for (formats) |format| {
         const size: usize = if (format == .q4_0) 18 else 34;
@@ -340,6 +373,28 @@ test "W8A8 zero groups have zero scales and contribute zero" {
         .w_scales = &.{sw},
     }, &out, 1);
     try testing.expectEqual(@as(f32, 0), out[0]);
+}
+
+// In units of the smallest f32 subnormal, 63 is the last peak for which
+// peak / 127 rounds to zero. Rejection must preserve live and padding codes.
+test "A8 rejects automatic scale underflow without writing codes" {
+    const sentinel = [_]u8{ 73, 74, 75, 76 };
+    for ([_]u32{ 1, 63 }) |bits| {
+        const tiny: f32 = @bitCast(bits);
+        var codes = sentinel;
+        try testing.expectError(error.ScaleUnderflow, quantizeActivations(&.{ tiny, 0, -tiny }, null, &codes));
+        try testing.expectEqualSlices(u8, &sentinel, &codes);
+    }
+}
+
+test "W8 rejects automatic scale underflow without writing codes" {
+    const sentinel = [_]i8{ -73, -74, -75, -76 };
+    for ([_]u32{ 1, 63 }) |bits| {
+        const tiny: f32 = @bitCast(bits);
+        var codes = sentinel;
+        try testing.expectError(error.ScaleUnderflow, quantizeWeights(&.{ tiny, 0, -tiny }, null, &codes));
+        try testing.expectEqualSlices(i8, &sentinel, &codes);
+    }
 }
 
 test "W8A8 rejects nonfinite samples and invalid calibration scales" {
