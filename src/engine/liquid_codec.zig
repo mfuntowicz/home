@@ -557,8 +557,6 @@ const Scratch = struct {
             hidden: [frame_stack * width]f32,
             phases: [frame_stack * (head_dim / 2)]ops.Rope.Phase,
             graph: kernels.CausalBatch(spec, frame_stack, spec.ffn_width, window),
-            codes: [fsq_width]f32,
-            projected: [quant_width]f32,
         },
         transforms: [frame_stack]Transform,
     },
@@ -638,14 +636,17 @@ pub const Session = struct {
         const scratch = &self.storage.scratch;
         scratch.work = .{ .decoder = undefined };
         const s = &scratch.work.decoder;
-        try gather(self.model.codebook, codes, &s.codes);
+        // The residual branch is idle until the stack enters its first layer.
+        const fsq = s.graph.branch[0..fsq_width];
+        const projected = s.graph.branch[fsq_width..][0..quant_width];
+        try gather(self.model.codebook, codes, fsq);
         errdefer {
             self.reset();
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(pcm));
         }
         const batch = &s.graph.batch;
-        try self.model.quant_proj.forward(batch, self.exec, 1, &s.codes, &s.projected);
-        try self.model.input.forward(batch, self.exec, 1, &s.projected, s.hidden[0..width]);
+        try self.model.quant_proj.forward(batch, self.exec, 1, fsq, projected);
+        try self.model.input.forward(batch, self.exec, 1, projected, s.hidden[0..width]);
         // Repeat the projected input, not the decoder output. The stack is
         // one causal tile; only the overlap-add synthesis must stream out.
         for (1..frame_stack) |i| @memcpy(s.hidden[i * width ..][0..width], s.hidden[0..width]);
@@ -654,8 +655,8 @@ pub const Session = struct {
         for (&self.model.layers, &self.states) |*layer, *state| {
             try s.graph.runLayer(self.exec, &s.hidden, layer, state, rope, table, window);
         }
-        try ops.rmsNorm(&s.hidden, &s.graph.branch, width, self.model.output_norm);
-        try self.model.output.forward(batch, self.exec, frame_stack, &s.graph.branch, &scratch.polar);
+        try ops.rmsNorm(&s.hidden, &s.hidden, width, self.model.output_norm);
+        try self.model.output.forward(batch, self.exec, frame_stack, &s.hidden, &scratch.polar);
         scratch.work = .{ .transforms = undefined };
         const written = try self.storage.synthesis.decode(self.exec, &self.model.tables, &scratch.work.transforms, &scratch.polar, base, pcm);
         if (self.exec.cancel) |cancel| try cancel.check();
@@ -682,7 +683,10 @@ const Complex = struct { re: f32, im: f32 };
 const Tables = struct {
     const V = @Vector(4, f32);
 
-    roots: [n_fft]Complex,
+    // Consecutive twiddles per radix-two level, from 5 through 640.
+    // Separate components avoid strided gathers in each butterfly.
+    root_re: [n_fft - 5]f32,
+    root_im: [n_fft - 5]f32,
     hann: [n_fft]f32,
     // The non-DC outputs of a radix-five leaf occupy one NEON vector.
     leaf: [4]struct { re: V, im: V },
@@ -694,7 +698,8 @@ const Tables = struct {
     fn init() Tables {
         @setFloatMode(.strict);
         var result: Tables = undefined;
-        for (&result.roots, &result.hann, 0..) |*root, *w, i| {
+        var roots: [n_fft]Complex = undefined;
+        for (&roots, &result.hann, 0..) |*root, *w, i| {
             // mtmd uses sinf/cosf on double-computed angles, including for
             // the periodic (denominator N, not N-1) synthesis window.
             const angle: f32 = @floatCast(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / n_fft);
@@ -703,9 +708,18 @@ const Tables = struct {
         }
         for (&result.leaf, 1..) |*row, i| {
             inline for (0..4) |lane| {
-                const root = result.roots[((lane + 1) * i % 5) * (n_fft / 5)];
+                const root = roots[((lane + 1) * i % 5) * (n_fft / 5)];
                 row.re[lane] = root.re;
                 row.im[lane] = root.im;
+            }
+        }
+        var half: usize = 5;
+        while (half < n_fft) : (half *= 2) {
+            const stride = n_fft / (2 * half);
+            for (0..half) |k| {
+                const root = roots[k * stride];
+                result.root_re[half - 5 + k] = root.re;
+                result.root_im[half - 5 + k] = root.im;
             }
         }
         for (&result.envelope, 1..) |*row, count| {
@@ -727,6 +741,22 @@ const Tables = struct {
         }
         return if (sum > 1e-8) sum else 1;
     }
+
+    const Block = struct {
+        re: V,
+        im: V,
+
+        inline fn load(x: *const [4]Complex) Block {
+            return .{
+                .re = .{ x[0].re, x[1].re, x[2].re, x[3].re },
+                .im = .{ x[0].im, x[1].im, x[2].im, x[3].im },
+            };
+        }
+
+        inline fn store(self: Block, dest: *[4]Complex) void {
+            inline for (0..4) |i| dest[i] = .{ .re = self.re[i], .im = self.im[i] };
+        }
+    };
 
     // 1280 = 5 * 2^8. Read even and odd bins by stride into disjoint halves
     // of the result, then combine in place. Each level applies its own scale.
@@ -755,10 +785,30 @@ const Tables = struct {
         const half = n / 2;
         self.ifft(half, input, out[0..half]);
         self.ifft(half, input[stride..], out[half..]);
-        for (0..half) |k| {
+        const scale: V = @splat(0.5);
+        var k: usize = 0;
+        while (half - k >= 4) : (k += 4) {
+            const a = out[k..][0..4];
+            const b = out[k + half ..][0..4];
+            const even = Block.load(a);
+            const odd = Block.load(b);
+            const wr: V = self.root_re[half - 5 + k ..][0..4].*;
+            const wi: V = self.root_im[half - 5 + k ..][0..4].*;
+            const plus: Block = .{
+                .re = scale * (even.re + wr * odd.re - wi * odd.im),
+                .im = scale * (even.im + wr * odd.im + wi * odd.re),
+            };
+            const minus: Block = .{
+                .re = scale * (even.re - wr * odd.re + wi * odd.im),
+                .im = scale * (even.im - wr * odd.im - wi * odd.re),
+            };
+            plus.store(a);
+            minus.store(b);
+        }
+        while (k < half) : (k += 1) {
             const even = out[k];
             const odd = out[k + half];
-            const w = self.roots[k * stride];
+            const w: Complex = .{ .re = self.root_re[half - 5 + k], .im = self.root_im[half - 5 + k] };
             out[k] = .{
                 .re = 0.5 * (even.re + w.re * odd.re - w.im * odd.im),
                 .im = 0.5 * (even.im + w.re * odd.im + w.im * odd.re),
@@ -841,22 +891,23 @@ const Synthesis = struct {
         // and infinities sort above finite values after stripping the sign.
         const Bits = @Vector(4, u32);
         var peak: Bits = @splat(0);
-        var i: usize = 0;
-        while (i < n_fft) : (i += 4) {
-            const x = fft.signal[i..][0..4];
-            const re = V{ x[0].re, x[1].re, x[2].re, x[3].re };
-            const im = V{ x[0].im, x[1].im, x[2].im, x[3].im };
-            const w: V = tables.hann[i..][0..4].*;
-            var sample = re * w;
-            // Old tap i is consumed before i+hop writes it.
-            if (i < self.overlap.len) sample += @as(V, self.overlap[i..][0..4].*);
-            if (i >= hop_size) {
-                self.overlap[i - hop_size ..][0..4].* = sample;
-            } else if (i >= skip) {
-                sample /= @as(V, envelope[i..][0..4].*);
-                output[i - skip ..][0..4].* = sample;
+        // Each hop has a fixed source and destination. Advancing oldest
+        // first consumes an overlap row before the next hop replaces it.
+        inline for (0..n_fft / hop_size) |hop| {
+            var j: usize = 0;
+            while (j < hop_size) : (j += 4) {
+                const i = hop * hop_size + j;
+                const x = Tables.Block.load(fft.signal[i..][0..4]);
+                var sample = x.re * @as(V, tables.hann[i..][0..4].*);
+                if (hop + 1 < n_fft / hop_size) sample += @as(V, self.overlap[i..][0..4].*);
+                if (hop != 0) {
+                    self.overlap[i - hop_size ..][0..4].* = sample;
+                } else if (j >= skip) {
+                    sample /= @as(V, envelope[j..][0..4].*);
+                    output[j - skip ..][0..4].* = sample;
+                }
+                peak = @max(peak, @as(Bits, @bitCast(@abs(sample))), @as(Bits, @bitCast(@abs(x.im))));
             }
-            peak = @max(peak, @as(Bits, @bitCast(@abs(sample))), @as(Bits, @bitCast(@abs(im))));
         }
         if (@reduce(.Max, peak) >= 0x7f800000) return error.NonFinite;
         return hop_size - skip;

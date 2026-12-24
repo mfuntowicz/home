@@ -2,6 +2,7 @@
 //! Each result borrows just the written prefix of the caller's output buffer.
 //! Discard output on error; the stream can retry the same chunk unchanged.
 const std = @import("std");
+const ops = @import("ops.zig");
 const disjoint = @import("quant.zig").disjoint;
 
 pub const sample_rate_hz = 16_000;
@@ -100,12 +101,16 @@ pub const Tables = struct {
         return result;
     }
 
-    const Complex = @Vector(2, f64);
+    // Evaluate the even and odd real transforms together. Consecutive
+    // samples share a twiddle; both lanes keep the original f64 sum order.
+    const Pair = @Vector(2, f64);
+    const Complex = struct { re: Pair, im: Pair };
 
     inline fn twiddle(self: *const Tables, x: Complex, index: usize) Complex {
-        const re: Complex = @splat(self.cos[index]);
-        const im = Complex{ self.sin[index], -self.sin[index] };
-        return x * re + @shuffle(f64, x, undefined, @Vector(2, i32){ 1, 0 }) * im;
+        @setFloatMode(.strict);
+        const c: Pair = @splat(self.cos[index]);
+        const s: Pair = @splat(self.sin[index]);
+        return .{ .re = x.re * c + x.im * s, .im = x.im * c - x.re * s };
     }
 
     // 400 = 2^4 * 5^2. The strided radix-five leaves read directly from the
@@ -116,20 +121,21 @@ pub const Tables = struct {
         if (n == 5) {
             // All five frequencies share these conversions. Unroll the
             // roots too, so no remainder or table index depends on k.
-            var samples: [5]Complex = undefined;
-            var dc: f64 = 0;
+            var samples: [5]Pair = undefined;
+            var dc: Pair = @splat(0);
             inline for (0..5) |i| {
-                const x: f64 = input[i * stride];
-                samples[i] = @splat(x);
-                dc += x;
+                const x: @Vector(2, f32) = input[i * stride ..][0..2].*;
+                samples[i] = @floatCast(x);
+                dc += samples[i];
             }
-            out[0] = .{ dc, 0 };
+            out[0] = .{ .re = dc, .im = @splat(0) };
             inline for (1..5) |k| {
                 // The first sample has unit phase for every frequency.
-                var sum = Complex{ samples[0][0], 0 };
+                var sum: Complex = .{ .re = samples[0], .im = @splat(0) };
                 inline for (1..5) |i| {
                     const phase = ((k * i) % 5) * stride;
-                    sum += samples[i] * Complex{ self.cos[phase], -self.sin[phase] };
+                    sum.re += samples[i] * @as(Pair, @splat(self.cos[phase]));
+                    sum.im -= samples[i] * @as(Pair, @splat(self.sin[phase]));
                 }
                 out[k] = sum;
             }
@@ -140,7 +146,11 @@ pub const Tables = struct {
             for (&parts, 0..) |*part, i| self.fft(5, input[i * stride ..], part);
             for (out, 0..) |*bin, k| {
                 var sum = parts[0][k % 5];
-                inline for (1..5) |i| sum += self.twiddle(parts[i][k % 5], ((k * i) % n) * stride);
+                inline for (1..5) |i| {
+                    const x = self.twiddle(parts[i][k % 5], ((k * i) % n) * stride);
+                    sum.re += x.re;
+                    sum.im += x.im;
+                }
                 bin.* = sum;
             }
             return;
@@ -151,8 +161,8 @@ pub const Tables = struct {
         for (0..half) |k| {
             const even = out[k];
             const odd = self.twiddle(out[k + half], k * stride);
-            out[k] = even + odd;
-            out[k + half] = even - odd;
+            out[k] = .{ .re = even.re + odd.re, .im = even.im + odd.im };
+            out[k + half] = .{ .re = even.re - odd.re, .im = even.im - odd.im };
         }
     }
 
@@ -161,20 +171,21 @@ pub const Tables = struct {
     fn powerSpectrum(self: *const Tables, signal: *const [window_size]f32, power: *[spectrum_bins]f32) Error!void {
         @setFloatMode(.strict);
         const half = window_size / 2;
-        var even: [half]Complex = undefined;
-        var odd: [half]Complex = undefined;
-        self.fft(half, signal, &even);
-        self.fft(half, signal[1..], &odd);
+        var parts: [half]Complex = undefined;
+        self.fft(half, signal, &parts);
         // Only the DC butterfly needs both outputs (DC and Nyquist).
-        const dc = self.twiddle(odd[0], 0);
-        power[0] = try squaredMagnitude(even[0] + dc);
-        power[half] = try squaredMagnitude(even[0] - dc);
-        for (1..half) |k| power[k] = try squaredMagnitude(even[k] + self.twiddle(odd[k], k));
+        power[0] = try squaredMagnitude(parts[0].re[0] + parts[0].re[1], 0);
+        power[half] = try squaredMagnitude(parts[0].re[0] - parts[0].re[1], 0);
+        for (parts[1..], 1..) |x, k| {
+            const re = x.re[1] * self.cos[k] + x.im[1] * self.sin[k];
+            const im = x.im[1] * self.cos[k] - x.re[1] * self.sin[k];
+            power[k] = try squaredMagnitude(x.re[0] + re, x.im[0] + im);
+        }
     }
 
-    inline fn squaredMagnitude(value: Complex) Error!f32 {
+    inline fn squaredMagnitude(re: f64, im: f64) Error!f32 {
         @setFloatMode(.strict);
-        const squared = value[0] * value[0] + value[1] * value[1];
+        const squared = re * re + im * im;
         if (!(squared <= std.math.floatMax(f32))) return error.NonFinite;
         return @floatCast(squared);
     }
@@ -182,20 +193,30 @@ pub const Tables = struct {
     fn writeFrame(self: *const Tables, prefix: []const f32, suffix: []const f32, column: []f32, stride: usize) Error!void {
         @setFloatMode(.strict);
         var signal: [window_size]f32 = undefined;
-        var used: usize = 0;
-        for ([_][]const f32{ prefix, suffix }) |part| {
-            const dest = signal[used..][0..part.len];
-            for (dest, part, self.hann[used..][0..part.len]) |*y, sample, w| y.* = sample * w;
-            used += part.len;
+        if (suffix.len == window_size) {
+            // The common case is a complete, contiguous window in this chunk.
+            const V = @Vector(4, f32);
+            var i: usize = 0;
+            while (i < window_size) : (i += 4) {
+                signal[i..][0..4].* = @as(V, suffix[i..][0..4].*) * @as(V, self.hann[i..][0..4].*);
+            }
+        } else {
+            var used: usize = 0;
+            for ([_][]const f32{ prefix, suffix }) |part| {
+                const dest = signal[used..][0..part.len];
+                for (dest, part, self.hann[used..][0..part.len]) |*y, sample, w| y.* = sample * w;
+                used += part.len;
+            }
+            @memset(signal[used..], 0);
         }
-        @memset(signal[used..], 0);
         var power: [spectrum_bins]f32 = undefined;
         try self.powerSpectrum(&signal, &power);
         for (self.filters, 0..) |filter, m| {
             const weights = self.weights[filter.offset..][0..filter.len];
             const bins = power[filter.first..][0..filter.len];
-            var energy: f32 = 0;
-            for (weights, bins) |w, p| energy += w * p;
+            // Every Slaney triangle has at least one interior bin.
+            var energy = weights[0] * bins[0];
+            for (weights[1..], bins[1..]) |w, p| energy += w * p;
             if (!std.math.isFinite(energy)) return error.NonFinite;
             const log_energy: f32 = if (energy <= 1e-12) -12 else @log10(energy);
             column[m * stride] = (log_energy + 4) / 4;
@@ -257,7 +278,7 @@ pub const Stream = struct {
             if (samples.len != 0) try disjoint(values, std.mem.sliceAsBytes(samples));
         }
         if (samples.len != 0) try disjoint(&self.cache, std.mem.sliceAsBytes(samples));
-        for (samples) |sample| if (!std.math.isFinite(sample)) return error.NonFinite;
+        ops.checkFinite(samples) catch return error.NonFinite;
 
         // Treat cache and input as one logical slice. The next frame begins
         // exactly num_frames hops into the utterance, not at the last window end.

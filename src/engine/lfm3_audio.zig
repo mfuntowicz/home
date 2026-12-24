@@ -532,14 +532,25 @@ const Stage = struct {
             const depthwise = self.stage.pointwise != null;
             const bins = self.bins;
             const pad: [mel_bins]f32 = @splat(0);
-            for (begin..end) |channel| {
-                const base = if (depthwise) channel * spec.stride * bins else 0;
+            var channel = begin;
+            if (!depthwise) {
+                // Every filter sees the same three columns. Deinterleave
+                // each set of taps once for four independent accumulators.
                 var columns: [kernel_size][]const f32 = undefined;
-                inline for (self.input, 0..) |column, t| columns[t] = if (column) |x| x[base..] else &pad;
-                const area = kernel_size * kernel_size;
-                convolve(columns, self.stage.spatial.weight[channel * area ..][0..area], self.stage.spatial.bias[channel], self.spatial[channel * bins ..][0..bins]);
+                inline for (self.input, 0..) |column, t| columns[t] = column orelse &pad;
+                while (end - channel >= 4) : (channel += 4) self.convolve(4, columns, channel, null);
+                while (channel < end) : (channel += 1) self.convolve(1, columns, channel, null);
+            } else {
+                var peak: @Vector(4, u32) = @splat(0);
+                while (channel < end) : (channel += 1) {
+                    const base = channel * spec.stride * bins;
+                    var columns: [kernel_size][]const f32 = undefined;
+                    inline for (self.input, 0..) |column, t| columns[t] = if (column) |x| x[base..] else &pad;
+                    self.convolve(1, columns, channel, &peak);
+                }
+                if (@reduce(.Max, peak) >= 0x7f800000) return error.NonFinite;
+                return;
             }
-            if (depthwise) return checkFinite(self.spatial[begin * bins .. end * bins]);
             try self.activate(begin, end);
         }
 
@@ -548,14 +559,19 @@ const Stage = struct {
             if (self.next) |next| try next.spatialRows(begin, end);
         }
 
-        fn convolve(columns: [kernel_size][]const f32, kernel: *const [kernel_size * kernel_size]f32, bias: f32, row: []f32) void {
+        inline fn convolve(self: *Job, comptime rows: usize, columns: [kernel_size][]const f32, first: usize, peak: ?*@Vector(4, u32)) void {
             @setFloatMode(.strict);
             const V = @Vector(4, f32);
+            const area = kernel_size * kernel_size;
+            const kernel = self.stage.spatial.weight[first * area ..][0 .. rows * area];
+            const bias = self.stage.spatial.bias[first..][0..rows];
+            const bins = self.bins;
+            const out = self.spatial[first * bins ..][0 .. rows * bins];
             // Even/odd deinterleave gives the center and right taps. Carry
             // the previous odd lane for the left tap, initially zero padded.
             var previous: [kernel_size]V = @splat(@splat(0));
             var bin: usize = 0;
-            while (row.len - bin >= 4) : (bin += 4) {
+            while (bins - bin >= 4) : (bin += 4) {
                 var taps4: [kernel_size * kernel_size]V = undefined;
                 inline for (columns, 0..) |x, t| {
                     const a: V = x[2 * bin ..][0..4].*;
@@ -566,18 +582,30 @@ const Stage = struct {
                     taps4[6 + t] = odd;
                     previous[t] = odd;
                 }
-                var sum: V = @splat(0);
-                inline for (taps4, kernel) |x, w| sum += x * @as(V, @splat(w));
-                row[bin..][0..4].* = sum + @as(V, @splat(bias));
-            }
-            while (bin < row.len) : (bin += 1) {
-                var sum: f32 = 0;
-                for (0..kernel_size) |kf| {
-                    const shifted = spec.stride * bin + kf;
-                    if (shifted == 0) continue;
-                    inline for (columns, 0..) |x, t| sum += x[shifted - 1] * kernel[kernel_size * kf + t];
+                var sums: [rows]V = @splat(@splat(0));
+                inline for (taps4, 0..) |x, tap| {
+                    inline for (0..rows) |r| sums[r] += x * @as(V, @splat(kernel[r * area + tap]));
                 }
-                row[bin] = sum + bias;
+                inline for (0..rows) |r| {
+                    const y = sums[r] + @as(V, @splat(bias[r]));
+                    out[r * bins + bin ..][0..4].* = y;
+                    // SiLU checks its own inputs; depthwise rows instead
+                    // need to be checked before pointwise mixing.
+                    if (peak) |p| p.* = @max(p.*, @as(@Vector(4, u32), @bitCast(@abs(y))));
+                }
+            }
+            while (bin < bins) : (bin += 1) {
+                inline for (0..rows) |r| {
+                    var sum: f32 = 0;
+                    for (0..kernel_size) |kf| {
+                        const shifted = spec.stride * bin + kf;
+                        if (shifted == 0) continue;
+                        inline for (columns, 0..) |x, t| sum += x[shifted - 1] * kernel[r * area + kernel_size * kf + t];
+                    }
+                    const y = sum + bias[r];
+                    out[r * bins + bin] = y;
+                    if (peak) |p| p.*[0] = @max(p.*[0], @as(u32, @bitCast(@abs(y))));
+                }
             }
         }
 
@@ -842,20 +870,30 @@ comptime {
 }
 
 const ProjectorActivation = struct {
+    const grain = 512;
+
     values: []f32,
+    bias: *const [embedding_length]f32,
     invalid: std.atomic.Value(bool) = .init(false),
 
-    fn apply(exec: kernels.Execution, values: []f32) Error!void {
+    fn apply(exec: kernels.Execution, values: []f32, bias: *const [embedding_length]f32) Error!void {
+        comptime std.debug.assert(embedding_length % grain == 0);
+        var job: ProjectorActivation = .{ .values = values, .bias = bias };
         if (exec.pool) |pool| {
-            var job: ProjectorActivation = .{ .values = values };
-            try pool.run(values.len, 512, &job, tile, exec.cancel);
-            if (job.invalid.load(.monotonic)) return error.NonFinite;
-        } else try ops.geluArray(values);
+            try pool.run(values.len, grain, &job, tile, exec.cancel);
+        } else try workers.runSerial(values.len, grain, &job, tile, exec.cancel);
+        if (job.invalid.load(.monotonic)) return error.NonFinite;
     }
 
     fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
         const self: *ProjectorActivation = @ptrCast(@alignCast(raw));
-        ops.geluArray(self.values[begin..end]) catch self.invalid.store(true, .monotonic);
+        @setFloatMode(.strict);
+        // The entire tile is inside one row. GELU rejects nonfinite sums,
+        // so no separate serial bias pass or range reduction is needed.
+        const values = self.values[begin..end];
+        const bias = self.bias[begin % embedding_length ..][0..grain];
+        for (values, bias) |*x, b| x.* += b;
+        ops.geluArray(values) catch self.invalid.store(true, .monotonic);
     }
 };
 
@@ -1061,8 +1099,9 @@ pub const Session = struct {
         try ops.layerNorm(hidden, branch, width, norm.weight, norm.bias, spec.projector_eps);
         // The pre-encoder consumed the entire flat tile before the first layer.
         const projected = s.flat[0 .. n * embedding_length];
-        try self.model.projector_in.forward(batch, self.exec, n, branch, projected);
-        try ProjectorActivation.apply(self.exec, projected);
+        const input = self.model.projector_in;
+        try batch.project(self.exec, n, input.weight, branch, projected);
+        try ProjectorActivation.apply(self.exec, projected, input.bias[0..embedding_length]);
         try self.model.projector_out.forward(batch, self.exec, n, projected, output);
         self.num_positions += n;
     }

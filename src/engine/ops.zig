@@ -288,11 +288,11 @@ pub fn layerNorm(input: []const f32, output: []f32, width: usize, weight: ?[]con
 fn normalize(comptime center: bool, input: []const f32, output: []f32, width: usize, weight: ?[]const f32, bias: ?[]const f32, epsilon: f32) Error!void {
     @setFloatMode(.strict);
     try checkPointwise(input, output);
-    if (width == 0 or input.len % width != 0) return error.InvalidShape;
+    if (width == 0 or (input.len != width and input.len % width != 0)) return error.InvalidShape;
     if (try finite(epsilon) <= 0) return error.InvalidParameter;
     for ([_]?[]const f32{ weight, bias }) |param| {
         if (param) |p| {
-            if (p.len == 0 or p.len % width != 0 or input.len % p.len != 0) return error.InvalidShape;
+            if (p.len != width and (p.len == 0 or p.len % width != 0 or input.len % p.len != 0)) return error.InvalidShape;
             try disjoint(output, p);
         }
     }
@@ -337,6 +337,14 @@ fn normalize(comptime center: bool, input: []const f32, output: []f32, width: us
         var squares: f32 = 0;
         const means: F4 = @splat(mean);
         var j: usize = 0;
+        // Issue both vector products ahead of the serial addition chain.
+        while (width - j >= 8) : (j += 8) {
+            const a = load4(row, j);
+            const b = load4(row, j + 4);
+            const da = if (center) a - means else a;
+            const db = if (center) b - means else b;
+            squares = sum4(sum4(squares, da * da), db * db);
+        }
         while (width - j >= 4) : (j += 4) {
             const v = load4(row, j);
             const delta = if (center) v - means else v;
@@ -389,7 +397,13 @@ pub fn softmax(input: []const f32, output: []f32, mask: ?[]const bool) Error!voi
     var j: usize = 0;
     if (mask == null and input.len >= 4) {
         var maxima: F4 = @splat(maximum);
-        while (input.len - j >= 4) : (j += 4) maxima = @max(maxima, try finite4(load4(input, j)));
+        var range: FiniteRange = .{};
+        while (input.len - j >= 4) : (j += 4) {
+            const x = load4(input, j);
+            range.observe(x);
+            maxima = @max(maxima, x);
+        }
+        try range.check();
         maximum = @reduce(.Max, maxima);
     }
     for (input[j..], j..) |x, i| {
@@ -402,6 +416,10 @@ pub fn softmax(input: []const f32, output: []f32, mask: ?[]const bool) Error!voi
 
 fn softmaxFromMaximum(input: []const f32, output: []f32, mask: ?[]const bool, maximum: f32) void {
     @setFloatMode(.strict);
+    if (input.len == 1) {
+        output[0] = 1;
+        return;
+    }
     var sum: f32 = 0;
     var j: usize = 0;
     if (mask == null) {
@@ -627,8 +645,12 @@ pub const ShortConv = struct {
         const vec_end = width - width % 4;
         switch (self.kernel_size) {
             inline 3, 7 => |taps| {
-                try self.convolveChannels(gated, taps, 4, input, output, 0, vec_end);
-                if (vec_end != width) try self.convolveChannels(gated, taps, 1, input, output, vec_end, width);
+                if (gated and output.len == width) {
+                    try self.convolveChannels(gated, taps, 4, true, input, output, 0, vec_end);
+                } else {
+                    try self.convolveChannels(gated, taps, 4, false, input, output, 0, vec_end);
+                }
+                if (vec_end != width) try self.convolveChannels(gated, taps, 1, false, input, output, vec_end, width);
             },
             else => unreachable,
         }
@@ -644,21 +666,30 @@ pub const ShortConv = struct {
         }
     }
 
-    fn convolveChannels(self: *const ShortConv, comptime gated: bool, comptime taps: usize, comptime lanes: usize, input: []const f32, output: []f32, first: usize, end: usize) Error!void {
+    fn convolveChannels(self: *const ShortConv, comptime gated: bool, comptime taps: usize, comptime lanes: usize, comptime single: bool, input: []const f32, output: []f32, first: usize, end: usize) Error!void {
         @setFloatMode(.strict);
         const V = @Vector(lanes, f32);
         const width = self.channels;
+        const tokens = if (single) 1 else output.len / width;
         var range: FiniteRange = .{};
         var ch = first;
         while (ch < end) : (ch += lanes) {
             var weights: [taps]V = undefined;
-            inline for (0..taps) |tap| {
-                inline for (0..lanes) |lane| weights[tap][lane] = self.kernel[(ch + lane) * taps + tap];
+            if (lanes == 4 and taps == 7) {
+                // Two overlapping transposes, not 28 scalar gathers. The
+                // final vector ends exactly at the last channel's last tap.
+                const rows = self.kernel[ch * taps ..];
+                weights[0..4].* = columns4(rows, taps);
+                weights[3..7].* = columns4(rows[3..], taps);
+            } else {
+                inline for (0..taps) |tap| {
+                    inline for (0..lanes) |lane| weights[tap][lane] = self.kernel[(ch + lane) * taps + tap];
+                }
             }
             var past: [taps - 1]V = undefined;
             inline for (0..taps - 1) |tap| past[tap] = self.history[tap * width + ch ..][0..lanes].*;
-            var start: usize = 0;
-            while (start < output.len) : (start += width) {
+            for (0..tokens) |token| {
+                const start = token * width;
                 const row = input[(if (gated) 3 * start else start) + ch ..];
                 var bx: V = row[0..lanes].*;
                 if (gated) bx *= @as(V, row[2 * width ..][0..lanes].*);
@@ -815,11 +846,7 @@ pub const KVCache = struct {
                 // product generation; scores are already checked for finiteness.
                 var maximum = try scoreSpan(q, self.keys[start..], stride, scale, scores[0..split]);
                 if (split != count) maximum = @max(maximum, try scoreSpan(q, self.keys[base..], stride, scale, scores[split..]));
-                if (count == 1) {
-                    scores[0] = 1;
-                } else {
-                    softmaxFromMaximum(scores, scores, null, maximum);
-                }
+                softmaxFromMaximum(scores, scores, null, maximum);
                 try mixValues(self.values[start..], self.values[base..], stride, scores, split, out);
             }
         }
@@ -829,20 +856,31 @@ pub const KVCache = struct {
         @setFloatMode(.strict);
         var i: usize = 0;
         var maxima: F4 = @splat(-std.math.inf(f32));
+        var range: FiniteRange = .{};
         if (q.len % 4 == 0) {
-            while (scores.len - i >= 4) : (i += 4) {
-                const rows = keys[i * stride ..];
-                var sums: F4 = @splat(0);
-                var j: usize = 0;
-                while (j < q.len) : (j += 4) {
-                    const qs = load4(q, j);
-                    inline for (columns4(rows[j..], stride), 0..) |k, lane| sums += @as(F4, @splat(qs[lane])) * k;
+            // Share the query load across two independent four-slot dots.
+            // A final group of four still uses the identical addition chain.
+            inline for (.{ 2, 1 }) |groups| {
+                while (scores.len - i >= 4 * groups) : (i += 4 * groups) {
+                    var sums: [groups]F4 = @splat(@splat(0));
+                    var j: usize = 0;
+                    while (j < q.len) : (j += 4) {
+                        const qs = load4(q, j);
+                        inline for (0..groups) |g| {
+                            const rows = keys[(i + 4 * g) * stride + j ..];
+                            inline for (columns4(rows, stride), 0..) |k, lane| sums[g] += @as(F4, @splat(qs[lane])) * k;
+                        }
+                    }
+                    inline for (sums, 0..) |sum, g| {
+                        const scaled = sum * @as(F4, @splat(scale));
+                        range.observe(scaled);
+                        scores[i + 4 * g ..][0..4].* = scaled;
+                        maxima = @max(maxima, scaled);
+                    }
                 }
-                const scaled = try finite4(sums * @as(F4, @splat(scale)));
-                scores[i..][0..4].* = scaled;
-                maxima = @max(maxima, scaled);
             }
         }
+        try range.check();
         var maximum = @reduce(.Max, maxima);
         for (scores[i..], i..) |*score, slot| {
             score.* = try dot(q, keys[slot * stride ..][0..q.len], scale);
@@ -1020,6 +1058,44 @@ test "wrapped 128-wide GQA matches chronological scalar score and value reductio
     }
     query[dim + 17] = std.math.inf(f32);
     try std.testing.expectError(error.NonFinite, cache.attention(&query, position, scale, slots, &scores, &actual));
+}
+
+test "growing attention prefixes match scalar reductions across four- and eight-slot boundaries" {
+    @setFloatMode(.strict);
+    const dim = 16;
+    const slots = 9;
+    var keys: [slots * dim]f32 = undefined;
+    var values: [keys.len]f32 = undefined;
+    var cache = try KVCache.init(1, dim, &keys, &values);
+    var query: [4 * dim]f32 = undefined;
+    var key: [dim]f32 = undefined;
+    var value: [dim]f32 = undefined;
+    var expected: [query.len]f32 = undefined;
+    var actual: [query.len]f32 = undefined;
+    var scores: [slots]f32 = undefined;
+    for (&query, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 23)) / 13 - 1;
+    for (0..slots) |t| {
+        for (&key, &value, 0..) |*k, *v, i| {
+            k.* = @as(f32, @floatFromInt((t * dim + i) % 29)) / 17 - 1;
+            v.* = @as(f32, @floatFromInt((t * dim + i) % 31)) / 19 - 1;
+        }
+        _ = try cache.append(&key, &value);
+        for (0..4) |h| {
+            const q = query[h * dim ..][0..dim];
+            const y = expected[h * dim ..][0..dim];
+            const prefix = scores[0 .. t + 1];
+            for (prefix, 0..) |*score, i| score.* = try scaledDot(q, (try cache.read(i, 0)).key, 0.25);
+            try softmax(prefix, prefix, null);
+            @memset(y, 0);
+            for (prefix, 0..) |p, i| {
+                for (y, (try cache.read(i, 0)).value) |*v, x| v.* += p * x;
+            }
+        }
+        try cache.attention(&query, t, 0.25, null, &scores, &actual);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+    }
+    query[3 * dim] = std.math.inf(f32);
+    try std.testing.expectError(error.NonFinite, cache.attention(&query, slots - 1, 0.25, null, &scores, &actual));
 }
 
 fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void {

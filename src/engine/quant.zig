@@ -346,49 +346,58 @@ pub fn Layout(comptime dtype: DataType) type {
             const ahead = base + @min(distance, stride);
             const span = (nr - 1) * stride;
             const target = if (ahead < stride) ahead else ahead + span;
-            if (target < rows.len - span) {
-                inline for (0..nr) |r| @prefetch(&rows[target + r * stride], .{ .locality = 0 });
+            const lines = if (dtype == .Q6_K) 4 else 1;
+            if (target < rows.len - span - (lines - 1) * 64) {
+                inline for (0..nr) |r| {
+                    inline for (0..lines) |line| @prefetch(&rows[target + r * stride + 64 * line], .{ .locality = 0 });
+                }
             }
         }
 
         // Eight independent 16-code SDOTs per half. ADDP first reduces
         // within each signed subscale; only after the integer multiplies
         // may adjacent subscales share their 32-code activation scale.
-        fn dotDecodeQ6(rows: []const u8, stride: usize, pairs: []const DecodePair) f32 {
+        fn dotDecodeQ6(comptime nr: usize, rows: []const u8, stride: usize, pairs: []const DecodePair) @Vector(nr, f32) {
             @setFloatMode(.strict);
             std.debug.assert(pairs.len == 4 * (stride / block_bytes));
-            var sum: f32 = 0;
+            var sums: [nr]f32 = @splat(0);
             for (0..stride / block_bytes) |i| {
                 const base = i * block_bytes;
-                if (rows.len - base >= 4 * block_bytes) {
-                    inline for (0..4) |line| @prefetch(&rows[base + 3 * block_bytes + 64 * line], .{ .locality = 0 });
+                prefetchRows(nr, rows, stride, base, 2 * block_bytes);
+                var blocks: [nr]*const Block = undefined;
+                var scales: [nr]f32 = undefined;
+                inline for (0..nr) |r| {
+                    blocks[r] = rows[r * stride + base ..][0..block_bytes];
+                    scales[r] = scale(blocks[r]);
                 }
-                const block = rows[base..][0..block_bytes];
-                const d: Float4 = @splat(scale(block));
                 for (0..2) |half| {
                     const x = pairs[4 * i + 2 * half ..][0..2];
-                    const sc: @Vector(8, i8) = @bitCast(block[192 + 8 * half ..][0..8].*);
-                    var weighted: [2]Int4 = undefined;
-                    inline for (0..2) |p| {
-                        var acc: [4]Int4 = undefined;
-                        inline for (0..4) |j| {
-                            const w = q6Unsigned(block, half * 8 + p * 4 + j);
-                            acc[j] = dot16(@splat(0), x[p].codes[j / 2][j % 2], w);
-                        }
-                        const dots = reduceDots(4, acc) + x[p].offset;
-                        weighted[p] = dots * @as(Int4, @intCast(std.simd.extract(sc, p * 4, 4)));
-                    }
-                    // Even 32 * 127 * 128 * 32 is below 2^24.
-                    const dots = pairSum(weighted[0], weighted[1]);
                     const dx = @shuffle(f32, x[0].d, x[1].d, Int4{ 0, 2, -1, -3 });
-                    const products = @as(Float4, @floatFromInt(dots)) * (d * dx);
-                    inline for (0..4) |j| sum += products[j];
+                    // Reuse a half's activations across rows, but reduce its
+                    // eight dots before unpacking the next row's codes.
+                    inline for (blocks, 0..) |block, r| {
+                        const sc: @Vector(8, i8) = @bitCast(block[192 + 8 * half ..][0..8].*);
+                        var weighted: [2]Int4 = undefined;
+                        inline for (0..2) |p| {
+                            var acc: [4]Int4 = undefined;
+                            inline for (0..4) |j| {
+                                const w = q6Unsigned(block, half * 8 + p * 4 + j);
+                                acc[j] = dot16(@splat(0), x[p].codes[j / 2][j % 2], w);
+                            }
+                            const dots = reduceDots(4, acc) + x[p].offset;
+                            weighted[p] = dots * @as(Int4, @intCast(std.simd.extract(sc, p * 4, 4)));
+                        }
+                        // Even 32 * 127 * 128 * 32 is below 2^24.
+                        const dots = pairSum(weighted[0], weighted[1]);
+                        const products = @as(Float4, @floatFromInt(dots)) * (@as(Float4, @splat(scales[r])) * dx);
+                        inline for (0..4) |j| sums[r] += products[j];
+                    }
                 }
             }
-            return sum;
+            return sums;
         }
 
-        // Decode: two sequential streams, two successive blocks per stream.
+        // Two sequential streams, two successive blocks per stream.
         // [row0 k, row1 k, row0 k+1, row1 k+1] lets FCVTL, ADDP and the
         // scale products run four-wide, but keeps the two FADDs in order.
         pub fn dotDecode(comptime nr: usize, rows: []const u8, stride: usize, pairs: []const DecodePair, last: []const Activation) @Vector(nr, f32) {
@@ -396,9 +405,7 @@ pub fn Layout(comptime dtype: DataType) type {
             if (nr != 1 and nr != 2) @compileError("expected one or two decode rows");
             if (dtype == .Q6_K) {
                 std.debug.assert(last.len == 0);
-                var result: @Vector(nr, f32) = undefined;
-                inline for (0..nr) |r| result[r] = dotDecodeQ6(rows[r * stride ..], stride, pairs);
-                return result;
+                return dotDecodeQ6(nr, rows, stride, pairs);
             }
             std.debug.assert(last.len <= 1 and stride == (2 * pairs.len + last.len) * block_bytes);
             const V = @Vector(nr, f32);
@@ -461,6 +468,7 @@ pub fn Layout(comptime dtype: DataType) type {
             std.debug.assert(input.len == groups * blocks and tail.len == (tokens % 4) * blocks);
             var sums: Sums(nr, tokens) = .{};
             for (0..stride / block_bytes) |i| {
+                prefetchRows(nr, rows, stride, i * block_bytes, block_bytes);
                 inline for (0..nr) |r| {
                     const block = rows[r * stride + i * block_bytes ..][0..block_bytes];
                     const d = scale(block);

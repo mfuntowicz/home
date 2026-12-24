@@ -177,21 +177,28 @@ test "LFM3 depth pinned mmproj: finite logits, bidirectional reveal, feedback, r
     try testing.expect(!std.mem.eql(f32, &first, &logits[0]));
     // The second pass reused the initial conditioning. It must match a cold
     // pass, and a caller mutating the same hidden buffer must not hit stale data.
-    const revealed = logits[0];
+    const revealed = logits;
+    var pool: workers.Pool = undefined;
+    try pool.init(testing.io, 2);
+    defer pool.deinit();
+    session.exec.pool = &pool;
     session.reset();
     try session.pass(&input, &codes, &mask, &logits);
-    try testing.expectEqualSlices(f32, &revealed, &logits[0]);
+    // Cover the clipped final vocabulary tile in every bank, including EOS.
+    for (&revealed, &logits) |*expected, *actual| try testing.expectEqualSlices(f32, expected, actual);
     input[5] = -0.5;
     try session.pass(&input, &codes, &mask, &logits);
-    try testing.expect(!std.mem.eql(f32, &revealed, &logits[0]));
+    try testing.expect(!std.mem.eql(f32, &revealed[0], &logits[0]));
 
     const frame: Codes = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
     const eos: Codes = @splat(eos_code);
     try testing.expectError(error.AliasedOutput, session.feedback(&frame, session.storage.hidden[0..embedding_length]));
+    session.exec.pool = null;
     try session.feedback(&frame, &output);
     try checkFinite(&output);
     const original = output;
     session.reset();
+    session.exec.pool = &pool;
     try session.feedback(&frame, &output);
     try testing.expectEqualSlices(f32, &original, &output);
     try session.feedback(&eos, &output);
@@ -291,10 +298,13 @@ const Matrix = struct {
         return .{ .dtype = self.dtype, .data = self.data[cb * stride ..][0..stride] };
     }
 
-    fn row(self: Matrix, cb: usize, code: i32, scratch: []f32) Error![]const f32 {
+    fn rowBytes(self: Matrix, cb: usize, code: i32) []const u8 {
         const stride = self.data.len / (codebooks * vocab_size);
         const index = cb * vocab_size + @as(usize, @intCast(code));
-        const bytes = self.data[index * stride ..][0..stride];
+        return self.data[index * stride ..][0..stride];
+    }
+
+    fn decode(self: Matrix, bytes: []const u8, scratch: []f32) Error![]const f32 {
         switch (self.dtype) {
             .F32 => return floats(bytes),
             .Q4_0 => try kernels.dequantizeQ4_0(bytes, scratch),
@@ -306,15 +316,28 @@ const Matrix = struct {
 
     fn addInputs(self: Matrix, codes: *const Codes, mask: *const Mask, masked: []const f32, projected: []const f32, hidden: []f32) Error!void {
         @setFloatMode(.strict);
+        const V = @Vector(4, f32);
+        const Bits = @Vector(4, u32);
+        var peak: Bits = @splat(0);
         for (codes, mask, 0..) |code, reveal, cb| {
             const start = cb * masked.len;
             const dest = hidden[start..][0..masked.len];
             // Quantized rows can decode directly into their final slot. A
             // masked or F32 row instead reads straight from the model.
-            const embedding = if (reveal == 1) try self.row(cb, code, dest) else masked;
-            for (dest, projected[start..][0..masked.len], embedding) |*y, x, e| y.* = x + e;
+            const embedding = if (reveal == 1) try self.decode(self.rowBytes(cb, code), dest) else masked;
+            const source = projected[start..][0..masked.len];
+            var i: usize = 0;
+            while (dest.len - i >= 4) : (i += 4) {
+                const y = @as(V, source[i..][0..4].*) + @as(V, embedding[i..][0..4].*);
+                dest[i..][0..4].* = y;
+                peak = @max(peak, @as(Bits, @bitCast(@abs(y))));
+            }
+            while (i < dest.len) : (i += 1) {
+                dest[i] = source[i] + embedding[i];
+                if (!std.math.isFinite(dest[i])) return error.NonFinite;
+            }
         }
-        try checkFinite(hidden);
+        if (@reduce(.Max, peak) >= 0x7f800000) return error.NonFinite;
     }
 };
 
@@ -528,31 +551,93 @@ const GateJob = struct {
 };
 
 const HeadBatch = kernels.Batch(1, width);
-const HeadJob = struct {
-    batches: *[codebooks]HeadBatch,
-    exec: kernels.Execution,
-    embd: Matrix,
-    hidden: *[codebooks * width]f32,
-    output_norm: []const f32,
-    head_norm: []const f32,
-    logits: [][vocab_size]f32,
 
-    fn run(self: HeadJob, cb: usize) Error!void {
-        const row = self.hidden[cb * width ..][0..width];
-        try ops.rmsNorm(row, row, width, self.output_norm);
-        try ops.rmsNorm(row, row, width, self.head_norm[cb * width ..][0..width]);
-        try self.batches[cb].project(self.exec, 1, self.embd.book(cb), row, &self.logits[cb]);
+// CPU matvecs only read the bound activation. Split the odd-sized vocabulary
+// bank across workers without packing the same hidden row for each slice.
+fn projectHeads(exec: kernels.Execution, batches: *[codebooks]HeadBatch, embd: Matrix, hidden: *const [codebooks * width]f32, logits: [][vocab_size]f32) Error!void {
+    const pool = if (exec.gpu_backend == null and exec.q8_backend == null) exec.pool else null;
+    if (pool == null) {
+        // Preserve the accelerator's whole banks, order and fallback slots.
+        for (batches, 0..) |*batch, cb| {
+            try batch.project(exec, 1, embd.book(cb), hidden[cb * width ..][0..width], &logits[cb]);
+        }
+        return;
     }
-};
 
+    var inner = exec;
+    inner.pool = null;
+    const first = try batches[0].bind(inner, 1, embd.dtype, hidden[0..width]);
+    const Work = struct {
+        const rows = 256;
+        const tiles = (vocab_size + rows - 1) / rows;
+
+        inputs: [codebooks]@TypeOf(first) = undefined,
+        matrix: Matrix,
+        output: [][vocab_size]f32,
+        errors: [codebooks * tiles]?Error = @splat(null),
+
+        fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const stride = self.matrix.data.len / (codebooks * vocab_size);
+            for (begin..end) |i| {
+                const cb = i / tiles;
+                const row = i % tiles * rows;
+                const count = @min(rows, vocab_size - row);
+                const start = (cb * vocab_size + row) * stride;
+                const bank: Matrix = .{ .dtype = self.matrix.dtype, .data = self.matrix.data[start..][0 .. count * stride] };
+                self.inputs[cb].project(bank, self.output[cb][row..][0..count]) catch |err| {
+                    self.errors[i] = err;
+                };
+            }
+        }
+    };
+    var work: Work = .{ .matrix = embd, .output = logits };
+    work.inputs[0] = first;
+    for (1..codebooks) |cb| work.inputs[cb] = try batches[cb].bind(inner, 1, embd.dtype, hidden[cb * width ..][0..width]);
+    try pool.?.run(work.errors.len, 1, &work, Work.tile, exec.cancel);
+    for (work.errors) |err| if (err) |e| return e;
+}
+
+// Partition columns rather than books. Each worker sums in book order in
+// its own small working set, without writing twelve full rows to scratch.
 const FeedbackJob = struct {
-    embd: Matrix,
-    codes: *const Codes,
-    scratch: *[codebooks][embedding_length]f32,
-    rows: *[codebooks][]const f32,
+    const columns = 256;
+    const tiles = embedding_length / columns;
+    comptime {
+        std.debug.assert(embedding_length % columns == 0 and columns % 32 == 0);
+    }
 
-    fn run(self: FeedbackJob, cb: usize) Error!void {
-        self.rows[cb] = try self.embd.row(cb, self.codes[cb], &self.scratch[cb]);
+    embd: Matrix,
+    rows: [codebooks][]const u8,
+    scratch: *[embedding_length]f32,
+    output: []f32,
+    errors: [tiles]?Error = @splat(null),
+
+    fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+        const self: *FeedbackJob = @ptrCast(@alignCast(raw));
+        for (begin..end) |i| {
+            self.sum(i) catch |err| {
+                self.errors[i] = err;
+            };
+        }
+    }
+
+    fn sum(self: *FeedbackJob, index: usize) Error!void {
+        @setFloatMode(.strict);
+        const V = @Vector(16, f32);
+        const decoded = self.scratch[index * columns ..][0..columns];
+        const dest = self.output[index * columns ..][0..columns];
+        @memset(dest, 0);
+        const stride = self.rows[0].len / tiles;
+        for (&self.rows) |row| {
+            const x = try self.embd.decode(row[index * stride ..][0..stride], decoded);
+            var i: usize = 0;
+            while (i < columns) : (i += 16) {
+                dest[i..][0..16].* = @as(V, dest[i..][0..16].*) + @as(V, x[i..][0..16].*);
+            }
+        }
+        // Only unrestricted F32 values can overflow a twelve-row sum.
+        if (self.embd.dtype == .F32) try checkFinite(dest);
     }
 };
 
@@ -573,30 +658,30 @@ const Storage = struct {
         projected: [codebooks * width]f32,
     },
     work: union {
-        rows: [codebooks][embedding_length]f32,
+        feedback: [embedding_length]f32,
         heads: [codebooks]HeadBatch,
         attention: Attention,
         ffn: struct { up: [codebooks * ffn_width]f32, gate: [codebooks * ffn_width]f32 },
     },
 
-    fn condition(self: *Storage, model: *const Model, exec: kernels.Execution, input: []const f32, mask: *const Mask) Error!void {
+    fn canReuse(self: *const Storage, model: *const Model, exec: kernels.Execution, input: []const f32, mask: *const Mask) bool {
         const cached = &self.conditioning;
         const cpu = exec.gpu_backend == null and exec.q8_backend == null;
         const native = exec.model_precision == .native;
         // An entirely masked request starts a new frame. Never suppress an
         // accelerator call or its fallback reporting, even for equal inputs.
-        if (cpu and cached.model == model and cached.native == native and
-            !std.mem.allEqual(f32, mask, 0) and std.mem.eql(u8, std.mem.asBytes(&cached.input), std.mem.sliceAsBytes(input)))
-        {
-            if (exec.cancel) |cancel| try cancel.check();
-            return;
-        }
+        return cpu and cached.model == model and cached.native == native and
+            !std.mem.allEqual(f32, mask, 0) and std.mem.eql(u8, std.mem.asBytes(&cached.input), std.mem.sliceAsBytes(input));
+    }
+
+    fn condition(self: *Storage, model: *const Model, exec: kernels.Execution, input: []const f32) Error!void {
+        const cached = &self.conditioning;
         cached.model = null;
         try self.batch.project(exec, 1, model.projection, input, &cached.projected);
         try ops.add(&cached.projected, model.bias);
-        if (cpu) {
+        if (exec.gpu_backend == null and exec.q8_backend == null) {
             @memcpy(&cached.input, input);
-            cached.native = native;
+            cached.native = exec.model_precision == .native;
             cached.model = model;
         }
     }
@@ -678,32 +763,27 @@ pub const Session = struct {
         try self.checkInput(output, std.mem.sliceAsBytes(h_state));
         try self.checkInput(output, std.mem.asBytes(mask));
         try validateCodes(codes, mask);
-        try checkFinite(h_state);
+        const s = self.storage;
+        const model = self.model;
+        // A byte-identical hit also reuses the successful preflight scan.
+        const reuse = s.canReuse(model, self.exec, h_state, mask);
+        if (!reuse) try checkFinite(h_state);
         errdefer {
             self.reset();
             std.crypto.secureZero(u8, std.mem.asBytes(output));
         }
-        const s = self.storage;
-        const model = self.model;
-        try s.condition(model, self.exec, h_state, mask);
+        if (reuse) {
+            if (self.exec.cancel) |cancel| try cancel.check();
+        } else try s.condition(model, self.exec, h_state);
         try model.embd.addInputs(codes, mask, model.mask_embd, &s.conditioning.projected, &s.hidden);
         const table: ops.Rope.Table = .{ .first = 0, .n_rot = head_dim, .theta = rope.theta, .entries = &model.phases };
         for (&model.layers) |*layer| try s.runLayer(self.exec, layer, table);
-        // Dispatch the twelve independent vocabulary banks together on CPU.
-        // Backends retain their serial calls and original fallback slots.
+        // Normalize four independent rows per SIMD group. The second bank
+        // supplies a different weight row for each codebook.
+        try ops.rmsNorm(&s.hidden, &s.hidden, width, model.output_norm);
+        try ops.rmsNorm(&s.hidden, &s.hidden, width, model.head_norm);
         s.work = .{ .heads = undefined };
-        var inner = self.exec;
-        const outer = if (inner.gpu_backend == null and inner.q8_backend == null) inner.pool else null;
-        if (outer != null) inner.pool = null;
-        try eachBook(outer, self.exec.cancel, HeadJob{
-            .batches = &s.work.heads,
-            .exec = inner,
-            .embd = model.embd,
-            .hidden = &s.hidden,
-            .output_norm = model.output_norm,
-            .head_norm = model.head_norm,
-            .logits = logits_out,
-        });
+        try projectHeads(self.exec, &s.work.heads, model.embd, &s.hidden, logits_out);
         if (self.exec.cancel) |cancel| try cancel.check();
     }
 
@@ -717,28 +797,16 @@ pub const Session = struct {
             self.reset();
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(out));
         }
-        @setFloatMode(.strict);
         self.storage.conditioning.model = null;
-        self.storage.work = .{ .rows = undefined };
-        var rows: [codebooks][]const f32 = undefined;
         const embd = self.model.out_embd;
-        try eachBook(if (embd.dtype == .F32) null else self.exec.pool, self.exec.cancel, FeedbackJob{
-            .embd = embd,
-            .codes = codes,
-            .scratch = &self.storage.work.rows,
-            .rows = &rows,
-        });
-        comptime {
-            if (embedding_length % 16 != 0) @compileError("embedding_length must be a multiple of 16");
-        }
-        const V = @Vector(16, f32);
-        var i: usize = 0;
-        while (i < embedding_length) : (i += 16) {
-            var sum: V = @splat(0);
-            inline for (rows) |row| sum += @as(V, row[i..][0..16].*);
-            if (!@reduce(.And, @abs(sum) <= @as(V, @splat(std.math.floatMax(f32))))) return error.NonFinite;
-            out[i..][0..16].* = sum;
-        }
+        self.storage.work = .{ .feedback = undefined };
+        var job: FeedbackJob = .{ .embd = embd, .rows = undefined, .scratch = &self.storage.work.feedback, .output = out };
+        for (&job.rows, codes, 0..) |*row, code, cb| row.* = embd.rowBytes(cb, code);
+        const pool = if (embd.dtype == .F32) null else self.exec.pool;
+        if (pool) |p| {
+            try p.run(FeedbackJob.tiles, 1, &job, FeedbackJob.tile, self.exec.cancel);
+        } else try workers.runSerial(FeedbackJob.tiles, 1, &job, FeedbackJob.tile, self.exec.cancel);
+        for (job.errors) |err| if (err) |e| return e;
         if (self.exec.cancel) |cancel| try cancel.check();
     }
 };

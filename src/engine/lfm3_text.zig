@@ -719,11 +719,12 @@ pub const Session = struct {
         }
     }
 
-    fn projectLast(self: *Session, hidden: []const f32, logits_out: []f32) Error!void {
-        const graph = &self.scratch.graph;
-        const last = hidden[hidden.len - width ..];
-        try ops.rmsNorm(last, graph.branch[0..width], width, self.model.output_norm);
-        try graph.batch.project(self.exec, 1, self.model.token_embd, graph.branch[0..width], logits_out);
+    fn projectLast(self: *Session, hidden: []f32, logits_out: []f32) Error!void {
+        // The last hidden row is dead after the vocabulary projection.
+        // Normalize it in place instead of touching another scratch row.
+        const last = hidden[hidden.len - width ..][0..width];
+        try ops.rmsNorm(last, last, width, self.model.output_norm);
+        try self.scratch.graph.batch.project(self.exec, 1, self.model.token_embd, last, logits_out);
     }
 
     fn checkExternal(self: *const Session, values: []const f32) Error!void {

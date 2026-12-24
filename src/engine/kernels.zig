@@ -468,8 +468,8 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 groups: [(max_tokens / 4) * max_blocks]quant.Quartet,
                 tail: [@min(max_tokens, 3) * max_blocks]quant.Activation,
                 pairs: [max_blocks / 2]quant.DecodePair,
-                native: [max_tokens * max_blocks * hexagon.native_block_bytes]u8,
-                native_out: [max_tokens * max_width]f32,
+                native: [@min(max_tokens, hexagon.native_max_tokens) * max_blocks * hexagon.native_block_bytes]u8,
+                native_out: [@min(max_tokens, hexagon.native_max_tokens) * max_width]f32,
             },
         },
 
@@ -484,17 +484,17 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             if (k > max_width) return error.InvalidShape;
             try quant.disjoint(@constCast(input), std.mem.asBytes(self));
             if (exec.cancel) |cancel| try cancel.check();
-            const native_capable = if (exec.q8_backend) |backend| backend.supportsNative() else false;
-            const native_requested = dtype == .Q8_0 and exec.q8_backend != null and
-                exec.gpu_backend == null and exec.model_precision == .native and
-                native_capable and quant.has_dotprod and n <= hexagon.native_max_tokens and k % 32 == 0;
+            const packable = quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null and
+                n <= hexagon.native_max_tokens and input.len / 32 <= hexagon.max_native_input / hexagon.native_block_bytes;
+            const native_requested = packable and dtype == .Q8_0 and k % 32 == 0 and
+                exec.q8_backend != null and exec.q8_backend.?.supportsNative();
             const native_bytes: ?usize = if (native_requested) blk: {
                 break :blk hexagon.nativeInputBytes(k, n) catch |err| switch (err) {
                     error.UnsupportedShape => null,
                     else => return err,
                 };
             } else null;
-            const packed_stride: ?usize = if (quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null)
+            const packed_stride: ?usize = if (packable)
                 switch (dtype) {
                     .Q4_0 => try Q4.rowBytes(k),
                     .Q6_K => try Q6.rowBytes(k),
@@ -503,7 +503,8 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 }
             else
                 null;
-            if (packed_stride != null) {
+            var prepared: ?PackedJob.Input = null;
+            if (quant.has_dotprod and packed_stride != null) {
                 const blocks = k / 32;
                 self.work = .{ .sdot = undefined };
                 const groups = n / 4;
@@ -515,13 +516,27 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                     for (0..blocks) |i| packed_groups[i * groups + group] = try quant.Quartet.pack(input[start + i * 32 ..], k, 4);
                 }
                 const pairs = if (n == 1) blocks / 2 else 0;
-                for (self.work.sdot.pairs[0..pairs], 0..) |*pair, i| {
+                const packed_pairs = self.work.sdot.pairs[0..pairs];
+                for (packed_pairs, 0..) |*pair, i| {
                     pair.* = try quant.DecodePair.pack(input[i * 64 ..][0..64], dtype);
                 }
                 // No padded SDOTs: 1–3 token tails stay token-major. Decode
                 // uses the same representation for a lone odd K block.
                 const tail = input[groups * 4 * k + pairs * 64 ..];
-                for (0..tail.len / 32) |i| self.work.sdot.tail[i] = try quant.Activation.pack(tail[i * 32 ..][0..32]);
+                const packed_tail = self.work.sdot.tail[0 .. tail.len / 32];
+                for (packed_tail, 0..) |*block, i| block.* = try quant.Activation.pack(tail[i * 32 ..][0..32]);
+                // The row kernel and all activation spans are shared by the
+                // whole fan-out, including any native-backend CPU fallback.
+                prepared = .{
+                    .stride = packed_stride.?,
+                    .kernel = switch (dtype) {
+                        inline .Q4_0, .Q6_K, .Q8_0 => |kind| PackedJob.tile(kind, max_tokens, n),
+                        else => unreachable,
+                    },
+                    .groups = packed_groups,
+                    .pairs = packed_pairs,
+                    .tail = packed_tail,
+                };
             } else if (n > 1) {
                 self.work = .{ .dense = undefined };
                 transpose(input, self.work.dense.rhs[0..input.len], n, k);
@@ -531,7 +546,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 try hexagon.packNativeInput(input, n, self.work.sdot.native[0..bytes]);
                 native_input = self.work.sdot.native[0..bytes];
             }
-            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .packed_stride = packed_stride, .native_input = native_input };
+            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .prepared = prepared, .native_input = native_input };
         }
 
         const Bound = struct {
@@ -541,10 +556,10 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             n: usize,
             k: usize,
             dtype: DataType,
-            packed_stride: ?usize,
+            prepared: ?PackedJob.Input,
             native_input: ?[]const u8,
 
-            pub fn project(self: Bound, matrix: anytype, output: []f32) Error!void {
+            pub fn project(self: *const Bound, matrix: anytype, output: []f32) Error!void {
                 if (matrix.dtype != self.dtype or output.len == 0 or output.len % self.n != 0) return error.InvalidShape;
                 const m = output.len / self.n;
                 if (self.n > 1 and m > max_width) return error.InvalidShape;
@@ -569,26 +584,19 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                         else => return err,
                     }
                 }
-                if (quant.has_dotprod and self.packed_stride != null) {
-                    const blocks = self.k / 32;
-                    const stride = self.packed_stride.?;
-                    if (weights.len != try std.math.mul(usize, m, stride)) return error.InvalidShape;
-                    const pairs = if (self.n == 1) blocks / 2 else 0;
+                if (quant.has_dotprod and self.prepared != null) {
+                    const input = &self.prepared.?;
+                    if (weights.len != try std.math.mul(usize, m, input.stride)) return error.InvalidShape;
                     var job: PackedJob = .{
                         .lhs = weights,
                         .output = output,
-                        .stride = stride,
+                        .stride = input.stride,
                         .shape = shape,
-                        .groups = self.batch.work.sdot.groups[0 .. blocks * (self.n / 4)],
-                        .tail = self.batch.work.sdot.tail[0 .. blocks * (self.n % 4) - 2 * pairs],
-                        .pairs = self.batch.work.sdot.pairs[0..pairs],
+                        .groups = input.groups,
+                        .tail = input.tail,
+                        .pairs = input.pairs,
                     };
-                    const grain = job.grainSize();
-                    const kernel = switch (self.dtype) {
-                        inline .Q4_0, .Q6_K, .Q8_0 => |kind| PackedJob.tile(kind, max_tokens, self.n),
-                        else => unreachable,
-                    };
-                    try schedule(self.exec, m, grain, &job, kernel);
+                    try schedule(self.exec, m, job.grainSize(), &job, input.kernel);
                     if (job.invalid.load(.monotonic)) return error.NonFinite;
                     return;
                 }
@@ -683,6 +691,10 @@ test "Batch Q8 native attempt falls back to CPU packed products when the NPU is 
     try std.testing.expectError(error.Unavailable, wide_batch.project(fail_exec, 17, matrix, &wide_input, &wide_output));
     const untouched: [17 * m]f32 = @splat(7);
     try std.testing.expectEqualSlices(f32, &untouched, &wide_output);
+    var wide_reference: [17 * m]f32 = undefined;
+    try wide_batch.project(.{ .model_precision = .strict }, 17, matrix, &wide_input, &wide_reference);
+    try wide_batch.project(.{}, 17, matrix, &wide_input, &wide_output);
+    try std.testing.expectEqualSlices(f32, &wide_reference, &wide_output);
 }
 
 test "optional cDSP Batch Q8 native and scalar backend paths match CPU" {
@@ -726,6 +738,14 @@ test "optional cDSP Batch Q8 native and scalar backend paths match CPU" {
 }
 
 const PackedJob = struct {
+    const Input = struct {
+        stride: usize,
+        kernel: workers.Kernel,
+        groups: []const quant.Quartet,
+        tail: []const quant.Activation,
+        pairs: []const quant.DecodePair,
+    };
+
     lhs: []const u8,
     output: []f32,
     stride: usize,
@@ -746,19 +766,20 @@ const PackedJob = struct {
     }
 
     fn tile(comptime dtype: DataType, comptime max_tokens: usize, n: usize) workers.Kernel {
-        // Dispatch once per projection, not inside the K loop. Static token
+        // Dispatch once per binding, not inside the K loop. Static token
         // counts let the compiler keep the running sums in NEON registers.
-        inline for (1..max_tokens + 1) |tokens| {
+        const limit: usize = @min(max_tokens, hexagon.native_max_tokens);
+        inline for (1..limit + 1) |tokens| {
             if (n == tokens) return kernel(dtype, tokens);
         }
         unreachable;
     }
 
     fn kernel(comptime dtype: DataType, comptime tokens: usize) workers.Kernel {
-        // Four rows × two quartets keep eight SDOT chains live alongside
-        // nine sums at n=9. Narrow the tile before additional tokens spill.
-        // Q6_K gets its independent dots from within each 128-code half.
-        const nr = if (dtype == .Q6_K) 1 else if (tokens == 1 or tokens > 9) 2 else 4;
+        // Q4 needs room for nibble unpacking alongside the ninth token.
+        // Q8 still benefits from four rows across two quartets and a tail.
+        const narrow = tokens > 9 or (tokens == 9 and dtype == .Q4_0);
+        const nr = if (tokens == 1) 2 else if (dtype == .Q6_K) 1 else if (narrow) 2 else 4;
         return struct {
             fn compute(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
                 const self: *PackedJob = @ptrCast(@alignCast(raw));
