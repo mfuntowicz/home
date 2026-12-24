@@ -114,6 +114,23 @@ pub const TransportError = error{
     TransportFailure,
 };
 
+const stream_exchange_attempts: usize = 2;
+
+/// A fresh connection may still be needed after an upstream closes an idle
+/// TLS/HTTP connection. Retry only errors that can represent a closed or
+/// stale stream; trust, hostname, deadline, cancellation and malformed
+/// responses remain terminal.
+pub fn isRetryableStreamFailure(err: TransportError) bool {
+    return switch (err) {
+        error.ConnectionReset,
+        error.TransportFailure,
+        error.TlsHandshakeFailed,
+        error.Unreachable,
+        => true,
+        else => false,
+    };
+}
+
 pub const CancelFlag = std.atomic.Value(bool);
 
 pub fn isCancelled(flag: ?*const CancelFlag) bool {
@@ -1238,12 +1255,46 @@ pub const SystemTransport = struct {
         }
         return switch (request.transport) {
             .udp => self.exchangeUdp(request, address, out, info),
-            .tcp => self.exchangeTcp(request, address, out, info),
-            .tls => self.exchangeTls(request, address, out, info),
-            .doh => self.exchangeDoh(request, address, out, info),
+            .tcp, .tls, .doh => self.exchangeStreamWithRetry(request, address, out, info),
             // There is no QUIC stack here. Never substitute UDP, TCP or DoT.
             .doq => error.UnsupportedTransport,
         };
+    }
+
+    /// Keep the whole exchange inside the original deadline. A closed idle
+    /// TLS/HTTP connection gets one fresh connect/request attempt before the
+    /// failure is returned to serveRuntime.
+    fn exchangeStreamWithRetry(
+        self: *SystemTransport,
+        request: *const ExchangeRequest,
+        address: types.IpAddress,
+        out: []u8,
+        info: *ResponseInfo,
+    ) TransportError!usize {
+        const deadline = deadlineFromNow(self.io, request.timeout_ms);
+        var attempt: usize = 0;
+        while (attempt < stream_exchange_attempts) : (attempt += 1) {
+            if (isCancelled(request.cancel)) return error.Cancelled;
+            const remaining_ms = remainingTimeoutMs(self.io, deadline) catch |err| return err;
+            var attempt_request = request.*;
+            attempt_request.timeout_ms = remaining_ms;
+            var attempt_info: ResponseInfo = .{};
+            const result = switch (request.transport) {
+                .tcp => self.exchangeTcp(&attempt_request, address, out, &attempt_info),
+                .tls => self.exchangeTls(&attempt_request, address, out, &attempt_info),
+                .doh => self.exchangeDoh(&attempt_request, address, out, &attempt_info),
+                else => unreachable,
+            };
+            if (result) |received| {
+                info.* = attempt_info;
+                return received;
+            } else |err| {
+                if (!isRetryableStreamFailure(err) or attempt + 1 >= stream_exchange_attempts) {
+                    return err;
+                }
+            }
+        }
+        unreachable;
     }
 
     fn exchangeUdp(
@@ -1687,6 +1738,17 @@ pub const SystemTransport = struct {
             error.InvalidIvLength,
             error.ClientCertificateRequired,
             => error.TlsHandshakeFailed,
+            error.ConnectionResetByPeer,
+            error.ConnectionTimedOut,
+            error.ConnectionAborted,
+            error.SocketUnconnected,
+            error.Closed,
+            error.UnexpectedEof,
+            error.StreamClosed,
+            error.ReadFailed,
+            error.WriteFailed,
+            error.IoError,
+            => error.ConnectionReset,
             error.ResponseTooLarge => error.ResponseTooLarge,
             else => error.TransportFailure,
         };

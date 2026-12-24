@@ -1348,6 +1348,90 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
     }
 }
 
+const LoopbackTcpCloseOnceServer = struct {
+    const linux = std.os.linux;
+
+    listener: std.Io.net.Server,
+    port: u16,
+    expected_query: []const u8,
+    reply: []const u8,
+    thread: ?std.Thread = null,
+    failure: ?anyerror = null,
+
+    fn init(expected_query: []const u8, reply: []const u8) !LoopbackTcpCloseOnceServer {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .{
+            .bytes = .{ 127, 0, 0, 1 },
+            .port = 0,
+        } };
+        const listener = try address.listen(testing.io, .{});
+        return .{
+            .listener = listener,
+            .port = listener.socket.address.getPort(),
+            .expected_query = expected_query,
+            .reply = reply,
+        };
+    }
+
+    fn start(self: *LoopbackTcpCloseOnceServer) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn join(self: *LoopbackTcpCloseOnceServer) !void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        if (self.failure) |err| return err;
+    }
+
+    fn deinit(self: *LoopbackTcpCloseOnceServer) void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        self.listener.deinit(testing.io);
+    }
+
+    fn run(self: *LoopbackTcpCloseOnceServer) void {
+        self.serve() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn accept(self: *LoopbackTcpCloseOnceServer) !i32 {
+        const fd = self.listener.socket.handle;
+        if (!waitRaw(fd, linux.POLL.IN, 2_000)) return error.TestTimeout;
+        const rc = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return error.AcceptFailed;
+        return @intCast(rc);
+    }
+
+    fn serve(self: *LoopbackTcpCloseOnceServer) !void {
+        const stale = try self.accept();
+        var stale_open = true;
+        defer { if (stale_open) _ = linux.close(stale); }
+        var prefix: [2]u8 = undefined;
+        try readExactRaw(stale, prefix[0..]);
+        const body_len: usize = @intCast(wire.tcpLengthFromPrefix(prefix));
+        if (body_len != self.expected_query.len) return error.UnexpectedQuery;
+        var body: [128]u8 = undefined;
+        if (body_len > body.len) return error.UnexpectedQuery;
+        try readExactRaw(stale, body[0..body_len]);
+        if (!std.mem.eql(u8, body[0..body_len], self.expected_query)) return error.UnexpectedQuery;
+        // Close the first connection without a reply to simulate an idle/
+        // stale upstream socket closed before the request can complete.
+        _ = linux.close(stale);
+        stale_open = false;
+
+        const fresh = try self.accept();
+        defer _ = linux.close(fresh);
+        try readExactRaw(fresh, prefix[0..]);
+        const fresh_len: usize = @intCast(wire.tcpLengthFromPrefix(prefix));
+        if (fresh_len != self.expected_query.len) return error.UnexpectedQuery;
+        try readExactRaw(fresh, body[0..fresh_len]);
+        if (!std.mem.eql(u8, body[0..fresh_len], self.expected_query)) return error.UnexpectedQuery;
+        const reply_prefix = wire.tcpLengthPrefix(@intCast(self.reply.len));
+        try writeAllRaw(fresh, reply_prefix[0..]);
+        try writeAllRaw(fresh, self.reply);
+    }
+};
+
 test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to Timeout" {
     const query = "dns-query-timeout";
     var bundle: std.crypto.Certificate.Bundle = .empty;
@@ -1390,6 +1474,61 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
         .linux_io_uring, .fallback => {},
         else => return error.UnexpectedIoBackend,
     }
+}
+
+test "SystemTransport retries a stream exchange once after a closed connection" {
+    const query = "dns-query-retry";
+    const reply = "dns-reply-retry";
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+
+    var server = try LoopbackTcpCloseOnceServer.init(query, reply);
+    defer server.deinit();
+    try server.start();
+
+    const address = v4(127, 0, 0, 1);
+    var query_frame: [wire.tcp_length_prefix_len + query.len]u8 = undefined;
+    const frame_len = wire.writeTcpFrame(query, &query_frame) catch return error.TestUnexpectedResult;
+    var out: [64]u8 = undefined;
+    var info: upstream.ResponseInfo = .{};
+    const received = try system.exchange(&.{
+        .endpoint = .{
+            .id = 1,
+            .scope = .public_recursive,
+            .transport = .tcp,
+            .bootstrap = .{ .address = address, .port = server.port },
+            .allow_public_plaintext = true,
+            .http_path = upstream.default_doh_path,
+        },
+        .transport = .tcp,
+        .payload = query_frame[0..frame_len],
+        .txid = 1,
+        .source_port = 0,
+        .started_at_ms = 0,
+        .deadline_ms = 2_000,
+        .timeout_ms = 2_000,
+        .cancel = null,
+    }, &out, &info);
+    try server.join();
+    try testing.expectEqual(wire.tcp_length_prefix_len + reply.len, received);
+    try testing.expectEqualSlices(u8, reply, out[wire.tcp_length_prefix_len..received]);
+    try testing.expect(info.from.eql(address));
+}
+
+test "stream retry classification rejects terminal TLS and protocol errors" {
+    try testing.expect(upstream.isRetryableStreamFailure(error.ConnectionReset));
+    try testing.expect(upstream.isRetryableStreamFailure(error.TransportFailure));
+    try testing.expect(upstream.isRetryableStreamFailure(error.TlsHandshakeFailed));
+    try testing.expect(upstream.isRetryableStreamFailure(error.Unreachable));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.TlsTrustFailed));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.TlsHostnameMismatch));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.Timeout));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.Cancelled));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.MalformedFrame));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.ResponseTooLarge));
 }
 
 const doh_head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n";
