@@ -271,6 +271,11 @@ pub fn validate(evidence: *const BoardEvidence) ValidationError!void {
             return error.UnmatchedTokenIds;
         if (zig.matched_pair_count != cpu.matched_pair_count or zig.warmup_count != cpu.warmup_count)
             return error.UnmatchedPairCount;
+        const zig_pairs = &zig.raw_pairs;
+        const cpu_pairs = &cpu.raw_pairs;
+        if (zig_pairs.randomized != cpu_pairs.randomized or zig_pairs.interleaved != cpu_pairs.interleaved or
+            zig_pairs.order_seed != cpu_pairs.order_seed or zig_pairs.pair_order_bits != cpu_pairs.pair_order_bits)
+            return error.MissingPairOrder;
         any_pair = true;
         if (tokens == 256) primary_pair = true;
     }
@@ -344,23 +349,27 @@ fn validatePrompt(result: *const PromptResult, tokens: u32, evidence: *const Boa
     if (m.primary != (tokens == 256)) return error.MissingPrimaryComparison;
     if (m.primary and m.warmup_count < 5) return error.InsufficientWarmups;
     if (m.primary and m.matched_pair_count < 30) return error.InsufficientMatchedPairs;
-    try validateRawPairs(&m.raw_pairs, m.matched_pair_count);
+    try validateRawPairs(&m.raw_pairs, m.matched_pair_count, m.primary);
 
-    // Cache hits, graph splits and transfer byte counts are mandatory counters;
-    // zero is meaningful. The logits policy is a required enum.
+    // Graph splits and transfer byte counts may be zero. The logits policy is a required enum.
     if (m.context_capacity < m.prefill_tokens + m.decode_tokens or m.microbatch == 0 or
         m.tokens_per_graph == 0 or m.tokens_per_matmul == 0 or m.thread_count == 0 or
         blank(m.kv_type) or blank(m.transfers.behavior))
         return error.MissingRunSettings;
+    if (m.prompt_cache_hits != 0) return error.WarmCacheNotAllowed;
+
     inline for (@typeInfo(AccidentalChecks).@"struct".field_names) |name| {
         if (@field(m.checks, name) == null) return error.MissingAccidentalCheck;
     }
-    if (!m.checks.actual_placement_verified.?) return error.MissingPlacement;
+    if (m.checks.token_at_a_time_prefill.? or m.checks.all_token_vocabulary_projection.? or
+        m.checks.repeated_repacking.? or m.checks.hidden_cpu_fallback.? or
+        !m.checks.synchronization_before_tuning.? or !m.checks.actual_placement_verified.?)
+        return error.AccidentalBehaviorDetected;
     try validatePlacement(&m.placement);
     return m;
 }
 
-fn validateRawPairs(raw: *const RawPairs, count: u32) ValidationError!void {
+fn validateRawPairs(raw: *const RawPairs, count: u32, primary: bool) ValidationError!void {
     if (raw.rows == 0) return error.MissingRawPairs;
     if (raw.rows != count) return error.MismatchedRawRows;
     if (std.mem.allEqual(u8, &raw.rows_sha256, 0)) return error.MissingRawPairDigest;
@@ -369,6 +378,22 @@ fn validateRawPairs(raw: *const RawPairs, count: u32) ValidationError!void {
     if (blank(raw.timeouts)) return error.MissingTimeouts;
     if (!(raw.failures_retained orelse false)) return error.MissingFailureRetention;
     if (blank(raw.outliers)) return error.MissingOutliers;
+
+    const randomized = raw.randomized orelse return error.MissingPairOrder;
+    const interleaved = raw.interleaved orelse return error.MissingPairOrder;
+    if (raw.rows > 64) return error.MissingPairOrder;
+    // With 1–64 rows the shift is always 0–63, including a full-width mask.
+    const mask = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - raw.rows);
+    if (raw.pair_order_bits & ~mask != 0) return error.MissingPairOrder;
+
+    if (randomized) {
+        if (raw.order_seed == 0) return error.MissingPairOrder;
+        if (!interleaved) return error.NonRandomizedPairs;
+        if (raw.rows >= 2 and (raw.pair_order_bits == 0 or raw.pair_order_bits == mask))
+            return error.NonRandomizedPairs;
+    } else if (primary or raw.rows != 1 or interleaved or raw.order_seed != 0) {
+        return error.NonRandomizedPairs;
+    }
 }
 
 fn validatePlacement(p: *const Placement) ValidationError!void {
