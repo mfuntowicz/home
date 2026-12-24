@@ -1,5 +1,6 @@
 #include "hmx_gemm.h"
 #include "vtcm_probe.h"
+#include "dma_probe.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 68
@@ -30,10 +31,24 @@ _Static_assert(sizeof(home_hmx_reply) == 20, "reply ABI");
 _Static_assert(sizeof(home_hmx_hvx_reply) == 24, "HVX reply ABI");
 _Static_assert(sizeof(home_hmx_hap_reply) == 80, "HAP reply ABI");
 
-static int valid_buffer(remote_arg a, size_t size, size_t align) {
+static int valid_range(remote_arg a, size_t align) {
     uintptr_t base = (uintptr_t)a.buf.pv;
-    return base && !(base & (align - 1)) && a.buf.nLen == size &&
-           base <= UINTPTR_MAX - size;
+    return base && !(base & (align - 1)) && base <= UINTPTR_MAX - a.buf.nLen;
+}
+
+static int valid_buffer(remote_arg a, size_t size, size_t align) {
+    return a.buf.nLen == size && valid_range(a, align);
+}
+
+/* All endpoints must first have passed valid_range. */
+static int disjoint_buffers(const remote_arg *a, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = 0; j < i; ++j) {
+            const uintptr_t x = (uintptr_t)a[i].buf.pv, y = (uintptr_t)a[j].buf.pv;
+            if (x < y + a[j].buf.nLen && y < x + a[i].buf.nLen) return 0;
+        }
+    }
+    return 1;
 }
 
 static uint32_t init_accumulator(const volatile home_hmx_request *r,
@@ -552,12 +567,7 @@ static int probe_gemm(remote_arg *a, hap_session *session) {
         (!fast && !valid_buffer(a[3], n * m * 4, 4)) ||
         !valid_buffer(a[report], fast ? sizeof(home_hmx_prefill_reply) : sizeof(home_hmx_gemm_reply), 4) ||
         !valid_buffer(a[report + 1], n * m * width, width)) return 1;
-    for (unsigned i = 0; i < report + 2; ++i) {
-        for (unsigned j = 0; j < i; ++j) {
-            const uintptr_t x = (uintptr_t)a[i].buf.pv, y = (uintptr_t)a[j].buf.pv;
-            if (x < y + a[j].buf.nLen && y < x + a[i].buf.nLen) return 1;
-        }
-    }
+    if (!disjoint_buffers(a, report + 2)) return 1;
     home_hmx_gemm_job job = {
         .mode = mode, .m = m, .k = k, .n = n, .packed_stride = packed_stride,
         .weights = a[1].buf.pv, .input = a[2].buf.pv,
@@ -891,6 +901,145 @@ static int probe_vtcm(remote_arg *a) {
     return 0;
 }
 
+static int dma_extent(size_t bytes, uint32_t offset, uint32_t stride,
+                      uint32_t width, uint32_t rows) {
+    if (!width || !rows || bytes > HOME_HMX_DMA_MAX_BYTES ||
+        offset < HOME_HMX_DMA_GUARD || ((offset | stride) & 127u) ||
+        stride <= width) return 0;
+    /* Each term fits u64, but their sum need not. Bound the product by
+     * the remaining space before forming any row address. */
+    const uint64_t edges = (uint64_t)offset + width + HOME_HMX_DMA_GUARD;
+    return edges <= bytes && (uint64_t)(rows - 1u) * stride <= bytes - edges;
+}
+
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+/* FastRPC handles host ownership, but reused RPC mappings can still hit
+ * stale DSP lines. Walk every 32-byte sector, including partial control
+ * lines, with an address inside the validated buffer. */
+static void dma_clean_invalidate(const void *buffer, uint32_t bytes) {
+    const uint8_t *base = buffer;
+    for (uint32_t i = 0; i < bytes;) {
+        const uint8_t *p = base + i;
+        __asm__ volatile("dccleaninva(%0)" : : "r"(p) : "memory");
+        i += 32u - ((uintptr_t)p & 31u);
+    }
+}
+
+static int dma_transfer(const volatile void *src, volatile void *dst, uint32_t width) {
+    /* V75 1-D descriptor: null link, 24-bit length, both bypass bits,
+     * no compression. Only the engine can set DONE (bit 31). */
+    _Alignas(128) volatile struct {
+        uint32_t next, control, source, destination;
+    } desc = {0, width | (3u << 28), (uintptr_t)src, (uintptr_t)dst};
+    uint32_t dm0;
+    __asm__ volatile("release(%1):at\n\t"
+                     "dmstart(%1)\n\t"
+                     "%0 = dmwait"
+                     : "=r"(dm0) : "r"(&desc) : "memory");
+    hmx_syncht();
+    return (dm0 & 3u) == 0 && (desc.control & (1u << 31));
+}
+
+static uint32_t dma_round_trip(const home_hmx_dma_request *r, const uint8_t *src,
+                               uint8_t *dst, const vtcm_grant *g, home_hmx_dma_reply *reply) {
+    const uint32_t guard = HOME_HMX_DMA_GUARD;
+    if (g->size < r->width + 2u * guard || g->size > HOME_HMX_VTCM_BYTES ||
+        ((uintptr_t)g->vtcm & 127u) || (uintptr_t)g->vtcm > UINTPTR_MAX - g->size)
+        return HOME_HMX_HAP_VTCM_FAILED;
+
+    /* Refuse a busy or faulted thread channel. From here on only one
+     * descriptor is outstanding and dmwait drains it before reuse. */
+    uint32_t dm0;
+    __asm__ volatile("%0 = dmpoll" : "=r"(dm0) : : "memory");
+    if (dm0 & 3u) return HOME_HMX_DMA_FAILED;
+    volatile uint8_t *base = g->vtcm;
+    volatile uint8_t *live = base + guard;
+    for (uint32_t i = 0; i < guard; ++i) {
+        base[i] = 0xa5u;
+        live[r->width + i] = 0x5au;
+    }
+
+    uint32_t status = HOME_HMX_ISSUED;
+    uint32_t hash = 2166136261u;
+    for (uint32_t row = 0; row < r->rows; ++row) {
+        const uint8_t *from = src + r->src_offset + row * r->src_stride;
+        uint8_t *to = dst + r->dst_offset + row * r->dst_stride;
+        /* Only User DMA touches the payload after these evictions. */
+        dma_clean_invalidate(from, r->width);
+        dma_clean_invalidate(to, r->width);
+        hmx_syncht();
+        if (!dma_transfer(from, live, r->width)) {
+            status = HOME_HMX_DMA_FAILED;
+            break;
+        }
+        ++reply->fences_in;
+        reply->bytes_in += r->width;
+        for (uint32_t i = 0; i < r->width; ++i)
+            hash = (hash ^ live[i]) * 16777619u;
+        if (!dma_transfer(live, to, r->width)) {
+            status = HOME_HMX_DMA_FAILED;
+            break;
+        }
+        ++reply->fences_out;
+        reply->bytes_out += r->width;
+    }
+    reply->echo = hash;
+    for (uint32_t i = 0; i < guard; ++i) {
+        reply->guard_mismatches += base[i] != 0xa5u;
+        reply->guard_mismatches += live[r->width + i] != 0x5au;
+    }
+    return reply->guard_mismatches ? HOME_HMX_VTCM_MISMATCH : status;
+}
+#endif
+
+static int probe_dma(const remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(home_hmx_dma_request), 4) ||
+        !valid_range(a[1], 128) ||
+        !valid_buffer(a[2], sizeof(home_hmx_dma_reply), 4) ||
+        !valid_range(a[3], 128) || !disjoint_buffers(a, 4)) return 1;
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+    dma_clean_invalidate(a[0].buf.pv, sizeof(home_hmx_dma_request));
+    dma_clean_invalidate(a[2].buf.pv, sizeof(home_hmx_dma_reply));
+    hmx_syncht();
+#endif
+    const volatile home_hmx_dma_request *wire = a[0].buf.pv;
+    const home_hmx_dma_request r = {
+        .version = wire->version, .sequence = wire->sequence,
+        .width = wire->width, .rows = wire->rows,
+        .src_offset = wire->src_offset, .dst_offset = wire->dst_offset,
+        .src_stride = wire->src_stride, .dst_stride = wire->dst_stride,
+    };
+    if (r.version != HOME_HMX_DMA_VERSION) return 1;
+    home_hmx_dma_reply result = {
+        .version = HOME_HMX_DMA_VERSION, .sequence = r.sequence,
+        .status = HOME_HMX_DMA_INVALID,
+    };
+    if (dma_extent(a[1].buf.nLen, r.src_offset, r.src_stride, r.width, r.rows) &&
+        dma_extent(a[3].buf.nLen, r.dst_offset, r.dst_stride, r.width, r.rows)) {
+        result.arch = HOME_HMX_ARCH;
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+        vtcm_grant grant;
+        home_hmx_hap_reply report = hap_reply(r.sequence);
+        result.status = vtcm_acquire(&grant, 1u << 20, &report);
+        if (result.status == HOME_HMX_ISSUED) {
+            result.vtcm_bytes = grant.size;
+            result.status = dma_round_trip(&r, a[1].buf.pv, a[3].buf.pv, &grant, &result);
+        }
+        result.release_rc = vtcm_release(&grant) ? -1 : 0;
+        if (result.release_rc) result.status = HOME_HMX_VTCM_CLEANUP;
+        if (result.status == HOME_HMX_ISSUED) result.kernel = HOME_HMX_DMA_KERNEL;
+#else
+        result.status = HOME_HMX_HAP_UNSUPPORTED;
+#endif
+    }
+    publish_reply(a[2].buf.pv, &result, sizeof(result));
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+    dma_clean_invalidate(a[2].buf.pv, sizeof(result));
+    hmx_syncht();
+#endif
+    return 0;
+}
+
 /* Bounded handle table. Fail concurrent invocation/close rather than
  * touching another RPC's grant. Never decode a host value as a pointer. */
 static struct {
@@ -939,6 +1088,7 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
             case HOME_HMX_HAP_INIT: rc = probe_hap(a); break;
             case HOME_HMX_GEMM: rc = probe_gemm(a, NULL); break;
             case HOME_HMX_VTCM: rc = probe_vtcm(a); break;
+            case HOME_HMX_DMA: rc = probe_dma(a); break;
             }
         }
     }
