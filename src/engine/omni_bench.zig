@@ -25,6 +25,7 @@ const max_cache_mb = hexagon.max_cache_bytes >> 20;
 // Pinned no-BOS tokenizer fixture. The backbone can run without a tokenizer.
 const prompt = "Éteins la lumière de la cuisine.";
 const prompt_ids = [_]u32{ 5148, 91636, 443, 46924, 324, 443, 26883, 22 };
+const base_tokens = [_]u32{124894} ++ prompt_ids;
 const frames = mel.frameCount(mel.sample_rate_hz) catch unreachable;
 const positions = audio.positionCount(frames);
 const frame = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
@@ -55,6 +56,8 @@ const Bench = struct {
     warmup: usize = 1,
     iterations: usize = 3,
     threads: usize = 4,
+    decode_tokens: usize = 32,
+    long_prefill: usize = 32,
     times: []u64 = undefined,
     current: []const u8 = "options",
     measured: usize = 0,
@@ -79,11 +82,12 @@ const Bench = struct {
         var gpu_config: vulkan.Config = .{};
         var gpu_options = false;
         var matmul = false;
+        var shapes = false;
         var cache_mb: ?usize = null;
         var q8_threads: ?u8 = null;
         // All fields are fixed benchmark metadata, never file paths or prompts.
         // Keep the entire object private until all measurements succeed.
-        var buffer: [8192]u8 = undefined;
+        var buffer: [16 * 1024]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         var json: std.json.Stringify = .{ .writer = &out, .options = .{ .emit_null_optional_fields = false } };
         var help = false;
@@ -133,6 +137,10 @@ const Bench = struct {
                 matmul = true;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--shapes")) {
+                shapes = true;
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--q8-cache-mb")) {
                 const value = args.next() orelse return error.MissingValue;
                 const mb = std.fmt.parseInt(usize, value, 10) catch return error.InvalidQ8CacheMB;
@@ -153,6 +161,10 @@ const Bench = struct {
                 &self.iterations
             else if (std.mem.eql(u8, arg, "--threads"))
                 &self.threads
+            else if (std.mem.eql(u8, arg, "--decode-tokens"))
+                &self.decode_tokens
+            else if (std.mem.eql(u8, arg, "--long-prefill"))
+                &self.long_prefill
             else
                 return error.UnknownOption;
             const value = args.next() orelse return error.MissingValue;
@@ -166,6 +178,11 @@ const Bench = struct {
                 \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
                 \\         --gpu-software permits a software ICD when no GPU is visible
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
+                \\         --shapes adds Q8_0/Q4_0 projections at 2048x2048, 7680x2048 and 2048x7680
+                \\           matmul n=1,8,16; native CPU Batch n=9,16 plus 2048x2048x1
+                \\         --decode-tokens N (32, 1..2039) after 9 tokens: lfm3_text_decode_loop (fixed IDs)
+                \\           and lfm3_text_decode_loop_greedy (finite check and argmax)
+                \\         --long-prefill N (32, 1..2048) tokens for lfm3_text_prefill_long
                 \\For Q8_0 cDSP: set DSP_LIBRARY_PATH to the directory containing libhome_q8_skel.so
                 \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
             , .{ max_cache_mb, default_cache_mb });
@@ -175,6 +192,8 @@ const Bench = struct {
             return std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
         }
         if (self.iterations == 0) return error.InvalidIterations;
+        if (self.decode_tokens == 0 or self.decode_tokens > text.max_seq - base_tokens.len) return error.InvalidDecodeTokens;
+        if (self.long_prefill == 0 or self.long_prefill > text.max_seq) return error.InvalidLongPrefill;
         if (cache_mb != null and !q8_npu) return error.Q8CacheRequiresQ8Npu;
         if (pre_map and !q8_npu) return error.PreMapRequiresQ8Npu;
         if (q8_threads != null and !q8_npu) return error.Q8ThreadsRequiresQ8Npu;
@@ -261,7 +280,9 @@ const Bench = struct {
         } else try self.skip("HOME_LFM3_TOKENIZER", &.{"tokenizer"});
         if (modelPath(init, "HOME_LFM3_BACKBONE")) |path| {
             try self.benchModel(text.Model, .lfm3_text, path, benchText, .{});
-        } else try self.skip("HOME_LFM3_BACKBONE", &.{ "lfm3_text_prefill", "lfm3_text_decode" });
+        } else try self.skip("HOME_LFM3_BACKBONE", &.{
+            "lfm3_text_prefill", "lfm3_text_decode", "lfm3_text_decode_loop", "lfm3_text_decode_loop_greedy", "lfm3_text_prefill_long",
+        });
 
         var features_buffer: [frames * mel.mel_bins]f32 = undefined;
         const features = try benchMel(self, &features_buffer);
@@ -275,6 +296,7 @@ const Bench = struct {
         if (matmul) {
             inline for (.{ .Q8_0, .Q4_0, .Q6_K, .F32 }) |dtype| try benchProduct(self, dtype, 8);
         }
+        if (shapes) try benchShapes(self);
         if (q8_npu) {
             try benchNativeProduct(self, 1);
             try benchNativeProduct(self, 8);
@@ -445,9 +467,18 @@ fn benchTokenizer(b: *Bench, path: []const u8) !void {
     try b.report("tokenizer", b.times, .tokenizer, .{ .operation = "encode_decode", .tokens = prompt_ids.len });
 }
 
+fn greedyToken(logits: []const f32) !u32 {
+    var best: usize = 0;
+    for (logits, 0..) |value, i| {
+        if (!std.math.isFinite(value)) return error.NonFinite;
+        if (value > logits[best]) best = i;
+    }
+    return @intCast(best);
+}
+
 fn benchText(b: *Bench, model: *const text.Model) !void {
-    const tokens = [_]u32{124894} ++ prompt_ids;
-    var session = try text.Session.init(allocator, model, tokens.len + 1);
+    const capacity = @max(base_tokens.len + b.decode_tokens, b.long_prefill);
+    var session = try text.Session.init(allocator, model, capacity);
     defer session.deinit();
     session.exec = b.exec;
     const logits = try allocator.alloc(f32, model.config.vocab_size);
@@ -457,21 +488,51 @@ fn benchText(b: *Bench, model: *const text.Model) !void {
     for (b.times, decode_times) |*prefill_ns, *decode_ns| {
         session.reset();
         const prefill_start = b.start("lfm3_text_prefill");
-        try session.prefill(&tokens, logits);
+        try session.prefill(&base_tokens, logits);
         prefill_ns.* = try b.elapsed(prefill_start);
         // Validate and select the greedy continuation outside both timings.
-        var best: usize = 0;
-        for (logits, 0..) |value, i| {
-            if (!std.math.isFinite(value)) return error.NonFinite;
-            if (value > logits[best]) best = i;
-        }
+        const best = try greedyToken(logits);
         const decode_start = b.start("lfm3_text_decode");
-        try session.forwardToken(@intCast(best), tokens.len, logits);
+        try session.forwardToken(best, base_tokens.len, logits);
         decode_ns.* = try b.elapsed(decode_start);
         try checkFinite(logits);
     }
-    try b.report("lfm3_text_prefill", b.times, .lfm3_text, .{ .tokens = tokens.len });
-    try b.report("lfm3_text_decode", decode_times, .lfm3_text, .{ .tokens = 1, .context_tokens = tokens.len });
+    try b.report("lfm3_text_prefill", b.times, .lfm3_text, .{ .tokens = base_tokens.len });
+    try b.report("lfm3_text_decode", decode_times, .lfm3_text, .{ .tokens = 1, .context_tokens = base_tokens.len });
+
+    var buffer: [text.max_seq]u32 = undefined;
+    const tokens = buffer[0..capacity];
+    tokens[0] = base_tokens[0];
+    for (tokens[1..], 0..) |*token, i| token.* = prompt_ids[i % prompt_ids.len];
+
+    // Match llama-bench's fixed-ID generation scope separately from greedy sampling.
+    inline for (.{ false, true }) |greedy| {
+        const loop_stage = if (greedy) "lfm3_text_decode_loop_greedy" else "lfm3_text_decode_loop";
+        b.current = loop_stage;
+        for (b.times) |*ns| {
+            session.reset();
+            try session.prefill(&base_tokens, logits);
+            const begin = b.start(loop_stage);
+            for (0..b.decode_tokens) |step| {
+                const position = base_tokens.len + step;
+                const next_token = if (greedy) try greedyToken(logits) else tokens[position];
+                try session.forwardToken(next_token, position, logits);
+            }
+            ns.* = try b.elapsed(begin);
+            try checkFinite(logits);
+        }
+        try b.report(loop_stage, b.times, .lfm3_text, .{ .tokens = b.decode_tokens, .context_tokens = base_tokens.len });
+    }
+
+    const long_tokens = tokens[0..b.long_prefill];
+    for (b.times) |*ns| {
+        session.reset();
+        const begin = b.start("lfm3_text_prefill_long");
+        try session.prefill(long_tokens, logits);
+        ns.* = try b.elapsed(begin);
+        _ = try greedyToken(logits);
+    }
+    try b.report("lfm3_text_prefill_long", b.times, .lfm3_text, .{ .tokens = long_tokens.len });
 }
 
 fn benchMel(b: *Bench, output: []f32) !mel.Features {
@@ -555,7 +616,28 @@ fn fillInput(values: []f32) void {
     for (values, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 31)) - 15.0) / 16.0;
 }
 
+const ProductPath = enum { matmul, batch };
+
 fn benchProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptime n: usize) !void {
+    const shape: engine.kernels.Shape = .{ .m = 256, .k = 2048, .n = n };
+    try benchShapedProduct(b, dtype, shape, if (n == 1) "_matvec" else "_matmul", .matmul);
+}
+
+fn benchShapes(b: *Bench) !void {
+    inline for ([_]ProductPath{ .matmul, .batch }) |path| {
+        const counts = [_]usize{ 1, if (path == .batch) 9 else 8, 16 };
+        inline for (.{ .{ 2048, 2048 }, .{ 7680, 2048 }, .{ 2048, 7680 } }) |dims| {
+            inline for (counts) |n| {
+                if (path == .batch and n == 1 and dims[0] != dims[1]) continue;
+                const shape: engine.kernels.Shape = .{ .m = dims[0], .k = dims[1], .n = n };
+                const suffix = std.fmt.comptimePrint("_{d}x{d}x{d}", .{ shape.m, shape.k, shape.n });
+                inline for (.{ .Q8_0, .Q4_0 }) |dtype| try benchShapedProduct(b, dtype, shape, suffix, path);
+            }
+        }
+    }
+}
+
+fn benchShapedProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptime shape: engine.kernels.Shape, comptime suffix: []const u8, comptime path: ProductPath) !void {
     const prefix = switch (dtype) {
         .Q8_0 => "q8_0",
         .Q4_0 => "q4_0",
@@ -563,8 +645,7 @@ fn benchProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptime n: u
         .F32 => "f32",
         else => unreachable,
     };
-    const name = prefix ++ (if (n == 1) "_matvec" else "_matmul");
-    const shape: engine.kernels.Shape = .{ .m = 256, .k = 2048, .n = n };
+    const name = (if (path == .batch) "batch_" else "") ++ prefix ++ suffix;
     const Weight = if (dtype == .F32) f32 else u8;
     b.current = name;
     const stride = if (dtype == .F32) shape.k else try engine.quant.Layout(dtype).rowBytes(shape.k);
@@ -580,7 +661,7 @@ fn benchProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptime n: u
             else => @truncate(i),
         };
     }
-    try b.finishWeights(measureProduct(b, dtype, name, weights, shape, n));
+    try b.finishWeights(measureProduct(b, dtype, name, weights, shape, path));
 }
 
 fn benchNativeProduct(b: *Bench, comptime n: usize) !void {
@@ -615,10 +696,15 @@ fn measureNativeProduct(b: *Bench, name: []const u8, weights: []const u8, shape:
     try b.report(name, b.times, null, shape);
 }
 
-fn measureProduct(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: anytype, shape: engine.kernels.Shape, comptime n: usize) !void {
-    var input: [2048 * n]f32 = undefined;
-    var output: [256 * n]f32 = undefined;
+fn measureProduct(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: anytype, comptime shape: engine.kernels.Shape, comptime path: ProductPath) !void {
+    var input: [shape.k * shape.n]f32 = undefined;
+    var output: [shape.m * shape.n]f32 = undefined;
     fillInput(&input);
+    // Keep Batch on the native CPU projection path even in accelerator runs.
+    const batch = if (path == .batch) try allocator.create(engine.kernels.Batch(16, 7680)) else {};
+    defer if (path == .batch) allocator.destroy(batch);
+    const exec: engine.kernels.Execution = .{ .pool = b.exec.pool, .model_precision = .native };
+    const matrix = .{ .dtype = dtype, .data = weights };
     const product = switch (dtype) {
         .Q8_0 => engine.kernels.matmulQ8_0,
         .Q4_0 => engine.kernels.matmulQ4_0,
@@ -628,7 +714,11 @@ fn measureProduct(b: *Bench, comptime dtype: engine.tensor.DataType, name: []con
     };
     for (b.times) |*ns| {
         const begin = b.start(name);
-        try product(b.exec, weights, &input, &output, shape);
+        if (path == .batch) {
+            try batch.project(exec, shape.n, matrix, &input, &output);
+        } else {
+            try product(b.exec, weights, &input, &output, shape);
+        }
         ns.* = try b.elapsed(begin);
         try checkFinite(&output);
     }
