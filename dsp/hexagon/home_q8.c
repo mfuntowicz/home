@@ -26,6 +26,12 @@ _Static_assert(sizeof(qurt_thread_attr_t) == 32, "QuRT thread attributes");
 extern int qurt_thread_create(qurt_thread_t *tid, qurt_thread_attr_t *attr,
                               void (*entry)(void *), void *arg);
 extern int qurt_thread_join(qurt_thread_t tid, int *status);
+/* Optional on older images. A missing sleep primitive disallows resident
+ * dispatch, never a polling loop or a synchronous product in its place. */
+#define Q8_OPTIONAL __attribute__((weak, visibility("default")))
+extern void qurt_futex_wait(unsigned *, unsigned) Q8_OPTIONAL;
+extern void qurt_futex_wake(unsigned *, unsigned) Q8_OPTIONAL;
+extern qurt_thread_t qurt_thread_get_id(void) Q8_OPTIONAL;
 #define QURT_ENOTHREAD 30
 
 #ifndef HOME_Q8_HAP
@@ -81,6 +87,9 @@ extern int HAP_power_destroy_client(void *) __attribute__((weak, visibility("def
 
 _Static_assert(sizeof(home_q8_request) == 28, "request ABI");
 _Static_assert(sizeof(home_q8_reply) == 16, "reply ABI");
+_Static_assert(sizeof(home_q8_resident_request) == 56 &&
+               offsetof(home_q8_resident_request, peek_rc) == 44, "resident ABI");
+_Static_assert(sizeof(home_q8_report) == 96 && offsetof(home_q8_report, phase) == 88, "report ABI");
 _Static_assert(sizeof(float) == 4, "binary32");
 
 /* Products do not cache any host buffer or DSP mapping between calls. */
@@ -528,7 +537,9 @@ typedef struct __attribute__((aligned(128))) {
     volatile int status, fatal, done;
 } home_q8_worker;
 
-static uint64_t worker_stacks[HELPER_COUNT][STACK_WORDS] __attribute__((aligned(128)));
+/* The last stack is never lent to a per-product helper. */
+static uint64_t worker_stacks[HELPER_COUNT + 1][STACK_WORDS] __attribute__((aligned(128)));
+static qurt_thread_t resident_tid;
 static struct {
     home_q8_request request;
     const void *volatile tiles;
@@ -638,13 +649,19 @@ static int start_power(void) {
  * lock refusal is recoverable; an unlock or protocol failure fails the RPC. */
 static int run_range(const home_q8_request *r, const void *tiles,
                      const void *input, float *y, uint32_t begin, uint32_t end,
-                     int *status) {
+                     int *status, home_q8_report *report) {
     *status = HOME_Q8_UNAVAILABLE;
     if (qurt_hvx_lock(1) != 0) return 0;
+    if (report) {
+        report->held_resources |= 1u;
+        report->kernel_id = HOME_Q8_RES4;
+        ++report->executions;
+    }
     const int result = r->flags == HOME_Q8_HVX128
         ? hvx(r, tiles, input, y, begin, end)
         : hvx_native(r, tiles, input, y, begin, end);
     if (qurt_hvx_unlock() != 0 || (unsigned)result > HOME_Q8_UNAVAILABLE) return INVALID;
+    if (report) report->held_resources &= ~1u;
     *status = result;
     return 0;
 }
@@ -654,7 +671,7 @@ static void worker_main(void *arg) {
     memory_barrier();
     int status;
     const int fatal = run_range(&pool.request, pool.tiles, pool.input, pool.output,
-                                w->row_begin, w->row_end, &status);
+                                w->row_begin, w->row_end, &status, 0);
     w->status = status;
     w->fatal = fatal;
     memory_barrier();
@@ -750,7 +767,7 @@ static int hvx_parallel(const home_q8_request *r, const void *tiles,
         }
         ++spawned;
     }
-    if (!fatal) fatal = run_range(r, tiles, input, y, begin, r->m, &status);
+    if (!fatal) fatal = run_range(r, tiles, input, y, begin, r->m, &status, 0);
 
     int poisoned = 0;
     for (unsigned i = 0; i < spawned; ++i) {
@@ -794,14 +811,13 @@ static int hvx_parallel(const home_q8_request *r, const void *tiles,
     return 0;
 }
 
-/* A v4 handle has no per-session lifetime or guaranteed shutdown handshake.
- * Only create/join are verified here, not a blocking QuRT wake primitive.
- * Don't leave spinning helpers or code executing across skeleton unload. */
 static int dispatch(const home_q8_request *r, const void *tiles,
                     const void *input, float *y, int *status) {
     if (!claim_pool()) return INVALID;
 #if HOME_Q8_HAP
-    if (start_power()) {
+    /* A resident session uses QuRT lock/unlock only, including interleaved
+     * synchronous submissions. Don't recreate a DCVS client per wake. */
+    if (!resident_tid && start_power()) {
         stop_power();
         release_pool();
         return INVALID;
@@ -812,7 +828,7 @@ static int dispatch(const home_q8_request *r, const void *tiles,
     const uint32_t count = use_bias(r) ? (r->k >> 5) * r->n : 0;
     if (count) prepare_bias(input, count);
     int rc = workers == 1
-        ? run_range(r, tiles, input, y, 0, r->m, status)
+        ? run_range(r, tiles, input, y, 0, r->m, status, 0)
         : hvx_parallel(r, tiles, input, y, tile_count, workers, status);
     /* All helpers have terminated, including on an anomalous join. */
     volatile int *scratch = native_bias;
@@ -825,11 +841,7 @@ static int dispatch(const home_q8_request *r, const void *tiles,
 }
 #endif
 
-static int product(remote_arg *a) {
-    if (!valid_buffer(a[0], sizeof(home_q8_request), 4)) return INVALID;
-    home_q8_request request;
-    snapshot_request(&request, a[0].buf.pv);
-    const home_q8_request *req = &request;
+static int validate_product(const home_q8_request *req, remote_arg *a, size_t guards) {
     if (req->version != HOME_Q8_VERSION || req->flags > HOME_Q8_NATIVE ||
         !req->m || !req->n || !req->k || (req->k & 31u) ||
         (req->flags && (!req->threads || req->threads > HOME_Q8_MAX_THREADS))) return INVALID;
@@ -853,8 +865,259 @@ static int product(remote_arg *a) {
         !(req->flags == HOME_Q8_NATIVE
             ? valid_buffer(a[2], (size_t)native_bytes, 4)
             : valid_buffer(a[2], 4 * (uint32_t)inputs, 4)) ||
-        !valid_buffer(a[3], sizeof(home_q8_reply) + 4 * (uint32_t)outputs, 4)) return INVALID;
+        !valid_buffer(a[3], sizeof(home_q8_reply) + 4 * (uint32_t)outputs + guards, 4)) return INVALID;
     for (unsigned i = 0; i < 3; ++i) if (overlaps(a[i], a[3])) return INVALID;
+    return 0;
+}
+
+#ifdef __hexagon__
+/* One ordered mailbox per skeleton. The invoking thread owns pool_busy
+ * until the resident has detached from every transient FastRPC mapping.
+ * Only the worker reads a ready descriptor, only the RPC retires a ticket.
+ * Faults leave the ticket live but no pointer survives the RPC. */
+typedef struct { uint64_t epoch, generation; } q8_ticket;
+static struct {
+    home_q8_report report;
+    home_q8_resident_request request;
+    const void *tiles;
+    const float *input;
+    home_q8_reply *reply;
+    q8_ticket last, completions[2];
+    unsigned replies;
+} resident __attribute__((aligned(128)));
+
+static void publish_phase(unsigned phase) {
+    unsigned *word = &resident.report.phase;
+    __atomic_store_n(word, phase, __ATOMIC_RELEASE);
+    qurt_futex_wake(word, 1);
+}
+
+static unsigned wait_phase(unsigned expected) {
+    unsigned *word = &resident.report.phase;
+    unsigned phase;
+    while ((phase = __atomic_load_n(word, __ATOMIC_ACQUIRE)) == expected)
+        qurt_futex_wait(word, expected);
+    return phase;
+}
+
+/* The single reader peeks at the live ticket without taking ownership.
+ * A transient fault leaves the descriptor and its mapping untouched. */
+static uint32_t peek(q8_ticket *ticket) {
+    home_q8_resident_request *r = &resident.request;
+    if (__atomic_load_n(&resident.report.phase, __ATOMIC_ACQUIRE) != HOME_Q8_READY) return INVALID;
+    if (r->peek_count) {
+        --r->peek_count;
+        return r->peek_rc;
+    }
+    *ticket = (q8_ticket){ r->epoch, r->generation };
+    return 0;
+}
+
+static unsigned resident_product(q8_ticket ticket) {
+    home_q8_report *s = &resident.report;
+    const home_q8_request *r = &resident.request.product;
+    home_q8_reply *reply = resident.reply;
+    volatile uint32_t *head = (uint32_t *)(reply + 1);
+    float *y = (float *)((uint8_t *)(reply + 1) + HOME_Q8_GUARD_BYTES);
+    volatile uint32_t *tail = (uint32_t *)(y + r->m * r->n);
+    for (unsigned i = 0; i < HOME_Q8_GUARD_BYTES / 4; ++i)
+        head[i] = tail[i] = 0xa5a5a5a5u;
+    int status;
+    int rc = run_range(r, resident.tiles, resident.input, y, 0, r->m, &status, s);
+#if HOME_Q8_HAP
+    if (power_state != POWER_OFF) s->held_resources |= 2u;
+#endif
+    memory_barrier();
+    for (unsigned i = 0; i < HOME_Q8_GUARD_BYTES / 4; ++i) {
+        if (head[i] != 0xa5a5a5a5u || tail[i] != 0xa5a5a5a5u) ++s->guard_bad;
+    }
+    if (rc || s->guard_bad || s->held_resources || status == HOME_Q8_UNAVAILABLE) return HOME_Q8_FAILED;
+    reply->version = HOME_Q8_VERSION;
+    reply->flags = r->flags;
+    reply->sequence = r->sequence;
+    reply->status = status;
+    /* Deliver an actual prior completion ahead of the live one, through
+     * the same consumer and while the new generation is still reserved. */
+    if (resident.request.faults & HOME_Q8_STALE)
+        resident.completions[resident.replies++] = resident.last;
+    resident.completions[resident.replies++] = ticket;
+    return HOME_Q8_SLEEPING;
+}
+
+static unsigned read_slot(void) {
+    if (resident.request.faults & HOME_Q8_LOSE) return HOME_Q8_LOST;
+    home_q8_report *s = &resident.report;
+    /* Raw wait status 0x2f and AEE 0x8000042f are distinct. Retry only
+     * the pre-dequeue peek, never the product or its RPC. */
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        q8_ticket ticket;
+        ++s->peek_attempts;
+        uint32_t rc = peek(&ticket);
+        if (!rc) {
+            if (ticket.epoch != s->epoch || ticket.generation != s->submitted)
+                return HOME_Q8_FAILED;
+            return resident_product(ticket);
+        }
+        ++s->peek_errors;
+        s->last_peek_rc = rc;
+        if (rc != 0x2f && rc != 0x8000042fu) break;
+    }
+    return HOME_Q8_FAILED;
+}
+
+static void resident_main(void *arg) {
+    (void)arg;
+    home_q8_report *s = &resident.report;
+    s->tid = qurt_thread_get_id();
+    ++s->starts;
+    unsigned idle = HOME_Q8_SLEEPING;
+    while (wait_phase(idle) == HOME_Q8_READY) {
+        ++s->wakes;
+        ++s->submitted;
+        s->sequence = resident.request.product.sequence;
+        unsigned phase = read_slot();
+        resident.tiles = 0;
+        resident.input = 0;
+        resident.reply = 0;
+        /* Loss is a reader-exit notification, not completion of the
+         * pending job. Only drain may release its slot. */
+        publish_phase(phase);
+        if (phase == HOME_Q8_LOST) return;
+        idle = phase;
+    }
+    publish_phase(HOME_Q8_STOPPED);
+}
+
+static int start_resident(uint64_t epoch) {
+    if (!qurt_thread_get_id || !qurt_futex_wait || !qurt_futex_wake) return INVALID;
+#if HOME_Q8_HAP
+    /* Drop any votes cached by earlier synchronous-only products. */
+    if (stop_power()) return INVALID;
+#endif
+    volatile uint8_t *bytes = (volatile uint8_t *)&resident;
+    for (unsigned i = 0; i < sizeof(resident); ++i) bytes[i] = 0;
+    resident.report.epoch = epoch;
+    resident.report.phase = HOME_Q8_SLEEPING;
+    qurt_thread_attr_t attr;
+    init_worker_attr(&attr, HELPER_COUNT);
+    qurt_thread_t tid;
+    memory_barrier();
+    if (qurt_thread_create(&tid, &attr, resident_main, 0)) return INVALID;
+    resident_tid = tid;
+    return 0;
+}
+
+static int stop_resident(void) {
+    if (!resident_tid) return 0;
+    unsigned phase = __atomic_load_n(&resident.report.phase, __ATOMIC_ACQUIRE);
+    if (phase != HOME_Q8_LOST && phase != HOME_Q8_STOPPED) {
+        publish_phase(HOME_Q8_STOP);
+        phase = wait_phase(HOME_Q8_STOP);
+        if (phase != HOME_Q8_STOPPED) return INVALID;
+    }
+    int status, rc;
+    unsigned attempts = 0;
+    do {
+        rc = qurt_thread_join(resident_tid, &status);
+    } while (rc == 4 && ++attempts < 4);
+    if (rc && rc != QURT_ENOTHREAD) return INVALID;
+    memory_barrier();
+    resident_tid = 0;
+    resident.report.phase = HOME_Q8_STOPPED;
+    volatile uint64_t *stack = worker_stacks[HELPER_COUNT];
+    for (size_t i = 0; i < STACK_WORDS; ++i) stack[i] = 0;
+    return resident.report.held_resources ? INVALID : 0;
+}
+
+/* No unlocked HVX or out-of-line memcpy in this freestanding image. */
+static void copy_report(void *out) {
+    volatile uint8_t *dst = out;
+    const uint8_t *src = (const uint8_t *)&resident.report;
+    for (unsigned i = 0; i < sizeof(resident.report); ++i) dst[i] = src[i];
+}
+
+static int drain(remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(uint64_t), 8) ||
+        !valid_buffer(a[1], sizeof(home_q8_report), 8) || overlaps(a[0], a[1]) ||
+        !claim_pool()) return INVALID;
+    int rc = INVALID;
+    if (resident_tid && resident.report.epoch == *(const uint64_t *)a[0].buf.pv &&
+        !stop_resident()) {
+        copy_report(a[1].buf.pv);
+        rc = 0;
+    }
+    release_pool();
+    return rc;
+}
+
+static int enqueue(remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(home_q8_resident_request), 8) ||
+        !valid_buffer(a[4], sizeof(home_q8_report), 8)) return INVALID;
+    for (unsigned i = 0; i < 4; ++i) if (overlaps(a[i], a[4])) return INVALID;
+    const volatile home_q8_resident_request *src = a[0].buf.pv;
+    home_q8_resident_request r;
+    snapshot_request(&r.product, &src->product);
+    r.epoch = src->epoch;
+    r.generation = src->generation;
+    r.peek_rc = src->peek_rc;
+    r.peek_count = src->peek_count;
+    r.faults = src->faults;
+    if (!r.epoch || !r.generation || r.product.flags != HOME_Q8_HVX128 || r.product.threads != 1 ||
+        validate_product(&r.product, a, 2 * HOME_Q8_GUARD_BYTES) ||
+        (r.peek_count ? (r.peek_rc != 0x2f && r.peek_rc != 0x8000042fu) : r.peek_rc != 0) ||
+        r.faults > HOME_Q8_LOSE || (r.faults == HOME_Q8_LOSE && r.peek_count) ||
+        (r.faults == HOME_Q8_STALE && r.generation == 1)) return INVALID;
+    const float *input = a[2].buf.pv;
+    for (uint32_t i = 0; i < r.product.k * r.product.n; ++i)
+        if (!__builtin_isfinite(input[i])) return INVALID;
+    if (!claim_pool()) return INVALID;
+    home_q8_report *s = &resident.report;
+    int rc = INVALID;
+    if (!resident_tid && (r.generation != 1 || start_resident(r.epoch))) goto out;
+    if (s->epoch != r.epoch || r.generation != s->submitted + 1 ||
+        s->phase != HOME_Q8_SLEEPING) goto out;
+    resident.request.epoch = r.epoch;
+    resident.request.generation = r.generation;
+    snapshot_request(&resident.request.product, &r.product);
+    resident.request.peek_rc = r.peek_rc;
+    resident.request.peek_count = r.peek_count;
+    resident.request.faults = r.faults;
+    resident.tiles = a[1].buf.pv;
+    resident.input = input;
+    resident.reply = a[3].buf.pv;
+    resident.replies = 0;
+    publish_phase(HOME_Q8_READY);
+    unsigned phase = wait_phase(HOME_Q8_READY);
+    if (s->tid != resident_tid || s->tid == qurt_thread_get_id()) goto out;
+    if (phase == HOME_Q8_SLEEPING) {
+        for (unsigned i = 0; i < resident.replies; ++i) {
+            q8_ticket t = resident.completions[i];
+            if (t.epoch != r.epoch || t.generation != r.generation) {
+                ++s->stale_rejected;
+                continue;
+            }
+            resident.last = t;
+            ++s->completed;
+            break;
+        }
+        if (s->completed != r.generation) goto out;
+    }
+    copy_report(a[4].buf.pv);
+    rc = 0;
+out:
+    release_pool();
+    return rc;
+}
+#endif
+
+static int product(remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(home_q8_request), 4)) return INVALID;
+    home_q8_request request;
+    snapshot_request(&request, a[0].buf.pv);
+    const home_q8_request *req = &request;
+    if (validate_product(req, a, 0)) return INVALID;
+    const uint32_t blocks = req->m * (req->k >> 5);
+    const uint32_t inputs = req->k * req->n;
 
     const uint8_t *w = a[1].buf.pv;
     const uint8_t *native_input = a[2].buf.pv;
@@ -902,10 +1165,12 @@ int home_q8_skel_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
     }
     case HOME_Q8_CLOSE: {
         if (handle || a[0].h64 != HOME_Q8_HANDLE) return INVALID;
-#if defined(__hexagon__) && HOME_Q8_HAP
-        if (!HAP_power_set || !HAP_power_destroy_client) return 0;
+#ifdef __hexagon__
         if (!claim_pool()) return INVALID;
-        int rc = stop_power();
+        int rc = stop_resident();
+#if HOME_Q8_HAP
+        if (stop_power()) rc = INVALID;
+#endif
         release_pool();
         return rc;
 #else
@@ -914,6 +1179,12 @@ int home_q8_skel_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
     }
     case HOME_Q8_PRODUCT:
         return handle == HOME_Q8_HANDLE ? product(a) : INVALID;
+#ifdef __hexagon__
+    case HOME_Q8_RESIDENT:
+        return handle == HOME_Q8_HANDLE ? enqueue(a) : INVALID;
+    case HOME_Q8_DRAIN:
+        return handle == HOME_Q8_HANDLE ? drain(a) : INVALID;
+#endif
     default:
         return INVALID;
     }

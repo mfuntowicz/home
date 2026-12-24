@@ -13,6 +13,8 @@ typedef union {
 #define HOME_Q8_OPEN     0x00020001u
 #define HOME_Q8_CLOSE    0x01000010u
 #define HOME_Q8_PRODUCT  0x02030100u
+#define HOME_Q8_RESIDENT 0x03030200u
+#define HOME_Q8_DRAIN    0x04010100u
 #define HOME_Q8_VERSION  4u
 #define HOME_Q8_HVX128   1u
 #define HOME_Q8_NATIVE   2u
@@ -46,6 +48,36 @@ typedef struct {
 typedef struct {
     uint32_t version, flags, sequence, status;
 } home_q8_reply;
+
+/* Explicit strict-HVX resident method. The RPC keeps W, X and the guarded
+ * reply mapped until the single-slot reader relinquishes all pointers.
+ * The second output is a queue snapshot, not itself a product completion.
+ * Drain takes a uint64_t epoch and returns a snapshot after join. */
+#define HOME_Q8_RES4 0x34534552u
+#define HOME_Q8_GUARD_BYTES 128u
+#define HOME_Q8_STALE 1u
+#define HOME_Q8_LOSE 2u
+typedef struct {
+    uint64_t epoch, generation;
+    home_q8_request product;
+    uint32_t peek_rc, peek_count, faults;
+} home_q8_resident_request;
+
+enum home_q8_phase {
+    HOME_Q8_SLEEPING = 1,
+    HOME_Q8_READY,
+    HOME_Q8_FAILED,
+    HOME_Q8_LOST,
+    HOME_Q8_STOP,
+    HOME_Q8_STOPPED,
+};
+
+typedef struct {
+    uint64_t epoch, submitted, executions, completed, wakes;
+    uint64_t peek_attempts, peek_errors, stale_rejected;
+    uint32_t kernel_id, tid, starts, last_peek_rc;
+    uint32_t held_resources, guard_bad, phase, sequence;
+} home_q8_report;
 
 enum home_q8_status {
     HOME_Q8_OK = 0,

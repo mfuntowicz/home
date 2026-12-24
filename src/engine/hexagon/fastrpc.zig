@@ -68,6 +68,10 @@ const supported = builtin.os.tag == .linux and !builtin.single_threaded and
 const domain = 3;
 const uri = "file:///libhome_q8_skel.so?home_q8_skel_handle_invoke&_modver=1.0&_dom=cdsp";
 const product_sc = 0x02030100;
+const resident_sc = 0x03030200;
+const drain_sc = 0x04010100;
+const resident_id = 0x34534552;
+const guard_bytes = 128;
 const version = 4;
 const max_weights = 512 << 20;
 const max_floats = 16 << 20;
@@ -89,6 +93,67 @@ const Request = extern struct {
     threads: u32,
 };
 const Reply = extern struct { version: u32, flags: u32, sequence: u32, status: u32 };
+const ResidentRequest = extern struct {
+    epoch: u64,
+    generation: u64,
+    product: Request,
+    peek_rc: u32,
+    peek_count: u32,
+    faults: u32,
+};
+const sleeping = 1;
+const reader_failed = 3;
+const lost = 4;
+const stopped = 6;
+const Report = extern struct {
+    epoch: u64,
+    submitted: u64,
+    executions: u64,
+    completed: u64,
+    wakes: u64,
+    peek_attempts: u64,
+    peek_errors: u64,
+    stale_rejected: u64,
+    kernel_id: u32,
+    tid: u32,
+    starts: u32,
+    last_peek_rc: u32,
+    held_resources: u32,
+    guard_bad: u32,
+    phase: u32,
+    sequence: u32,
+};
+
+pub const ReaderFault = struct {
+    peek_rc: u32 = 0,
+    count: u32 = 0,
+    stale: bool = false,
+    lose: bool = false,
+};
+
+pub const ResidentStats = struct {
+    epoch: u64 = 0,
+    submitted: u64 = 0,
+    executions: u64 = 0,
+    completed: u64 = 0,
+    failed: u64 = 0,
+    wakes: u64 = 0,
+    peek_attempts: u64 = 0,
+    peek_errors: u64 = 0,
+    stale_rejected: u64 = 0,
+    kernel_id: u32 = 0,
+    tid: u32 = 0,
+    starts: u32 = 0,
+    last_peek_rc: u32 = 0,
+    held_resources: u32 = 0,
+    guard_bad: u32 = 0,
+    slots: u32 = 0,
+    quarantined: u32 = 0,
+    sleeping: bool = false,
+    reader_lost: bool = false,
+    teardown_confirmed: bool = false,
+};
+
 const Unsigned = extern struct { domain: i32, enable: i32 };
 const Capability = extern struct { domain: u32, attribute_id: u32, capability: u32 };
 const Descriptor = extern struct {
@@ -102,6 +167,8 @@ const Descriptor = extern struct {
 
 comptime {
     if (@sizeOf(Request) != 28 or @sizeOf(Reply) != 16 or
+        @sizeOf(ResidentRequest) != 56 or @offsetOf(ResidentRequest, "peek_rc") != 44 or
+        @sizeOf(Report) != 96 or @offsetOf(Report, "phase") != 88 or
         (supported and (@sizeOf(RemoteArg) != 16 or @sizeOf(Descriptor) != 32)))
         @compileError("invalid Q8 FastRPC ABI");
 }
@@ -446,8 +513,15 @@ const Cache = struct {
 // The process-wide lease also bounds a stuck driver to one worker and one
 // cache: a late completion must drain and close before another open succeeds.
 var claimed: Atomic(bool) = .init(false);
+var last_epoch: u64 = 0; // protected by the process lease
 const Worker = struct {
-    const Command = enum { prepare, invoke, clear };
+    const Command = enum { prepare, invoke, resident, clear };
+    epoch: u64,
+    resident_request: ResidentRequest = undefined,
+    report: Report = undefined,
+    reader_lost: Atomic(bool) = .init(false),
+    resident_state: enum { none, unacknowledged, active } = .none,
+    pinned: bool = false,
     config: Config,
     refs: Atomic(u32) = .init(2),
     stopping: Atomic(bool) = .init(false),
@@ -483,7 +557,8 @@ const Worker = struct {
         errdefer claimed.store(false, .release);
         const w = std.heap.page_allocator.create(Worker) catch return error.Unavailable;
         errdefer std.heap.page_allocator.destroy(w);
-        w.* = .{ .config = config };
+        last_epoch = try std.math.add(u64, last_epoch, 1);
+        w.* = .{ .config = config, .epoch = last_epoch };
         // Match threadpool: the benchmark binary's static TLS exceeds 512 KiB.
         const thread = std.Thread.spawn(.{ .stack_size = 2 << 20 }, run, .{w}) catch return error.Unavailable;
         thread.detach();
@@ -523,7 +598,40 @@ const Worker = struct {
         if (self.api.remote_handle64_open(uri, &self.handle) != 0) return error.Unavailable;
     }
 
+    fn drain(self: *Worker) Error!void {
+        var args = [_]RemoteArg{
+            .{ .buf = .{ .pv = &self.epoch, .nLen = @sizeOf(u64) } },
+            .{ .buf = .{ .pv = &self.report, .nLen = @sizeOf(Report) } },
+        };
+        if (self.api.remote_handle64_invoke(self.handle, drain_sc, &args) != 0) return error.RpcFailure;
+        const ack = &self.report;
+        if (ack.epoch != self.epoch or ack.phase != stopped or ack.held_resources != 0)
+            return error.InvalidReply;
+    }
+
+    fn freeBuffers(self: *Worker) void {
+        for (self.cache.entries[0..self.cache.count]) |*entry| entry.buffer.free(self);
+        self.input.free(self);
+        self.output.free(self);
+        self.lib.close();
+    }
+
     fn unload(self: *Worker) Error!void {
+        // Never unload executable code, unmap DMA or grant a new lease on
+        // an ambiguous resident teardown. At most this one owner is pinned.
+        if (self.resident_state == .unacknowledged) {
+            // First invoke failed: even support for the drain method is
+            // unknown. Require actual session close before touching mappings.
+            if (self.api.remote_handle64_close(self.handle) != 0) {
+                self.pinned = true;
+                return error.RpcFailure;
+            }
+            return self.freeBuffers();
+        }
+        if (self.resident_state == .active) self.drain() catch |err| {
+            self.pinned = true;
+            return err;
+        };
         var failed = false;
         self.input.unmap(self) catch {
             failed = true;
@@ -538,10 +646,7 @@ const Worker = struct {
         }
         // Session teardown also removes any mapping the driver did not unmap.
         if (self.api.remote_handle64_close(self.handle) != 0) failed = true;
-        for (self.cache.entries[0..self.cache.count]) |*entry| entry.buffer.free(self);
-        self.input.free(self);
-        self.output.free(self);
-        self.lib.close();
+        self.freeBuffers();
         if (failed) return error.RpcFailure;
     }
 
@@ -562,30 +667,42 @@ const Worker = struct {
         w.callback_done.set(w.sync.io());
     }
 
-    fn invoke(self: *Worker) Error!void {
+    fn invoke(self: *Worker, resident: bool) Error!void {
         var args = [_]RemoteArg{
             .{ .buf = .{ .pv = &self.request, .nLen = @sizeOf(Request) } },
             self.cache.entries[self.slot.?].buffer.arg(self.sizes.weights),
             self.input.arg(self.sizes.input),
             self.output.arg(self.sizes.output),
+            undefined,
         };
+        const method: u32 = if (resident) resident_sc else product_sc;
+        if (resident) {
+            if (self.resident_state == .none) self.resident_state = .unacknowledged;
+            self.report.phase = 0;
+            args[0] = .{ .buf = .{ .pv = &self.resident_request, .nLen = @sizeOf(ResidentRequest) } };
+            args[4] = .{ .buf = .{ .pv = &self.report, .nLen = @sizeOf(Report) } };
+        }
         if (self.config.async_invoke) {
             const api = self.callbacks.?;
             var desc: Descriptor = .{ .notification = 1, .job_id = 0, .cb = .{ .function = completed, .context = self } };
             self.callback_done.reset();
-            if (api.remote_handle64_invoke_async(self.handle, &desc, product_sc, &args) != 0) return error.RpcFailure;
+            if (api.remote_handle64_invoke_async(self.handle, &desc, method, &args) != 0) return error.RpcFailure;
             // Only the owner waits with a deadline. The worker must not free
             // the job, unload the driver or touch DMA until actual completion.
             self.callback_done.waitUncancelable(self.sync.io());
             if (api.fastrpc_release_async_job(desc.job_id) != 0 or self.callback_result != 0) return error.RpcFailure;
-        } else if (self.api.remote_handle64_invoke(self.handle, product_sc, &args) != 0) return error.RpcFailure;
+        } else if (self.api.remote_handle64_invoke(self.handle, method, &args) != 0) return error.RpcFailure;
+        if (resident) {
+            self.resident_state = .active;
+            if (self.report.phase == lost) self.reader_lost.store(true, .release);
+        }
     }
 
     fn run(self: *Worker) void {
         const io = self.sync.io();
-        defer self.release();
+        defer if (!self.pinned) self.release();
         defer {
-            claimed.store(false, .release);
+            if (!self.pinned) claimed.store(false, .release);
             self.finished.set(io);
         }
         self.load() catch |err| {
@@ -600,9 +717,13 @@ const Worker = struct {
             if (self.stopping.load(.acquire)) break;
             self.response = switch (self.command) {
                 .prepare => self.prepare(),
-                .invoke => self.invoke(),
+                .invoke, .resident => self.invoke(self.command == .resident),
                 .clear => self.clear(),
             };
+            // A reader-exit notification publishes telemetry only. There
+            // is no completion to signal and no safe way to replay the job.
+            // Sleep until close; the owner's own deadline/cancel still runs.
+            if (self.reader_lost.load(.acquire)) continue;
             self.done.set(io);
         }
         self.close_result = self.unload();
@@ -627,6 +748,9 @@ const Worker = struct {
 pub const Backend = struct {
     worker: ?*Worker = null,
     busy: Atomic(bool) = .init(false),
+    retired: ?*Worker = null,
+    stats: ResidentStats = .{},
+    fault: ReaderFault = .{},
 
     pub fn open(config: Config) Error!Backend {
         if (config.threads > max_threads) return error.InvalidShape;
@@ -662,7 +786,8 @@ pub const Backend = struct {
     pub fn close(self: *Backend) Error!void {
         if (self.busy.swap(true, .acq_rel)) return error.Busy;
         defer self.busy.store(false, .release);
-        const w = self.worker orelse return;
+        const w = self.worker orelse self.retired orelse return;
+        self.retired = null;
         self.worker = null;
         defer w.release();
         w.stop();
@@ -670,7 +795,15 @@ pub const Backend = struct {
             error.Timeout => error.RpcTimeout,
             error.Canceled => error.Cancelled,
         };
-        return w.close_result;
+        try w.close_result;
+        self.stats.teardown_confirmed = true;
+        self.stats.slots = 0;
+        self.stats.quarantined = 0;
+        self.stats.sleeping = false;
+        if (w.resident_state == .active) {
+            self.stats.held_resources = w.report.held_resources;
+            self.stats.guard_bad = @max(self.stats.guard_bad, w.report.guard_bad);
+        }
     }
 
     fn abandon(self: *Backend) void {
@@ -683,6 +816,10 @@ pub const Backend = struct {
     fn waitDone(self: *Backend, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
         const w = self.worker.?;
         errdefer self.abandon();
+        return waitResponse(w, timeout, cancel);
+    }
+
+    fn waitResponse(w: *Worker, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
         const io = w.sync.io();
         while (true) {
             // A cancellation flag cannot wake a blocking FastRPC call. Only
@@ -708,12 +845,93 @@ pub const Backend = struct {
         return w.response;
     }
 
+    /// Local owner snapshot; reading it never wakes the device.
+    pub fn residentStats(self: *const Backend) ResidentStats {
+        return self.stats;
+    }
+
+    /// One diagnostic injection, consumed only by the next accepted
+    /// resident submission. It cannot change a production inference call.
+    pub fn injectReaderFault(self: *Backend, fault: ReaderFault) Error!void {
+        if (!builtin.is_test) return error.Unavailable;
+        if (self.busy.swap(true, .acq_rel)) return error.Busy;
+        defer self.busy.store(false, .release);
+        const w = self.worker orelse return error.Unavailable;
+        if (w.config.mode != .hvx128) return error.Unavailable;
+        if (self.fault.lose or self.fault.count != 0 or self.fault.stale) return error.Busy;
+        if ((fault.lose and (fault.count != 0 or fault.stale)) or
+            (fault.stale and self.stats.completed == 0) or
+            (if (fault.count == 0) fault.peek_rc != 0 else fault.peek_rc != 0x2f and fault.peek_rc != 0x8000042f))
+            return error.InvalidShape;
+        self.fault = fault;
+    }
+
+    fn quarantine(self: *Backend) void {
+        self.retired = self.worker;
+        self.worker = null;
+        self.stats.failed += 1;
+        self.stats.slots = 1;
+        self.stats.quarantined = 1;
+        self.stats.sleeping = false;
+    }
+
+    fn snapshot(self: *Backend, w: *const Worker) Error!void {
+        const r = &w.report;
+        if (r.epoch != w.epoch or r.submitted != self.stats.submitted or r.sequence != w.sequence or
+            r.starts != 1 or r.tid == 0 or (self.stats.tid != 0 and self.stats.tid != r.tid) or
+            r.wakes != r.submitted) return error.InvalidReply;
+        self.stats = .{
+            .epoch = r.epoch,
+            .submitted = r.submitted,
+            .executions = r.executions,
+            .completed = r.completed,
+            .wakes = r.wakes,
+            .peek_attempts = r.peek_attempts,
+            .peek_errors = r.peek_errors,
+            .stale_rejected = r.stale_rejected,
+            .kernel_id = r.kernel_id,
+            .tid = r.tid,
+            .starts = r.starts,
+            .last_peek_rc = r.last_peek_rc,
+            .held_resources = r.held_resources,
+            .guard_bad = r.guard_bad,
+            .sleeping = r.phase == sleeping,
+            .reader_lost = r.phase == lost,
+        };
+    }
+
+    fn waitResident(self: *Backend, w: *Worker, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
+        self.stats.submitted = w.resident_request.generation;
+        self.fault = .{};
+        errdefer self.quarantine();
+        waitResponse(w, timeout, cancel) catch |err| {
+            // No reads of a potentially live DMA reply on a timeout. The
+            // worker publishes a lost-reader snapshot only after RPC return.
+            if (w.reader_lost.load(.acquire)) try self.snapshot(w);
+            return err;
+        };
+        try self.snapshot(w);
+        const r = &w.report;
+        if (r.phase == reader_failed) return error.RpcFailure;
+        if (r.phase != sleeping or r.kernel_id != resident_id or r.held_resources != 0 or
+            r.guard_bad != 0 or r.executions != r.submitted or r.completed != r.submitted)
+            return error.InvalidReply;
+        const bytes = w.output.bytes[0..w.sizes.output];
+        if (!std.mem.allEqual(u8, bytes[@sizeOf(Reply)..][0..guard_bytes], 0xa5) or
+            !std.mem.allEqual(u8, bytes[bytes.len - guard_bytes ..], 0xa5))
+        {
+            self.stats.guard_bad += 1;
+            return error.InvalidReply;
+        }
+    }
+
     fn submit(self: *Backend, cmd: Worker.Command, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
         const w = self.worker.?;
         if (cancel) |token| try token.check();
         if (timeout.toDurationFromNow(w.sync.io()).?.raw.nanoseconds <= 0) return error.RpcTimeout;
         w.command = cmd;
         w.ready.set(w.sync.io());
+        if (cmd == .resident) return self.waitResident(w, timeout, cancel);
         try self.waitDone(timeout, cancel);
     }
 
@@ -736,13 +954,25 @@ pub const Backend = struct {
     }
 
     pub fn matmulCancelable(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
+        return self.strictProduct(weights, input, output, shape, cancel, false);
+    }
+
+    /// Explicit single-reader strict HVX route. The configured thread count
+    /// is a ceiling; no per-product helper or scalar fallback is used.
+    pub fn matmulResidentCancelable(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
+        return self.strictProduct(weights, input, output, shape, cancel, true);
+    }
+
+    fn strictProduct(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken, resident: bool) Error!void {
         if (self.busy.swap(true, .acq_rel)) return error.Busy;
         defer self.busy.store(false, .release);
         if (cancel) |token| try token.check();
         const mode = if (self.worker) |w| w.config.mode else Mode.hvx128;
-        const sizes = try Sizes.checked(weights, input, output, shape, mode);
+        if (resident and mode != .hvx128) return error.Unavailable;
+        var sizes = try Sizes.checked(weights, input, output, shape, mode);
+        if (resident) sizes.output += 2 * guard_bytes;
         try validateFloats(input);
-        try self.product(weights, std.mem.sliceAsBytes(input), output, shape, sizes, @backingInt(mode), cancel);
+        try self.product(weights, std.mem.sliceAsBytes(input), output, shape, sizes, @backingInt(mode), cancel, resident);
     }
 
     pub fn matmulNativeCancelable(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
@@ -753,10 +983,10 @@ pub const Backend = struct {
         if (mode == .scalar or shape.n < 1 or shape.n > native_max_tokens) return error.UnsupportedShape;
         const sizes = try Sizes.checkedNative(weights, input, output, shape);
         try validateNativeScales(input);
-        try self.product(weights, input, output, shape, sizes, 2, cancel);
+        try self.product(weights, input, output, shape, sizes, 2, cancel, false);
     }
 
-    fn product(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, sizes: Sizes, flags: u32, cancel: ?*const workers.CancelToken) Error!void {
+    fn product(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, sizes: Sizes, flags: u32, cancel: ?*const workers.CancelToken, resident: bool) Error!void {
         const key = WeightKey.init(weights, shape);
         const cached = if (self.worker) |w| w.cache.find(key) else null;
         if (cached == null) try validateScales(weights);
@@ -786,21 +1016,33 @@ pub const Backend = struct {
             .m = @intCast(shape.m),
             .k = @intCast(shape.k),
             .n = @intCast(shape.n),
-            .threads = w.effective_threads,
+            .threads = if (resident) 1 else w.effective_threads,
         };
-        try self.submit(.invoke, timeout, cancel);
+        if (resident) {
+            w.resident_request = .{
+                .epoch = w.epoch,
+                .generation = try std.math.add(u64, self.stats.submitted, 1),
+                .product = w.request,
+                .peek_rc = self.fault.peek_rc,
+                .peek_count = self.fault.count,
+                .faults = @as(u32, @intFromBool(self.fault.stale)) | (@as(u32, @intFromBool(self.fault.lose)) << 1),
+            };
+        }
+        try self.submit(if (resident) .resident else .invoke, timeout, cancel);
         if (cancel) |token| try token.check();
         const reply: *const Reply = @ptrCast(@alignCast(w.output.bytes.ptr));
         if (reply.version != version or reply.sequence != w.sequence or reply.flags != flags or reply.status > 2) {
-            self.abandon();
+            if (resident) self.quarantine() else self.abandon();
             return error.InvalidReply;
         }
         if (reply.status == 1) return error.NonFinite;
         if (reply.status == 2) return error.Unavailable;
-        const results = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(w.output.bytes[@sizeOf(Reply)..sizes.output])));
+        const guard: usize = if (resident) guard_bytes else 0;
+        const results = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(w.output.bytes[@sizeOf(Reply) + guard .. sizes.output - guard])));
         try validateFloats(results);
+        if (resident) if (cancel) |token| try token.check();
         @memcpy(output, results);
-        if (cancel) |token| try token.check();
+        if (!resident) if (cancel) |token| try token.check();
     }
 };
 
