@@ -52,7 +52,7 @@ GREEN has no production delta).
 | B3 | Not started | Declared tuning experiment on approved B2 variant; conversion loss, startup, scratch, packing cache-key mutation evidence. |
 | C3.HVX / C3.INT / C3.FP16 | Not started | Pipelined HVX overlap/reuse/1,000-run repeatability and HMX attention comparators remain unimplemented and unapproved. |
 | H4.TEXT / H4.VOICE | Not started | No integrated path list, matched text timing, teacher-forced held-out evaluation or Omni voice/controller acceptance claim. |
-| DNS | Commit `0b47c73` | `dnsd` receiver moved to shared `home_io` io_uring with `SINGLE_ISSUER` + `DEFER_TASKRUN`, ext-arg timeouts and bounded buffers; deployment/config tests previously green. The separate legacy "dual-review fixes" ledger item remains open; no new DNS review packet is claimed here. |
+| DNS | Commit `28fe0ebbf5` | `dnsd` receiver moved to shared `home_io` io_uring with `SINGLE_ISSUER` + `DEFER_TASKRUN`, legacy ring-fd wait fallback, bounded shutdown drain, staged UDP `sendto` through `IoService`, and `home_io`/`dnsd_receiver` tests wired into `zig build test`. Round-2 dual review PASS (`DNS.RECEIVER.r2`); 20/20 io tests, 752/752 full tests, deployment and DNS gate checks green. |
 
 ## Measurements (measured on Ventuno unless stated)
 
