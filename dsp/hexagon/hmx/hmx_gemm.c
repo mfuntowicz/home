@@ -1,6 +1,7 @@
 #include "hmx_gemm.h"
 #include "hvx_projection.h"
 #include "hvx_attention.h"
+#include "hmx_attention.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 73
@@ -1162,6 +1163,268 @@ __attribute__((noinline))
 void home_hvx_attention_store_locked(const home_hvx_attention *j, void *output) {
     const hmx_vec *out = (const hmx_vec *)j->out;
     for (unsigned i = 0; i < j->heads * 4; ++i) ((volatile hmx_vec *)output)[i] = out[i];
+}
+
+/* Method 12. Quantize one independent Q or P row (sum == NULL), K^T
+ * column or V column. All operands are private snapshots. The magic add
+ * rounds ties to even in binary32; |x / step| <= 127 before roundoff. */
+static int ia_quantize(const float *values, unsigned n, float *scale,
+                       uint8_t *codes, int32_t *sum, int probability) {
+    fp_bits peak = {.bits = 0};
+    for (unsigned i = 0; i < n; ++i) {
+        const uint32_t mag = ((fp_bits){.value = values[i]}).bits & 0x7fffffffu;
+        if (mag > peak.bits) peak.bits = mag;
+    }
+    if (peak.bits >= 0x7f800000u) return 0;
+    fp_bits step = {.value = peak.value / 127.0f};
+    if (peak.bits && step.bits < 0x00800000u) {
+        if (!probability) return 0;
+        step.bits = 0; /* tiny P still counts in the unrounded denominator */
+    }
+    *scale = step.value;
+    const float inv = step.bits ? 1.0f / step.value : 0.0f;
+    int total = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const fp_bits rounded = {.value = values[i] * inv + 0x1.8p23f};
+        int q = (int)rounded.bits - 0x4b400000;
+        if (q < -127) q = -127;
+        if (q > 127) q = 127;
+        codes[i] = (uint8_t)(q + (sum ? 0 : 128));
+        total += q;
+    }
+    if (sum) *sum = total;
+    return 1;
+}
+
+__attribute__((noinline))
+uint32_t home_hmx_ia_init_locked(home_hmx_ia_scratch *s, const void *input, unsigned heads) {
+    const volatile hmx_vec *src = input;
+    for (unsigned i = 0; i < heads * 4; ++i) {
+        ((hmx_vec *)s->query)[i] = src[i];
+        ((hmx_vec *)s->out)[i] = Q6_V_vzero();
+    }
+    for (unsigned i = 0; i < sizeof(s->state) / 128; ++i) ((hmx_vec *)s->state)[i] = Q6_V_vzero();
+    for (unsigned i = 0; i < sizeof(s->a) / 128; ++i) ((hmx_vec *)s->a)[i] = Q6_V_vsplat_R(0x80808080);
+    for (unsigned i = 0; i < 4; ++i) ((hmx_vec *)s->bias)[i] = Q6_V_vsplat_R((24 - i * 8) << 10);
+    hmx_syncht();
+    for (unsigned h = 0; h < heads; ++h)
+        if (!ia_quantize(s->query[h], 128, &s->q[h].scale, s->q[h].code, NULL, 0))
+            return HOME_HMX_NONFINITE;
+    return HOME_HMX_ISSUED;
+}
+
+/* Validate the whole loaded panel before issuing any HMX work. V scales
+ * span physical live keys, including masked keys; the zeroed trace supplies
+ * signed zero for the missing keys of a short panel. */
+static int ia_columns(home_hmx_ia_scratch *s, unsigned keys) {
+    for (unsigned g = 0; g < 4; ++g) {
+        home_hmx_ia_group *group = &s->tile.groups[g];
+        for (unsigned i = 0; i < keys; ++i) {
+            home_hmx_ia_key *k = &group->keys[i];
+            if (!ia_quantize(s->panel.k[i][g], 128, &k->scale, (uint8_t *)k->code, &k->sum, 0))
+                return 0;
+        }
+        for (unsigned lane = 0; lane < 128; ++lane) {
+            float column[32];
+            for (unsigned i = 0; i < keys; ++i) column[i] = s->panel.v[i][g][lane];
+            home_hmx_ia_value *v = &group->values[lane];
+            if (!ia_quantize(column, keys, &v->scale, (uint8_t *)v->code, &v->sum, 0)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* CM rows 0..3 (and 4..7 for the second query) share one KV head.
+ * issue_w8 reads four byte planes, least significant first, in CM order.
+ * Even the largest QK raw magnitude is <= 128*255*127 = 4,145,280. */
+static inline unsigned ia_head(unsigned kv, unsigned row) {
+    return (row / 4) * 16 + kv * 4 + row % 4;
+}
+
+static inline int32_t ia_raw(const home_hmx_ia_scratch *s, unsigned row, unsigned channel) {
+    return (int32_t)((uint32_t)s->planes[0][row][channel] |
+                    ((uint32_t)s->planes[1][row][channel] << 8) |
+                    ((uint32_t)s->planes[2][row][channel] << 16) |
+                    ((uint32_t)s->planes[3][row][channel] << 24));
+}
+
+static void ia_product(home_hmx_ia_scratch *s, home_hmx_ia_run *run, unsigned blocks,
+                       uint32_t *issue, uint32_t *done) {
+    hmx_syncht();
+    *issue = ++run->ordinal;
+    issue_w8((const uint8_t *)s->a, (const uint8_t *)s->w, blocks, s->bias, (uint8_t *)s->planes);
+    hmx_syncht();
+    ++run->reply->counts.drains;
+    *done = ++run->ordinal;
+}
+
+static uint32_t ia_qk(home_hmx_ia_scratch *s, home_hmx_ia_run *run, unsigned kv,
+                      home_hmx_ia_group_events *events) {
+    const home_hmx_ia_group *group = &s->tile.groups[kv];
+    const unsigned rows = run->request->shape.rows * 4;
+    for (unsigned row = 0; row < rows; ++row) {
+        const unsigned h = ia_head(kv, row);
+        home_hmx_ia_query *q = &s->tile.heads[h].q;
+        q->scale = s->q[h].scale;
+        for (unsigned i = 0; i < 128; ++i)
+            s->a[i / 32][row][i % 32] = q->code[i] = s->q[h].code[i];
+    }
+    for (unsigned channel = 0; channel < 32; ++channel)
+        for (unsigned i = 0; i < 128; ++i)
+            s->w[i / 4][channel][i % 4] = group->keys[channel].code[i];
+    run->reply->selected = HOME_HMX_INT_ATTENTION_KERNEL;
+    ia_product(s, run, 4, &events->qk, &events->qk_done);
+    ++run->reply->counts.qk_tiles;
+    for (unsigned row = 0; row < rows; ++row) {
+        const unsigned h = ia_head(kv, row);
+        home_hmx_ia_head *head = &s->tile.heads[h];
+        const uint32_t mask = s->tile.masks[row / 4];
+        float maximum = s->maximum[h];
+        int have_maximum = s->mass[h] != 0.0f;
+        for (unsigned i = 0; i < 32; ++i) {
+            const home_hmx_ia_key *k = &group->keys[i];
+            const int32_t raw = ia_raw(s, row, i), dot = raw - 128 * k->sum;
+            head->qk.raw[i] = raw;
+            head->qk.corrected[i] = dot;
+            if (!(mask & (1u << i))) continue;
+            const float score = (float)dot * (head->q.scale * k->scale) * run->request->shape.scale;
+            if (!__builtin_isfinite(score)) return HOME_HMX_NONFINITE;
+            head->logits[i] = score;
+            if (!have_maximum || score > maximum) maximum = score;
+            have_maximum = 1;
+        }
+        /* An all-masked row carries its prefix unchanged, including the
+         * initial all-zero state. A negative first peak is not compared to 0. */
+        s->rescale[h] = s->mass[h] != 0.0f && maximum > s->maximum[h]
+                      ? attention_exp(s->maximum[h] - maximum) : 1.0f;
+        s->maximum[h] = head->maximum = maximum;
+    }
+    return HOME_HMX_ISSUED;
+}
+
+static uint32_t ia_probabilities(home_hmx_ia_scratch *s, home_hmx_ia_run *run, unsigned kv,
+                                 home_hmx_ia_group_events *events) {
+    home_hmx_ia_timeline *line = &run->reply->timeline;
+    home_hmx_ia_measured *m = &run->reply->measured;
+    const unsigned generation = run->reply->counts.count + 1;
+    const int target = generation == 1 && kv == 3;
+    const home_hmx_ia_request *req = run->request;
+    if (target && req->write_us) {
+        if (attention_read(&s->bank, generation)) return HOME_HMX_BAD_LAYOUT;
+        line->read_blocked = ++run->ordinal;
+        attention_hold(run->start_us, req->write_us, &m->write_begin, &m->write_end);
+    }
+    for (unsigned row = 0; row < req->shape.rows * 4; ++row) {
+        const unsigned h = ia_head(kv, row);
+        home_hmx_ia_head *head = &s->tile.heads[h];
+        float mass = s->mass[h] * s->rescale[h];
+        for (uint32_t bits = s->tile.masks[row / 4]; bits; bits &= bits - 1) {
+            const unsigned i = __builtin_ctz(bits);
+            const float weight = attention_exp(head->logits[i] - head->maximum);
+            head->weights[i] = weight;
+            mass += weight;
+        }
+        s->mass[h] = head->mass = mass;
+        if (!ia_quantize(head->weights, 32, &head->p.scale, head->p.code, NULL, 1))
+            return HOME_HMX_NONFINITE;
+        for (unsigned i = 0; i < 32; ++i) s->a[0][row][i] = head->p.code[i];
+    }
+    hmx_syncht();
+    s->bank.owner = BANK_P_VISIBLE;
+    events->p_visible = ++run->ordinal;
+    if (!attention_read(&s->bank, generation)) return HOME_HMX_BAD_LAYOUT;
+    /* Hold ownership across all four readers. A stop forbids a new claim,
+     * not completion of the PV group that already owns this bank. */
+    if (target && req->read_us) {
+        if (home_hvx_claim(&s->bank, generation + 1)) return HOME_HMX_BAD_LAYOUT;
+        line->reuse_blocked = ++run->ordinal;
+        if (req->stop) {
+            run->stopped = req->stop == 1 ? HOME_HVX_PIPE_CANCELLED : HOME_HVX_PIPE_RELEASE;
+            line->stop = ++run->ordinal;
+        }
+        attention_hold(run->start_us, req->read_us, &m->read_begin, &m->read_end);
+    }
+    return HOME_HMX_ISSUED;
+}
+
+static uint32_t ia_pv(home_hmx_ia_scratch *s, home_hmx_ia_run *run, unsigned kv,
+                      home_hmx_ia_group_events *events) {
+    const home_hmx_ia_value *values = s->tile.groups[kv].values;
+    for (unsigned block = 0; block < 4; ++block) {
+        for (unsigned channel = 0; channel < 32; ++channel) {
+            const home_hmx_ia_value *v = &values[block * 32 + channel];
+            for (unsigned i = 0; i < 32; ++i) s->w[i / 4][channel][i % 4] = v->code[i];
+        }
+        home_hmx_ia_reader *reader = &events->readers[block];
+        ia_product(s, run, 1, &reader->issue, &reader->done);
+        ++run->reply->counts.pv_tiles;
+        for (unsigned row = 0; row < run->request->shape.rows * 4; ++row) {
+            const unsigned h = ia_head(kv, row);
+            home_hmx_ia_head *head = &s->tile.heads[h];
+            for (unsigned channel = 0; channel < 32; ++channel) {
+                const unsigned lane = block * 32 + channel;
+                const home_hmx_ia_value *v = &values[lane];
+                const int32_t raw = ia_raw(s, row, channel), dot = raw - 128 * v->sum;
+                head->pv.raw[lane] = raw;
+                head->pv.corrected[lane] = dot;
+                const float contribution = (float)dot * (head->p.scale * v->scale);
+                const float total = s->out[h][lane] * s->rescale[h] + contribution;
+                if (!__builtin_isfinite(total)) return HOME_HMX_NONFINITE;
+                head->contribution[lane] = contribution;
+                s->out[h][lane] = head->numerator[lane] = total;
+            }
+            if (block == 3) events->heads |= 1u << h;
+        }
+    }
+    hmx_syncht();
+    s->bank.owner = BANK_QK;
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline))
+uint32_t home_hmx_ia_tile_locked(home_hmx_ia_scratch *s, home_hmx_ia_run *run, unsigned first,
+                                 unsigned keys, const uint32_t *masks, uint8_t *trace) {
+    const unsigned index = run->reply->counts.count;
+    home_hmx_ia_events *e = &run->reply->timeline.tiles[index];
+    if (s->bank.owner != BANK_QK || s->bank.generation != index + 1) return HOME_HMX_BAD_LAYOUT;
+    for (unsigned i = 0; i < sizeof(s->diagnostics) / 128; ++i)
+        ((hmx_vec *)s->diagnostics)[i] = Q6_V_vzero();
+    hmx_syncht();
+    s->tile.first = run->request->shape.key_start + first;
+    for (unsigned i = 0; i < 2; ++i) s->tile.spans[i] = s->dma.tiles[0].spans[i];
+    for (unsigned row = 0; row < run->request->shape.rows; ++row) s->tile.masks[row] = masks[row];
+    if (!ia_columns(s, keys)) return HOME_HMX_NONFINITE;
+    for (unsigned kv = 0; kv < 4; ++kv) {
+        home_hmx_ia_group_events *g = &e->groups[kv];
+        uint32_t status = ia_qk(s, run, kv, g);
+        if (!status) status = ia_probabilities(s, run, kv, g);
+        if (!status) status = ia_pv(s, run, kv, g);
+        if (status) return status;
+    }
+    /* Entries are contiguous, not 128-pitched. The last vector must not
+     * publish padding, the next entry's poison or the trailing guard. */
+    for (unsigned i = 0; i < sizeof(s->tile); i += 128) {
+        const unsigned left = sizeof(s->tile) - i;
+        store_row(trace + i, *(const hmx_vec *)(s->diagnostics + i), left < 128 ? left : 128);
+    }
+    hmx_syncht();
+    e->fenced = ++run->ordinal;
+    s->bank.owner = BANK_FREE;
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hmx_ia_finish_locked(home_hmx_ia_scratch *s, unsigned heads) {
+    HVX_Vector peak = Q6_V_vzero();
+    for (unsigned h = 0; h < heads; ++h) {
+        const HVX_Vector inv = attention_splat(1.0f / s->mass[h]);
+        hmx_vec *out = (hmx_vec *)s->out[h];
+        for (unsigned i = 0; i < 4; ++i) {
+            out[i] = attention_mul(out[i], inv);
+            peak = Q6_Vw_vmax_VwVw(peak, out[i] & Q6_V_vsplat_R(0x7fffffff));
+        }
+    }
+    return max_word(peak) < 0x7f800000u ? HOME_HMX_ISSUED : HOME_HMX_NONFINITE;
 }
 #endif
 #endif
