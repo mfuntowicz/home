@@ -267,7 +267,7 @@ const Fixture = struct {
                 switch (c.pattern) {
                     .rise => {
                         if (h == 0) { @memset(q[0..32], 8); @memset(q[64..96], 8); }
-                        q[32] = ([_]f32{ 1, -1, 0.5, 2 })[h % 4];
+                        @memset(q[32..48], ([_]f32{ 1, -1, 0.5, 2 })[h % 4]);
                     },
                     .mixed, .dense => for (q, 0..) |*x, l| {
                         x.* = perturb((num((row * 17 + h * 13 + l * 7 + l * h % 17) % 29) - 14) / 32);
@@ -303,7 +303,9 @@ const Fixture = struct {
                         // QK: (2048 + 1) - 2048 must be 1, not a half-accumulated 0.
                         if (g == 0) { @memset(k[0..32], 8); @memset(k[64..96], -8); }
                         const score: f32 = switch (i) { 0, 31 => 0, 32, 63 => 1, 64 => 2, 65 => 80, 66 => -80, else => 7 };
-                        k[32] = score + num(i % 5 * g) / 8;
+                        // Split each score across 16 exact dyadic products in
+                        // K32 slab 1. Keep the ±80 logits without |K| > 8.
+                        @memset(k[32..48], (score + num(i % 5 * g) / 8) / 16);
                         v[0] = switch (i) { 0 => 1, 31 => 3, 32 => 4, 63 => 6, 64 => 9, 65 => -9, 66 => 7, else => 40 };
                     },
                     .mixed, .dense => {
@@ -822,6 +824,23 @@ test "C3.FP16 sealed inputs, independent dense/tiled FP64, half stages, rescalin
         hash.update(std.mem.asBytes(&n));
         for (f.data(r)) |bytes| hash.update(bytes);
         const status = c.status() orelse continue;
+        // Check the entire wire payload, including masked and future keys.
+        // Only numeric denials may supply a nonfinite or out-of-domain value.
+        const planes = [_][]const f32{ f.q[0 .. r.rows * q_width], f.k[0 .. r.slots * kv_width], f.v[0 .. r.slots * kv_width] };
+        var violations: [3]usize = @splat(0);
+        for (planes, [_]f32{ 8, 8, 512 }, &violations) |plane, limit, *count| {
+            for (plane) |x| {
+                if (!std.math.isFinite(x) or @abs(x) > limit) count.* += 1;
+            }
+        }
+        const expected: [3]usize = switch (c.fault) {
+            .nan_q, .range_q => .{ 1, 0, 0 },
+            .inf_k, .range_k => .{ 0, 1, 0 },
+            .overflow_v, .range_v, .late_v => .{ 0, 0, 1 },
+            else => .{ 0, 0, 0 },
+        };
+        try testing.expectEqual(expected, violations);
+        try testing.expectEqual(status == numeric, !std.mem.allEqual(usize, &violations, 0));
         if (status == empty) try ref.compute(f, req, true);
         if (status != 0) continue;
         try ref.compute(f, req, false);
@@ -853,6 +872,7 @@ test "C3.FP16 sealed inputs, independent dense/tiled FP64, half stages, rescalin
                 try testing.expectEqualSlices(u32, &.{ 1, 3, 4, 0 }, &t[2].masks);
                 try testing.expectEqualSlices(f32, &.{ 2048, 1, -2048, 0 }, &t[1].stage.partials);
                 try testing.expect(t[1].stage.logits[0] == 1 and t[1].states[1].numerator == 4 and t[2].states[2].maximum == -80);
+                try testing.expectEqual(@as(f32, 80), t[2].states[1].maximum);
                 try testing.expect(near(e, t[2].states[0].correction, 1e-7, 0));
                 try testing.expect(near(2 * e * e + 2 * e + 1, t[2].states[0].mass, 1e-6, 0));
                 try testing.expect(near(4 * e * e + 10 * e + 9, t[2].states[0].numerator, 1e-6, 0));
@@ -877,7 +897,7 @@ test "C3.FP16 sealed inputs, independent dense/tiled FP64, half stages, rescalin
             },
         }
     }
-    try testing.expectEqualStrings("85ba6c2a6bf89413b3c3de5939ef8a63e4e18247b4385cd8c14aa9d261b90d51", &std.fmt.bytesToHex(hash.finalResult(), .lower));
+    try testing.expectEqualStrings("7c639b943252d51567f478fdccb284f39a6ae6338a5497abe6c44f18da32a52d", &std.fmt.bytesToHex(hash.finalResult(), .lower));
 }
 
 test "C3.FP16 rejects wrong precision/path, incomplete work, stale V/P, wrong masks, arithmetic and grants" {
