@@ -61,6 +61,9 @@
 /* Method 6 publishes this executed integer-path tag at reply.hap.sample_bits
  * after a drained, finite W8A8_Q8 result; methods 4/5 keep sample_bits. */
 #define HOME_HMX_W8A8_KERNEL 0x31494d48u /* HMI1 */
+/* Method 6 FP16_FAST publishes this tag at reply.hap.sample_bits after a
+ * drained, finite FP16 result; methods 4/5 keep their sample semantics. */
+#define HOME_HMX_FP16_KERNEL 0x31464d48u /* HMF1 */
 #define HOME_HMX_FRESH 0x40000000u
 #define HOME_HMX_GROUP 2048u
 #define HOME_HMX_PREFILL_MAX_N 4096u
