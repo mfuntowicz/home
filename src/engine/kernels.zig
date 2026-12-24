@@ -257,11 +257,10 @@ fn Product(comptime dtype: DataType) type {
             if (job.invalid.load(.monotonic)) return error.NonFinite;
         }
 
-        fn cell(self: *const Self, index: usize) f32 {
+        fn cellAt(self: *const Self, row: usize, col: usize) f32 {
             @setFloatMode(.strict);
-            const row = index / self.n;
             const lhs = self.lhs[row * self.stride ..][0..self.stride];
-            const column = self.rhs[index % self.n ..];
+            const column = self.rhs[col..];
             var sum: f32 = 0;
             if (dtype == .F32) {
                 for (lhs, 0..) |x, i| sum += x * column[i * self.n];
@@ -272,12 +271,11 @@ fn Product(comptime dtype: DataType) type {
             return sum;
         }
 
-        fn columns(self: *Self, comptime lanes: usize, index: usize) bool {
+        fn columnsAt(self: *Self, comptime lanes: usize, row: usize, col: usize, index: usize) bool {
             @setFloatMode(.strict);
             const V = @Vector(lanes, f32);
-            const row = index / self.n;
             const lhs = self.lhs[row * self.stride ..][0..self.stride];
-            const rhs = self.rhs[index % self.n ..];
+            const rhs = self.rhs[col..];
             var sum: V = @splat(0);
             if (dtype == .F32) {
                 for (lhs, 0..) |x, i| {
@@ -312,14 +310,19 @@ fn Product(comptime dtype: DataType) type {
             if (self.invalid.load(.monotonic)) return;
             var i = begin;
             while (i < end) {
-                const stop = i + @min(end - i, self.n - i % self.n);
+                const row = i / self.n;
+                const row_end = @min(end, (row + 1) * self.n);
+                var col = i - row * self.n;
+                var remaining = row_end - i;
                 inline for (.{ 8, 4, 2 }) |lanes| {
-                    while (stop - i >= lanes) : (i += lanes) {
-                        if (!self.columns(lanes, i)) return;
+                    while (remaining >= lanes) : (i += lanes) {
+                        if (!self.columnsAt(lanes, row, col, i)) return;
+                        col += lanes;
+                        remaining -= lanes;
                     }
                 }
-                if (i < stop) {
-                    if (!self.store(i, self.cell(i))) return;
+                if (remaining != 0) {
+                    if (!self.store(i, self.cellAt(row, col))) return;
                     i += 1;
                 }
             }
@@ -339,10 +342,7 @@ fn Product(comptime dtype: DataType) type {
                 }
             }
             while (i < end) : (i += 1) {
-                const value = if (dtype == .F32)
-                    self.cell(i)
-                else
-                    quant.Layout(dtype).dotColumnUnchecked(self.lhs[i * self.stride ..][0..self.stride], self.rhs, 1);
+                const value = self.cellAt(i, 0);
                 if (!self.store(i, value)) return;
             }
         }
@@ -373,6 +373,11 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
         const width = spec.width;
         const dim = spec.head_dim;
         const kv = spec.kv_width;
+        const query_group = if (spec.kv_heads != 0 and spec.heads % spec.kv_heads == 0)
+            spec.heads / spec.kv_heads
+        else
+            1;
+        const score_groups = @min(@max(query_group, 1), 4);
         batch: Batch(capacity, max_width),
         branch: [capacity * width]f32,
         work: union {
@@ -382,7 +387,9 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
                 k: [capacity * kv]f32,
                 v: [capacity * kv]f32,
                 gates: [capacity * spec.heads]f32,
-                scores: [score_count]f32,
+                // Keep one run per KV-grouped query head so long-context
+                // attention can share KV reads without a second buffer.
+                scores: [score_count * score_groups]f32,
                 attended: [capacity * width]f32,
             },
             ffn: struct { up: [capacity * spec.ffn_width]f32, gate: [capacity * spec.ffn_width]f32 },
@@ -1376,4 +1383,156 @@ test "1/2/4-thread quantized products match strict dense reductions bit for bit"
             for (output) |value| try std.testing.expectEqual(47.0, value);
         }
     }
+}
+
+const CausalTestSpec = struct {
+    pub const width = 16;
+    pub const head_dim = 8;
+    pub const heads = 2;
+    pub const kv_heads = 1;
+    pub const kv_width = 8;
+    pub const ffn_width = 8;
+    pub const sandwich_norm = false;
+};
+
+const CausalTestConv = struct {
+    input: Matrix,
+    kernel: []const f32,
+    output: Matrix,
+};
+
+const CausalTestAttention = struct {
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    gate: Matrix,
+    output: Matrix,
+    q_norm: []const f32,
+    k_norm: []const f32,
+};
+
+const CausalTestLayer = struct {
+    ln1: []const f32,
+    post_attention: []const f32,
+    ln2: []const f32,
+    post_ffn: []const f32,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    op: union(enum) { conv: CausalTestConv, attention: CausalTestAttention },
+};
+
+const CausalTestConvState = struct {
+    fn glu(_: *CausalTestConvState, _: []const f32, _: []f32) Error!void {
+        return error.InvalidShape;
+    }
+};
+
+const CausalTestState = struct {
+    conv: CausalTestConvState,
+    attention: ops.KVCache,
+};
+
+fn causalTestMatrix(values: []const f32) Matrix {
+    return .{ .dtype = .F32, .data = std.mem.sliceAsBytes(values) };
+}
+
+test "CausalBatch 32K score scratch keeps full and sliding windows bounded" {
+    const allocator = std.testing.allocator;
+    const capacity = 32768;
+    const preload = capacity - 1;
+    const dim = CausalTestSpec.head_dim;
+    const width = CausalTestSpec.width;
+    const kv_width = CausalTestSpec.kv_width;
+    const heads = CausalTestSpec.heads;
+    const ffn_width = CausalTestSpec.ffn_width;
+    const score_groups = @min(@max(heads / CausalTestSpec.kv_heads, 1), 4);
+
+    var q_w: [width * width]f32 = undefined;
+    var k_w: [kv_width * width]f32 = undefined;
+    var v_w: [kv_width * width]f32 = undefined;
+    var attn_gate_w: [heads * width]f32 = undefined;
+    var out_w: [width * width]f32 = undefined;
+    var up_w: [ffn_width * width]f32 = undefined;
+    var gate_w: [ffn_width * width]f32 = undefined;
+    var down_w: [width * ffn_width]f32 = undefined;
+    for (&q_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i % 5)) / 4 - 0.5;
+    for (&k_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt((i * 3) % 5)) / 4 - 0.5;
+    for (&v_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt((i * 7) % 5)) / 4 - 0.5;
+    for (&attn_gate_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i % 3)) / 4 - 0.25;
+    for (&out_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt((i * 11) % 5)) / 4 - 0.5;
+    for (&up_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt((i * 5) % 5)) / 4 - 0.5;
+    for (&gate_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt((i * 13) % 5)) / 4 - 0.5;
+    for (&down_w, 0..) |*w, i| w.* = @as(f32, @floatFromInt((i * 17) % 5)) / 4 - 0.5;
+    const ones: [width]f32 = @splat(1);
+    const norm: [dim]f32 = @splat(1);
+    const layer = CausalTestLayer{
+        .ln1 = &ones,
+        .post_attention = &ones,
+        .ln2 = &ones,
+        .post_ffn = &ones,
+        .gate = causalTestMatrix(&gate_w),
+        .up = causalTestMatrix(&up_w),
+        .down = causalTestMatrix(&down_w),
+        .op = .{ .attention = .{
+            .q = causalTestMatrix(&q_w),
+            .k = causalTestMatrix(&k_w),
+            .v = causalTestMatrix(&v_w),
+            .gate = causalTestMatrix(&attn_gate_w),
+            .output = causalTestMatrix(&out_w),
+            .q_norm = &norm,
+            .k_norm = &norm,
+        } },
+    };
+    const rope = ops.Rope{ .n_rot = dim, .theta = 1.0, .layout = .pairwise };
+    var phase: [dim / 2]ops.Rope.Phase = undefined;
+    const table = try rope.precompute(preload, &phase);
+    const Graph = CausalBatch(CausalTestSpec, 1, width, capacity);
+    for ([_]?usize{ null, 256 }) |window| {
+        const keys = try allocator.alloc(f32, capacity * kv_width);
+        defer allocator.free(keys);
+        const values = try allocator.alloc(f32, capacity * kv_width);
+        defer allocator.free(values);
+        var cache = try ops.KVCache.init(1, dim, keys, values);
+        var key: [kv_width]f32 = undefined;
+        var value: [kv_width]f32 = undefined;
+        for (0..preload) |t| {
+            for (0..kv_width) |i| {
+                key[i] = @as(f32, @floatFromInt((t * ((i % 6) + 1) + i) % 7)) / 4 - 0.75;
+                value[i] = @as(f32, @floatFromInt(((t + 1) * ((i % 5) + 1) + i * 3) % 7)) / 4 - 0.75;
+            }
+            _ = try cache.append(&key, &value);
+        }
+        var state = CausalTestState{ .conv = .{}, .attention = cache };
+        const graph = try allocator.create(Graph);
+        defer allocator.destroy(graph);
+        graph.* = undefined;
+        graph.work = .{ .attention = undefined };
+        try std.testing.expectEqual(@as(usize, capacity * score_groups), graph.work.attention.scores.len);
+        @memset(&graph.work.attention.scores, std.math.nan(f32));
+        var hidden: [width]f32 = undefined;
+        for (&hidden, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) / 8;
+        try graph.runLayer(.{}, &hidden, &layer, &state, rope, table, window);
+        try std.testing.expectEqual(preload + 1, state.attention.next_position);
+        for (hidden) |v| try std.testing.expect(std.math.isFinite(v));
+        state.attention.reset();
+        try std.testing.expectEqual(@as(usize, 0), state.attention.next_position);
+        try std.testing.expectError(error.PositionUnavailable, state.attention.read(0, 0));
+    }
+
+    const cancel_keys = try allocator.alloc(f32, kv_width);
+    defer allocator.free(cancel_keys);
+    const cancel_values = try allocator.alloc(f32, kv_width);
+    defer allocator.free(cancel_values);
+    const cancel_cache = try ops.KVCache.init(1, dim, cancel_keys, cancel_values);
+    var cancel_state = CausalTestState{ .conv = .{}, .attention = cancel_cache };
+    const cancel_graph = try allocator.create(Graph);
+    defer allocator.destroy(cancel_graph);
+    cancel_graph.* = undefined;
+    var cancel_hidden: [width]f32 = undefined;
+    for (&cancel_hidden, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) / 8;
+    var token: workers.CancelToken = .{};
+    token.cancel();
+    try std.testing.expectError(error.Cancelled, cancel_graph.runLayer(.{ .cancel = &token }, &cancel_hidden, &layer, &cancel_state, rope, table, null));
+    try std.testing.expectEqual(@as(usize, 0), cancel_state.attention.next_position);
 }

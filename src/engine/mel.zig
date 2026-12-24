@@ -269,7 +269,7 @@ pub const Stream = struct {
         if (total > self.max_samples) return error.SampleLimitExceeded;
         const end = if (final) try frameCount(total) else if (total < window_size) 0 else 1 + (total - window_size) / hop_size;
         const count = end - self.num_frames;
-        const size = count * mel_bins;
+        const size = try std.math.mul(usize, count, mel_bins);
         if (size > output.len) return error.OutputTooSmall;
         const values = output[0..size];
         if (size != 0) {
@@ -499,4 +499,83 @@ test "reject malformed format, empty clip, nonfinite pending samples and overlap
     try std.testing.expectError(error.NonFinite, stream.push(&.{std.math.inf(f32)}, &.{}));
     try std.testing.expectError(error.AliasedOutput, stream.push(&pcm, &stream.cache));
     try std.testing.expectError(error.InvalidShape, stream.finish(&pcm));
+}
+
+test "frame counts cover one through seven second commands and odd hop boundaries" {
+    for (1..8) |seconds| {
+        const samples = seconds * sample_rate_hz;
+        try std.testing.expectEqual(seconds * 100 - 1, try frameCount(samples));
+        try std.testing.expectEqual(seconds * 100 - 1, try frameCount(samples + 80));
+        try std.testing.expectEqual(seconds * 100, try frameCount(samples + 81));
+    }
+    const cases = [_]struct { samples: usize, frames: usize }{
+        .{ .samples = 1, .frames = 1 },
+        .{ .samples = 399, .frames = 1 },
+        .{ .samples = 400, .frames = 1 },
+        .{ .samples = 401, .frames = 2 },
+        .{ .samples = 559, .frames = 2 },
+        .{ .samples = 560, .frames = 2 },
+        .{ .samples = 561, .frames = 3 },
+        .{ .samples = 719, .frames = 3 },
+        .{ .samples = 720, .frames = 3 },
+        .{ .samples = 721, .frames = 4 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.frames, try frameCount(case.samples));
+}
+
+test "one second across empty and boundary-length chunks matches one-shot extraction" {
+    const tables = Tables.init();
+    var pcm: [sample_rate_hz]f32 = undefined;
+    var seed: u32 = 0x1234abcd;
+    for (&pcm) |*sample| {
+        seed = seed *% 1664525 +% 1013904223;
+        const code: i32 = @intCast(seed >> 24);
+        sample.* = std.math.clamp(@as(f32, @floatFromInt(code - 128)) / 64, -1, 1);
+    }
+    var offline: [99 * mel_bins]f32 = undefined;
+    const full = try extract(&tables, .{}, &pcm, &offline);
+    try std.testing.expectEqual(@as(usize, 99), full.frames);
+    var stream = try Stream.init(&tables, .{ .max_samples = sample_rate_hz });
+    var buffer: [16 * mel_bins]f32 = undefined;
+    const pattern = [_]usize{ 1, 0, 159, 160, 161, 399, 400, 401, 127, 3 };
+    var start: usize = 0;
+    var emitted: usize = 0;
+    var index: usize = 0;
+    while (start < pcm.len) {
+        const take = @min(pcm.len - start, pattern[index % pattern.len]);
+        index += 1;
+        const batch = try stream.push(pcm[start .. start + take], &buffer);
+        try expectColumns(full, emitted, batch);
+        emitted += batch.frames;
+        start += take;
+    }
+    const tail = try stream.finish(&buffer);
+    try std.testing.expectEqual(@as(usize, 1), tail.frames);
+    try expectColumns(full, emitted, tail);
+    try std.testing.expectEqual(full.frames, emitted + tail.frames);
+    try std.testing.expectError(error.Finalized, stream.finish(&buffer));
+}
+
+test "sample ceiling and exact output sizing fail closed at real limits" {
+    const tables = Tables.init();
+    try std.testing.expect((try frameCount(max_sample_count)) > 0);
+    try std.testing.expectError(error.Overflow, frameCount(max_sample_count + 1));
+    try std.testing.expectError(error.Overflow, Stream.init(&tables, .{ .max_samples = max_sample_count + 1 }));
+    _ = try Stream.init(&tables, .{ .max_samples = max_sample_count });
+    _ = try Stream.init(&tables, .{ .max_samples = 7 * sample_rate_hz });
+
+    var pcm: [401]f32 = @splat(0);
+    pcm[200] = 1;
+    var output: [2 * mel_bins]f32 = undefined;
+    try std.testing.expectError(error.OutputTooSmall, extract(&tables, .{}, &pcm, output[0 .. output.len - 1]));
+    const features = try extract(&tables, .{}, &pcm, &output);
+    try std.testing.expectEqual(@as(usize, 2), features.frames);
+    try std.testing.expectEqual(@as(usize, 2 * mel_bins), features.values.len);
+
+    var limited = try Stream.init(&tables, .{ .max_samples = 1 });
+    try std.testing.expectError(error.SampleLimitExceeded, limited.push(pcm[0..2], &.{}));
+    _ = try limited.push(pcm[0..1], &.{});
+    try std.testing.expectError(error.SampleLimitExceeded, limited.push(pcm[1..2], &.{}));
+    var final_output: [mel_bins]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), (try limited.finish(&final_output)).frames);
 }

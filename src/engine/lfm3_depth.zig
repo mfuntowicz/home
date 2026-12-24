@@ -230,6 +230,37 @@ test "LFM3 depth pinned mmproj: finite logits, bidirectional reveal, feedback, r
     try testing.expectEqual(0, counter.deallocations);
 }
 
+test "depth reset wipes cached conditioning and rejected requests leave outputs untouched" {
+    var mapping: [16]u8 align(std.heap.page_size_min) = @splat(0);
+    var model: Model = undefined;
+    model.file.mapping = &mapping;
+    var session = try Session.init(testing.allocator, &model);
+    defer session.deinit();
+    @memset(std.mem.asBytes(session.storage), 0x5a);
+    session.storage.conditioning.model = &model;
+    session.reset();
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+    try testing.expect(session.storage.conditioning.model == null);
+
+    var input: [embedding_length]f32 = @splat(0.25);
+    var codes: Codes = @splat(eos_code);
+    var mask: Mask = @splat(1);
+    var logits: Logits = undefined;
+    for (&logits) |*row| row.* = @splat(-7);
+    try testing.expectError(error.InvalidShape, session.pass(input[1..], &codes, &mask, &logits));
+    try testing.expectError(error.InvalidShape, session.pass(&input, &codes, &mask, logits[1..]));
+    var opaque_mask: Mask = @splat(0.5);
+    try testing.expectError(error.InvalidMask, session.pass(&input, &codes, &opaque_mask, &logits));
+    for (&logits) |*row| try testing.expect(std.mem.allEqual(f32, row, -7));
+
+    var output: [embedding_length]f32 = @splat(-3);
+    var invalid = codes;
+    invalid[0] = -1;
+    try testing.expectError(error.InvalidCode, session.feedback(&invalid, &output));
+    for (output) |value| try testing.expectEqual(@as(f32, -3), value);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+}
+
 pub const codebooks = spec.codebooks;
 pub const eos_code = spec.eos_code;
 pub const vocab_size = spec.vocab_size;
@@ -298,8 +329,11 @@ const Matrix = struct {
         return .{ .dtype = self.dtype, .data = self.data[cb * stride ..][0..stride] };
     }
 
-    fn rowBytes(self: Matrix, cb: usize, code: i32) []const u8 {
-        const stride = self.data.len / (codebooks * vocab_size);
+    fn rowStride(self: Matrix) usize {
+        return self.data.len / (codebooks * vocab_size);
+    }
+
+    fn rowBytesAt(self: Matrix, stride: usize, cb: usize, code: i32) []const u8 {
         const index = cb * vocab_size + @as(usize, @intCast(code));
         return self.data[index * stride ..][0..stride];
     }
@@ -319,12 +353,13 @@ const Matrix = struct {
         const V = @Vector(4, f32);
         const Bits = @Vector(4, u32);
         var peak: Bits = @splat(0);
+        const stride = self.rowStride();
         for (codes, mask, 0..) |code, reveal, cb| {
             const start = cb * masked.len;
             const dest = hidden[start..][0..masked.len];
             // Quantized rows can decode directly into their final slot. A
             // masked or F32 row instead reads straight from the model.
-            const embedding = if (reveal == 1) try self.decode(self.rowBytes(cb, code), dest) else masked;
+            const embedding = if (reveal == 1) try self.decode(self.rowBytesAt(stride, cb, code), dest) else masked;
             const source = projected[start..][0..masked.len];
             var i: usize = 0;
             while (dest.len - i >= 4) : (i += 4) {
@@ -573,12 +608,13 @@ fn projectHeads(exec: kernels.Execution, batches: *[codebooks]HeadBatch, embd: M
 
         inputs: [codebooks]@TypeOf(first) = undefined,
         matrix: Matrix,
+        stride: usize,
         output: [][vocab_size]f32,
         errors: [codebooks * tiles]?Error = @splat(null),
 
         fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            const stride = self.matrix.data.len / (codebooks * vocab_size);
+            const stride = self.stride;
             for (begin..end) |i| {
                 const cb = i / tiles;
                 const row = i % tiles * rows;
@@ -591,7 +627,7 @@ fn projectHeads(exec: kernels.Execution, batches: *[codebooks]HeadBatch, embd: M
             }
         }
     };
-    var work: Work = .{ .matrix = embd, .output = logits };
+    var work: Work = .{ .matrix = embd, .stride = embd.rowStride(), .output = logits };
     work.inputs[0] = first;
     for (1..codebooks) |cb| work.inputs[cb] = try batches[cb].bind(inner, 1, embd.dtype, hidden[cb * width ..][0..width]);
     try pool.?.run(work.errors.len, 1, &work, Work.tile, exec.cancel);
@@ -799,9 +835,10 @@ pub const Session = struct {
         }
         self.storage.conditioning.model = null;
         const embd = self.model.out_embd;
+        const stride = embd.rowStride();
         self.storage.work = .{ .feedback = undefined };
         var job: FeedbackJob = .{ .embd = embd, .rows = undefined, .scratch = &self.storage.work.feedback, .output = out };
-        for (&job.rows, codes, 0..) |*row, code, cb| row.* = embd.rowBytes(cb, code);
+        for (&job.rows, codes, 0..) |*row, code, cb| row.* = embd.rowBytesAt(stride, cb, code);
         const pool = if (embd.dtype == .F32) null else self.exec.pool;
         if (pool) |p| {
             try p.run(FeedbackJob.tiles, 1, &job, FeedbackJob.tile, self.exec.cancel);

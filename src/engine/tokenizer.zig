@@ -5,8 +5,11 @@ const zztok = @import("zztok");
 const templates = @import("chat_templates.zig");
 
 pub const max_model_bytes = 18 * 1024 * 1024;
-pub const max_prompt_bytes = 16 * 1024;
-pub const max_tokens = 2048;
+/// A 32K local context can emit at most one byte-level BPE id per input byte;
+/// reserve 256 KiB so 32K-token prompts with multi-byte pieces still fit while
+/// keeping the worker's preallocated scratch bounded to tens of MiB.
+pub const max_prompt_bytes = 256 * 1024;
+pub const max_tokens = 32_768;
 const max_tools_bytes = 8 * 1024;
 const max_tools = 8;
 const max_schema_depth = 8;
@@ -73,7 +76,8 @@ pub const Tokenizer = struct {
 
         // The null normalizer never expands text. At worst each input byte
         // starts a split or emits one id. Added matches never overlap and the
-        // matcher stores the shortest literal last.
+        // matcher stores the shortest literal last, so every scratch capacity
+        // below stays proportional to and bounded by max_prompt_bytes.
         const allocator = model.allocator;
         try worker.splits.ensureTotalCapacityPrecise(allocator, max_prompt_bytes);
         if (model.added.len != 0) {
@@ -794,10 +798,51 @@ test "LFM3 array-pair BPE, numeric splits, raw added tags and image reload" {
     try testing.expectError(error.InvalidId, tokenizer.decode(&.{262}, &buffer));
     try testing.expectError(error.InvalidUtf8, tokenizer.encode("\xff"));
     try testing.expectEqualSlices(u32, &.{ 'e', 0xcc, 0x81 }, try tokenizer.encode("e\u{301}"));
-    const oversized: [max_prompt_bytes + 1]u8 = @splat('z');
-    try testing.expectError(error.InputTooLong, tokenizer.encode(&oversized));
+    const oversized = try allocator.alloc(u8, max_prompt_bytes + 1);
+    defer allocator.free(oversized);
+    for (oversized, 0..) |*byte, i| byte.* = if (i % 2 == 0) 'a' else '!';
+    try testing.expectError(error.InputTooLong, tokenizer.encode(oversized));
     try testing.expectError(error.TooManyTokens, tokenizer.encode(oversized[0..max_prompt_bytes]));
     try testing.expectEqualSlices(u32, &.{}, try tokenizer.encode(""));
+}
+
+test "LFM3 tokenizer supports 32K context and fails closed past token and byte limits" {
+    try testing.expectEqual(@as(usize, 32_768), max_tokens);
+    try testing.expectEqual(@as(usize, 256 * 1024), max_prompt_bytes);
+    try testing.expect(max_prompt_bytes >= max_tokens);
+
+    const allocator = testing.allocator;
+    var source_buffer: [8192]u8 = undefined;
+    const source = try tinySource(&source_buffer, "[[\"a\",\"b\"]]");
+    var tokenizer = load: {
+        const loaded = try zztok.compile.compileFromJson(allocator, source);
+        errdefer loaded.deinit();
+        break :load try Tokenizer.initWorker(loaded);
+    };
+    defer tokenizer.deinit();
+
+    // Alternating one-byte tokens keep near-bound input fast while exercising
+    // the 32K token cap and the 256 KiB byte cap of the tiny fixture.
+    const text = try allocator.alloc(u8, max_prompt_bytes + 1);
+    defer allocator.free(text);
+    for (text, 0..) |*byte, i| byte.* = if (i % 2 == 0) 'a' else '!';
+
+    const ids = try tokenizer.encode(text[0..max_tokens]);
+    try testing.expectEqual(@as(usize, max_tokens), ids.len);
+    const decoded = try allocator.alloc(u8, max_prompt_bytes);
+    defer allocator.free(decoded);
+    try testing.expectEqualStrings(text[0..max_tokens], try tokenizer.decode(ids, decoded));
+
+    const over_ids = try allocator.alloc(u32, max_tokens + 1);
+    defer allocator.free(over_ids);
+    @memcpy(over_ids[0..ids.len], ids);
+    over_ids[ids.len] = 'a';
+    try testing.expectError(error.TooManyTokens, tokenizer.decode(over_ids, decoded));
+
+    try testing.expectError(error.TooManyTokens, tokenizer.encode(text[0 .. max_tokens + 1]));
+    try testing.expectError(error.InputTooLong, tokenizer.encode(text));
+    try testing.expectError(error.InputTooLong, renderPrompt(decoded, .{ .user = text }));
+    try testing.expectError(error.OutputTooSmall, renderPrompt(decoded, .{ .user = text[0..max_prompt_bytes] }));
 }
 
 test "LFM3 fingerprint rejects legacy string merges, malformed pairs and changed post-processing" {

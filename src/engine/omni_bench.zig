@@ -16,6 +16,7 @@ const mel = engine.mel;
 const audio = engine.lfm3_audio;
 const depth = engine.lfm3_depth;
 const codec = engine.liquid_codec;
+const omni = engine.lfm3_omni_config;
 const allocator = std.heap.smp_allocator;
 // Covers the pinned Q8_0 text working set, including the 281.25 MiB
 // HVX-packed output projection, without repeated repacking.
@@ -27,8 +28,12 @@ const prompt = "Éteins la lumière de la cuisine.";
 const prompt_ids = [_]u32{ 5148, 91636, 443, 46924, 324, 443, 26883, 22 };
 const base_tokens = [_]u32{124894} ++ prompt_ids;
 const frames = mel.frameCount(mel.sample_rate_hz) catch unreachable;
-const positions = audio.positionCount(frames);
 const frame = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
+
+// Fixed audio prompt spans for prefillAudio: the pinned BOS/vision_start
+// prefix and vision_end/pinned prompt suffix around real projected rows.
+const audio_prefix = [_]u32{ 124894, 125009 };
+const audio_suffix = [_]u32{ 125010, 5148, 91636, 443, 46924, 324, 443, 26883, 22 };
 
 pub fn main(init: std.process.Init) u8 {
     var bench: Bench = .{ .io = init.io };
@@ -58,8 +63,11 @@ const Bench = struct {
     threads: usize = 4,
     decode_tokens: usize = 32,
     long_prefill: usize = 32,
+    audio_seconds: [7]u8 = @splat(0),
+    audio_count: usize = 0,
     times: []u64 = undefined,
     current: []const u8 = "options",
+    current_buffer: [64]u8 = undefined,
     measured: usize = 0,
     skipped: usize = 0,
     json: ?*std.json.Stringify = null,
@@ -87,8 +95,11 @@ const Bench = struct {
         var q8_threads: ?u8 = null;
         // All fields are fixed benchmark metadata, never file paths or prompts.
         // Keep the entire object private until all measurements succeed.
-        var buffer: [16 * 1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&buffer);
+        // Heap allocation keeps --shapes plus seven audio durations well below
+        // the writer limit; the buffer lives until stdout consumes it.
+        const buffer = try allocator.alloc(u8, 256 * 1024);
+        defer allocator.free(buffer);
+        var out = std.Io.Writer.fixed(buffer);
         var json: std.json.Stringify = .{ .writer = &out, .options = .{ .emit_null_optional_fields = false } };
         var help = false;
         while (args.next()) |arg| {
@@ -141,6 +152,23 @@ const Bench = struct {
                 shapes = true;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--audio-seconds-list")) {
+                const value = args.next() orelse return error.MissingValue;
+                if (value.len == 0) return error.InvalidAudioSecondsList;
+                var parts = std.mem.splitScalar(u8, value, ',');
+                while (parts.next()) |part| {
+                    if (part.len == 0) return error.InvalidAudioSecondsList;
+                    const seconds = std.fmt.parseInt(u8, part, 10) catch return error.InvalidAudioSecondsList;
+                    if (seconds < 1 or seconds > 7) return error.InvalidAudioSecondsList;
+                    if (self.audio_count == self.audio_seconds.len) return error.InvalidAudioSecondsList;
+                    for (self.audio_seconds[0..self.audio_count]) |seen| {
+                        if (seen == seconds) return error.InvalidAudioSecondsList;
+                    }
+                    self.audio_seconds[self.audio_count] = seconds;
+                    self.audio_count += 1;
+                }
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--q8-cache-mb")) {
                 const value = args.next() orelse return error.MissingValue;
                 const mb = std.fmt.parseInt(usize, value, 10) catch return error.InvalidQ8CacheMB;
@@ -180,12 +208,16 @@ const Bench = struct {
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
                 \\         --shapes adds Q8_0/Q4_0 projections at 2048x2048, 7680x2048 and 2048x7680
                 \\           matmul n=1,8,16; native CPU Batch n=9,16 plus 2048x2048x1
-                \\         --decode-tokens N (32, 1..2039) after 9 tokens: lfm3_text_decode_loop (fixed IDs)
+                \\         --decode-tokens N (32, 1..{d}) after 9 tokens: lfm3_text_decode_loop (fixed IDs)
                 \\           and lfm3_text_decode_loop_greedy (finite check and argmax)
-                \\         --long-prefill N (32, 1..2048) tokens for lfm3_text_prefill_long
+                \\         --long-prefill N (32, 1..{d}) tokens for lfm3_text_prefill_long
+                \\         --audio-seconds-list D1,D2,.. (optional, each 1..7; default none) adds
+                \\           mel_<D>s, lfm3_audio_<D>s, lfm3_text_prefill_audio_<D>s (text model
+                \\           over cached audio rows), and lfm3_speech_output_<D>s (nominal seconds,
+                \\           rounded up to complete 80 ms codec frames; exact samples in metrics)
                 \\For Q8_0 cDSP: set DSP_LIBRARY_PATH to the directory containing libhome_q8_skel.so
                 \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
-            , .{ max_cache_mb, default_cache_mb });
+            , .{ max_cache_mb, default_cache_mb, text.max_seq - base_tokens.len, text.max_seq });
             if (self.json == null) return self.line("{s}", .{usage});
             try json.write(.{ .schema_version = 1, .help = usage });
             try out.writeByte('\n');
@@ -275,22 +307,96 @@ const Bench = struct {
         }
 
         // Each stage releases its own mapping before opening the next one.
+        // The backbone is loaded locally for text stages, then released for
+        // mel/audio measurements. Combined audio prefill loads the text model
+        // only after audio-duration timings, reading cached projected rows.
         if (modelPath(init, "HOME_LFM3_TOKENIZER")) |path| {
             try benchTokenizer(self, path);
         } else try self.skip("HOME_LFM3_TOKENIZER", &.{"tokenizer"});
-        if (modelPath(init, "HOME_LFM3_BACKBONE")) |path| {
-            try self.benchModel(text.Model, .lfm3_text, path, benchText, .{});
-        } else try self.skip("HOME_LFM3_BACKBONE", &.{
-            "lfm3_text_prefill", "lfm3_text_decode", "lfm3_text_decode_loop", "lfm3_text_decode_loop_greedy", "lfm3_text_prefill_long",
-        });
 
-        var features_buffer: [frames * mel.mel_bins]f32 = undefined;
-        const features = try benchMel(self, &features_buffer);
-        if (modelPath(init, "HOME_LFM3_MMPROJ")) |path| {
-            try self.benchModel(audio.Model, .lfm3_audio, path, benchAudio, .{features});
-            try self.benchModel(depth.Model, .lfm3_depth, path, benchDepth, .{});
-            try self.benchModel(codec.Model, .liquid_codec, path, benchCodec, .{});
-        } else try self.skip("HOME_LFM3_MMPROJ", &.{ "lfm3_audio", "lfm3_depth_pass", "lfm3_depth_feedback", "liquid_codec" });
+        const backbone_path = modelPath(init, "HOME_LFM3_BACKBONE");
+        const mmproj_path = modelPath(init, "HOME_LFM3_MMPROJ");
+        if (backbone_path) |path| {
+            var model = try self.load(text.Model, .lfm3_text, path);
+            defer model.deinit();
+            try self.finishWeights(benchText(self, &model));
+        } else {
+            try self.skip("HOME_LFM3_BACKBONE", &.{
+                "lfm3_text_prefill", "lfm3_text_decode", "lfm3_text_decode_loop", "lfm3_text_decode_loop_greedy", "lfm3_text_prefill_long",
+            });
+            for (self.audio_seconds[0..self.audio_count]) |d| {
+                var stage_buffer: [48]u8 = undefined;
+                const stage = try std.fmt.bufPrint(&stage_buffer, "lfm3_text_prefill_audio_{d}s", .{d});
+                try self.skipOne("HOME_LFM3_BACKBONE", stage);
+            }
+        }
+
+        const tables = mel.Tables.init();
+        const pcm = try allocator.alloc(f32, mel.sample_rate_hz);
+        defer allocator.free(pcm);
+        const feature_values = try allocator.alloc(f32, frames * mel.mel_bins);
+        defer allocator.free(feature_values);
+        fillPcm(pcm);
+        var features: mel.Features = undefined;
+        for (self.times) |*ns| {
+            const begin = self.start("mel");
+            features = try mel.extract(&tables, .{}, pcm, feature_values);
+            ns.* = try self.elapsed(begin);
+            if (features.frames != frames) return error.UnexpectedFrameCount;
+            try checkFinite(features.values);
+        }
+        try self.report("mel", self.times, null, .{ .samples = pcm.len, .frames = frames });
+        for (self.audio_seconds[0..self.audio_count]) |d| {
+            try benchMelDuration(self, &tables, d);
+        }
+
+        if (mmproj_path) |path| {
+            if (self.audio_count == 0) {
+                try self.benchModel(audio.Model, .lfm3_audio, path, benchAudio, .{features});
+                try self.benchModel(depth.Model, .lfm3_depth, path, benchDepth, .{});
+                try self.benchModel(codec.Model, .liquid_codec, path, benchCodec, .{});
+            } else {
+                {
+                    var audio_outputs: [7]?[]f32 = .{ null, null, null, null, null, null, null };
+                    defer {
+                        for (&audio_outputs) |*output| {
+                            if (output.*) |values| allocator.free(values);
+                        }
+                    }
+                    {
+                        var audio_model = try self.load(audio.Model, .lfm3_audio, path);
+                        defer audio_model.deinit();
+                        try self.finishWeights(benchAudioSweep(self, &audio_model, &tables, features, backbone_path != null, &audio_outputs));
+                    }
+                    if (backbone_path) |text_path| {
+                        var text_model = try self.load(text.Model, .lfm3_text, text_path);
+                        defer text_model.deinit();
+                        try self.finishWeights(benchCombinedAudio(self, &text_model, &audio_outputs));
+                    }
+                }
+                {
+                    var depth_model = try self.load(depth.Model, .lfm3_depth, path);
+                    defer depth_model.deinit();
+                    try self.finishWeights(benchDepth(self, &depth_model));
+                    {
+                        var codec_model = try self.load(codec.Model, .liquid_codec, path);
+                        defer codec_model.deinit();
+                        try self.finishWeights(benchCodec(self, &codec_model));
+                        try self.finishWeights(benchSpeech(self, &depth_model, &codec_model));
+                    }
+                }
+            }
+        } else {
+            try self.skip("HOME_LFM3_MMPROJ", &.{ "lfm3_audio", "lfm3_depth_pass", "lfm3_depth_feedback", "liquid_codec" });
+            for (self.audio_seconds[0..self.audio_count]) |d| {
+                var stage_buffer: [48]u8 = undefined;
+                try self.skipOne("HOME_LFM3_MMPROJ", try std.fmt.bufPrint(&stage_buffer, "lfm3_audio_{d}s", .{d}));
+                try self.skipOne("HOME_LFM3_MMPROJ", try std.fmt.bufPrint(&stage_buffer, "lfm3_speech_output_{d}s", .{d}));
+                if (backbone_path != null) {
+                    try self.skipOne("HOME_LFM3_MMPROJ", try std.fmt.bufPrint(&stage_buffer, "lfm3_text_prefill_audio_{d}s", .{d}));
+                }
+            }
+        }
         try benchProduct(self, .Q8_0, 1);
         try benchProduct(self, .Q4_0, 1);
         if (matmul) {
@@ -325,18 +431,24 @@ const Bench = struct {
     }
 
     fn line(self: *const Bench, comptime fmt: []const u8, args: anytype) !void {
-        var buffer: [1024]u8 = undefined;
+        var buffer: [4096]u8 = undefined;
         const message = try std.fmt.bufPrint(&buffer, fmt ++ "\n", args);
         try std.Io.File.stdout().writeStreamingAll(self.io, message);
     }
 
+    fn formatStage(self: *Bench, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        return try std.fmt.bufPrint(&self.current_buffer, fmt, args);
+    }
+
+    fn skipOne(self: *Bench, comptime key: []const u8, stage: []const u8) !void {
+        if (self.json) |json| {
+            try json.write(.{ .name = stage, .status = "skipped", .reason = key ++ " not set" });
+        } else try self.line("SKIP {s} ({s} not set)", .{ stage, key });
+        self.skipped += 1;
+    }
+
     fn skip(self: *Bench, comptime key: []const u8, stages: []const []const u8) !void {
-        for (stages) |stage| {
-            if (self.json) |json| {
-                try json.write(.{ .name = stage, .status = "skipped", .reason = key ++ " not set" });
-            } else try self.line("SKIP {s} ({s} not set)", .{ stage, key });
-        }
-        self.skipped += stages.len;
+        for (stages) |stage| try self.skipOne(key, stage);
     }
 
     fn start(self: *Bench, stage: []const u8) std.Io.Timestamp {
@@ -414,17 +526,17 @@ const Bench = struct {
                 .rss_bytes = rss,
             });
         } else {
-            var buffer: [256]u8 = undefined;
+            var buffer: [512]u8 = undefined;
             var out = std.Io.Writer.fixed(&buffer);
             try out.print("bench={s} ns={d} statistic=median", .{ name, median });
             if (model == .lfm3_text) {
                 try out.print(" tokens={d} ffn_dtype={s}", .{ metrics.tokens, self.models.lfm3_text.?.dtype.? });
-            } else {
-                inline for (@typeInfo(@TypeOf(metrics)).@"struct".field_names) |key| {
-                    const value = @field(metrics, key);
-                    const fmt = if (@typeInfo(@TypeOf(value)) == .pointer) "{s}" else "{}";
-                    try out.print(" " ++ key ++ "=" ++ fmt, .{value});
-                }
+            }
+            inline for (@typeInfo(@TypeOf(metrics)).@"struct".field_names) |key| {
+                if (comptime (model == .lfm3_text and std.mem.eql(u8, key, "tokens"))) continue;
+                const value = @field(metrics, key);
+                const fmt = if (@typeInfo(@TypeOf(value)) == .pointer) "{s}" else "{}";
+                try out.print(" " ++ key ++ "=" ++ fmt, .{value});
             }
             if (rss) |bytes| try out.print(" rss_bytes={d}", .{bytes});
             try out.writeByte('\n');
@@ -500,8 +612,8 @@ fn benchText(b: *Bench, model: *const text.Model) !void {
     try b.report("lfm3_text_prefill", b.times, .lfm3_text, .{ .tokens = base_tokens.len });
     try b.report("lfm3_text_decode", decode_times, .lfm3_text, .{ .tokens = 1, .context_tokens = base_tokens.len });
 
-    var buffer: [text.max_seq]u32 = undefined;
-    const tokens = buffer[0..capacity];
+    const tokens = try allocator.alloc(u32, capacity);
+    defer allocator.free(tokens);
     tokens[0] = base_tokens[0];
     for (tokens[1..], 0..) |*token, i| token.* = prompt_ids[i % prompt_ids.len];
 
@@ -535,36 +647,150 @@ fn benchText(b: *Bench, model: *const text.Model) !void {
     try b.report("lfm3_text_prefill_long", b.times, .lfm3_text, .{ .tokens = long_tokens.len });
 }
 
-fn benchMel(b: *Bench, output: []f32) !mel.Features {
-    const tables = mel.Tables.init();
-    var pcm: [mel.sample_rate_hz]f32 = undefined;
+const AudioShape = struct {
+    samples: usize,
+    frames: usize,
+    positions: usize,
+};
+
+fn audioShape(seconds: u8) AudioShape {
+    const samples = @as(usize, seconds) * mel.sample_rate_hz;
+    const frame_count = mel.frameCount(samples) catch unreachable;
+    return .{
+        .samples = samples,
+        .frames = frame_count,
+        .positions = audio.positionCount(frame_count),
+    };
+}
+
+fn speechFrameCount(seconds: u8) usize {
+    const samples = @as(usize, seconds) * codec.sample_rate_hz;
+    return samples / codec.samples_per_frame + @intFromBool(samples % codec.samples_per_frame != 0);
+}
+
+fn fillPcm(pcm: []f32) void {
     const step: f32 = 2.0 * std.math.pi * 440.0 / @as(f32, mel.sample_rate_hz);
-    for (&pcm, 0..) |*x, i| x.* = 0.25 * @sin(step * @as(f32, @floatFromInt(i)));
+    for (pcm, 0..) |*x, i| x.* = 0.25 * @sin(step * @as(f32, @floatFromInt(i)));
+}
+
+fn benchMelDuration(b: *Bench, tables: *const mel.Tables, seconds: u8) !void {
+    const shape = audioShape(seconds);
+    const pcm = try allocator.alloc(f32, shape.samples);
+    defer allocator.free(pcm);
+    const output = try allocator.alloc(f32, shape.frames * mel.mel_bins);
+    defer allocator.free(output);
+    fillPcm(pcm);
+    const name = try b.formatStage("mel_{d}s", .{seconds});
     var features: mel.Features = undefined;
     for (b.times) |*ns| {
-        const begin = b.start("mel");
-        features = try mel.extract(&tables, .{}, &pcm, output);
+        const begin = b.start(name);
+        features = try mel.extract(tables, .{}, pcm, output);
         ns.* = try b.elapsed(begin);
-        if (features.frames != frames) return error.UnexpectedFrameCount;
+        if (features.frames != shape.frames) return error.UnexpectedFrameCount;
         try checkFinite(features.values);
     }
-    try b.report("mel", b.times, null, .{ .samples = pcm.len, .frames = frames });
-    return features;
+    try b.report(name, b.times, null, .{
+        .audio_seconds = seconds,
+        .samples = shape.samples,
+        .frames = shape.frames,
+        .positions = shape.positions,
+    });
 }
 
 fn benchAudio(b: *Bench, model: *const audio.Model, features: mel.Features) !void {
     var session = try audio.Session.init(allocator, model, features.frames);
     defer session.deinit();
     session.exec = b.exec;
-    var output: [positions * audio.embedding_length]f32 = undefined;
+    const count = audio.positionCount(features.frames);
+    const output = try allocator.alloc(f32, count * audio.embedding_length);
+    defer allocator.free(output);
     for (b.times) |*ns| {
         const begin = b.start("lfm3_audio");
-        const encoded = try session.encode(features, &output);
+        const encoded = try session.encode(features, output);
         ns.* = try b.elapsed(begin);
-        if (encoded.positions != positions) return error.UnexpectedPositionCount;
+        if (encoded.positions != count) return error.UnexpectedPositionCount;
         try checkFinite(encoded.values);
     }
-    try b.report("lfm3_audio", b.times, .lfm3_audio, .{ .frames = features.frames, .positions = positions });
+    try b.report("lfm3_audio", b.times, .lfm3_audio, .{ .frames = features.frames, .positions = count });
+}
+
+fn benchAudioDuration(b: *Bench, model: *const audio.Model, tables: *const mel.Tables, seconds: u8, keep_output: bool) !?[]f32 {
+    const shape = audioShape(seconds);
+    const pcm = try allocator.alloc(f32, shape.samples);
+    defer allocator.free(pcm);
+    const feature_values = try allocator.alloc(f32, shape.frames * mel.mel_bins);
+    defer allocator.free(feature_values);
+    const output = try allocator.alloc(f32, shape.positions * audio.embedding_length);
+    errdefer allocator.free(output);
+    fillPcm(pcm);
+    const duration_features = try mel.extract(tables, .{}, pcm, feature_values);
+    if (duration_features.frames != shape.frames) return error.UnexpectedFrameCount;
+    try checkFinite(duration_features.values);
+
+    var session = try audio.Session.init(allocator, model, duration_features.frames);
+    defer session.deinit();
+    session.exec = b.exec;
+    const audio_name = try b.formatStage("lfm3_audio_{d}s", .{seconds});
+    for (b.times) |*ns| {
+        const begin = b.start(audio_name);
+        const encoded = try session.encode(duration_features, output);
+        ns.* = try b.elapsed(begin);
+        if (encoded.positions != shape.positions) return error.UnexpectedPositionCount;
+        try checkFinite(encoded.values);
+    }
+    try b.report(audio_name, b.times, .lfm3_audio, .{
+        .audio_seconds = seconds,
+        .samples = shape.samples,
+        .frames = shape.frames,
+        .positions = shape.positions,
+    });
+    if (!keep_output) {
+        allocator.free(output);
+        return null;
+    }
+    return output;
+}
+
+fn benchAudioSweep(b: *Bench, model: *const audio.Model, tables: *const mel.Tables, features: mel.Features, keep_outputs: bool, outputs: *[7]?[]f32) !void {
+    try benchAudio(b, model, features);
+    for (b.audio_seconds[0..b.audio_count], 0..) |seconds, index| {
+        outputs[index] = try benchAudioDuration(b, model, tables, seconds, keep_outputs);
+    }
+}
+
+// Combined prefill reads the projected rows cached by the audio-duration
+// sweep, so the text model is loaded only after those timings and the audio
+// model has been released.
+fn benchCombinedAudio(b: *Bench, model: *const text.Model, outputs: *const [7]?[]f32) !void {
+    var max_positions: usize = 0;
+    for (b.audio_seconds[0..b.audio_count]) |seconds| {
+        max_positions = @max(max_positions, audioShape(seconds).positions);
+    }
+    const capacity = audio_prefix.len + max_positions + audio_suffix.len;
+    var session = try text.Session.init(allocator, model, capacity);
+    defer session.deinit();
+    session.exec = b.exec;
+    const logits = try allocator.alloc(f32, model.config.vocab_size);
+    defer allocator.free(logits);
+    for (b.audio_seconds[0..b.audio_count], 0..) |seconds, index| {
+        const shape = audioShape(seconds);
+        const embeddings = outputs[index] orelse return error.MissingAudioProjection;
+        if (embeddings.len != shape.positions * audio.embedding_length) return error.InvalidAudioProjection;
+        const prefill_name = try b.formatStage("lfm3_text_prefill_audio_{d}s", .{seconds});
+        for (b.times) |*ns| {
+            session.reset();
+            const begin = b.start(prefill_name);
+            try session.prefillAudio(&audio_prefix, embeddings, &audio_suffix, logits);
+            ns.* = try b.elapsed(begin);
+            try checkFinite(logits);
+        }
+        try b.report(prefill_name, b.times, .lfm3_text, .{
+            .tokens = audio_prefix.len + audio_suffix.len,
+            .audio_seconds = seconds,
+            .audio_positions = shape.positions,
+            .total_positions = audio_prefix.len + shape.positions + audio_suffix.len,
+        });
+    }
 }
 
 fn benchDepth(b: *Bench, model: *const depth.Model) !void {
@@ -610,6 +836,82 @@ fn benchCodec(b: *Bench, model: *const codec.Model) !void {
         try checkFinite(&pcm);
     }
     try b.report("liquid_codec", b.times, .liquid_codec, .{ .frames = 2, .flush = true, .samples = pcm.len });
+}
+
+fn benchSpeech(b: *Bench, depth_model: *const depth.Model, codec_model: *const codec.Model) !void {
+    for (b.audio_seconds[0..b.audio_count]) |seconds| {
+        try benchSpeechDuration(b, depth_model, codec_model, seconds);
+    }
+}
+
+// Deterministic speech-output duration loop over the real depth and codec
+// models: for each 80 ms frame, run the three MaskGIT depth passes (12
+// codebooks, fixed {4,4,4} reveal schedule) with fixed valid codes, derive
+// the next synthetic hidden row via depth feedback, synthesize PCM with the
+// codec, and flush the final codec tail. No logit sampling, RNG shuffle,
+// repetition penalty or EOS stopping is exercised, so runs are deterministic.
+// It does not include text backbone conditioning: the initial hidden row is a
+// fixed synthetic input and subsequent rows come from depth feedback.
+// Playback queues, sampling and tokenizer/backbone work are excluded.
+fn benchSpeechDuration(b: *Bench, depth_model: *const depth.Model, codec_model: *const codec.Model, seconds: u8) !void {
+    const frame_count = speechFrameCount(seconds);
+    const sample_count = frame_count * codec.samples_per_frame;
+    const pcm = try allocator.alloc(f32, sample_count);
+    defer allocator.free(pcm);
+    const stage_name = try b.formatStage("lfm3_speech_output_{d}s", .{seconds});
+    var depth_session = try depth.Session.init(allocator, depth_model);
+    defer depth_session.deinit();
+    depth_session.exec = b.exec;
+    var codec_session = try codec.Session.init(allocator, codec_model);
+    defer codec_session.deinit();
+    codec_session.exec = b.exec;
+    var hidden: [depth.embedding_length]f32 = undefined;
+    var initial_hidden: [depth.embedding_length]f32 = undefined;
+    fillInput(&initial_hidden);
+    const codes: depth.Codes = frame;
+    const codec_codes: codec.Codes12 = frame;
+    var logits: depth.Logits = undefined;
+    for (b.times) |*ns| {
+        depth_session.reset();
+        codec_session.reset();
+        @memcpy(&hidden, &initial_hidden);
+        const begin = b.start(stage_name);
+        var offset: usize = 0;
+        for (0..frame_count) |frame_index| {
+            var mask: depth.Mask = @splat(0);
+            var revealed: usize = 0;
+            for (omni.graph.depth.maskgit_schedule) |count| {
+                try depth_session.pass(&hidden, &codes, &mask, &logits);
+                const end = revealed + count;
+                for (revealed..end) |cb| mask[cb] = 1;
+                revealed = end;
+            }
+            try depth_session.feedback(&codes, &hidden);
+            const written = try codec_session.decodeFrame(codec_codes, pcm[offset..]);
+            const expected: usize = if (frame_index == 0) codec.first_frame_samples else codec.samples_per_frame;
+            if (written != expected) return error.UnexpectedSampleCount;
+            offset += written;
+        }
+        const tail = try codec_session.flush(pcm[offset..]);
+        if (tail != codec.tail_samples) return error.UnexpectedSampleCount;
+        offset += tail;
+        ns.* = try b.elapsed(begin);
+        if (offset != sample_count) return error.UnexpectedSampleCount;
+        for (&logits) |*row| try checkFinite(row);
+        try checkFinite(&hidden);
+        try checkFinite(pcm[0..offset]);
+    }
+    try b.report(stage_name, b.times, null, .{
+        .audio_seconds = seconds,
+        .frames = frame_count,
+        .positions = frame_count,
+        .samples = sample_count,
+        .tail_samples = codec.tail_samples,
+        .codebooks = depth.codebooks,
+        .maskgit_passes = omni.graph.depth.maskgit_schedule.len,
+        .depth_dtype = @tagName(depth_model.out_embd.dtype),
+        .codec_dtype = @tagName(codec_model.input.weight.dtype),
+    });
 }
 
 fn fillInput(values: []f32) void {

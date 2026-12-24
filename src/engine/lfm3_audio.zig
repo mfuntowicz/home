@@ -405,6 +405,8 @@ const RopeSchedule = ops.Rope.Schedule(rope, head_dim / 2);
 
 comptime {
     if (mel.mel_bins != mel_bins) @compileError("mel frontend and speech encoder disagree");
+    if (spec.downsample != 8 or max_frames != omni.Text.max_seq * spec.downsample)
+        @compileError("audio capacity must equal Text.max_seq * 8 frames");
 }
 
 pub const Error = gguf.Error || kernels.Error || ops.Error || error{
@@ -429,6 +431,12 @@ fn ceilDiv(n: usize, comptime divisor: usize) usize {
 /// Number of embeddings after final padding, excluding media markers.
 pub fn positionCount(frames: usize) usize {
     return ceilDiv(frames, spec.downsample);
+}
+
+fn tileOutput(values: []f32, produced: usize, positions: usize) Error![]f32 {
+    const offset = try std.math.mul(usize, produced, embedding_length);
+    const length = try std.math.mul(usize, positions, embedding_length);
+    return values[offset..][0..length];
 }
 
 const required_metadata = [_]gguf.Entry{
@@ -1003,7 +1011,7 @@ pub const Session = struct {
         const elements = try std.math.mul(usize, features.frames, mel_bins);
         if (elements != features.values.len) return error.InvalidShape;
         const count = try self.outputPositions(features.frames, final);
-        const size = count * embedding_length; // bounded by max_frames
+        const size = try std.math.mul(usize, count, embedding_length); // bounded by max_frames
         if (output.len < size) return error.OutputTooSmall;
         const values = output[0..size];
         if (size != 0) {
@@ -1054,7 +1062,7 @@ pub const Session = struct {
             if (self.num_frames % spec.stride != 0) break;
             if (try self.advance(columns, false, pending)) pending += 1;
             if (pending == tile_size) {
-                try self.encodeTile(pending, values[(self.num_positions - start) * embedding_length ..][0 .. pending * embedding_length]);
+                try self.encodeTile(pending, try tileOutput(values, self.num_positions - start, pending));
                 pending = 0;
             }
         }
@@ -1066,7 +1074,7 @@ pub const Session = struct {
             const keep = @min(features.frames, 1 + self.num_frames % spec.stride);
             for (self.num_frames - keep..self.num_frames) |i| @memcpy(ring.at(i), columns[i % kernel_size]);
         }
-        if (pending != 0) try self.encodeTile(pending, values[(self.num_positions - start) * embedding_length ..]);
+        if (pending != 0) try self.encodeTile(pending, try tileOutput(values, self.num_positions - start, pending));
         if (self.exec.cancel) |cancel| try cancel.check();
         std.debug.assert(self.num_positions - start == count);
         if (final) {
@@ -1106,3 +1114,217 @@ pub const Session = struct {
         self.num_positions += n;
     }
 };
+
+const empty_audio_mapping: [0]u8 align(std.heap.page_size_min) = .{};
+
+fn testAudioModel(kernel: []const f32) !Model {
+    const matrix: Matrix = .{ .dtype = .F32, .data = &.{} };
+    const affine: Affine = .{ .weight = &.{}, .bias = &.{} };
+    const linear: Linear = .{ .weight = matrix, .bias = &.{} };
+    var layers: [block_count]Layer = undefined;
+    for (&layers, 0..) |*layer, i| {
+        if (spec.layers[i] == .conv) {
+            layer.* = .{
+                .ln1 = &.{},
+                .ln2 = &.{},
+                .up = matrix,
+                .gate = matrix,
+                .down = matrix,
+                .op = .{ .conv = .{ .input = matrix, .kernel = kernel, .output = matrix } },
+            };
+        } else {
+            layer.* = .{
+                .ln1 = &.{},
+                .ln2 = &.{},
+                .up = matrix,
+                .gate = matrix,
+                .down = matrix,
+                .op = .{ .attention = .{
+                    .q = matrix,
+                    .k = matrix,
+                    .v = matrix,
+                    .output = matrix,
+                    .q_norm = &.{},
+                    .k_norm = &.{},
+                } },
+            };
+        }
+    }
+    const schedule = try RopeSchedule.init();
+    return .{
+        .file = .{
+            .arena = std.heap.ArenaAllocator.init(testing.allocator),
+            .mapping = &empty_audio_mapping,
+            .version = 0,
+            .alignment = 0,
+            .data_offset = 0,
+            .fields = .empty,
+            .tensors = .empty,
+        },
+        .stages = .{
+            .{ .spatial = affine },
+            .{ .spatial = affine, .pointwise = affine },
+            .{ .spatial = affine, .pointwise = affine },
+        },
+        .pre_encode = linear,
+        .layers = layers,
+        .post_ln = &.{},
+        .projector_norm = affine,
+        .projector_in = linear,
+        .projector_out = linear,
+        .schedule = schedule,
+    };
+}
+
+test "audio command durations fit the derived 32K frame and position capacity" {
+    const cases = [_]struct { seconds: usize, samples: usize, frames: usize, positions: usize }{
+        .{ .seconds = 1, .samples = 16_000, .frames = 99, .positions = 13 },
+        .{ .seconds = 2, .samples = 32_000, .frames = 199, .positions = 25 },
+        .{ .seconds = 3, .samples = 48_000, .frames = 299, .positions = 38 },
+        .{ .seconds = 4, .samples = 64_000, .frames = 399, .positions = 50 },
+        .{ .seconds = 5, .samples = 80_000, .frames = 499, .positions = 63 },
+        .{ .seconds = 6, .samples = 96_000, .frames = 599, .positions = 75 },
+        .{ .seconds = 7, .samples = 112_000, .frames = 699, .positions = 88 },
+    };
+    const options: mel.Options = .{};
+    for (cases) |case| {
+        try testing.expectEqual(case.frames, try mel.frameCount(case.samples));
+        try testing.expectEqual(case.positions, positionCount(case.frames));
+        try testing.expect(case.samples <= options.max_samples);
+        try testing.expect(case.frames <= max_frames);
+        try testing.expect(case.positions <= omni.Text.max_seq);
+    }
+    try testing.expectEqual(@as(usize, 8), spec.downsample);
+    try testing.expectEqual(omni.Text.max_seq * spec.downsample, max_frames);
+    try testing.expectEqual(@as(usize, 32_768 * 8), max_frames);
+    try testing.expectEqual(omni.Text.max_seq, positionCount(max_frames));
+    try testing.expectEqual(@as(usize, 0), positionCount(0));
+    try testing.expectEqual(@as(usize, 1), positionCount(1));
+    try testing.expectEqual(@as(usize, 1), positionCount(8));
+    try testing.expectEqual(@as(usize, 2), positionCount(9));
+}
+
+test "audio session capacities and malformed requests fail closed without model weights" {
+    const allocator = testing.allocator;
+    var kernel: [width * taps]f32 = @splat(0);
+    const model = try testAudioModel(&kernel);
+
+    try testing.expectError(error.InvalidSequenceLength, Session.init(allocator, &model, 0));
+    try testing.expectError(error.InvalidSequenceLength, Session.init(allocator, &model, max_frames + 1));
+
+    var small = try Session.init(allocator, &model, 8);
+    defer small.deinit();
+    try testing.expectEqual(@as(usize, 1), try small.outputPositions(8, false));
+    try testing.expectEqual(@as(usize, 1), try small.outputPositions(8, true));
+    try testing.expectError(error.SequenceTooLong, small.outputPositions(9, false));
+    try testing.expectError(error.SequenceTooLong, small.outputPositions(9, true));
+    small.num_frames = 1; // One pending frame makes the cumulative addition overflow.
+    try testing.expectError(error.Overflow, small.outputPositions(std.math.maxInt(usize), false));
+    small.num_frames = 0;
+    try testing.expectError(error.InvalidShape, small.outputPositions(0, true));
+    try testing.expectEqual(@as(usize, 0), try small.outputPositions(0, false));
+
+    var rows: [9][mel_bins]f32 = undefined;
+    var mel_major: [9 * mel_bins]f32 = undefined;
+    for (&rows, 0..) |*row, t| {
+        for (row, 0..) |*x, m| {
+            x.* = @as(f32, @floatFromInt((t * 7 + m) % 19 + 1)) / 32.0;
+            mel_major[m * 9 + t] = x.*;
+        }
+    }
+    try testing.expectError(error.SequenceTooLong, small.processFrames(&rows, &.{}, false));
+    try testing.expectError(error.SequenceTooLong, small.push(.{ .frames = 9, .values = &mel_major }, &.{}));
+    try testing.expectError(error.SequenceTooLong, small.encode(.{ .frames = 9, .values = &mel_major }, &.{}));
+    try testing.expectEqual(@as(usize, 0), small.num_frames);
+
+    const one_mel: [mel_bins]f32 = rows[0];
+    try testing.expectError(error.InvalidShape, small.push(.{ .frames = 1, .values = one_mel[0 .. mel_bins - 1] }, &.{}));
+    try testing.expectError(error.Overflow, small.encode(.{ .frames = std.math.maxInt(usize), .values = &one_mel }, &.{}));
+    try testing.expectEqual(@as(usize, 0), small.num_frames);
+
+    try testing.expectEqual(@as(usize, 0), (try small.processFrames(rows[0..1], &.{}, false)).positions);
+    try testing.expectEqual(@as(usize, 1), small.num_frames);
+    const bad: [mel_bins]f32 = @splat(std.math.inf(f32));
+    try testing.expectError(error.NonFinite, small.push(.{ .frames = 1, .values = &bad }, &.{}));
+    try testing.expectEqual(@as(usize, 1), small.num_frames);
+    var output: [embedding_length]f32 = undefined;
+    try testing.expectError(error.OutputTooSmall, small.finish(output[0 .. embedding_length - 1]));
+    try testing.expectEqual(@as(usize, 1), small.num_frames);
+    small.reset();
+    try testing.expectEqual(@as(usize, 0), small.num_frames);
+
+    var full = try Session.init(allocator, &model, max_frames);
+    defer full.deinit();
+    try testing.expectEqual(omni.Text.max_seq, try full.outputPositions(max_frames, false));
+    try testing.expectEqual(omni.Text.max_seq, try full.outputPositions(max_frames, true));
+    try testing.expectError(error.SequenceTooLong, full.outputPositions(max_frames + 1, true));
+}
+
+test "audio chunked position counts match one-shot durations and finalize once" {
+    var kernel: [width * taps]f32 = @splat(0);
+    const model = try testAudioModel(&kernel);
+    var session = try Session.init(testing.allocator, &model, 699);
+    defer session.deinit();
+    const pattern = [_]usize{ 1, 159, 160, 161, 399, 400, 401, 127 };
+    for ([_]struct { frames: usize, positions: usize }{
+        .{ .frames = 99, .positions = 13 },
+        .{ .frames = 299, .positions = 38 },
+        .{ .frames = 699, .positions = 88 },
+    }) |case| {
+        session.reset();
+        var remaining = case.frames;
+        var emitted: usize = 0;
+        var index: usize = 0;
+        while (remaining != 0) {
+            const take = @min(remaining, pattern[index % pattern.len]);
+            const added = try session.outputPositions(take, false);
+            session.num_frames += take;
+            session.num_positions += added;
+            emitted += added;
+            remaining -= take;
+            index += 1;
+        }
+        try testing.expectEqual(case.frames / spec.downsample, emitted);
+        const tail = try session.outputPositions(0, true);
+        try testing.expectEqual(case.positions - case.frames / spec.downsample, tail);
+        emitted += tail;
+        try testing.expectEqual(case.positions, emitted);
+        try testing.expectEqual(positionCount(case.frames), emitted);
+    }
+    try testing.expectError(error.SequenceTooLong, session.outputPositions(1, false));
+}
+
+test "audio session reset and cancellation wipe state and written output without weights" {
+    var kernel: [width * taps]f32 = @splat(0);
+    const model = try testAudioModel(&kernel);
+    var session = try Session.init(testing.allocator, &model, 32);
+    defer session.deinit();
+    var rows: [1][mel_bins]f32 = undefined;
+    for (0..mel_bins) |m| rows[0][m] = @as(f32, @floatFromInt(m + 1)) / 128.0;
+
+    const partial = try session.processFrames(rows[0..1], &.{}, false);
+    try testing.expectEqual(@as(usize, 0), partial.positions);
+    try testing.expectEqual(@as(usize, 1), session.num_frames);
+    try testing.expect(!std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+    session.reset();
+    try testing.expectEqual(@as(usize, 0), session.num_frames);
+    try testing.expectEqual(@as(usize, 0), session.num_positions);
+    try testing.expect(!session.finished);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+
+    _ = try session.processFrames(rows[0..1], &.{}, false);
+    try testing.expect(!std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+    var output: [embedding_length]f32 = @splat(std.math.nan(f32));
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    session.exec.cancel = &cancel;
+    try testing.expectError(error.Cancelled, session.finish(&output));
+    session.exec.cancel = null;
+    try testing.expectEqual(@as(usize, 0), session.num_frames);
+    try testing.expectEqual(@as(usize, 0), session.num_positions);
+    try testing.expect(!session.finished);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&output), 0));
+    session.reset();
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+}

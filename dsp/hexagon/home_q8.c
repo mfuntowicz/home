@@ -706,9 +706,12 @@ static int product(remote_arg *a) {
 #endif
     uint64_t blocks = (uint64_t)req->m * (req->k >> 5);
     uint64_t inputs = (uint64_t)req->k * req->n, outputs = (uint64_t)req->m * req->n;
-    uint64_t native_bytes = (uint64_t)(req->k >> 5) * req->n * HOME_Q8_NATIVE_BLOCK_BYTES;
-    if (req->flags == HOME_Q8_NATIVE &&
-        (req->n > 16 || native_bytes > HOME_Q8_MAX_NATIVE_INPUT)) return INVALID;
+    uint64_t native_bytes = 0;
+    if (req->flags == HOME_Q8_NATIVE) {
+        if (req->n > 16) return INVALID;
+        native_bytes = (uint64_t)(req->k >> 5) * req->n * HOME_Q8_NATIVE_BLOCK_BYTES;
+        if (native_bytes > HOME_Q8_MAX_NATIVE_INPUT) return INVALID;
+    }
     if (blocks > HOME_Q8_MAX_WEIGHTS / 34 || inputs > HOME_Q8_MAX_FLOATS ||
         outputs > HOME_Q8_MAX_FLOATS || blocks * 32 * req->n > HOME_Q8_MAX_MACS) return INVALID;
     uint64_t padded_rows = ((uint64_t)req->m + 31u) & ~(uint64_t)31u;

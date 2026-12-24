@@ -314,6 +314,103 @@ test "LFM3 rejects misplaced sliding layers, KV head counts and truncated patter
     try testing.expectError(error.InvalidMetadata, validatePattern(&counts, &sliding));
 }
 
+test "LFM3 local turn capacity is pinned to 32K below the context bound" {
+    try testing.expectEqual(@as(usize, 32768), max_seq);
+    try testing.expectEqual(@as(usize, 128000), context_length);
+    try testing.expect(max_seq <= context_length);
+    try testing.expectEqual(max_seq * omni.Audio.downsample, omni.Audio.max_frames);
+    try testing.expectEqual(max_seq, omni.Codec.max_frames);
+}
+
+test "LFM3 pinned backbone allocates, resets and reuses a max_seq session" {
+    const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
+    const prompt = [_]u32{124894};
+    const allocator = testing.allocator;
+    var model = try Model.init(allocator, testing.io, path, .{});
+    defer model.deinit();
+    try testing.expectError(error.InvalidSequenceLength, Session.init(allocator, &model, 0));
+    try testing.expectError(error.InvalidSequenceLength, Session.init(allocator, &model, max_seq + 1));
+
+    var counter = testing.FailingAllocator.init(allocator, .{});
+    var session = try Session.init(counter.allocator(), &model, max_seq);
+    defer session.deinit();
+    try testing.expectEqual(max_seq, session.max_seq);
+    try testing.expectEqual(@as(usize, 0), session.next_position);
+    const allocations = counter.allocations;
+    const logits = try allocator.alloc(f32, model.config.vocab_size);
+    defer allocator.free(logits);
+    const first = try allocator.alloc(f32, logits.len);
+    defer allocator.free(first);
+
+    try testing.expectError(error.EmptyPrompt, session.prefill(&.{}, logits));
+    try testing.expectError(error.InvalidShape, session.prefill(&prompt, logits[1..]));
+    try testing.expectError(error.InvalidToken, session.prefill(&.{vocab_size}, logits));
+    try testing.expectError(error.AliasedOutput, session.prefill(&prompt, session.storage[0..vocab_size]));
+    try testing.expectError(error.PositionUnavailable, session.forwardToken(prompt[0], max_seq, logits));
+    try testing.expectError(error.PositionUnavailable, session.forwardToken(prompt[0], max_seq + 1, logits));
+    try testing.expectEqual(@as(usize, 0), session.next_position);
+
+    try session.prefill(&prompt, logits);
+    try testing.expectEqual(@as(usize, 1), session.next_position);
+    for (logits) |value| try testing.expect(std.math.isFinite(value));
+    @memcpy(first, logits);
+
+    session.reset();
+    try testing.expectEqual(@as(usize, 0), session.next_position);
+    for (&session.states) |*state| {
+        switch (state.*) {
+            .conv => {},
+            .attention => |*cache| try testing.expectEqual(@as(usize, 0), cache.next_position),
+        }
+    }
+
+    const final_position = max_seq - 1;
+    session.next_position = final_position;
+    for (&session.states) |*state| {
+        switch (state.*) {
+            .conv => {},
+            .attention => |*cache| cache.next_position = final_position,
+        }
+    }
+    @memset(logits, std.math.nan(f32));
+    try session.forwardToken(prompt[0], final_position, logits);
+    try testing.expectEqual(max_seq, session.next_position);
+    for (logits) |value| try testing.expect(std.math.isFinite(value));
+    for (&session.states) |*state| {
+        switch (state.*) {
+            .conv => {},
+            .attention => |*cache| try testing.expectEqual(max_seq, cache.next_position),
+        }
+    }
+
+    const untouched: f32 = -12345.0;
+    @memset(logits, untouched);
+    try testing.expectError(error.SequenceTooLong, session.forwardToken(prompt[0], max_seq, logits));
+    try testing.expectEqual(max_seq, session.next_position);
+    for (logits) |value| try testing.expectEqual(untouched, value);
+    for (&session.states) |*state| {
+        switch (state.*) {
+            .conv => {},
+            .attention => |*cache| try testing.expectEqual(max_seq, cache.next_position),
+        }
+    }
+
+    session.reset();
+    try testing.expectEqual(@as(usize, 0), session.next_position);
+    for (&session.states) |*state| {
+        switch (state.*) {
+            .conv => {},
+            .attention => |*cache| try testing.expectEqual(@as(usize, 0), cache.next_position),
+        }
+    }
+    @memset(logits, std.math.nan(f32));
+    try session.prefill(&prompt, logits);
+    try testing.expectEqual(@as(usize, 1), session.next_position);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(logits));
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(0, counter.deallocations);
+}
+
 pub const vocab_size = spec.vocab_size;
 /// Local turn budget, deliberately smaller than the model's training context.
 pub const max_seq = spec.max_seq;
@@ -591,7 +688,7 @@ pub const Session = struct {
     scratch: *Scratch,
 
     /// Keep model at a stable address until deinit. All state sizes are bounded
-    /// by the fixed graph and the 2048-position turn cap before allocating.
+    /// by the fixed graph and the 32K local turn cap before allocating.
     pub fn init(allocator: Allocator, model: *const Model, capacity: usize) Error!Session {
         if (capacity == 0 or capacity > max_seq) return error.InvalidSequenceLength;
         var count: usize = 0;

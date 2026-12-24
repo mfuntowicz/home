@@ -587,3 +587,55 @@ Same board, AArch64, 4 threads, placement `highest_capacity`, warmup 1, iteratio
 - Track reviews: CPU text **DeepSeek PASS / Kimi PASS**; CPU speech **DeepSeek PASS / Kimi PASS**; Vulkan **DeepSeek PASS / Kimi PASS**; HVX **DeepSeek PASS / Kimi PASS** after test fixes; HMX **DeepSeek PASS / Kimi PASS**; final consolidated DeepSeek PASS / Kimi PASS. Perf analysis by Astra and DeepSeek is recorded above and in session artifacts.
 - Host `zig build test-engine`: **156 passed, 26 skipped, 0 failed**; Ventuno Q4+Silero and Q8+Silero engine suites: **176 passed, 6 skipped, 0 failed**; kernels hardware suite HVX **57/1 skipped**, Vulkan lvp **53/5 skipped**; HMX suite/reject passed.
 - Remaining hardware blockers: Adreno Vulkan `render` ACL; no accepted path reaches 1.5× llama.cpp on memory-bound decode; Q8 prefill9 is ~1.35× and Q4 prefill/long-prefill remain below llama.cpp. Further progress requires different precision/model assumptions, speculative decoding, or hardware acceleration with a separate memory path; it cannot be obtained by kernel tuning on four A78C cores.
+
+## 32K-context and real-audio workload sprint (2026-12-24)
+
+### Context capacity and robustness
+
+- Raised the generated local turn budget `Text.max_seq` from 2048 to **32,768** in `tools/ai/generate_lfm3_omni_config.py` and `src/engine/lfm3_omni_config.zig`; `context_length` remains the model's 128000 training context. Derived audio/codec capacities follow from `Text.max_seq` (`Audio.max_frames = Text.max_seq * downsample`, `Codec.max_frames = Text.max_seq`).
+- Raised tokenizer limits from 2048 tokens / 16 KiB input to **32,768 tokens / 256 KiB input** (`src/engine/tokenizer.zig`), keeping bounded scratch (~19 MiB worst case) and explicit fail-closed token/byte limits. Added a 32K encode/decode boundary test and over-limit rejection coverage.
+- A full 32K `Session` allocates approximately **774 MiB** of state (six full-attention KV layers 768 MiB, sliding KV ~5 MiB, conv history ~0.6 MiB) plus ~2.2 MiB heap scratch; Ventuno has 15.3 GiB RAM. Added a fixture-gated real-model test that allocates capacity 32768, executes a real final-position attention step at position 32767, verifies full-cache `SequenceTooLong` rejection without state mutation, resets, and verifies bitwise-identical reuse. It passed on Ventuno.
+- Extended long-context CPU attention: `KVCache.attention` now groups up to four query heads sharing a KV head in one contiguous KV traversal (`ops.zig`), with bit-exact ordered reductions and scalar fallback; `CausalBatch` reserves bounded grouped score scratch (`score_count * score_groups`, up to ~512 KiB at 32K); `Product.matrixTile` avoids repeated row/column divisions. Tests now cover `head_dim=8`, vectorized value mixing, 8-position wrapped spans, scalar fallback parity, and 32K score scratch.
+- Raised threadpool and FastRPC worker stacks to 2 MiB after `omni-bench` (with ~1 MiB static TLS) hit glibc `pthread_create` `EINVAL` at 512 KiB; this is bounded virtual stack headroom and does not change worker semantics.
+
+### Real-workload benchmark harness
+
+- `src/engine/omni_bench.zig` now supports `--audio-seconds-list D1,D2,...` (1–7 s), allocates all large PCM/mel/token buffers from the allocator, and reports:
+  - `mel_<D>s`, `lfm3_audio_<D>s`, `lfm3_text_prefill_audio_<D>s` (text prefill over cached audio rows, with audio and total positions), and `lfm3_speech_output_<D>s` (deterministic depth MaskGIT + codec PCM loop over nominal 80 ms frames).
+  - Existing `--decode-tokens` and `--long-prefill` now validate against the 32K capacity; help reports dynamic bounds.
+  - JSON output uses a 256 KiB heap buffer; text and audio models are released between stages so mel/audio timings are not measured with the text backbone resident. Speech stages include `depth_dtype` and `codec_dtype` to prevent cross-quantization comparison.
+  - Speech durations are nominal seconds rounded up to complete 80 ms codec frames; exact `frames` and `samples` are reported and validated.
+- `tools/ai/bench_compare.py` validates the new stages and exact nominal shapes, accepts 32K prefill/decode bounds, rejects malformed duration names, excludes native-only llama absences from `unmatched`, and preserves schema v1; doctests pass.
+
+### Ventuno Q4_0 ReleaseFast measurements
+
+Same 8-core Ventuno (4×A78C, 4×A55), Q4_0 backbone/mmproj/tokenizer, 4 threads, `highest_capacity` placement, `zig build bench-omni -Doptimize=ReleaseFast -- --warmup 0 --iterations 1`:
+
+| Workload | Result |
+|---|---:|
+| text prefill 9 | 201.9 ms |
+| text decode 1 (ctx 9) | 48.4 ms |
+| text decode loop 32 | 1.458 s |
+| text prefill long 32 | 422.8 ms |
+| text decode loop 1024 | 58.006 s (~56.6 ms/token) |
+| text prefill long 1024 | 20.074 s |
+
+| Audio duration | Mel | Audio encoder | Combined audio prefill | Speech output loop |
+|---:|---:|---:|---:|---:|
+| 1 s | 0.73 ms | 22.0 ms | 348.7 ms | 219.8 ms |
+| 2 s | 1.67 ms | 42.1 ms | 505.1 ms | 420.6 ms |
+| 3 s | 2.20 ms | 68.4 ms | 675.0 ms | 639.8 ms |
+| 4 s | 2.95 ms | 91.6 ms | 817.9 ms | 842.5 ms |
+| 5 s | 3.70 ms | 99.0 ms | 1,034.9 ms | 1,061.6 ms |
+| 6 s | 4.45 ms | 135.4 ms | 1,184.4 ms | 1,268.1 ms |
+| 7 s | 5.19 ms | 157.0 ms | 1,355.3 ms | 1,486.1 ms |
+
+- Audio input positions: 13 (1 s) through 88 (7 s); encoder/projector timings are 99–699 mel frames. Combined prefill includes 11 media/prompt tokens plus audio positions (24–99 total positions).
+- Deterministic speech-output loop covers 13–88 frames, 12 codebooks, 3 MaskGIT passes/frame, codec PCM and tail flush; it intentionally excludes text-backbone conditioning, stochastic sampling, repetition history and playback queueing. Stage-only references: depth pass 5.525 ms, depth feedback 11.2 µs, codec 2 frames + flush 6.809 ms.
+- These measurements are native-only; no matching llama.cpp audio/speech CLI comparison was invented.
+
+### Verification and review trail
+
+- Host `zig build test`: green; host `zig build test-engine`: **174 passed, 27 skipped (201 total), 0 failed**; `zig build -Doptimize=ReleaseSafe`: green; `python3 -B -m doctest tools/ai/bench_compare.py`: pass; Python compile and C syntax checks: pass.
+- Ventuno final `zig build test-engine -Doptimize=ReleaseFast` with Q4 backbone/mmproj/tokenizer: **192 passed, 9 skipped (201 total), RC=0**; filtered 32K max_seq test: **2/2 passed** including final-position/full-cache/reuse validation.
+- Review loop: Kimi K3.1 final confirmation **PASS**; DeepSeek identified FastRPC stack/TLS, tokenizer 2048-token cap, 32K coverage, benchmark JSON/isolation/comparator, and speech nominal-duration issues; all were addressed (2 MiB FastRPC stack, 32K tokenizer/256 KiB input, 32K boundary test, comparator helper and shape validation, benchmark isolation/identity/256 KiB JSON, explicit nominal speech labels) and the final exact-model confirmation run is recorded in the session review trail. No release-blocking correctness, bounds, parity, or 32K/1–7 s audio defects remain.

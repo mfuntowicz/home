@@ -138,7 +138,10 @@ pub const Pool = struct {
         else
             spin_count;
         for (1..config.threads) |id| {
-            self.threads[id - 1] = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ self, id, spins });
+            // glibc rejects pthread_create with EINVAL when the requested
+            // stack is smaller than the executable's TLS image (the omnibench
+            // binary has ~1 MiB TLS). Keep headroom for worker frames.
+            self.threads[id - 1] = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, workerMain, .{ self, id, spins });
             self.spawned += 1;
         }
     }

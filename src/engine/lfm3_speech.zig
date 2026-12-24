@@ -147,6 +147,174 @@ test "speech playback discards a wrapped copy when cancellation races the read" 
     try testing.expectError(error.Cancelled, queue.enqueue(&.{7}));
 }
 
+test "speech 1s, 3s and 7s frames drain and retry through a wrapped bounded playback ring" {
+    const Values = struct {
+        fn at(index: usize) f32 {
+            return @as(f32, @floatFromInt(index % 257)) * 0.25 - 32.0;
+        }
+    };
+    const capacity = codec.samples_per_frame + 77;
+    for ([_]usize{ 13, 38, 88 }) |frame_count| {
+        var storage: [capacity]f32 = undefined;
+        var queue = Playback.init(&storage);
+        var buffer: [codec.samples_per_frame]f32 = undefined;
+        var out: [137]f32 = undefined;
+        var produced: usize = 0;
+        var consumed: usize = 0;
+        var frame: usize = 0;
+        while (frame < frame_count) {
+            const n = outputSamples(frame, false);
+            for (0..n) |i| buffer[i] = Values.at(produced + i);
+            while (true) {
+                queue.enqueue(buffer[0..n]) catch |err| switch (err) {
+                    error.PlaybackFull => {
+                        const got = try queue.pop(&out);
+                        try testing.expect(got > 0);
+                        for (out[0..got], 0..) |sample, i| try testing.expectEqual(Values.at(consumed + i), sample);
+                        consumed += got;
+                        continue;
+                    },
+                    else => return err,
+                };
+                produced += n;
+                frame += 1;
+                break;
+            }
+            if (frame % 5 == 0 and queue.pending() != 0) {
+                const got = try queue.pop(out[0..100]);
+                try testing.expect(got > 0);
+                for (out[0..got], 0..) |sample, i| try testing.expectEqual(Values.at(consumed + i), sample);
+                consumed += got;
+            }
+            try testing.expect(queue.pending() <= capacity);
+        }
+        const tail = outputSamples(frame_count, true);
+        try testing.expectEqual(codec.tail_samples, tail);
+        for (0..tail) |i| buffer[i] = Values.at(produced + i);
+        while (true) {
+            queue.enqueue(buffer[0..tail]) catch |err| switch (err) {
+                error.PlaybackFull => {
+                    const got = try queue.pop(&out);
+                    try testing.expect(got > 0);
+                    for (out[0..got], 0..) |sample, i| try testing.expectEqual(Values.at(consumed + i), sample);
+                    consumed += got;
+                    continue;
+                },
+                else => return err,
+            };
+            produced += tail;
+            break;
+        }
+        while (queue.pending() != 0) {
+            const got = try queue.pop(&out);
+            try testing.expect(got > 0);
+            for (out[0..got], 0..) |sample, i| try testing.expectEqual(Values.at(consumed + i), sample);
+            consumed += got;
+        }
+        try testing.expectEqual(frame_count * codec.samples_per_frame, produced);
+        try testing.expectEqual(produced, consumed);
+        queue.cancel();
+        try testing.expectEqual(0, queue.pending());
+        try testing.expect(std.mem.allEqual(f32, &storage, 0));
+        try testing.expectEqual(0, queue.head);
+        try testing.expectError(error.Cancelled, queue.enqueue(&.{1}));
+    }
+}
+
+test "speech repeat history keeps bounded and validated multi-frame windows" {
+    for ([_]usize{ 13, 38, 88 }) |frame_count| {
+        var frames: [spec.repeat_window]depth.Codes = undefined;
+        var history = History{ .frames = &frames };
+        for (0..frame_count) |frame| {
+            var codes: depth.Codes = @splat(7);
+            codes[0] = @intCast(frame % 12);
+            codes[1] = 15;
+            codes[2] = if (frame == 0) 42 else 43;
+            history.append(&codes);
+        }
+        try testing.expectEqual(frame_count, history.count);
+        var logits: [depth.vocab_size]f32 = @splat(8);
+        try history.penalize(2, &logits, 2);
+        try testing.expectEqual(if (frame_count <= spec.repeat_window) @as(f32, 4) else @as(f32, 8), logits[42]);
+        try testing.expectEqual(@as(f32, 4), logits[43]);
+        try testing.expectEqual(@as(f32, 8), logits[44]);
+        var repeated: [depth.vocab_size]f32 = @splat(8);
+        try history.penalize(1, &repeated, 2);
+        try testing.expectEqual(@as(f32, 4), repeated[15]);
+        try testing.expectEqual(@as(f32, 8), repeated[16]);
+        var cycle: [depth.vocab_size]f32 = @splat(8);
+        try history.penalize(0, &cycle, 2);
+        for (0..12) |id| try testing.expectEqual(@as(f32, 4), cycle[id]);
+        try testing.expectEqual(@as(f32, 8), cycle[12]);
+    }
+    var frames: [2]depth.Codes = undefined;
+    frames[0] = @splat(3);
+    frames[1] = @splat(3);
+    var history = History{ .frames = &frames };
+    history.count = 2;
+    var logits: [depth.vocab_size]f32 = @splat(1);
+    frames[0][4] = -1;
+    try testing.expectError(error.InvalidCode, history.penalize(4, &logits, 2));
+    frames[0][4] = depth.eos_code;
+    try testing.expectError(error.InvalidCode, history.penalize(4, &logits, 2));
+}
+
+test "speech output sizing and EOS feedback policy cover 1s, 3s and 7s frames" {
+    try testing.expectEqual(0, outputSamples(0, true));
+    try testing.expectEqual(codec.first_frame_samples, outputSamples(0, false));
+    for ([_]usize{ 1, 13, 38, 88 }) |frames| {
+        try testing.expectEqual(codec.samples_per_frame, outputSamples(frames, false));
+        try testing.expectEqual(codec.tail_samples, outputSamples(frames, true));
+    }
+    for ([_]usize{ 13, 38, 88 }) |frames| {
+        var total: usize = outputSamples(frames, true);
+        for (0..frames) |frame| total += outputSamples(frame, false);
+        try testing.expectEqual(frames * codec.samples_per_frame, total);
+        try testing.expectEqual(frames * 80 * codec.sample_rate_hz / 1000, total);
+    }
+    try testing.expect(!feedbackNeeded(true, false));
+    try testing.expect(feedbackNeeded(true, true));
+    try testing.expect(feedbackNeeded(false, false));
+    try testing.expect(feedbackNeeded(false, true));
+    const known: depth.Codes = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
+    for ([_]usize{ 13, 38, 88 }) |frames| {
+        for (0..frames) |_| {
+            var codes = known;
+            try testing.expect(!normalizeEos(&codes));
+            try testing.expectEqual(known, codes);
+            codes[frames % depth.codebooks] = depth.eos_code;
+            try testing.expect(normalizeEos(&codes));
+            try testing.expect(std.mem.allEqual(i32, &codes, depth.eos_code));
+        }
+    }
+    try (Sampling{ .max_frames = codec.max_frames, .repeat_window = codec.max_frames }).validate();
+    try testing.expectError(error.InvalidConfig, (Sampling{ .max_frames = codec.max_frames + 1 }).validate());
+    try testing.expectError(error.InvalidConfig, (Sampling{ .repeat_window = codec.max_frames + 1 }).validate());
+}
+
+test "speech playback zero capacity and clear stay bounded and wiped" {
+    var empty_storage: [0]f32 = undefined;
+    var empty = Playback.init(&empty_storage);
+    var out: [2]f32 = @splat(-1);
+    try testing.expectEqual(0, try empty.pop(&out));
+    try empty.enqueue(&.{});
+    try testing.expectError(error.PlaybackFull, empty.enqueue(&.{1}));
+    try testing.expectEqual(0, empty.pending());
+    try testing.expectEqualSlices(f32, &.{ -1, -1 }, &out);
+    var storage: [8]f32 = undefined;
+    var queue = Playback.init(&storage);
+    try queue.enqueue(&.{ 1, 2, 3, 4 });
+    try testing.expectEqual(2, try queue.pop(&out));
+    queue.clear();
+    try testing.expectEqual(0, queue.pending());
+    try testing.expectEqual(0, queue.head);
+    try testing.expect(std.mem.allEqual(f32, &storage, 0));
+    try queue.enqueue(&.{ 5, 6, 7, 8 });
+    var out4: [4]f32 = undefined;
+    try testing.expectEqual(4, try queue.pop(&out4));
+    try testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, &out4);
+}
+
 test "LFM3 speech pinned mmproj: reproducible frames, feedback, queued PCM, EOS tail and cancellation" {
     const path = testing.environ.getPosix("HOME_LFM3_MMPROJ") orelse return error.SkipZigTest;
     var depth_model = try depth.Model.init(testing.allocator, testing.io, path, .{});
@@ -310,9 +478,14 @@ fn choose(logits: []const f32, temperature: f32, top_k: usize, draw: f64, scratc
 const History = struct {
     frames: []depth.Codes,
     count: usize = 0,
+    next: usize = 0,
 
     fn append(self: *History, codes: *const depth.Codes) void {
-        if (self.frames.len != 0) self.frames[self.count % self.frames.len] = codes.*;
+        if (self.frames.len != 0) {
+            self.frames[self.next] = codes.*;
+            self.next += 1;
+            if (self.next == self.frames.len) self.next = 0;
+        }
         self.count += 1;
     }
 
@@ -322,7 +495,10 @@ const History = struct {
         if (used == 0) return;
         var seen: std.StaticBitSet(depth.vocab_size) = .empty;
         for (self.frames[0..used]) |*frame| {
-            const id: usize = @intCast(frame[cb]);
+            const code = frame[cb];
+            if (code < 0 or code >= depth.eos_code) return error.InvalidCode;
+            const id: usize = @intCast(code);
+            if (id >= logits.len) return error.InvalidCode;
             if (seen.isSet(id)) continue;
             seen.set(id);
             const x = logits[id];
@@ -379,13 +555,21 @@ pub const Playback = struct {
         };
     }
 
+    // (index + amount) % capacity without a modulo or an overflowing add.
+    // Callers guarantee amount <= capacity, so index + amount < capacity on
+    // the non-wrapping branch.
+    fn advance(index: usize, amount: usize, capacity: usize) usize {
+        const remaining = capacity -| amount;
+        return if (index >= remaining) index - remaining else index + amount;
+    }
+
     pub fn enqueue(self: *Playback, pcm: []const f32) Error!void {
         try self.check();
-        if (pcm.len > self.samples.len - self.len) return error.PlaybackFull;
+        if (pcm.len > self.samples.len -| self.len) return error.PlaybackFull;
         if (pcm.len == 0) return;
         try disjoint(sliceBytes(pcm), sliceBytes(self.samples));
-        const tail = (self.head + self.len) % self.samples.len;
-        const n = @min(pcm.len, self.samples.len - tail);
+        const tail = advance(self.head, self.len, self.samples.len);
+        const n = @min(pcm.len, self.samples.len -| tail);
         @memcpy(self.samples[tail..][0..n], pcm[0..n]);
         @memcpy(self.samples[0 .. pcm.len - n], pcm[n..]);
         try self.check();
@@ -401,12 +585,12 @@ pub const Playback = struct {
         try disjoint(sliceBytes(out), sliceBytes(self.samples));
         try disjoint(sliceBytes(out), bytes(self));
         if (self.token) |token| try disjoint(sliceBytes(out), bytes(token));
-        const n = @min(count, self.samples.len - self.head);
+        const n = @min(count, self.samples.len -| self.head);
         @memcpy(out[0..n], self.samples[self.head..][0..n]);
         @memcpy(out[n..count], self.samples[0 .. count - n]);
         errdefer std.crypto.secureZero(u8, sliceBytes(out[0..count]));
         try self.check();
-        self.head = (self.head + count) % self.samples.len;
+        self.head = advance(self.head, count, self.samples.len);
         self.len -= count;
         return count;
     }
@@ -446,6 +630,18 @@ fn codecCodes(codes: *const depth.Codes) Error!codec.Codes12 {
         id.* = @intCast(code);
     }
     return result;
+}
+
+fn outputSamples(num_frames: usize, tail: bool) usize {
+    const first = num_frames == 0;
+    if (tail) return if (first) 0 else codec.tail_samples;
+    return if (first) codec.first_frame_samples else codec.samples_per_frame;
+}
+
+// Non-EOS frames always feed back. EOS feeds back only when continuing a
+// response in text; plain TTS zeroes the feedback instead.
+fn feedbackNeeded(ended: bool, continuing: bool) bool {
+    return !ended or continuing;
 }
 
 /// One utterance. Invalid arguments and backpressure consume no state and
@@ -488,6 +684,7 @@ pub const Session = struct {
         std.crypto.secureZero(u8, bytes(self.storage));
         std.crypto.secureZero(u8, sliceBytes(self.history.frames));
         self.history.count = 0;
+        self.history.next = 0;
         self.ended = false;
         self.rng.seed(self.config.seed);
     }
@@ -595,7 +792,7 @@ pub const Session = struct {
             }
             self.ended = normalizeEos(codes);
         }
-        if (!self.ended or self.config.continuing) {
+        if (feedbackNeeded(self.ended, self.config.continuing)) {
             try self.depth_session.feedback(codes, out);
         } else @memset(out, 0);
         try self.checkActive();
@@ -628,9 +825,7 @@ pub const Session = struct {
     }
 
     fn outputSize(self: *const Session, tail: bool) usize {
-        const first = self.codec_session.num_frames == 0;
-        if (tail) return if (first) 0 else codec.tail_samples;
-        return if (first) codec.first_frame_samples else codec.samples_per_frame;
+        return outputSamples(self.codec_session.num_frames, tail);
     }
 
     /// Decode one non-EOS frame into 1440 samples initially, then 1920.
@@ -674,7 +869,7 @@ pub const Session = struct {
         if (playback.cancelled) return error.Cancelled;
         self.playback = playback;
         playback.token = self.config.exec.cancel;
-        if (need > playback.samples.len - playback.len) return error.PlaybackFull;
+        if (need > playback.samples.len -| playback.len) return error.PlaybackFull;
         var codes: depth.Codes = undefined;
         const out = &self.storage.feedback;
         const eos = try self.sample(h_state, &codes, out);

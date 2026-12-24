@@ -13,7 +13,10 @@ model files and build options fixed. Omit --no-placement to test placement.
 The reference uses llama-bench's synthetic token IDs, matching the native
 prefill length and decode context length, not token contents. Optional mtmd
 and TTS measurements include process startup and loading. They are NOT
-compared to isolated encoder, depth or codec stages. See record-llama -h.
+compared to isolated encoder, depth or codec stages. Audio-duration,
+combined audio-prefill and speech-output stages are native-only and have
+no llama.cpp equivalent; comparison reports them as native-only rather
+than inventing a llama.cpp comparison. See record-llama -h.
 
 Offline checks: python3 -B -m doctest tools/ai/bench_compare.py
 
@@ -108,6 +111,15 @@ import sys
 import tempfile
 import time
 
+MAX_SEQ = 32768
+BASE_TOKENS = 9
+MEL_SAMPLE_RATE = 16000
+MEL_WINDOW = 400
+MEL_HOP = 160
+AUDIO_DOWNSAMPLE = 8
+CODEC_SAMPLE_RATE = 24000
+CODEC_FRAME_SAMPLES = 1920
+
 
 def integer(value, minimum=0):
     return type(value) is int and minimum <= value < 2**64
@@ -115,6 +127,41 @@ def integer(value, minimum=0):
 
 def text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def stage_seconds(name, prefix, label="record"):
+    """Return the 1..7 second suffix for duration stage names, else None.
+
+    Names under a duration prefix that are not <1..7>s are malformed rather
+    than non-duration stages, so reject them instead of skipping validation.
+    """
+    if not name.startswith(prefix):
+        return None
+    value = name[len(prefix):]
+    if len(value) != 2 or value[0] not in "1234567" or value[1] != "s":
+        raise ValueError(f"{label}: invalid duration stage {name}")
+    return int(value[0])
+
+
+def audio_duration_shape(seconds):
+    """Return samples, mel frames and encoder positions for a nominal clip."""
+    samples = seconds * MEL_SAMPLE_RATE
+    frames = 1 + (samples - MEL_WINDOW + MEL_HOP - 1) // MEL_HOP
+    return samples, frames, (frames + AUDIO_DOWNSAMPLE - 1) // AUDIO_DOWNSAMPLE
+
+
+def speech_duration_shape(seconds):
+    """Return codec frames and nominal samples for a speech-output clip."""
+    frames = (seconds * CODEC_SAMPLE_RATE + CODEC_FRAME_SAMPLES - 1) // CODEC_FRAME_SAMPLES
+    return frames, frames * CODEC_FRAME_SAMPLES
+
+
+
+def native_only(name):
+    """True for native stages with no llama.cpp counterpart to compare."""
+    return (name in ("mel", "lfm3_audio", "liquid_codec") or
+            name.startswith(("mel_", "lfm3_audio_", "lfm3_text_prefill_audio_",
+                              "lfm3_speech_output_", "lfm3_depth_")))
 
 
 def validate(run, label):
@@ -146,6 +193,10 @@ def validate(run, label):
         if name in stages:
             raise ValueError(f"{label}: duplicate stage {name}")
         stages[name] = stage
+        mel_seconds = stage_seconds(name, "mel_", label)
+        audio_seconds = stage_seconds(name, "lfm3_audio_", label)
+        prefill_seconds = stage_seconds(name, "lfm3_text_prefill_audio_", label)
+        speech_seconds = stage_seconds(name, "lfm3_speech_output_", label)
         if stage.get("status") == "skipped":
             require(text(stage.get("reason")) and "median_ns" not in stage, f"{name}.skip")
             continue
@@ -165,6 +216,45 @@ def validate(run, label):
             require(integer(metrics.get("tokens"), 1), f"{name}.tokens")
             if is_decode:
                 require(integer(metrics.get("context_tokens")), f"{name}.context_tokens")
+        if mel_seconds is not None or audio_seconds is not None:
+            seconds = mel_seconds if mel_seconds is not None else audio_seconds
+            samples, expected_frames, positions = audio_duration_shape(seconds)
+            require(integer(metrics.get("audio_seconds"), 1) and
+                    metrics["audio_seconds"] == seconds, f"{name}.audio_seconds")
+            require(integer(metrics.get("samples"), 1) and
+                    metrics["samples"] == samples, f"{name}.samples")
+            require(integer(metrics.get("frames"), 1) and
+                    metrics["frames"] == expected_frames, f"{name}.frames")
+            require(integer(metrics.get("positions"), 1) and
+                    metrics["positions"] == positions, f"{name}.positions")
+            if audio_seconds is not None:
+                require(stage.get("model") == "lfm3_audio", f"{name}.model")
+        if prefill_seconds is not None:
+            _, _, positions = audio_duration_shape(prefill_seconds)
+            require(stage.get("model") == "lfm3_text", f"{name}.model")
+            require(integer(metrics.get("audio_seconds"), 1) and
+                    metrics["audio_seconds"] == prefill_seconds, f"{name}.audio_seconds")
+            require(integer(metrics.get("tokens"), 1), f"{name}.tokens")
+            require(integer(metrics.get("audio_positions"), 1) and
+                    metrics["audio_positions"] == positions, f"{name}.audio_positions")
+            require(integer(metrics.get("total_positions"), 1) and
+                    metrics["total_positions"] == metrics["tokens"] + positions,
+                    f"{name}.total_positions")
+        if speech_seconds is not None:
+            expected_frames, expected_samples = speech_duration_shape(speech_seconds)
+            require(integer(metrics.get("audio_seconds"), 1) and
+                    metrics["audio_seconds"] == speech_seconds, f"{name}.audio_seconds")
+            require(integer(metrics.get("frames"), 1) and
+                    metrics["frames"] == expected_frames, f"{name}.frames")
+            require(integer(metrics.get("samples"), 1) and
+                    metrics["samples"] == expected_samples, f"{name}.samples")
+            require(integer(metrics.get("positions"), 1) and
+                    metrics["positions"] == expected_frames, f"{name}.positions")
+            require(integer(metrics.get("codebooks"), 1), f"{name}.codebooks")
+            require(integer(metrics.get("maskgit_passes"), 1), f"{name}.maskgit_passes")
+            require(integer(metrics.get("tail_samples"), 0), f"{name}.tail_samples")
+            require(text(metrics.get("depth_dtype")), f"{name}.depth_dtype")
+            require(text(metrics.get("codec_dtype")), f"{name}.codec_dtype")
         measured += 1
     summary = run.get("summary")
     require(isinstance(summary, dict) and summary.get("statistic") == "median" and
@@ -187,7 +277,7 @@ def compare(baseline, candidate, llama=None):
         for label, stages in indices.items():
             stage = stages.get(name)
             if stage is None:
-                missing[label] = "absent"
+                missing[label] = "native-only" if label == "llama" and native_only(name) else "absent"
             elif stage["status"] == "skipped":
                 missing[label] = "skipped: " + stage["reason"]
             else:
@@ -220,7 +310,10 @@ def compare(baseline, candidate, llama=None):
                 runs={label: {k: v for k, v in run.items() if k != "stages"} for label, run in runs.items()},
                 stages=rows,
                 summary=dict(regressions=[row["name"] for row in rows if row["regression"]],
-                             unmatched=[row["name"] for row in rows if row["missing"] or row["unmatched"]]))
+                             unmatched=[row["name"] for row in rows
+                                        if row["unmatched"] or any(
+                                            label != "llama" or reason != "native-only"
+                                            for label, reason in row["missing"].items())]))
 
 
 def markdown(report):
@@ -240,7 +333,7 @@ def markdown(report):
                           f"warmup {run['warmup']}, iterations {run['iterations']}"
                           + (f", {models}" if models else "")))
     if "llama" in report["runs"]:
-        lines.extend(["", "llama-bench uses synthetic token IDs. Process timings include startup and model loading."])
+        lines.extend(["", "llama-bench uses synthetic token IDs. Process timings include startup and model loading. Native-only audio, speech and depth/codec stages have no llama.cpp equivalent."])
     lines.extend(["", "| Stage | Baseline ns | Candidate ns | llama.cpp ns | Baseline / candidate | Change | llama.cpp / candidate | Notes |",
                   "|---|---:|---:|---:|---:|---:|---:|---|"])
     for row in report["stages"]:
@@ -312,11 +405,10 @@ def record_llama(args):
     if not (1 <= args.iterations <= 65535 and 0 <= args.warmup <= 65535 and
             1 <= args.threads <= 65535 and args.timeout > 0):
         raise ValueError("invalid threads, warmup, iterations or timeout")
-    base_tokens = 9
-    if not 1 <= args.decode_tokens <= 2048 - base_tokens:
-        raise ValueError(f"--decode-tokens must be between 1 and {2048 - base_tokens}")
-    if not 1 <= args.long_prefill <= 2048:
-        raise ValueError("--long-prefill must be between 1 and 2048")
+    if not 1 <= args.decode_tokens <= MAX_SEQ - BASE_TOKENS:
+        raise ValueError(f"--decode-tokens must be between 1 and {MAX_SEQ - BASE_TOKENS}")
+    if not 1 <= args.long_prefill <= MAX_SEQ:
+        raise ValueError(f"--long-prefill must be between 1 and {MAX_SEQ}")
     if bool(args.llama_mtmd_cli) != bool(args.audio):
         raise ValueError("--llama-mtmd-cli and --audio must be supplied together")
     if (args.llama_mtmd_cli or args.llama_tts) and not args.mmproj:
@@ -347,9 +439,9 @@ def record_llama(args):
     # Separate invocations: -d populates the KV cache outside the decode timer.
     # Discard full repetitions rather than llama-bench's partial warmup.
     for name, shape in (
-        ("lfm3_text_prefill", (base_tokens, 0, 0)),
-        ("lfm3_text_decode", (0, 1, base_tokens)),
-        ("lfm3_text_decode_loop", (0, args.decode_tokens, base_tokens)),
+        ("lfm3_text_prefill", (BASE_TOKENS, 0, 0)),
+        ("lfm3_text_decode", (0, 1, BASE_TOKENS)),
+        ("lfm3_text_decode_loop", (0, args.decode_tokens, BASE_TOKENS)),
         ("lfm3_text_prefill_long", (args.long_prefill, 0, 0)),
     ):
         prompt, generated, depth = shape
@@ -435,9 +527,9 @@ def main():
     rec.add_argument("--warmup", type=int, default=1)
     rec.add_argument("--iterations", type=int, default=3)
     rec.add_argument("--decode-tokens", type=int, default=32, metavar="N",
-                     help="decode loop tokens after a 9-token context (1..2039, default: 32)")
+                     help=f"decode loop tokens after a {BASE_TOKENS}-token context (1..{MAX_SEQ - BASE_TOKENS}, default: 32)")
     rec.add_argument("--long-prefill", type=int, default=32, metavar="N",
-                     help="long prefill tokens (1..2048, default: 32)")
+                     help=f"long prefill tokens (1..{MAX_SEQ}, default: 32)")
     rec.add_argument("--timeout", type=int, default=300, help="per-process timeout in seconds (default: 300)")
     rec.add_argument("-o", "--output", default="-", help="record JSON path (default: stdout)")
     args = parser.parse_args()

@@ -431,7 +431,8 @@ const Worker = struct {
         const w = std.heap.page_allocator.create(Worker) catch return error.Unavailable;
         errdefer std.heap.page_allocator.destroy(w);
         w.* = .{ .config = config };
-        const thread = std.Thread.spawn(.{ .stack_size = 512 << 10 }, run, .{w}) catch return error.Unavailable;
+        // Match threadpool: the benchmark binary's static TLS exceeds 512 KiB.
+        const thread = std.Thread.spawn(.{ .stack_size = 2 << 20 }, run, .{w}) catch return error.Unavailable;
         thread.detach();
         return w;
     }
@@ -642,7 +643,10 @@ pub const Backend = struct {
             w.done.waitTimeout(io, interval) catch |err| {
                 if (cancel) |token| try token.check();
                 if (err == error.Canceled) return error.Cancelled;
-                if (poll) continue;
+                if (poll) {
+                    if (timeout.toDurationFromNow(io).?.raw.nanoseconds <= 0) return error.RpcTimeout;
+                    continue;
+                }
                 return error.RpcTimeout;
             };
             break;

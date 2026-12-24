@@ -354,7 +354,7 @@ def generate(root):
     token_fields = "    pub const tokens = .{\n" + "".join(f"        .{k} = {v},\n" for k, v in tokens.items()) + "    };\n"
     full = t["rope_parameters"]["full_attention"]
     text.update(context_length=same("context", t["max_position_embeddings"], bm["lfm3.context_length"]),
-                max_seq=2048,  # Local turn budget, not the training context.
+                max_seq=32768,  # 32K local turn budget (input plus output), not the training context.
                 vocab_size=same("vocab", t["vocab_size"], len(vocab)),
                 window=same("SWA", t["sliding_window"], bm["lfm3.attention.sliding_window"]),
                 taps=same("taps", t["conv_L_cache"], bm["lfm3.shortconv.l_cache"]),

@@ -337,6 +337,103 @@ test "LiquidCodec pinned mmproj: resume after rejected input, deterministic rese
     try testing.expectEqual(0, counter.deallocations);
 }
 
+test "LiquidCodec multi-frame streaming covers 1s, 3s and 7s output and tail bounds" {
+    const tables = Tables.init();
+    const transforms = try testing.allocator.create([frame_stack]Transform);
+    defer testing.allocator.destroy(transforms);
+    var polar: [frame_stack * polar_width]f32 = undefined;
+    for (&polar, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 29)) / 16.0 - 0.5;
+    var pcm: [samples_per_frame]f32 = undefined;
+    var tail: [tail_samples]f32 = undefined;
+    {
+        var synthesis: Synthesis = .{};
+        try testing.expectError(error.OutputTooSmall, synthesis.decode(.{}, &tables, transforms, &polar, 0, pcm[0 .. first_frame_samples - 1]));
+        try testing.expectError(error.OutputTooSmall, synthesis.decode(.{}, &tables, transforms, &polar, frame_stack, pcm[0 .. samples_per_frame - 1]));
+    }
+    try testing.expectEqual(first_frame_samples, frameSamples(0));
+    try testing.expectEqual(samples_per_frame, frameSamples(frame_stack));
+    for ([_]usize{ 13, 38, 88 }) |frames| {
+        try testing.expectEqual(samples_per_frame, frameSamples((frames - 1) * frame_stack));
+        var synthesis: Synthesis = .{};
+        var total: usize = 0;
+        for (0..frames) |frame| {
+            const expected = frameSamples(frame * frame_stack);
+            try testing.expectEqual(@as(usize, if (frame == 0) first_frame_samples else samples_per_frame), expected);
+            const n = try synthesis.decode(.{}, &tables, transforms, &polar, frame * frame_stack, pcm[0..expected]);
+            try testing.expectEqual(expected, n);
+            for (pcm[0..n]) |sample| try testing.expect(std.math.isFinite(sample));
+            total += n;
+        }
+        try testing.expectEqual(frames * samples_per_frame - tail_samples, total);
+        try synthesis.tail(&tables, &tail);
+        for (tail) |sample| try testing.expect(std.math.isFinite(sample));
+        total += tail.len;
+        try testing.expectEqual(frames * samples_per_frame, total);
+    }
+    try testing.expectEqual(samples_per_frame, frameSamples(std.math.maxInt(usize)));
+    try testing.expectEqual(samples_per_frame, frameSamples((max_frames - 1) * frame_stack));
+}
+
+test "LiquidCodec session capacity, tail flush and reset wipe are bounded and deterministic" {
+    var kernel: [width * taps]f32 = @splat(0);
+    var mapping: [16]u8 align(std.heap.page_size_min) = @splat(0);
+    var model: Model = undefined;
+    model.file.mapping = &mapping;
+    model.tables = Tables.init();
+    for (&model.layers, spec.layers) |*layer, kind| {
+        layer.* = undefined;
+        layer.op = switch (kind) {
+            .conv => .{ .conv = .{ .input = undefined, .kernel = &kernel, .output = undefined } },
+            .sliding => .{ .attention = undefined },
+            else => unreachable,
+        };
+    }
+    var counter = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    var session = try Session.init(counter.allocator(), &model);
+    defer session.deinit();
+    const allocations = counter.allocations;
+    const codes: Codes12 = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
+    var pcm: [first_frame_samples]f32 = undefined;
+    try testing.expectEqual(0, try session.flush(&.{}));
+    try testing.expectError(error.OutputTooSmall, session.decodeFrame(codes, pcm[0 .. first_frame_samples - 1]));
+    session.num_frames = max_frames;
+    try testing.expectError(error.SequenceTooLong, session.decodeFrame(codes, &pcm));
+    session.reset();
+    session.num_frames = 2;
+    session.storage.synthesis.overlap[0] = 1;
+    session.storage.history[0][0] = 2;
+    session.storage.kv[0][0][0] = 3;
+    for (&session.states) |*state| switch (state.*) {
+        .conv => {},
+        .attention => |*cache| cache.next_position = 7,
+    };
+    var tail: [tail_samples]f32 = @splat(-1);
+    try testing.expectEqual(tail_samples, try session.flush(&tail));
+    try testing.expect(std.math.isFinite(tail[0]));
+    try testing.expect(tail[0] != 0);
+    try testing.expect(std.mem.allEqual(f32, tail[1..], 0));
+    try testing.expectEqual(0, session.num_frames);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+    for (session.states) |state| switch (state) {
+        .conv => {},
+        .attention => |cache| try testing.expectEqual(0, cache.next_position),
+    };
+    try testing.expectEqual(0, try session.flush(&tail));
+
+    session.num_frames = 1;
+    session.storage.synthesis.overlap[0] = 1;
+    var cancel: @import("threadpool.zig").CancelToken = .{};
+    session.exec.cancel = &cancel;
+    cancel.cancel();
+    @memset(&tail, -1);
+    try testing.expectError(error.Cancelled, session.flush(&tail));
+    try testing.expect(std.mem.allEqual(f32, &tail, 0));
+    try testing.expectEqual(0, session.num_frames);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.storage), 0));
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(0, counter.deallocations);
+}
+
 pub const sample_rate_hz = spec.sample_rate_hz;
 pub const n_fft = spec.n_fft;
 pub const hop_size = spec.hop_size;
@@ -364,6 +461,29 @@ const bins = spec.bins;
 const polar_width = spec.polar_width;
 const rope: ops.Rope = .{ .n_rot = head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
 const RopeSchedule = ops.Rope.Schedule(rope, head_dim / 2);
+
+comptime {
+    if (max_frames == 0 or frame_stack == 0 or hop_size == 0 or
+        max_frames > std.math.maxInt(usize) / frame_stack or
+        max_frames * frame_stack > std.math.maxInt(usize) / hop_size)
+        @compileError("codec capacity overflows frame position arithmetic");
+}
+
+// Number of samples trimmed from the beginning of one ISTFT window.
+inline fn foldSkip(position: usize) usize {
+    return @min(hop_size, tail_samples -| position *| hop_size);
+}
+
+// Samples emitted for a whole codec frame starting at `base` ISTFT positions.
+// The first frame trims the initial tail_samples, later frames emit hop_size
+// per window; saturating arithmetic keeps even out-of-range bases bounded.
+inline fn frameSamples(base: usize) usize {
+    var samples: usize = 0;
+    for (0..frame_stack) |i| {
+        samples = samples +| (hop_size - foldSkip(base +| i));
+    }
+    return samples;
+}
 
 pub const Error = gguf.Error || kernels.Error || ops.Error || error{
     InvalidMetadata,
@@ -632,7 +752,8 @@ pub const Session = struct {
     /// request consumes no state; execution failures wipe the turn and output.
     pub fn decodeFrame(self: *Session, codes: Codes12, pcm_out: []f32) Error!usize {
         if (self.num_frames >= max_frames) return error.SequenceTooLong;
-        const pcm = try self.checkedOutput(pcm_out, if (self.num_frames == 0) first_frame_samples else samples_per_frame);
+        const base = self.num_frames * frame_stack;
+        const pcm = try self.checkedOutput(pcm_out, frameSamples(base));
         const scratch = &self.storage.scratch;
         scratch.work = .{ .decoder = undefined };
         const s = &scratch.work.decoder;
@@ -650,7 +771,6 @@ pub const Session = struct {
         // Repeat the projected input, not the decoder output. The stack is
         // one causal tile; only the overlap-add synthesis must stream out.
         for (1..frame_stack) |i| @memcpy(s.hidden[i * width ..][0..width], s.hidden[0..width]);
-        const base = self.num_frames * frame_stack;
         const table = try self.model.schedule.precompute(base, &s.phases);
         for (&self.model.layers, &self.states) |*layer, *state| {
             try s.graph.runLayer(self.exec, &s.hidden, layer, state, rope, table, window);
@@ -859,6 +979,7 @@ const Synthesis = struct {
     overlap: [n_fft - hop_size]f32 = @splat(0),
 
     fn decode(self: *Synthesis, exec: kernels.Execution, tables: *const Tables, transforms: *[frame_stack]Transform, polar: *const [frame_stack * polar_width]f32, base: usize, output: []f32) Error!usize {
+        if (output.len < frameSamples(base)) return error.OutputTooSmall;
         var written: usize = 0;
         if (exec.pool) |pool| {
             var job: InverseJob = .{ .tables = tables, .transforms = transforms, .polar = polar };
@@ -866,11 +987,14 @@ const Synthesis = struct {
             for (job.errors) |err| if (err) |e| return e;
             // Only the transforms are independent. Fold in absolute position
             // order so adjacent frames have the same overlap and trim points.
-            for (transforms, 0..) |*fft, i| written += try self.fold(tables, fft, base + i, output[written..]);
+            for (transforms, 0..) |*fft, i| {
+                if (exec.cancel) |cancel| try cancel.check();
+                written += try self.fold(tables, fft, base +| i, output[written..]);
+            }
         } else {
             for (0..frame_stack) |i| {
                 if (exec.cancel) |cancel| try cancel.check();
-                written += try self.push(tables, &transforms[0], polar[i * polar_width ..][0..polar_width], base + i, output[written..]);
+                written += try self.push(tables, &transforms[0], polar[i * polar_width ..][0..polar_width], base +| i, output[written..]);
             }
         }
         return written;
@@ -885,7 +1009,9 @@ const Synthesis = struct {
 
     fn fold(self: *Synthesis, tables: *const Tables, fft: *const Transform, position: usize, output: []f32) Error!usize {
         @setFloatMode(.strict);
-        const skip = @min(hop_size, tail_samples -| position * hop_size);
+        const skip = foldSkip(position);
+        const emitted = hop_size - skip;
+        if (output.len < emitted) return error.OutputTooSmall;
         const envelope = &tables.envelope[@min(position, tables.envelope.len - 1)];
         // Check the largest unsigned magnitude once per window. Both NaNs
         // and infinities sort above finite values after stripping the sign.
@@ -910,7 +1036,7 @@ const Synthesis = struct {
             }
         }
         if (@reduce(.Max, peak) >= 0x7f800000) return error.NonFinite;
-        return hop_size - skip;
+        return emitted;
     }
 
     fn tail(self: *const Synthesis, tables: *const Tables, output: *[tail_samples]f32) Error!void {

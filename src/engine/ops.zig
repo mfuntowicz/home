@@ -435,7 +435,12 @@ fn softmaxFromMaximum(input: []const f32, output: []f32, mask: ?[]const bool, ma
     }
     // At least the maximum contributes 1; each other term is in [0, 1].
     const inverse = 1.0 / sum;
-    for (output) |*y| y.* *= inverse;
+    const inv: F4 = @splat(inverse);
+    var k: usize = 0;
+    while (output.len - k >= 4) : (k += 4) {
+        output[k..][0..4].* = load4(output, k) * inv;
+    }
+    for (output[k..]) |*y| y.* *= inverse;
 }
 
 /// For i in [0, n_rot/2), the angle is position * theta^(-2*i/n_rot).
@@ -814,9 +819,11 @@ pub const KVCache = struct {
     }
 
     /// Attend one token's [query_head, head_dim] queries to cached keys and
-    /// values, including the already appended current token. Scratch needs only
-    /// one score per visible position, reused head by head. Output, scratch,
-    /// query and cache writes must not overlap.
+    /// values, including the already appended current token. Scratch needs at
+    /// least one score per visible position. Extra scratch lets KV-grouped
+    /// query heads share one contiguous KV traversal instead of re-reading
+    /// the same KV head for every query head. Output, scratch, query and
+    /// cache writes must not overlap.
     pub fn attention(self: *const KVCache, query: []const f32, position: usize, scale: f32, width: ?usize, scratch: []f32, output: []f32) Error!void {
         @setFloatMode(.strict);
         const dim = self.head_dim;
@@ -833,23 +840,70 @@ pub const KVCache = struct {
         try disjoint(scores, output);
         if (heads % self.kv_heads != 0) return error.InvalidShape;
         const group = heads / self.kv_heads;
-        const stride = self.kv_heads * dim;
         const first_slot = range.first % self.capacity;
         const split = @min(count, self.capacity - first_slot);
+        const max_lanes = @min(group, @min(4, scratch.len / count));
+        if (max_lanes >= 2 and dim % 4 == 0) {
+            const used = scratch[0 .. max_lanes * count];
+            try self.checkExternal(used);
+            try disjoint(used, query);
+            try disjoint(used, output);
+            for (0..self.kv_heads) |kv| {
+                var base: usize = 0;
+                while (base < group) : (base += max_lanes) {
+                    const lanes = @min(max_lanes, group - base);
+                    const head = kv * group + base;
+                    const q = query[head * dim ..][0 .. lanes * dim];
+                    const out = output[head * dim ..][0 .. lanes * dim];
+                    switch (lanes) {
+                        1 => try self.attentionHead(q, out, kv, first_slot, split, count, scale, scores),
+                        2 => try self.attentionGroup(2, q, out, kv, first_slot, split, count, scale, used),
+                        3 => try self.attentionGroup(3, q, out, kv, first_slot, split, count, scale, used),
+                        else => try self.attentionGroup(4, q, out, kv, first_slot, split, count, scale, used),
+                    }
+                }
+            }
+            return;
+        }
         for (0..self.kv_heads) |kv| {
-            const base = kv * dim;
-            const start = first_slot * stride + base;
             for (kv * group..(kv + 1) * group) |h| {
                 const q = query[h * dim ..][0..dim];
                 const out = output[h * dim ..][0..dim];
-                // At most two contiguous spans. Fold the maximum into dot
-                // product generation; scores are already checked for finiteness.
-                var maximum = try scoreSpan(q, self.keys[start..], stride, scale, scores[0..split]);
-                if (split != count) maximum = @max(maximum, try scoreSpan(q, self.keys[base..], stride, scale, scores[split..]));
-                softmaxFromMaximum(scores, scores, null, maximum);
-                try mixValues(self.values[start..], self.values[base..], stride, scores, split, out);
+                try self.attentionHead(q, out, kv, first_slot, split, count, scale, scores);
             }
         }
+    }
+
+    fn attentionHead(self: *const KVCache, q: []const f32, out: []f32, kv: usize, first_slot: usize, split: usize, count: usize, scale: f32, scores: []f32) Error!void {
+        const dim = self.head_dim;
+        const stride = self.kv_heads * dim;
+        const base = kv * dim;
+        const start = first_slot * stride + base;
+        var maximum = try scoreSpan(q, self.keys[start..], stride, scale, scores[0..split]);
+        if (split != count) maximum = @max(maximum, try scoreSpan(q, self.keys[base..], stride, scale, scores[split..count]));
+        softmaxFromMaximum(scores[0..count], scores[0..count], null, maximum);
+        try mixValues(self.values[start..], self.values[base..], stride, scores[0..count], split, out);
+    }
+
+    fn attentionGroup(self: *const KVCache, comptime lanes: usize, q: []const f32, out: []f32, kv: usize, first_slot: usize, split: usize, count: usize, scale: f32, scores: []f32) Error!void {
+        const dim = self.head_dim;
+        const stride = self.kv_heads * dim;
+        const base = kv * dim;
+        const start = first_slot * stride + base;
+        const group_scores = scores[0 .. lanes * count];
+        var maximum: [lanes]f32 = undefined;
+        const first_maximum = try scoreSpanGrouped(lanes, q, self.keys[start..], stride, scale, group_scores, count, split);
+        if (split != count) {
+            const wrapped_maximum = try scoreSpanGrouped(lanes, q, self.keys[base..], stride, scale, group_scores[split..], count, count - split);
+            inline for (0..lanes) |h| maximum[h] = @max(first_maximum[h], wrapped_maximum[h]);
+        } else {
+            inline for (0..lanes) |h| maximum[h] = first_maximum[h];
+        }
+        inline for (0..lanes) |h| {
+            const lane_scores = group_scores[h * count ..][0..count];
+            softmaxFromMaximum(lane_scores, lane_scores, null, maximum[h]);
+        }
+        try mixValuesGrouped(lanes, self.values[start..], self.values[base..], stride, group_scores, count, split, out);
     }
 
     fn scoreSpan(q: []const f32, keys: []const f32, stride: usize, scale: f32, scores: []f32) Error!f32 {
@@ -887,6 +941,114 @@ pub const KVCache = struct {
             maximum = @max(maximum, score.*);
         }
         return maximum;
+    }
+
+    // Score one contiguous KV span for several query heads of the same KV
+    // head. `scores` holds one contiguous `span_len` run per lane, with
+    // `score_stride` floats between lane runs. Each lane still accumulates
+    // its four-float groups in the same order as scoreSpan.
+    fn scoreSpanGrouped(comptime lanes: usize, q: []const f32, keys: []const f32, stride: usize, scale: f32, scores: []f32, score_stride: usize, span_len: usize) Error![lanes]f32 {
+        @setFloatMode(.strict);
+        const dim = q.len / lanes;
+        var i: usize = 0;
+        var maxima: [lanes]F4 = @splat(@as(F4, @splat(-std.math.inf(f32))));
+        var range: FiniteRange = .{};
+        if (dim % 4 == 0) {
+            inline for (.{ 2, 1 }) |groups| {
+                while (span_len - i >= 4 * groups) : (i += 4 * groups) {
+                    var sums: [groups][lanes]F4 = undefined;
+                    inline for (0..groups) |g| {
+                        inline for (0..lanes) |h| sums[g][h] = @splat(0);
+                    }
+                    var j: usize = 0;
+                    while (j < dim) : (j += 4) {
+                        var qs: [lanes]F4 = undefined;
+                        inline for (0..lanes) |h| qs[h] = load4(q[h * dim ..], j);
+                        inline for (0..groups) |g| {
+                            const rows = keys[(i + 4 * g) * stride + j ..];
+                            const cols = columns4(rows, stride);
+                            inline for (0..lanes) |h| {
+                                inline for (cols, 0..) |k, lane| sums[g][h] += @as(F4, @splat(qs[h][lane])) * k;
+                            }
+                        }
+                    }
+                    inline for (0..groups) |g| {
+                        inline for (0..lanes) |h| {
+                            const scaled = sums[g][h] * @as(F4, @splat(scale));
+                            range.observe(scaled);
+                            scores[h * score_stride + i + 4 * g ..][0..4].* = scaled;
+                            maxima[h] = @max(maxima[h], scaled);
+                        }
+                    }
+                }
+            }
+        }
+        try range.check();
+        var maximum: [lanes]f32 = undefined;
+        inline for (0..lanes) |h| maximum[h] = @reduce(.Max, maxima[h]);
+        while (i < span_len) : (i += 1) {
+            inline for (0..lanes) |h| {
+                const score = try dot(q[h * dim ..][0..dim], keys[i * stride ..][0..dim], scale);
+                scores[h * score_stride + i] = score;
+                maximum[h] = @max(maximum[h], score);
+            }
+        }
+        return maximum;
+    }
+
+    // Mix one contiguous values span for several query heads of the same
+    // KV head. Each lane accumulates slots in chronological order, as in
+    // mixValues, while one value vector is loaded for all lanes.
+    fn mixValuesGrouped(comptime lanes: usize, first: []const f32, wrapped: []const f32, stride: usize, scores: []const f32, count: usize, split: usize, out: []f32) Error!void {
+        @setFloatMode(.strict);
+        var range: FiniteRange = .{};
+        const dim = out.len / lanes;
+        var j: usize = 0;
+        while (dim - j >= 8) : (j += 8) {
+            var sums: [2][lanes]F4 = undefined;
+            inline for (0..2) |v| {
+                inline for (0..lanes) |h| sums[v][h] = @splat(0);
+            }
+            for (0..split) |i| {
+                const values = first[i * stride + j ..];
+                const v0 = load4(values, 0);
+                const v1 = load4(values, 4);
+                inline for (0..lanes) |h| {
+                    const p: F4 = @splat(scores[h * count + i]);
+                    sums[0][h] += p * v0;
+                    sums[1][h] += p * v1;
+                }
+            }
+            for (split..count) |i| {
+                const values = wrapped[(i - split) * stride + j ..];
+                const v0 = load4(values, 0);
+                const v1 = load4(values, 4);
+                inline for (0..lanes) |h| {
+                    const p: F4 = @splat(scores[h * count + i]);
+                    sums[0][h] += p * v0;
+                    sums[1][h] += p * v1;
+                }
+            }
+            inline for (0..2) |v| {
+                inline for (0..lanes) |h| {
+                    range.observe(sums[v][h]);
+                    out[h * dim + j + 4 * v ..][0..4].* = sums[v][h];
+                }
+            }
+        }
+        try range.check();
+        while (j < dim) : (j += 1) {
+            var sums: [lanes]f32 = @splat(0);
+            for (0..split) |i| {
+                const value = first[i * stride + j];
+                inline for (0..lanes) |h| sums[h] += scores[h * count + i] * value;
+            }
+            for (split..count) |i| {
+                const value = wrapped[(i - split) * stride + j];
+                inline for (0..lanes) |h| sums[h] += scores[h * count + i] * value;
+            }
+            inline for (0..lanes) |h| out[h * dim + j] = try finite(sums[h]);
+        }
     }
 
     // Keep a cache line of outputs in registers throughout the chronological
@@ -1500,4 +1662,116 @@ test "KV and GQA reject missing history, malformed heads, aliases and nonfinite 
     try std.testing.expectError(error.NonFinite, scaledDot(&.{std.math.floatMax(f32)}, &.{2}, 1));
     cache.next_position = std.math.maxInt(usize);
     try std.testing.expectError(error.Overflow, cache.append(&query, &query));
+}
+
+test "32K attention groups match scalar and fallback reductions across full and sliding windows" {
+    @setFloatMode(.strict);
+    const capacity = 32768;
+    const dim = 8;
+    const heads = 4;
+    const kv_heads = 1;
+    const stride = kv_heads * dim;
+    const total = heads * dim;
+    const allocator = std.testing.allocator;
+    const keys = try allocator.alloc(f32, capacity * stride);
+    defer allocator.free(keys);
+    const values = try allocator.alloc(f32, keys.len);
+    defer allocator.free(values);
+    for (0..capacity) |t| {
+        for (0..stride) |i| {
+            keys[t * stride + i] = @as(f32, @floatFromInt((t * 7 + i * 13) % 29)) / 17 - 1;
+            values[t * stride + i] = @as(f32, @floatFromInt((t * 11 + i * 5) % 31)) / 19 - 1;
+        }
+    }
+    var cache = try KVCache.init(kv_heads, dim, keys, values);
+    cache.next_position = capacity;
+    const query = try allocator.alloc(f32, total);
+    defer allocator.free(query);
+    for (query, 0..) |*q, i| q.* = @as(f32, @floatFromInt((i * 23) % 19)) / 13 - 1;
+    const grouped = try allocator.alloc(f32, capacity * heads);
+    defer allocator.free(grouped);
+    const single = try allocator.alloc(f32, capacity);
+    defer allocator.free(single);
+    const reference_scores = try allocator.alloc(f32, capacity);
+    defer allocator.free(reference_scores);
+    const expected = try allocator.alloc(f32, total);
+    defer allocator.free(expected);
+    const actual = try allocator.alloc(f32, total);
+    defer allocator.free(actual);
+    const fallback = try allocator.alloc(f32, total);
+    defer allocator.free(fallback);
+    const scale: f32 = 0.25;
+    const position = capacity - 1;
+    for ([_]?usize{ null, capacity, 257, 256 }) |width| {
+        @memset(grouped, std.math.nan(f32));
+        @memset(single, std.math.nan(f32));
+        const first = if (width) |w| position -| (w - 1) else 0;
+        const count = position - first + 1;
+        for (0..heads) |h| {
+            const q = query[h * dim ..][0..dim];
+            for (first..position + 1) |t| {
+                const entry = try cache.read(t, 0);
+                reference_scores[t - first] = try scaledDot(q, entry.key, scale);
+            }
+            try softmax(reference_scores[0..count], reference_scores[0..count], null);
+            @memset(expected[h * dim ..][0..dim], 0);
+            for (first..position + 1) |t| {
+                const p = reference_scores[t - first];
+                const entry = try cache.read(t, 0);
+                for (0..dim) |d| expected[h * dim + d] += p * entry.value[d];
+            }
+        }
+        try cache.attention(query, position, scale, width, grouped, actual);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+        try cache.attention(query, position, scale, width, single[0..count], fallback);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(fallback));
+    }
+    const alias_out = grouped[capacity..][0..total];
+    try std.testing.expectError(error.AliasedOutput, cache.attention(query, position, scale, null, grouped, alias_out));
+    const alias_query = grouped[capacity..][0..total];
+    try std.testing.expectError(error.AliasedOutput, cache.attention(alias_query, position, scale, null, grouped, actual));
+
+    const wrapped_extra: usize = 8;
+    var extra_keys: [wrapped_extra][stride]f32 = undefined;
+    var extra_values: [wrapped_extra][stride]f32 = undefined;
+    for (0..wrapped_extra) |e| {
+        for (0..stride) |i| {
+            extra_keys[e][i] = @as(f32, @floatFromInt((e * 17 + i * 3) % 23)) / 19 - 1;
+            extra_values[e][i] = @as(f32, @floatFromInt((e * 13 + i * 7) % 29)) / 17 - 1;
+        }
+        try std.testing.expectEqual(capacity + e, try cache.append(&extra_keys[e], &extra_values[e]));
+    }
+    const wrapped_position = capacity + wrapped_extra - 1;
+    const wrapped_width: usize = 256;
+    const wrapped_first = wrapped_position - (wrapped_width - 1);
+    const wrapped_split = @min(wrapped_width, capacity - wrapped_first);
+    const wrapped_positions = wrapped_width - wrapped_split;
+    try std.testing.expectEqual(wrapped_extra, wrapped_positions);
+    for (0..heads) |h| {
+        const q = query[h * dim ..][0..dim];
+        for (wrapped_first..wrapped_position + 1) |t| {
+            const entry = try cache.read(t, 0);
+            reference_scores[t - wrapped_first] = try scaledDot(q, entry.key, scale);
+        }
+        try softmax(reference_scores[0..wrapped_width], reference_scores[0..wrapped_width], null);
+        @memset(expected[h * dim ..][0..dim], 0);
+        for (wrapped_first..wrapped_position + 1) |t| {
+            const p = reference_scores[t - wrapped_first];
+            const entry = try cache.read(t, 0);
+            for (0..dim) |d| expected[h * dim + d] += p * entry.value[d];
+        }
+    }
+    try cache.attention(query, wrapped_position, scale, wrapped_width, grouped, actual);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+    try cache.attention(query, wrapped_position, scale, wrapped_width, single[0..wrapped_width], fallback);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(fallback));
+
+    cache.reset();
+    try std.testing.expectEqual(@as(usize, 0), cache.next_position);
+    try std.testing.expectError(error.PositionUnavailable, cache.read(0, 0));
+    try std.testing.expectEqual(@as(usize, 0), try cache.append(&extra_keys[0], &extra_values[0]));
+    try cache.attention(query, 0, scale, null, grouped, actual);
+    for (0..heads) |h| {
+        try std.testing.expectEqualSlices(f32, &extra_values[0], actual[h * dim ..][0..dim]);
+    }
 }
