@@ -769,7 +769,8 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
     }
     j->reply.checked = j->n * j->m;
     j->reply.staged_bytes = descriptors + xbytes + panels * wbytes;
-    if (j->mode == HOME_HMX_W8A8_Q8) j->reply.hap.sample_bits = HOME_HMX_W8A8_KERNEL;
+    if (j->mode == HOME_HMX_W8A8_Q8 || j->mode == HOME_HMX_W8A8_Q4)
+        j->reply.hap.sample_bits = HOME_HMX_W8A8_KERNEL;
     if (j->mode == HOME_HMX_FP16_FAST) j->reply.hap.sample_bits = HOME_HMX_FP16_KERNEL;
     if (HAP_perf_get_time_us) {
         j->reply.staging_us = staging;
