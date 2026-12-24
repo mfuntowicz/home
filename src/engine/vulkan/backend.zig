@@ -42,6 +42,8 @@ pub const Capabilities = struct {
     queue_family: u32,
 };
 
+const max_weight_bytes = 512 << 20;
+const max_io_bytes = 64 << 20;
 const Format = enum(u32) {
     f32_le = 0,
     q8_0 = 1,
@@ -84,7 +86,7 @@ fn checked(w: []const u8, x: []const f32, y: []f32, s: Shape) Error!Format {
         .q6_k
     else
         return error.InvalidShape;
-    if (w.len > 512 << 20 or inputs > 16 << 20 or outputs > 16 << 20 or @as(u64, macs) > 1 << 32)
+    if (w.len > max_weight_bytes or inputs > max_io_bytes / 4 or outputs > max_io_bytes / 4 or @as(u64, macs) > 1 << 32)
         return error.UnsupportedShape;
     try quant.disjoint(y, w);
     try quant.disjoint(y, std.mem.sliceAsBytes(x));
@@ -112,46 +114,161 @@ const descriptor_limit = 128 << 20;
 const Push = extern struct { rows: u32, k: u32, n: u32, first_row: u32, byte_offset: u32 };
 const shader align(4) = @embedFile("matmul.spv").*;
 
+const MemoryUse = enum { device, integrated_weight, mapped_weight, host, upload };
+const MemoryChoice = struct { index: u32, mapped: bool };
+
+fn memoryType(memory: *const vk.MemoryProperties, req: vk.MemoryRequirements, use: MemoryUse) Error!MemoryChoice {
+    if (memory.type_count > memory.types.len or memory.heap_count > memory.heaps.len) return error.InvalidReply;
+    var best: ?MemoryChoice = null;
+    var best_rank: u8 = 0;
+    for (memory.types[0..memory.type_count], 0..) |mem, i| {
+        if ((req.memory_types >> @intCast(i)) & 1 == 0) continue;
+        if (mem.heap >= memory.heap_count) return error.InvalidReply;
+        const heap = memory.heaps[mem.heap];
+        if (heap.size < req.size or mem.flags & (vk.lazily_allocated | vk.protected_memory) != 0) continue;
+        const local = mem.flags & vk.device_local != 0 and heap.flags & vk.heap_device_local != 0;
+        const required = vk.host_visible | vk.host_coherent;
+        const coherent = mem.flags & required == required;
+        // A shared coherent local type on UMA needs no copy. Prefer private
+        // device memory when it exists, even if a mapped BAR is also available.
+        const mapped = use != .device and (use != .integrated_weight or coherent);
+        if ((mapped and !coherent) or (!mapped and !local)) continue;
+        const rank: u8 = if (!mapped)
+            (if (mem.flags & vk.host_visible == 0) 4 else 3)
+        else switch (use) {
+            .device => unreachable,
+            .integrated_weight, .mapped_weight => @intFromBool(local),
+            .host => if (mem.flags & vk.host_cached != 0) 2 else @intFromBool(!local),
+            .upload => @intFromBool(!local),
+        };
+        if (best == null or rank > best_rank) {
+            best = .{ .index = @intCast(i), .mapped = mapped };
+            best_rank = rank;
+        }
+    }
+    return best orelse error.Unavailable;
+}
+
 const Buffer = struct {
     handle: vk.Handle = null,
     memory: vk.Handle = null,
     bytes: []u8 = &.{},
     charge: usize = 0,
 
-    fn create(s: *Session, len: usize, weight: bool) Error!Buffer {
-        const api = &s.api;
-        const device = s.device;
-        var handle: vk.Handle = null;
-        try check(api.vkCreateBuffer(device, &.{ .size = len }, null, &handle));
-        var buf = Buffer{ .handle = handle };
-        errdefer buf.destroy(s);
+    // Query both halves of a staged allocation before evicting or allocating.
+    fn prepare(self: *Buffer, s: *Session, len: usize, usage: u32, use: MemoryUse) Error!MemoryChoice {
+        self.handle = try s.create("vkCreateBuffer", vk.BufferInfo{ .size = len, .usage = usage });
         var req: vk.MemoryRequirements = undefined;
-        api.vkGetBufferMemoryRequirements(device, handle, &req);
-        const index = try s.memoryType(req.memory_types, weight);
-        buf.charge = @intCast(req.size);
-        if (weight) try s.reserve(buf.charge);
-        var memory: vk.Handle = null;
-        try check(api.vkAllocateMemory(device, &.{ .size = req.size, .memory_type = index }, null, &memory));
-        buf.memory = memory;
-        try check(api.vkBindBufferMemory(device, handle, memory, 0));
-        var address: ?*anyopaque = null;
-        try check(api.vkMapMemory(device, memory, 0, len, 0, &address));
-        const ptr: [*]u8 = @ptrCast(address orelse return error.InvalidReply);
-        buf.bytes = ptr[0..len];
-        return buf;
+        s.api.vkGetBufferMemoryRequirements(s.device, self.handle, &req);
+        if (req.size < len or req.alignment == 0 or !std.math.isPowerOfTwo(req.alignment)) return error.InvalidReply;
+        self.charge = @intCast(req.size);
+        return memoryType(&s.memory, req, use);
     }
 
-    fn grow(self: *Buffer, s: *Session, len: usize) Error!void {
-        if (self.bytes.len >= len) return;
-        self.destroy(s);
-        self.* = try create(s, std.mem.alignForward(usize, len, 4096), false);
+    fn allocate(self: *Buffer, s: *Session, len: usize, choice: MemoryChoice) Error!void {
+        self.memory = try s.create("vkAllocateMemory", vk.AllocationInfo{ .size = self.charge, .memory_type = choice.index });
+        try check(s.api.vkBindBufferMemory(s.device, self.handle, self.memory, 0));
+        if (!choice.mapped) return;
+        var address: ?*anyopaque = null;
+        try check(s.api.vkMapMemory(s.device, self.memory, 0, len, 0, &address));
+        const ptr: [*]u8 = @ptrCast(address orelse {
+            s.api.vkUnmapMemory(s.device, self.memory);
+            return error.InvalidReply;
+        });
+        self.bytes = ptr[0..len];
     }
 
     fn destroy(self: *Buffer, s: *Session) void {
         if (self.bytes.len != 0) s.api.vkUnmapMemory(s.device, self.memory);
-        if (self.handle != null) s.api.vkDestroyBuffer(s.device, self.handle, null);
+        if (self.handle != null) {
+            s.bindings.forget(self.handle);
+            s.api.vkDestroyBuffer(s.device, self.handle, null);
+        }
         if (self.memory != null) s.api.vkFreeMemory(s.device, self.memory, null);
         self.* = .{};
+    }
+};
+
+const Buffers = struct {
+    const Kind = enum { weight, input, output };
+    storage: Buffer = .{},
+    staging: Buffer = .{},
+
+    fn create(s: *Session, len: usize, kind: Kind) Error!Buffers {
+        const use: MemoryUse = if (s.properties.device_type == 2)
+            .device
+        else if (kind != .weight)
+            .host
+        else if (s.properties.device_type == 1)
+            .integrated_weight
+        else
+            .mapped_weight;
+        const readback = kind == .output;
+        var usage: u32 = vk.storage_usage;
+        if (use == .device or use == .integrated_weight)
+            usage |= if (readback) @as(u32, vk.transfer_src) else vk.transfer_dst;
+        var pair: Buffers = .{};
+        errdefer pair.destroy(s);
+        const storage = try pair.storage.prepare(s, len, usage, use);
+        const staging = if (!storage.mapped) try pair.staging.prepare(
+            s,
+            len,
+            if (readback) vk.transfer_dst else vk.transfer_src,
+            if (readback) .host else .upload,
+        ) else null;
+        if (kind == .weight) {
+            try s.reserve(pair.storage.charge, pair.staging.charge);
+        } else if (pair.storage.charge > max_io_bytes or pair.staging.charge > max_io_bytes) {
+            return error.UnsupportedShape;
+        }
+        try pair.storage.allocate(s, len, storage);
+        if (staging) |choice| try pair.staging.allocate(s, len, choice);
+        return pair;
+    }
+
+    fn host(self: *const Buffers) []u8 {
+        return if (self.staging.handle != null) self.staging.bytes else self.storage.bytes;
+    }
+
+    fn grow(self: *Buffers, s: *Session, len: usize, kind: Kind) Error!void {
+        if (self.host().len >= len) return;
+        if (len > max_io_bytes) return error.UnsupportedShape;
+        self.destroy(s);
+        self.* = try create(s, std.mem.alignForward(usize, len, 4096), kind);
+    }
+
+    fn destroy(self: *Buffers, s: *Session) void {
+        self.storage.destroy(s);
+        self.staging.destroy(s);
+    }
+};
+
+const Bindings = struct {
+    windows: [max_sets][3]vk.BufferRange = @splat(@splat(.{ .buffer = null, .range = 0 })),
+    recorded: ?struct { weight: vk.Handle, n: usize } = null,
+
+    // A driver can recycle a handle immediately after destruction. Invalidate
+    // every window, including inactive sets left over from a larger product.
+    fn forget(self: *Bindings, handle: vk.Handle) void {
+        for (&self.windows) |*window| {
+            for (window) |*range| {
+                if (range.buffer == handle) {
+                    range.buffer = null;
+                    self.recorded = null;
+                }
+            }
+        }
+    }
+
+    fn changes(self: *Bindings, window: usize, set: vk.Handle, ranges: *const [3]vk.BufferRange, writes: *[3]vk.Write) u32 {
+        var count: u32 = 0;
+        for (&self.windows[window], ranges, 0..) |*old, range, i| {
+            if (old.buffer == range.buffer and old.offset == range.offset and old.range == range.range) continue;
+            old.* = range;
+            writes[count] = .{ .set = set, .binding = @intCast(i), .buffer = old };
+            count += 1;
+        }
+        return count;
     }
 };
 
@@ -188,14 +305,16 @@ const Session = struct {
     pipelines: [4]vk.Handle = @splat(null),
     pool: vk.Handle = null,
     sets: [max_sets]vk.Handle = undefined,
+    bindings: Bindings = .{},
     command_pool: vk.Handle = null,
     command: vk.Handle = null,
     fence: vk.Handle = null,
     in_flight: bool = false,
     failed: ?Error = null,
     timer: std.Io.Threaded = .init_single_threaded,
-    input: Buffer = .{},
-    output: Buffer = .{},
+    input: Buffers = .{},
+    output: Buffers = .{},
+    upload: Buffer = .{},
     entries: [256]Entry = undefined,
     count: usize = 0,
     charged: usize = 0,
@@ -231,18 +350,6 @@ const Session = struct {
         }
         if (self.physical == null) return error.Unavailable;
         api.vkGetPhysicalDeviceMemoryProperties(self.physical, &self.memory);
-    }
-
-    fn memoryType(self: *Session, bits: u32, weight: bool) Error!u32 {
-        const required = vk.host_visible | vk.host_coherent;
-        var best: ?u32 = null;
-        for (self.memory.types[0..self.memory.type_count], 0..) |mem, i| {
-            if ((bits >> @intCast(i)) & 1 == 0 or mem.flags & required != required) continue;
-            best = @intCast(i);
-            const preferred = if (weight) @as(u32, vk.device_local) else @as(u32, vk.host_cached);
-            if (mem.flags & preferred != 0) break;
-        }
-        return best orelse error.Unavailable;
     }
 
     fn create(self: *Session, comptime method: []const u8, info: anytype) Error!vk.Handle {
@@ -306,23 +413,29 @@ const Session = struct {
     }
 
     fn clear(self: *Session) void {
+        self.upload.destroy(self);
         for (self.entries[0..self.count]) |*entry| entry.buffer.destroy(self);
         self.count = 0;
         self.charged = 0;
     }
 
-    fn reserve(self: *Session, bytes: usize) Error!void {
-        if (bytes > self.config.cache_bytes) return error.UnsupportedShape;
-        while (self.count == self.entries.len or self.charged > self.config.cache_bytes - bytes) {
+    fn evict(self: *Session, index: usize) void {
+        const victim = &self.entries[index].buffer;
+        self.charged -= victim.charge;
+        victim.destroy(self);
+        self.count -= 1;
+        if (index != self.count) self.entries[index] = self.entries[self.count];
+    }
+
+    fn reserve(self: *Session, storage: usize, staging: usize) Error!void {
+        const budget = self.config.cache_bytes;
+        if (storage > budget or staging > budget - storage) return error.UnsupportedShape;
+        while (self.count == self.entries.len or self.charged > budget - storage - staging) {
             var oldest: usize = 0;
             for (self.entries[0..self.count], 0..) |entry, i| {
                 if (self.stamp -% entry.stamp > self.stamp -% self.entries[oldest].stamp) oldest = i;
             }
-            const victim = &self.entries[oldest].buffer;
-            self.charged -= victim.charge;
-            victim.destroy(self);
-            self.count -= 1;
-            if (oldest != self.count) self.entries[oldest] = self.entries[self.count];
+            self.evict(oldest);
         }
     }
 
@@ -336,20 +449,47 @@ const Session = struct {
         }
         try key.format.validate(src);
         const size = std.mem.alignForward(usize, src.len, 4);
-        const buffer = try Buffer.create(self, size, true);
-        @memcpy(buffer.bytes[0..src.len], src);
-        @memset(buffer.bytes[src.len..], 0);
-        self.entries[self.count] = .{ .key = key, .buffer = buffer, .stamp = self.stamp };
+        const pair = try Buffers.create(self, size, .weight);
+        const bytes = pair.host();
+        @memcpy(bytes[0..src.len], src);
+        @memset(bytes[src.len..], 0);
+        self.entries[self.count] = .{ .key = key, .buffer = pair.storage, .stamp = self.stamp };
         self.count += 1;
-        self.charged += buffer.charge;
-        return buffer.handle;
+        self.upload = pair.staging;
+        self.charged += pair.storage.charge + pair.staging.charge;
+        return pair.storage.handle;
+    }
+
+    fn releaseUpload(self: *Session) void {
+        self.charged -= self.upload.charge;
+        self.upload.destroy(self);
+    }
+
+    fn barrier(self: *Session, from: u32, to: u32, src: u32, dst: u32) void {
+        self.api.vkCmdPipelineBarrier(self.command, from, to, 0, 1, &.{ .src_access = src, .dst_access = dst }, 0, null, 0, null);
     }
 
     fn record(self: *Session, key: Key, w: vk.Handle, stride: usize, n: usize) Error!void {
+        // A live weight buffer identifies one immutable key and stride. I/O
+        // growth destroys the old storage (and invalidates this recording).
+        if (self.bindings.recorded) |last| {
+            if (last.weight == w and last.n == n) return;
+        }
+        self.bindings.recorded = null;
+        const uploading = self.upload.handle != null;
+        const input_bytes = key.k * n * 4;
+        const output_bytes = key.m * n * 4;
         const api = &self.api;
         const cmd = self.command;
-        // RESET_COMMAND_BUFFER_BIT permits implicit reset by Begin.
-        try check(api.vkBeginCommandBuffer(cmd, &.{}));
+        // RESET_COMMAND_BUFFER_BIT permits implicit reset by Begin. Only a
+        // command containing a transient weight upload is single-use.
+        try check(api.vkBeginCommandBuffer(cmd, &.{ .flags = if (uploading) 1 else 0 }));
+        if (uploading)
+            api.vkCmdCopyBuffer(cmd, self.upload.handle, w, 1, &.{ .size = self.upload.bytes.len });
+        if (self.input.staging.handle != null)
+            api.vkCmdCopyBuffer(cmd, self.input.staging.handle, self.input.storage.handle, 1, &.{ .size = input_bytes });
+        if (uploading or self.input.staging.handle != null)
+            self.barrier(vk.stage_transfer, vk.stage_compute, vk.transfer_write, vk.shader_read);
         api.vkCmdBindPipeline(cmd, vk.compute_bind_point, self.pipelines[@backingInt(key.format)]);
         var first: usize = 0;
         var window: usize = 0;
@@ -360,12 +500,12 @@ const Session = struct {
             const set = &self.sets[window];
             const ranges = [_]vk.BufferRange{
                 .{ .buffer = w, .offset = offset, .range = std.mem.alignForward(usize, skip + rows * stride, 4) },
-                .{ .buffer = self.input.handle, .range = key.k * n * 4 },
-                .{ .buffer = self.output.handle, .range = key.m * n * 4 },
+                .{ .buffer = self.input.storage.handle, .range = input_bytes },
+                .{ .buffer = self.output.storage.handle, .range = output_bytes },
             };
             var writes: [3]vk.Write = undefined;
-            for (&writes, &ranges, 0..) |*write, *range, i| write.* = .{ .set = set.*, .binding = @intCast(i), .buffer = range };
-            api.vkUpdateDescriptorSets(self.device, writes.len, &writes, 0, null);
+            const count = self.bindings.changes(window, set.*, &ranges, &writes);
+            if (count != 0) api.vkUpdateDescriptorSets(self.device, count, &writes, 0, null);
             api.vkCmdBindDescriptorSets(cmd, vk.compute_bind_point, self.pipeline_layout, 0, 1, set, 0, null);
             const push = Push{ .rows = @intCast(rows), .k = @intCast(key.k), .n = @intCast(n), .first_row = @intCast(first), .byte_offset = @intCast(skip) };
             api.vkCmdPushConstants(cmd, self.pipeline_layout, vk.compute_stage, 0, @sizeOf(Push), &push);
@@ -375,9 +515,16 @@ const Session = struct {
             first += rows;
         }
         // Queue submission makes coherent host writes visible to the device.
-        // The inverse needs a shader-write -> host-read dependency and fence.
-        api.vkCmdPipelineBarrier(cmd, 0x800, 0x4000, 0, 1, &.{}, 0, null, 0, null);
+        // Readback needs an explicit dependency before the fence signals.
+        if (self.output.staging.handle != null) {
+            self.barrier(vk.stage_compute, vk.stage_transfer, vk.shader_write, vk.transfer_read);
+            api.vkCmdCopyBuffer(cmd, self.output.storage.handle, self.output.staging.handle, 1, &.{ .size = output_bytes });
+            self.barrier(vk.stage_transfer, vk.stage_host, vk.transfer_write, vk.host_read);
+        } else {
+            self.barrier(vk.stage_compute, vk.stage_host, vk.shader_write, vk.host_read);
+        }
         try check(api.vkEndCommandBuffer(cmd));
+        if (!uploading) self.bindings.recorded = .{ .weight = w, .n = n };
     }
 
     fn rejection(self: *const Session) ?Error {
@@ -412,18 +559,25 @@ const Session = struct {
 
     fn product(self: *Session, key: Key, src: []const u8, x: []const f32, y: []f32, n: usize, cancel: ?*const workers.CancelToken) Error!void {
         const w = try self.weights(key, src);
+        // A staged miss is the newest entry until the combined submission
+        // retires. Roll back unsent uploads; quarantine owns pending ones.
+        errdefer if (self.upload.handle != null and !self.in_flight) {
+            self.releaseUpload();
+            self.evict(self.count - 1);
+        };
         if (cancel) |token| try token.check();
-        try self.input.grow(self, x.len * 4);
-        try self.output.grow(self, y.len * 4);
-        @memcpy(self.input.bytes[0 .. x.len * 4], std.mem.sliceAsBytes(x));
+        try self.input.grow(self, x.len * 4, .input);
+        try self.output.grow(self, y.len * 4, .output);
+        @memcpy(self.input.host()[0 .. x.len * 4], std.mem.sliceAsBytes(x));
         try self.record(key, w, src.len / key.m, n);
         if (cancel) |token| try token.check();
         try check(self.api.vkResetFences(self.device, 1, &self.fence));
         try check(self.api.vkQueueSubmit(self.queue, 1, &.{ .commands = &self.command }, self.fence));
         self.in_flight = true;
         try self.wait(cancel);
+        if (self.upload.handle != null) self.releaseUpload();
         if (cancel) |token| try token.check();
-        const result = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(self.output.bytes[0 .. y.len * 4])));
+        const result = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(self.output.host()[0 .. y.len * 4])));
         try finite(result);
         @memcpy(y, result);
         if (cancel) |token| try token.check();
@@ -577,6 +731,88 @@ test "Vulkan hardware selection fails closed without an eligible physical device
     if (!supported) try std.testing.expectError(error.Unavailable, Backend.open(.{}));
 }
 
+test "Vulkan memory placement respects compatible heaps, coherence and private local memory" {
+    const t = std.testing;
+    var memory: vk.MemoryProperties = undefined;
+    memory.heap_count = 2;
+    memory.heaps[0] = .{ .size = 8192, .flags = 0 };
+    memory.heaps[1] = .{ .size = 8192, .flags = vk.heap_device_local };
+    memory.type_count = 4;
+    const coherent = vk.host_visible | vk.host_coherent;
+    memory.types[0] = .{ .heap = 0, .flags = coherent | vk.host_cached };
+    memory.types[1] = .{ .heap = 1, .flags = coherent | vk.device_local };
+    memory.types[2] = .{ .heap = 1, .flags = vk.device_local };
+    memory.types[3] = .{ .heap = 0, .flags = vk.host_visible };
+    var req = vk.MemoryRequirements{ .size = 4096, .alignment = 256, .memory_types = 0b1111 };
+    const private = try memoryType(&memory, req, .device);
+    try t.expect(private.index == 2 and !private.mapped);
+    try t.expectEqual(private, try memoryType(&memory, req, .integrated_weight));
+    try t.expectEqual(0, (try memoryType(&memory, req, .host)).index);
+    try t.expectEqual(0, (try memoryType(&memory, req, .upload)).index);
+    req.memory_types = 0b0011;
+    const shared = try memoryType(&memory, req, .integrated_weight);
+    try t.expect(shared.index == 1 and shared.mapped);
+    try t.expect(!(try memoryType(&memory, req, .device)).mapped);
+    req.memory_types = 0b1100;
+    try t.expectError(error.Unavailable, memoryType(&memory, req, .host));
+    try t.expectError(error.Unavailable, memoryType(&memory, req, .mapped_weight));
+    memory.heaps[1].size = 2048;
+    try t.expectError(error.Unavailable, memoryType(&memory, req, .device));
+    memory.heaps[1] = .{ .size = 8192, .flags = 0 };
+    try t.expectError(error.Unavailable, memoryType(&memory, req, .device));
+    memory.types[2].heap = 2;
+    try t.expectError(error.InvalidReply, memoryType(&memory, req, .device));
+    memory.type_count = 33;
+    try t.expectError(error.InvalidReply, memoryType(&memory, req, .host));
+}
+
+test "Vulkan cache reserves both allocations before evicting the oldest weight" {
+    var s: Session = .{ .config = .{ .cache_bytes = 8192 }, .api = undefined, .lib = undefined };
+    const key = Key{ .address = 1, .m = 1, .k = 256, .format = .f32_le };
+    s.entries[0] = .{ .key = key, .buffer = .{ .charge = 2048 }, .stamp = 2 };
+    s.entries[1] = .{ .key = key, .buffer = .{ .charge = 4096 }, .stamp = 1 };
+    s.stamp = 3;
+    s.count = 2;
+    s.charged = 6144;
+    try std.testing.expectError(error.UnsupportedShape, s.reserve(4096, std.math.maxInt(usize)));
+    try std.testing.expectEqual(2, s.count);
+    try s.reserve(2048, 4096);
+    try std.testing.expectEqual(1, s.count);
+    try std.testing.expectEqual(2048, s.charged);
+    try std.testing.expectEqual(2, s.entries[0].stamp);
+}
+
+test "Vulkan descriptor changes are per window and invalidate recycled handles" {
+    const t = std.testing;
+    var handles: [3]u8 = undefined;
+    var ranges = [_]vk.BufferRange{
+        .{ .buffer = @ptrCast(&handles[0]), .range = 512 },
+        .{ .buffer = @ptrCast(&handles[1]), .range = 32 },
+        .{ .buffer = @ptrCast(&handles[2]), .range = 16 },
+    };
+    var bindings: Bindings = .{};
+    var writes: [3]vk.Write = undefined;
+    try t.expectEqual(3, bindings.changes(0, null, &ranges, &writes));
+    try t.expectEqual(3, bindings.changes(1, null, &ranges, &writes));
+    ranges[0].offset = 256;
+    try t.expectEqual(1, bindings.changes(1, null, &ranges, &writes));
+    try t.expectEqual(0, writes[0].binding);
+    ranges[0].offset = 0;
+    try t.expectEqual(0, bindings.changes(0, null, &ranges, &writes));
+    ranges[2].range = 8;
+    try t.expectEqual(1, bindings.changes(0, null, &ranges, &writes));
+    try t.expectEqual(2, writes[0].binding);
+    bindings.recorded = .{ .weight = ranges[0].buffer, .n = 1 };
+    bindings.forget(ranges[1].buffer);
+    try t.expect(bindings.recorded == null);
+    try t.expectEqual(1, bindings.changes(0, null, &ranges, &writes));
+    try t.expectEqual(1, writes[0].binding);
+    ranges[0].offset = 256;
+    ranges[2].range = 16;
+    try t.expectEqual(1, bindings.changes(1, null, &ranges, &writes));
+    try t.expectEqual(1, writes[0].binding);
+}
+
 test "Vulkan close quarantines a timed-out queue until retirement or device loss" {
     // Exercise the real timeout path without an ICD. A zero internal budget
     // expires before the first driver call; public open rejects this budget.
@@ -653,9 +889,10 @@ fn checkProduct(backend: *Backend, comptime dtype: @import("../tensor.zig").Data
         for (0..weights.len / step) |i| std.mem.writeInt(u16, weights[i * step + d ..][0..2], scales[i % 3], .little);
     }
     errdefer backend.clearWeights() catch {};
-    inline for (.{ 1, 3 }) |n| {
+    // Repeat a shape with fresh inputs to exercise executable command reuse.
+    inline for (.{ 1, 3, 3 }, .{ 0, 0, 1 }) |n, shift| {
         var x: [k * n]f32 = undefined;
-        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 31)) - 15) / 19;
+        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i + shift) % 31)) - 15) / 19;
         var y: [3 * n]f32 = undefined;
         try backend.matmul(weights, &x, &y, .{ .m = 3, .k = k, .n = n });
         for (0..3) |r| {

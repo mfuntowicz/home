@@ -180,12 +180,14 @@ const Sizes = struct {
         if (s.m == 0 or s.k == 0 or s.k % 32 != 0) return error.InvalidShape;
         const w = try std.math.mul(usize, s.m, try Q8.rowBytes(s.k));
         const input_bytes = try nativeInputBytes(s.k, s.n);
-        const elements = try std.math.mul(usize, s.k, s.n);
+        // The native byte limit also bounds K*N, since 32 elements take
+        // 36 bytes. nativeInputBytes has already enforced it.
+        comptime std.debug.assert(max_native_input <= max_floats);
         const y = try std.math.mul(usize, s.m, s.n);
         const macs = try std.math.mul(usize, y, s.k);
 
         if (weights.len != w or input.len != input_bytes or output.len != y) return error.InvalidShape;
-        if (w > max_weights or input_bytes > max_native_input or elements > max_floats or y > max_floats or @as(u64, macs) > max_macs)
+        if (w > max_weights or y > max_floats or @as(u64, macs) > max_macs)
             return error.UnsupportedShape;
         try quant.disjoint(output, weights);
         try quant.disjoint(output, input);
@@ -201,12 +203,30 @@ fn validateScales(src: []const u8) Error!void {
         if (src[i] & 0x7c == 0x7c) return error.NonFinite;
     }
 }
+
+// Keep validation separate from the final copy: never publish partial
+// caller output on a bad reply. NaNs and infinities have larger absolute
+// IEEE bit patterns than every finite value, including subnormals.
+fn validateFloats(values: []const f32) Error!void {
+    const U = @Vector(4, u32);
+    var peak: U = @splat(0);
+    var i: usize = 0;
+    while (i + 4 <= values.len) : (i += 4) {
+        const v: @Vector(4, f32) = values[i..][0..4].*;
+        peak = @max(peak, @as(U, @bitCast(v)) & @as(U, @splat(0x7fff_ffff)));
+    }
+    if (@reduce(.Max, peak) >= 0x7f80_0000) return error.NonFinite;
+    for (values[i..]) |x| if (!std.math.isFinite(x)) return error.NonFinite;
+}
+
 fn validateNativeScales(input: []const u8) Error!void {
+    var peak: u32 = 0;
     var offset: usize = native_block_bytes - @sizeOf(f32);
     while (offset < input.len) : (offset += native_block_bytes) {
         const bits = std.mem.readInt(u32, input[offset..][0..@sizeOf(f32)], .little);
-        if (!std.math.isFinite(@as(f32, @bitCast(bits)))) return error.NonFinite;
+        peak = @max(peak, bits & 0x7fff_ffff);
     }
+    if (peak >= 0x7f80_0000) return error.NonFinite;
 }
 
 fn packWeights(dst: []u8, src: []const u8, s: Shape, mode: Mode) void {
@@ -250,15 +270,11 @@ pub fn packNativeInput(input: []const f32, n: usize, dst: []u8) Error!void {
     const k = input.len / n;
     if (dst.len != try nativeInputBytes(k, n)) return error.InvalidShape;
     const blocks = k / 32;
-    var block: [32]f32 = undefined;
     for (0..blocks) |b| {
         for (0..n) |t| {
-            for (0..32) |i| block[i] = input[t * k + b * 32 + i];
-            const activation = try quant.Activation.pack(&block);
+            const activation = try quant.Activation.pack(input[t * k + b * 32 ..][0..32]);
             const out = dst[(b * n + t) * native_block_bytes ..][0..native_block_bytes];
-            inline for (0..2) |h| {
-                inline for (0..16) |i| out[h * 16 + i] = @bitCast(activation.codes[h][i]);
-            }
+            @memcpy(out[0..32], std.mem.asBytes(&activation.codes));
             std.mem.writeInt(u32, out[32..][0..4], @bitCast(activation.d), .little);
         }
     }
@@ -276,6 +292,9 @@ const Buffer = struct {
         if (pre_map) {
             const map = w.mapping.?;
             const fd = map.rpcmem_to_fd(base);
+            // STATIC (0) retains FastRPC's normal buffer translation and
+            // cache maintenance. Do not use delayed/no-map modes with
+            // pointer arguments, or force persistent maps on small PDs.
             if (fd < 0 or map.fastrpc_mmap(domain, fd, base, 0, len, 0) != 0) return error.RpcFailure;
             self.fd = fd;
         }
@@ -396,6 +415,7 @@ const Worker = struct {
     handle: u64 = 0,
     cache: Cache = .{},
     input: Buffer = .{},
+    initialized_input: usize = 0,
     output: Buffer = .{},
     sizes: Sizes = undefined,
     key: WeightKey = undefined,
@@ -472,6 +492,7 @@ const Worker = struct {
     }
 
     fn prepare(self: *Worker) Error!void {
+        if (self.input.bytes.len < self.sizes.input) self.initialized_input = 0;
         try self.input.grow(self, self.sizes.input);
         try self.output.grow(self, self.sizes.output);
         if (self.slot == null) self.slot = try self.cache.insert(self, self.key, self.sizes.weights);
@@ -578,8 +599,8 @@ pub const Backend = struct {
 
     /// Effective cDSP HVX worker count resolved from Config.threads once
     /// capabilities loaded: 1..4 for an open backend (scalar resolves to 1),
-    /// or 0 when no backend is open. The DSP clamps this further to the
-    /// number of 32-row tiles present in each request.
+    /// or 0 when no backend is open. The DSP may use fewer workers for
+    /// small products or underfilled 32-row tile grids.
     pub fn effectiveThreads(self: *const Backend) u8 {
         return if (self.worker) |w| w.effective_threads else 0;
     }
@@ -663,43 +684,8 @@ pub const Backend = struct {
         if (cancel) |token| try token.check();
         const mode = if (self.worker) |w| w.config.mode else Mode.hvx128;
         const sizes = try Sizes.checked(weights, input, output, shape, mode);
-        for (input) |x| if (!std.math.isFinite(x)) return error.NonFinite;
-        const key = WeightKey.init(weights, shape);
-        const cached = if (self.worker) |w| w.cache.find(key) else null;
-        if (cached == null) try validateScales(weights);
-        const w = self.worker orelse return error.Unavailable;
-        if (std.mem.alignForward(usize, sizes.weights, page) > w.config.cache_bytes) return error.UnsupportedShape;
-        const timeout = w.deadline(cancel);
-        w.key = key;
-        w.sizes = sizes;
-        w.slot = cached;
-        if (cached == null or w.input.bytes.len < sizes.input or w.output.bytes.len < sizes.output)
-            try self.submit(.prepare, timeout, cancel);
-        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, shape, mode);
-        @memcpy(w.input.bytes[0..sizes.input], std.mem.sliceAsBytes(input));
-        w.sequence +%= 1;
-        w.request = .{
-            .version = version,
-            .flags = @backingInt(mode),
-            .sequence = w.sequence,
-            .m = @intCast(shape.m),
-            .k = @intCast(shape.k),
-            .n = @intCast(shape.n),
-            .threads = w.effective_threads,
-        };
-        try self.submit(.invoke, timeout, cancel);
-        if (cancel) |token| try token.check();
-        const reply: *const Reply = @ptrCast(@alignCast(w.output.bytes.ptr));
-        if (reply.version != version or reply.sequence != w.sequence or reply.flags != @backingInt(mode) or reply.status > 2) {
-            self.abandon();
-            return error.InvalidReply;
-        }
-        if (reply.status == 1) return error.NonFinite;
-        if (reply.status == 2) return error.Unavailable;
-        const results = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(w.output.bytes[@sizeOf(Reply)..sizes.output])));
-        for (results) |value| if (!std.math.isFinite(value)) return error.NonFinite;
-        @memcpy(output, results);
-        if (cancel) |token| try token.check();
+        try validateFloats(input);
+        try self.product(weights, std.mem.sliceAsBytes(input), output, shape, sizes, @backingInt(mode), cancel);
     }
 
     pub fn matmulNativeCancelable(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
@@ -710,6 +696,10 @@ pub const Backend = struct {
         if (mode == .scalar or shape.n < 1 or shape.n > native_max_tokens) return error.UnsupportedShape;
         const sizes = try Sizes.checkedNative(weights, input, output, shape);
         try validateNativeScales(input);
+        try self.product(weights, input, output, shape, sizes, 2, cancel);
+    }
+
+    fn product(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, sizes: Sizes, flags: u32, cancel: ?*const workers.CancelToken) Error!void {
         const key = WeightKey.init(weights, shape);
         const cached = if (self.worker) |w| w.cache.find(key) else null;
         if (cached == null) try validateScales(weights);
@@ -721,12 +711,20 @@ pub const Backend = struct {
         w.slot = cached;
         if (cached == null or w.input.bytes.len < sizes.input or w.output.bytes.len < sizes.output)
             try self.submit(.prepare, timeout, cancel);
-        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, shape, mode);
-        @memcpy(w.input.bytes[0..sizes.input], input);
+        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, shape, w.config.mode);
+        // Q/K/V and paired FFN projections can share activations, but
+        // callers may recycle the same address for new values. Compare
+        // the actual validated bytes, never borrow a caller pointer or
+        // read uninitialized pages after a scratch allocation.
+        const dma_input = w.input.bytes[0..sizes.input];
+        if (w.initialized_input != sizes.input or !std.mem.eql(u8, dma_input, input)) {
+            @memcpy(dma_input, input);
+            w.initialized_input = sizes.input;
+        }
         w.sequence +%= 1;
         w.request = .{
             .version = version,
-            .flags = 2,
+            .flags = flags,
             .sequence = w.sequence,
             .m = @intCast(shape.m),
             .k = @intCast(shape.k),
@@ -736,14 +734,14 @@ pub const Backend = struct {
         try self.submit(.invoke, timeout, cancel);
         if (cancel) |token| try token.check();
         const reply: *const Reply = @ptrCast(@alignCast(w.output.bytes.ptr));
-        if (reply.version != version or reply.sequence != w.sequence or reply.flags != 2 or reply.status > 2) {
+        if (reply.version != version or reply.sequence != w.sequence or reply.flags != flags or reply.status > 2) {
             self.abandon();
             return error.InvalidReply;
         }
         if (reply.status == 1) return error.NonFinite;
         if (reply.status == 2) return error.Unavailable;
         const results = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(w.output.bytes[@sizeOf(Reply)..sizes.output])));
-        for (results) |value| if (!std.math.isFinite(value)) return error.NonFinite;
+        try validateFloats(results);
         @memcpy(output, results);
         if (cancel) |token| try token.check();
     }
@@ -946,32 +944,35 @@ test "Q8 thread resolution clamps auto, rejects over-cap and invalid counts" {
     try std.testing.expectError(error.InvalidShape, resolveThreads(255, .scalar, 4));
 }
 
-fn runThreadedShape(backend: *Backend, w: []const u8, shape: Shape, strict_out: []f32, native_out: []f32) !void {
-    var tokens: [native_max_tokens * 96]f32 = undefined;
-    const input = tokens[0 .. shape.n * shape.k];
-    for (input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
+const threaded_rows = 229;
+const threaded_max_k = 8224;
+const ThreadedInput = struct {
+    tokens: [native_max_tokens * threaded_max_k]f32,
+    blocks: [threaded_max_k / 32 * native_max_tokens * native_block_bytes]u8 align(4),
+};
+
+fn runThreadedShape(backend: *Backend, w: []const u8, shape: Shape, scratch: *ThreadedInput, strict_out: []f32, native_out: []f32) !void {
+    const input = scratch.tokens[0 .. shape.n * shape.k];
     // Each mode compares only against its single-thread counterpart. Use
     // the same fixture as [K,N] for strict and as [N,K] for native.
     try backend.matmul(w, input, strict_out, shape);
-    var blocks: [3 * native_max_tokens * native_block_bytes]u8 align(4) = undefined;
-    const native_input = blocks[0..try nativeInputBytes(shape.k, shape.n)];
+    const native_input = scratch.blocks[0..try nativeInputBytes(shape.k, shape.n)];
     try packNativeInput(input, shape.n, native_input);
     try backend.matmulNativeCancelable(w, native_input, native_out, shape, null);
 }
 
-fn checkThreadedParity(w: []const u8, k: usize, pre_map: bool) !void {
-    const m = 101;
-    const ns = [_]usize{ 1, 5, 16 };
-    var single_strict: [ns.len][m * 16]f32 = undefined;
-    var single_native: [ns.len][m * 16]f32 = undefined;
+fn checkThreadedParity(w: []const u8, k: usize, scratch: *ThreadedInput, pre_map: bool) !void {
+    const m = threaded_rows;
+    var single_strict: [native_max_tokens][m * native_max_tokens]f32 = undefined;
+    var single_native: [native_max_tokens][m * native_max_tokens]f32 = undefined;
     var backend = try Backend.open(.{ .pre_map = pre_map, .threads = 1 });
     errdefer backend.close() catch {};
     errdefer backend.clearWeights() catch {};
     try std.testing.expectEqual(@as(u8, 1), backend.effectiveThreads());
     const units = backend.capabilities().?.hvx128_units;
-    for (ns, 0..) |n, slot| {
+    for (1..native_max_tokens + 1) |n| {
         const shape: Shape = .{ .m = m, .k = k, .n = n };
-        try runThreadedShape(&backend, w, shape, single_strict[slot][0 .. m * n], single_native[slot][0 .. m * n]);
+        try runThreadedShape(&backend, w, shape, scratch, single_strict[n - 1][0 .. m * n], single_native[n - 1][0 .. m * n]);
     }
     try backend.clearWeights();
     try backend.close();
@@ -989,15 +990,15 @@ fn checkThreadedParity(w: []const u8, k: usize, pre_map: bool) !void {
         }
         backend = try Backend.open(config);
         try std.testing.expectEqual(threads, backend.effectiveThreads());
-        var multi_strict: [m * 16]f32 = undefined;
-        var multi_native: [m * 16]f32 = undefined;
-        for (ns, 0..) |n, slot| {
+        var multi_strict: [m * native_max_tokens]f32 = undefined;
+        var multi_native: [m * native_max_tokens]f32 = undefined;
+        for (1..native_max_tokens + 1) |n| {
             const shape: Shape = .{ .m = m, .k = k, .n = n };
             const strict = multi_strict[0 .. m * n];
             const native = multi_native[0 .. m * n];
-            try runThreadedShape(&backend, w, shape, strict, native);
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_strict[slot][0 .. m * n]), std.mem.sliceAsBytes(strict));
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_native[slot][0 .. m * n]), std.mem.sliceAsBytes(native));
+            try runThreadedShape(&backend, w, shape, scratch, strict, native);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_strict[n - 1][0 .. m * n]), std.mem.sliceAsBytes(strict));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_native[n - 1][0 .. m * n]), std.mem.sliceAsBytes(native));
         }
         try backend.clearWeights();
         try backend.close();
@@ -1008,13 +1009,90 @@ test "optional cDSP HVX threads=1 and threads=4 match bitwise on partial tiles" 
     if (!supported) return error.SkipZigTest;
     const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
     const pre_map = std.mem.eql(u8, mapping, "static");
-    var w: [101 * 3 * 34]u8 = undefined;
-    for (0..101 * 3) |b| {
+    const allocator = std.testing.allocator;
+    const scratch = try allocator.create(ThreadedInput);
+    defer allocator.destroy(scratch);
+    for (&scratch.tokens, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
+    const count = threaded_rows * (threaded_max_k / 32);
+    const w = try allocator.alloc(u8, count * Q8.block_bytes);
+    defer allocator.free(w);
+    for (0..count) |b| {
         const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
         std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
         for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
     }
-    for ([_]usize{ 64, 96 }) |k| {
-        try checkThreadedParity(w[0 .. 101 * (k / 32) * 34], k, pre_map);
+    // Eight tiles (five live rows in the last) × 256 or 257 K blocks
+    // meets the four-worker threshold even at N=1. Three workers split
+    // 3/3/2; N=16 straddles the correction capacity on the two K sizes.
+    for ([_]usize{ 8192, threaded_max_k }) |k| {
+        try checkThreadedParity(w[0 .. threaded_rows * (k / 32) * Q8.block_bytes], k, scratch, pre_map);
     }
+}
+
+fn checkNativeEdges(backend: *Backend, m: usize, blocks: usize, widths: []const usize) !void {
+    @setFloatMode(.strict);
+    const allocator = std.testing.allocator;
+    const weights = try allocator.alloc(u8, m * blocks * Q8.block_bytes);
+    defer allocator.free(weights);
+    const input = try allocator.alloc(u8, blocks * native_max_tokens * native_block_bytes);
+    defer allocator.free(input);
+    const output = try allocator.alloc(f32, m * native_max_tokens);
+    defer allocator.free(output);
+    for (0..m) |row| {
+        for (0..blocks) |b| {
+            const block = weights[(row * blocks + b) * Q8.block_bytes ..][0..Q8.block_bytes];
+            const scales = [_]u16{ 0x3555, 0xbc01, 0x2cab, 0x423e, 0xb8cd };
+            std.mem.writeInt(u16, block[0..2], scales[(row + b) % scales.len], .little);
+            for (0..32) |j| block[2 + j] = @truncate(128 + row * 17 + b * 29 + j * (13 + 2 * b) + j * j * 3);
+        }
+    }
+
+    errdefer backend.clearWeights() catch {};
+    for (widths, 0..) |n, pass| {
+        const x = input[0 .. blocks * n * native_block_bytes];
+        const y = output[0 .. m * n];
+        for (0..blocks) |b| {
+            for (0..n) |t| {
+                const block = x[(b * n + t) * native_block_bytes ..][0..native_block_bytes];
+                // Include -128 in both operands. On a repeated width change
+                // only the final block, reusing the same input address.
+                const delta = if (b + 1 == blocks) pass else 0;
+                for (0..32) |j| block[j] = @truncate(128 + b * 37 + t * 11 + j * (7 + 2 * t) + j * j * 5 + delta);
+                const scale = @as(f32, @floatFromInt(1 + (b * 17 + t * 11) % 29)) / 127.0;
+                std.mem.writeInt(u32, block[32..36], @bitCast(scale), .little);
+            }
+        }
+        try backend.matmulNativeCancelable(weights, x, y, .{ .m = m, .k = blocks * 32, .n = n }, null);
+        for (y, 0..) |value, i| {
+            var expected: f32 = 0;
+            for (0..blocks) |b| {
+                const w = weights[(i / n * blocks + b) * Q8.block_bytes ..][0..Q8.block_bytes];
+                const a = x[(b * n + i % n) * native_block_bytes ..][0..native_block_bytes];
+                var dot: i32 = 0;
+                for (0..32) |j| {
+                    const code: i8 = @bitCast(w[2 + j]);
+                    const activation: i8 = @bitCast(a[j]);
+                    dot += @as(i32, code) * activation;
+                }
+                const weight_scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, w[0..2], .little))));
+                const activation_scale: f32 = @bitCast(std.mem.readInt(u32, a[32..36], .little));
+                expected += @as(f32, @floatFromInt(dot)) * (weight_scale * activation_scale);
+            }
+            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(value)));
+        }
+    }
+    try backend.clearWeights();
+}
+
+test "optional cDSP native uneven worker ranges, reused RHS and oversized correction table" {
+    if (!supported) return error.SkipZigTest;
+    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
+    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
+    errdefer backend.close() catch {};
+    // 34 tiles x 65 blocks clears the four-worker threshold. The final
+    // range includes a partial tile, and decode has both 4- and 2-tile groups.
+    try checkNativeEdges(&backend, 1057, 65, &.{ 1, 8, 13, 16, 16 });
+    // One block over the K=8192 limit for the shared 16-token corrections.
+    try checkNativeEdges(&backend, 33, 257, &.{16});
+    try backend.close();
 }

@@ -33,9 +33,11 @@ typedef union {
  * consists of a 128-byte vector of binary32 scales and eight 128-byte
  * code vectors. Word j of vector 1+i/4 contains four consecutive signed
  * codes starting at K offset (i & ~3) for row j. Zero-pad partial tiles.
- * threads includes the RPC thread. HVX/native require 1..4 and use at most
- * one worker per 32-row tile; scalar ignores this field. The v4 request is
- * 28 bytes (not compatible with v3); the reply remains 16 bytes. */
+ * threads includes the RPC thread. HVX/native require 1..4; this is a
+ * ceiling, not a reservation. The DSP can use fewer workers for small
+ * products and never splits a 32-row tile. Scalar ignores this field.
+ * The v4 request is 28 bytes (not compatible with v3); the reply remains
+ * 16 bytes. */
 typedef struct {
     uint32_t version, flags, sequence, m, k, n, threads;
 } home_q8_request;

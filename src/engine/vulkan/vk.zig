@@ -13,6 +13,20 @@ pub const device_local = 1;
 pub const host_visible = 2;
 pub const host_coherent = 4;
 pub const host_cached = 8;
+pub const lazily_allocated = 0x10;
+pub const protected_memory = 0x20;
+pub const heap_device_local = 1;
+pub const transfer_src = 1;
+pub const transfer_dst = 2;
+pub const storage_usage = 0x20;
+pub const stage_compute = 0x800;
+pub const stage_transfer = 0x1000;
+pub const stage_host = 0x4000;
+pub const shader_read = 0x20;
+pub const shader_write = 0x40;
+pub const transfer_read = 0x800;
+pub const transfer_write = 0x1000;
+pub const host_read = 0x2000;
 
 pub const ApplicationInfo = extern struct {
     tag: u32 = 0,
@@ -100,12 +114,13 @@ pub const BufferInfo = extern struct {
     next: Ptr = null,
     flags: u32 = 0,
     size: u64,
-    usage: u32 = 0x20, // STORAGE_BUFFER_BIT
+    usage: u32 = storage_usage,
     sharing_mode: u32 = 0,
     family_count: u32 = 0,
     families: Ptr = null,
 };
 pub const MemoryRequirements = extern struct { size: u64, alignment: u64, memory_types: u32 };
+pub const BufferCopy = extern struct { src_offset: u64 = 0, dst_offset: u64 = 0, size: u64 };
 pub const ShaderInfo = extern struct {
     tag: u32 = 16,
     next: Ptr = null,
@@ -213,13 +228,14 @@ pub const BeginInfo = extern struct {
 pub const MemoryBarrier = extern struct {
     tag: u32 = 46,
     next: Ptr = null,
-    src_access: u32 = 0x40, // SHADER_WRITE_BIT
-    dst_access: u32 = 0x2000, // HOST_READ_BIT
+    src_access: u32 = shader_write,
+    dst_access: u32 = host_read,
 };
 
 comptime {
     if (@sizeOf(usize) == 8 and (@sizeOf(Properties) != 824 or @sizeOf(MemoryProperties) != 520 or
-        @sizeOf(PipelineInfo) != 96 or @sizeOf(Write) != 64 or @sizeOf(SubmitInfo) != 72))
+        @sizeOf(PipelineInfo) != 96 or @sizeOf(Write) != 64 or @sizeOf(SubmitInfo) != 72 or
+        @sizeOf(BufferCopy) != 24 or @sizeOf(MemoryBarrier) != 24))
         @compileError("invalid Vulkan LP64 ABI");
 }
 
@@ -267,6 +283,7 @@ pub const Api = struct {
     vkCmdBindDescriptorSets: *const fn (Handle, u32, Handle, u32, u32, *const Handle, u32, Ptr) callconv(.c) void,
     vkCmdPushConstants: *const fn (Handle, Handle, u32, u32, u32, *const anyopaque) callconv(.c) void,
     vkCmdDispatch: *const fn (Handle, u32, u32, u32) callconv(.c) void,
+    vkCmdCopyBuffer: *const fn (Handle, Handle, Handle, u32, *const BufferCopy) callconv(.c) void,
     vkCmdPipelineBarrier: *const fn (Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, Ptr, u32, Ptr) callconv(.c) void,
     vkCreateFence: Create(FenceInfo),
     vkDestroyFence: Destroy,

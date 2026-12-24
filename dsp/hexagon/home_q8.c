@@ -100,6 +100,16 @@ static int scalar(const home_q8_request *r, const uint8_t *w, const float *x, fl
 }
 
 #ifdef __hexagon__
+/* Fetch four complete 1152-byte blocks a chunk ahead. Never cross the
+ * current tile (in particular the end of a DMA mapping). The long L2FETCH
+ * descriptor is direction:stride:width:height, each field 16 bits. */
+static inline void prefetch_weights(const HVX_Vector *p, uint32_t b, uint32_t blocks) {
+    if (!(b & 3u) && b + 8 <= blocks) {
+        const uint64_t bytes = 4 * 9 * sizeof(HVX_Vector);
+        Q6_l2fetch_AP((void *)(p + 4 * 9), (bytes << 32) | (bytes << 16) | 1);
+    }
+}
+
 /* A vector lane owns one output row for the entire reduction. Never
  * accumulate in QFloat or horizontally reduce K: preserve the scalar
  * order including the rounding between the two multiplies and the add.
@@ -127,6 +137,7 @@ int hvx_tile(const home_q8_request *r, const HVX_Vector *tiles,
             uint32_t offset = col;
             for (uint32_t b = 0; b < blocks; ++b) {
                 const HVX_Vector *p = tiles + b * 9;
+                prefetch_weights(p, b, blocks);
                 HVX_Vector d = p[0];
                 if (!col) max_scale = Q6_Vw_vmax_VwVw(max_scale, Q6_V_vand_VV(d, Q6_V_vsplat_R(0x7fffffff)));
                 for (unsigned group = 1; group <= 8; ++group) {
@@ -171,53 +182,256 @@ int hvx(const home_q8_request *r, const void *tiles, const float *x, float *y,
     return hvx_tile(r, tiles, x, y, 4, row_begin, row_end);
 }
 
-/* Model-native integer dot: one signed int32 dot of 32 codes per row lane,
- * then dotf * (weight scale * activation scale), accumulated in ascending
- * block order. One noinline specialist per token count keeps sum[N] in
- * HVX registers; the token and group loops are fully unrolled. */
-#define DEFINE_HVX_NATIVE(N)                                                   \
-static __attribute__((noinline))                                               \
-int hvx_native_##N(const home_q8_request *r, const HVX_Vector *tiles,         \
-                   const uint8_t *a, float *y, uint32_t row_begin,            \
-                   uint32_t row_end) {                                        \
-    const uint32_t blocks = r->k >> 5;                                        \
-    tiles += (size_t)(row_begin >> 5) * blocks * 9;                           \
-    for (uint32_t row = row_begin; row < row_end; row += 32, tiles += blocks * 9) { \
-        const unsigned rows = r->m - row < 32 ? r->m - row : 32;              \
-        HVX_Vector sum[N];                                                    \
-        _Pragma("clang loop unroll(full)")                                    \
-        for (unsigned t = 0; t < (unsigned)N; ++t) sum[t] = Q6_V_vzero();     \
-        for (uint32_t b = 0; b < blocks; ++b) {                               \
-            const HVX_Vector *p = tiles + b * 9;                              \
-            _Pragma("clang loop unroll(full)")                                \
-            for (unsigned t = 0; t < (unsigned)N; ++t) {                      \
-                const uint8_t *ab = a + ((size_t)b * (unsigned)N + t) * HOME_Q8_NATIVE_BLOCK_BYTES; \
-                HVX_Vector acc = Q6_Vw_vrmpy_VbVb(p[1], Q6_V_vsplat_R(*(const int *)ab)); \
-                _Pragma("clang loop unroll(full)")                            \
-                for (unsigned g = 1; g < 8; ++g) {                            \
-                    acc = Q6_Vw_vrmpyacc_VwVbVb(acc, p[1 + g],               \
-                        Q6_V_vsplat_R(*(const int *)(ab + 4 * g)));          \
-                }                                                             \
-                HVX_Vector dotf = Q6_Vsf_equals_Vw(acc);                       \
-                HVX_Vector factor = Q6_Vsf_vmpy_VsfVsf(                       \
-                    p[0], broadcast(*(const float *)(ab + 32)));              \
-                sum[t] = Q6_Vsf_vadd_VsfVsf(sum[t],                            \
-                    Q6_Vsf_vmpy_VsfVsf(dotf, factor));                        \
-            }                                                                  \
-        }                                                                      \
-        _Pragma("clang loop unroll(full)")                                     \
-        for (unsigned t = 0; t < (unsigned)N; ++t) {                           \
-            union { HVX_Vector vec; float lane[32]; } result = { .vec = sum[t] }; \
-            for (unsigned i = 0; i < rows; ++i)                                \
-                if (!__builtin_isfinite(result.lane[i])) return HOME_Q8_NONFINITE; \
-            for (unsigned i = 0; i < rows; ++i)                                \
-                y[(row + i) * r->n + t] = result.lane[i];                       \
-        }                                                                      \
-    }                                                                          \
-    return HOME_Q8_OK;                                                         \
+/* Read activation words at the wire's 4-byte alignment, including the
+ * scale's raw binary32 bits. No 8-byte load at an odd block address. */
+typedef int native_word __attribute__((may_alias));
+enum { NATIVE_WORDS = HOME_Q8_NATIVE_BLOCK_BYTES / sizeof(native_word) };
+
+/* HVX's vector-by-scalar byte dot takes unsigned weights and signed RHS.
+ * Flipping bit 7 adds 128 to each signed weight. Subtract 128*sum(a)
+ * exactly once per dot, before conversion to float. The two scalar
+ * vrmpybsu lanes each accumulate 16 products, well within int32.
+ *
+ * Amortize these corrections across all rows and workers, under pool_busy.
+ * 16 KiB covers K<=8192 at N=16. Larger RHSs still use the signed HVX
+ * vector-by-vector kernel, not extra scratch or a different wire format. */
+#define BIAS_CAPACITY 4096u
+static int native_bias[BIAS_CAPACITY] __attribute__((aligned(128)));
+
+static inline int use_bias(const home_q8_request *r) {
+    return r->flags == HOME_Q8_NATIVE && r->n >= 4 &&
+           (r->k >> 5) * r->n <= BIAS_CAPACITY;
 }
 
-DEFINE_HVX_NATIVE(1)
+static void prepare_bias(const native_word *a, uint32_t count) {
+    const long long bias = (long long)0x8080808080808080ull;
+    for (uint32_t i = 0; i < count; ++i, a += NATIVE_WORDS) {
+        long long pair = Q6_P_vrmpybsu_PP(Q6_P_combine_RR(a[1], a[0]), bias);
+#pragma clang loop unroll(full)
+        for (unsigned g = 2; g < 8; g += 2)
+            pair = Q6_P_vrmpybsuacc_PP(pair, Q6_P_combine_RR(a[g + 1], a[g]), bias);
+        native_bias[i] = -(int)pair - (int)(pair >> 32);
+    }
+}
+
+static inline __attribute__((always_inline))
+HVX_Vector accumulate(HVX_Vector sum, HVX_Vector dot, HVX_Vector d, HVX_Vector scale) {
+    HVX_Vector factor = Q6_Vsf_vmpy_VsfVsf(d, scale);
+    return Q6_Vsf_vadd_VsfVsf(sum, Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), factor));
+}
+
+static inline __attribute__((always_inline))
+void native_block(HVX_Vector *sum, const HVX_Vector *p, const native_word *a,
+                  unsigned n, const int *bias) {
+    if (!bias) {
+#pragma clang loop unroll(full)
+        for (unsigned t = 0; t < n; ++t) {
+            const native_word *ab = a + t * NATIVE_WORDS;
+            HVX_Vector dot = Q6_Vw_vrmpy_VbVb(p[1], Q6_V_vsplat_R(ab[0]));
+#pragma clang loop unroll(full)
+            for (unsigned g = 1; g < 8; ++g)
+                dot = Q6_Vw_vrmpyacc_VwVbVb(dot, p[1 + g], Q6_V_vsplat_R(ab[g]));
+            sum[t] = accumulate(sum[t], dot, p[0], Q6_V_vsplat_R(ab[8]));
+        }
+        return;
+    }
+
+    /* Hold the eight converted weight vectors across tokens. Interleave
+     * two independent chains, not N partial dots on top of N float sums. */
+    HVX_Vector w[8];
+#pragma clang loop unroll(full)
+    for (unsigned g = 0; g < 8; ++g)
+        w[g] = Q6_V_vxor_VV(p[1 + g], Q6_V_vsplat_R((int)0x80808080u));
+#pragma clang loop unroll(full)
+    for (unsigned t = 0; t < n; t += 2) {
+        const native_word *ab = a + t * NATIVE_WORDS;
+        HVX_Vector first = Q6_V_vsplat_R(bias[t]);
+        HVX_Vector second;
+        if (t + 1 < n) second = Q6_V_vsplat_R(bias[t + 1]);
+#pragma clang loop unroll(full)
+        for (unsigned g = 0; g < 8; ++g) {
+            first = Q6_Vw_vrmpyacc_VwVubRb(first, w[g], ab[g]);
+            if (t + 1 < n)
+                second = Q6_Vw_vrmpyacc_VwVubRb(second, w[g], ab[NATIVE_WORDS + g]);
+        }
+        sum[t] = accumulate(sum[t], first, p[0], Q6_V_vsplat_R(ab[8]));
+        if (t + 1 < n)
+            sum[t + 1] = accumulate(sum[t + 1], second, p[0],
+                                    Q6_V_vsplat_R(ab[NATIVE_WORDS + 8]));
+    }
+}
+
+/* Reduce absolute bit patterns vertically, then check one vector per
+ * range. No scalar lane extraction in full power-of-two output tiles. */
+static inline HVX_Vector max_magnitude(HVX_Vector maximum, HVX_Vector v) {
+    return Q6_Vw_vmax_VwVw(maximum, Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7fffffff)));
+}
+
+static inline int finite_status(HVX_Vector maximum) {
+    union { HVX_Vector vec; uint32_t bits[32]; } magnitude = { .vec = maximum };
+    for (unsigned i = 0; i < 32; ++i)
+        if (magnitude.bits[i] >= 0x7f800000u) return HOME_Q8_NONFINITE;
+    return HOME_Q8_OK;
+}
+
+static inline __attribute__((always_inline))
+int store_native(float *y, HVX_Vector *sum, unsigned n, unsigned rows, HVX_Vector *maximum) {
+    if (rows == 32 && !(n & (n - 1))) {
+        /* Interleave columns into 2-, 4-, 8-, then 16-word rows. Keeping
+         * each lo/hi pair in its source slots bit-reverses vector order. */
+#pragma clang loop unroll(full)
+        for (unsigned step = 1; step < n; step <<= 1) {
+#pragma clang loop unroll(full)
+            for (unsigned i = 0; i < n; ++i) {
+                if (i & step) continue;
+                HVX_VectorPair pair = Q6_W_vshuff_VVR(sum[i + step], sum[i], -(int)(4 * step));
+                sum[i] = Q6_V_lo_W(pair);
+                sum[i + step] = Q6_V_hi_W(pair);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned dest = 0;
+#pragma clang loop unroll(full)
+            for (unsigned bit = 1; bit < n; bit <<= 1) dest = 2 * dest + !!(i & bit);
+            *maximum = max_magnitude(*maximum, sum[i]);
+            /* The reply header precedes Y; only 4-byte alignment is guaranteed. */
+            *(HVX_UVector *)(y + 32 * dest) = sum[i];
+        }
+    } else {
+#pragma clang loop unroll(full)
+        for (unsigned t = 0; t < n; ++t) {
+            union { HVX_Vector vec; float lane[32]; } result = { .vec = sum[t] };
+            for (unsigned i = 0; i < rows; ++i) {
+                if (!__builtin_isfinite(result.lane[i])) return HOME_Q8_NONFINITE;
+                y[i * n + t] = result.lane[i];
+            }
+        }
+    }
+    return HOME_Q8_OK;
+}
+
+/* Decode four full row tiles in parallel, sharing all nine RHS loads and
+ * broadcasts. Issue one stream's lookahead per iteration instead of
+ * replacing an outstanding L2FETCH immediately with another one. */
+static inline __attribute__((always_inline))
+HVX_Vector decode_tiles(const HVX_Vector *tiles, const native_word *a, float *y,
+                        uint32_t blocks, unsigned count, HVX_Vector maximum) {
+    const uint32_t stride = blocks * 9;
+    HVX_Vector sum[4];
+#pragma clang loop unroll(full)
+    for (unsigned j = 0; j < count; ++j) sum[j] = Q6_V_vzero();
+    for (uint32_t b = 0; b < blocks; ++b, a += NATIVE_WORDS) {
+        const unsigned stream = b & 3u;
+        const uint32_t chunk = b - stream;
+        if (stream < count)
+            prefetch_weights(tiles + stream * stride + 9 * chunk, chunk, blocks);
+
+        const HVX_Vector *p = tiles + 9 * b;
+        HVX_Vector dot[4];
+        HVX_Vector v = Q6_V_vsplat_R(a[0]);
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < count; ++j)
+            dot[j] = Q6_Vw_vrmpy_VbVb(p[j * stride + 1], v);
+#pragma clang loop unroll(full)
+        for (unsigned g = 1; g < 8; ++g) {
+            v = Q6_V_vsplat_R(a[g]);
+#pragma clang loop unroll(full)
+            for (unsigned j = 0; j < count; ++j)
+                dot[j] = Q6_Vw_vrmpyacc_VwVbVb(dot[j], p[j * stride + 1 + g], v);
+        }
+        HVX_Vector scale = Q6_V_vsplat_R(a[8]);
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < count; ++j)
+            sum[j] = accumulate(sum[j], dot[j], p[j * stride], scale);
+    }
+#pragma clang loop unroll(full)
+    for (unsigned j = 0; j < count; ++j) {
+        maximum = max_magnitude(maximum, sum[j]);
+        *(HVX_UVector *)(y + 32 * j) = sum[j];
+    }
+    return maximum;
+}
+
+static __attribute__((noinline))
+int hvx_native_1(const home_q8_request *r, const HVX_Vector *tiles,
+                 const uint8_t *input, float *y, uint32_t row, uint32_t end) {
+    const uint32_t blocks = r->k >> 5, stride = blocks * 9;
+    tiles += (size_t)(row >> 5) * stride;
+    HVX_Vector maximum = Q6_V_vzero();
+    for (; end - row >= 128; row += 128, tiles += 4 * stride)
+        maximum = decode_tiles(tiles, (const native_word *)input, y + row, blocks, 4, maximum);
+    if (end - row >= 64) {
+        maximum = decode_tiles(tiles, (const native_word *)input, y + row, blocks, 2, maximum);
+        row += 64;
+        tiles += 2 * stride;
+    }
+    for (; row < end; row += 32, tiles += stride) {
+        HVX_Vector sum = Q6_V_vzero();
+        const native_word *a = (const native_word *)input;
+        for (uint32_t b = 0; b < blocks; ++b, a += NATIVE_WORDS) {
+            const HVX_Vector *p = tiles + 9 * b;
+            prefetch_weights(p, b, blocks);
+            native_block(&sum, p, a, 1, 0);
+        }
+        unsigned rows = end - row < 32 ? end - row : 32;
+        if (store_native(y + row, &sum, 1, rows, &maximum)) return HOME_Q8_NONFINITE;
+    }
+    return finite_status(maximum);
+}
+
+/* The block loop remains ordered, including the final odd K block. */
+static inline __attribute__((always_inline))
+void native_columns(HVX_Vector *sum, const HVX_Vector *tiles, const native_word *a,
+                    const int *bias, uint32_t blocks, unsigned stride, unsigned width) {
+#pragma clang loop unroll(full)
+    for (unsigned t = 0; t < width; ++t) sum[t] = Q6_V_vzero();
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const HVX_Vector *p = tiles + b * 9;
+        prefetch_weights(p, b, blocks);
+        native_block(sum, p, a + b * stride * NATIVE_WORDS, width,
+                     bias ? bias + b * stride : 0);
+    }
+}
+
+static inline __attribute__((always_inline))
+void native_tile(HVX_Vector *sum, const HVX_Vector *tiles, const native_word *a,
+                 const int *bias, uint32_t blocks, unsigned n) {
+    if (n <= 10) {
+        native_columns(sum, tiles, a, bias, blocks, n, n);
+        return;
+    }
+    /* N=11..16 used to spill live sums inside every K iteration. Revisit
+     * the same 32-row weight tile while warm, parking eight completed
+     * columns just once outside the second reduction. */
+    volatile HVX_Vector first[8];
+    native_columns(sum, tiles, a, bias, blocks, n, 8);
+#pragma clang loop unroll(full)
+    for (unsigned t = 0; t < 8; ++t) first[t] = sum[t];
+    native_columns(sum + 8, tiles, a + 8 * NATIVE_WORDS, bias ? bias + 8 : 0,
+                   blocks, n, n - 8);
+#pragma clang loop unroll(full)
+    for (unsigned t = 0; t < 8; ++t) sum[t] = first[t];
+}
+
+#define DEFINE_HVX_NATIVE(N)                                                  \
+static __attribute__((noinline))                                              \
+int hvx_native_##N(const home_q8_request *r, const HVX_Vector *tiles,          \
+                   const uint8_t *input, float *y, uint32_t row, uint32_t end) { \
+    const uint32_t blocks = r->k >> 5;                                       \
+    const int *bias = use_bias(r) ? native_bias : 0;                        \
+    tiles += (size_t)(row >> 5) * blocks * 9;                                \
+    HVX_Vector maximum = Q6_V_vzero();                                       \
+    for (; row < end; row += 32, tiles += blocks * 9) {                      \
+        const unsigned rows = end - row < 32 ? end - row : 32;              \
+        HVX_Vector sum[N];                                                   \
+        native_tile(sum, tiles, (const native_word *)input, bias, blocks, N); \
+        if (store_native(y + row * (N), sum, N, rows, &maximum))            \
+            return HOME_Q8_NONFINITE;                                        \
+    }                                                                        \
+    return finite_status(maximum);                                           \
+}
+
 DEFINE_HVX_NATIVE(2)
 DEFINE_HVX_NATIVE(3)
 DEFINE_HVX_NATIVE(4)
@@ -263,7 +477,7 @@ int hvx_native(const home_q8_request *r, const void *tiles, const uint8_t *a, fl
 #define HELPER_COUNT (HOME_Q8_MAX_THREADS - 1u)
 #define STACK_WORDS ((32u * 1024u) / sizeof(uint64_t))
 
-typedef struct {
+typedef struct __attribute__((aligned(128))) {
     uint32_t row_begin, row_end;
     volatile int status, fatal, done;
 } home_q8_worker;
@@ -284,9 +498,9 @@ static inline void memory_barrier(void) {
     __asm__ __volatile__("barrier" ::: "memory");
 }
 
-/* The host serializes products. Also guard the static stacks against a
- * second RPC entry in the same PD. Attempt one atomic exchange with 1:
- * either contention or a lost reservation fails closed, without spinning.
+/* The host serializes products. Guard the static stacks and correction
+ * scratch against a second RPC entry in the same PD. Attempt one atomic
+ * exchange with 1: contention or a lost reservation fails without spinning.
  * A store of 1 over 1 cannot undo a concurrent release (it breaks the
  * reservation). Materialize the store predicate before leaving the asm. */
 static int claim_pool(void) {
@@ -358,12 +572,21 @@ static void init_worker_attr(qurt_thread_attr_t *attr, unsigned index) {
     attr->stack_addr = worker_stacks[index];
 }
 
-/* Internal boundary i is floor(i * tiles / workers). Adjacent ranges
- * share that boundary, and tiles >= workers makes every range nonempty.
- * The product fits in 32 bits (m <= HOME_Q8_MAX_FLOATS). For thirds use
- * ceil(2^33 / 3), exact for uint32_t, without a runtime division helper. */
-static uint32_t tile_boundary(uint32_t tiles, unsigned workers, unsigned i) {
-    const uint32_t n = i * tiles;
+/* Keep the RPC thread alone for underfilled grids. On Ventuno spawning
+ * three helpers lost to one thread at 8 tiles x 64 blocks for both decode
+ * and eight-token prefill. Budget 512 blocks (576 KiB) per native worker,
+ * halving that for wider batches. Strict does much more work per block. */
+static unsigned worker_count(const home_q8_request *r, uint32_t tiles) {
+    if (r->threads == 1 || tiles < r->threads) return 1;
+    const uint32_t blocks = tiles * (r->k >> 5);
+    unsigned work = blocks >> (r->flags == HOME_Q8_HVX128 ? 5 : r->n > 8 ? 8 : 9);
+    if (work < 2) return 1;
+    return work < r->threads ? work : r->threads;
+}
+
+/* floor(tiles / workers), with exact integer division by three and no
+ * runtime division helper in the freestanding image. */
+static uint32_t tiles_per_worker(uint32_t n, unsigned workers) {
     if (workers == 2) return n >> 1;
     if (workers == 3) return (uint32_t)(((uint64_t)n * 0xaaaaaaabu) >> 33);
     return n >> 2;
@@ -372,7 +595,6 @@ static uint32_t tile_boundary(uint32_t tiles, unsigned workers, unsigned i) {
 static int hvx_parallel(const home_q8_request *r, const void *tiles,
                         const void *input, float *y, uint32_t tile_count,
                         unsigned workers, int *status_out) {
-    if (!claim_pool()) return INVALID;
     snapshot_request(&pool.request, r);
     pool.tiles = tiles;
     pool.input = input;
@@ -383,16 +605,22 @@ static int hvx_parallel(const home_q8_request *r, const void *tiles,
     uint32_t begin = 0;
     int fatal = 0;
     int status = HOME_Q8_UNAVAILABLE;
+    /* Give extra tiles to the earliest starters, not the RPC thread
+     * which only starts computing after all the creates have returned. */
+    const uint32_t each = tiles_per_worker(tile_count, workers);
+    const uint32_t extra = tile_count - each * workers;
     for (unsigned i = 0; i + 1 < workers; ++i) {
         home_q8_worker *w = &pool.workers[i];
         w->row_begin = begin;
-        begin = tile_boundary(tile_count, workers, i + 1) << 5;
+        begin += (each + (i < extra)) << 5;
         w->row_end = begin;
         w->done = 0;
-        memory_barrier();
+    }
+    memory_barrier();
+    for (unsigned i = 0; i + 1 < workers; ++i) {
         qurt_thread_attr_t attr;
         init_worker_attr(&attr, i);
-        if (qurt_thread_create(&tids[i], &attr, worker_main, w) != 0) {
+        if (qurt_thread_create(&tids[i], &attr, worker_main, &pool.workers[i]) != 0) {
             fatal = 1;
             break;
         }
@@ -427,18 +655,40 @@ static int hvx_parallel(const home_q8_request *r, const void *tiles,
         /* Remove any spilled DMA addresses without emitting memset or
          * using HVX on the now-unlocked RPC thread. */
         volatile uint64_t *stack = worker_stacks[i];
+#pragma clang loop unroll_count(8)
         for (size_t j = 0; j < STACK_WORDS; ++j) stack[j] = 0;
     }
     pool.tiles = 0;
     pool.input = 0;
     pool.output = 0;
-    if (poisoned) pool_poisoned = 1;
-    memory_barrier();
-    if (poisoned) return INVALID; /* Never release the quarantined stacks. */
-    pool_busy = 0;
+    if (poisoned) {
+        pool_poisoned = 1;
+        return INVALID;
+    }
     if (fatal) return INVALID;
     *status_out = status;
     return 0;
+}
+
+/* A v4 handle has no per-session lifetime or guaranteed shutdown handshake.
+ * Only create/join are verified here, not a blocking QuRT wake primitive.
+ * Don't leave spinning helpers or code executing across skeleton unload. */
+static int dispatch(const home_q8_request *r, const void *tiles,
+                    const void *input, float *y, int *status) {
+    if (!claim_pool()) return INVALID;
+    const uint32_t tile_count = (r->m + 31u) >> 5;
+    const unsigned workers = worker_count(r, tile_count);
+    const uint32_t count = use_bias(r) ? (r->k >> 5) * r->n : 0;
+    if (count) prepare_bias(input, count);
+    const int rc = workers == 1
+        ? run_range(r, tiles, input, y, 0, r->m, status)
+        : hvx_parallel(r, tiles, input, y, tile_count, workers, status);
+    /* All helpers have terminated, including on an anomalous join. */
+    volatile int *scratch = native_bias;
+    for (uint32_t i = 0; i < count; ++i) scratch[i] = 0;
+    memory_barrier();
+    if (!pool_poisoned) pool_busy = 0;
+    return rc;
 }
 #endif
 
@@ -480,13 +730,10 @@ static int product(remote_arg *a) {
     reply->sequence = req->sequence;
     reply->status = HOME_Q8_NONFINITE;
     if (req->flags == HOME_Q8_NATIVE) {
-        for (uint32_t b = 0; b < (req->k >> 5); ++b) {
-            for (uint32_t t = 0; t < req->n; ++t) {
-                const uint8_t *block = native_input +
-                    ((size_t)b * req->n + t) * HOME_Q8_NATIVE_BLOCK_BYTES;
-                if (!__builtin_isfinite(read_f32_le(block + 32))) return 0;
-            }
-        }
+        const uint32_t count = (req->k >> 5) * req->n;
+        for (uint32_t i = 0; i < count; ++i)
+            if (!__builtin_isfinite(read_f32_le(native_input + i * HOME_Q8_NATIVE_BLOCK_BYTES + 32)))
+                return 0;
     } else {
         for (uint32_t i = 0; i < inputs; ++i) if (!__builtin_isfinite(x[i])) return 0;
     }
@@ -498,13 +745,8 @@ static int product(remote_arg *a) {
     } else {
         reply->status = HOME_Q8_UNAVAILABLE;
 #ifdef __hexagon__
-        const uint32_t tile_count = (req->m + 31u) >> 5;
-        const unsigned workers = req->threads < tile_count ? req->threads : tile_count;
         int status;
-        const int rc = workers <= 1
-            ? run_range(req, w, native_input, y, 0, req->m, &status)
-            : hvx_parallel(req, w, native_input, y, tile_count, workers, &status);
-        if (rc != 0) return INVALID;
+        if (dispatch(req, w, native_input, y, &status) != 0) return INVALID;
         reply->status = status;
 #endif
     }
