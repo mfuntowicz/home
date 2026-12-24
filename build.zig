@@ -770,6 +770,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const dnsd_main_imports = [_]DnsdImport{
+        .{ .name = "home_io", .module = home_io },
         .{ .name = "server", .module = dnsd_server },
         .{ .name = "upstream", .module = dnsd_upstream },
         .{ .name = "routes", .module = dnsd_routes },

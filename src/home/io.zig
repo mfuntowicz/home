@@ -11,7 +11,7 @@ const linux = std.os.linux;
 const posix = std.posix;
 const IoUring = linux.IoUring;
 
-pub const OpKind = enum { read, write, accept, connect };
+pub const OpKind = enum { read, write, accept, connect, recvfrom };
 pub const op_count = @typeInfo(OpKind).@"enum".field_names.len;
 
 pub const Priority = enum { normal, control };
@@ -53,6 +53,7 @@ pub const Probe = struct {
     entries_requested: u16 = 0,
     entries_granted: u16 = 0,
     features: u32 = 0,
+    setup_flags: u32 = 0,
     supported_opcodes: u16 = 0,
     cancel_actual_supported: bool = false,
     ops: [op_count]OpSupport = @splat(.{}),
@@ -118,6 +119,11 @@ pub const Request = struct {
     op: OpKind,
     fd: posix.fd_t,
     buffer: []u8 = &.{},
+    /// Keep the buffer stable until final completion, including after cancel.
+    /// recvfrom always borrows; read and write otherwise retain staged copies.
+    borrow_buffer: bool = false,
+    /// Caller identifier returned unchanged even when a slot is reused.
+    tag: usize = 0,
     offset: ?u64 = null,
     deadline_mono_ms: ?u64 = null,
     addr: []const u8 = &.{},
@@ -153,6 +159,11 @@ pub const Completion = struct {
     slot: Slot,
     op: OpKind,
     result: Result,
+    tag: usize = 0,
+    /// For recvfrom, result.ok is the full datagram length (MSG_TRUNC).
+    /// Only peer[0..peer_len] and the bytes that fit in the buffer are valid.
+    peer: [128]u8 align(8) = undefined,
+    peer_len: linux.socklen_t = 0,
 };
 
 pub const SubmitError = error{
@@ -171,6 +182,7 @@ pub const PollError = error{Unexpected};
 pub const TestCompletion = union(enum) {
     ok: usize,
     data: []const u8,
+    datagram: struct { data: []const u8, peer: []const u8 },
     fd: posix.fd_t,
     cancelled,
     err: IoError,
@@ -199,15 +211,34 @@ const SlotEntry = struct {
     priority: Priority = .normal,
     backend: BackendKind = .fallback,
     buffer: []u8 = &.{},
+    owns_buffer: bool = false,
+    tag: usize = 0,
     user_buffer: []u8 = &.{},
     offset: ?u64 = null,
     deadline_ms: ?u64 = null,
     addr: [128]u8 align(8) = undefined,
     addr_len: linux.socklen_t = 0,
+    iov: posix.iovec = undefined,
+    msg: linux.msghdr = undefined,
     cancel_reason: ?CancelReason = null,
     cancel_sqe_sent: bool = false,
     connect_state: ConnectState = .not_attempted,
     orig_flags: ?u32 = null,
+
+    // Both the header and its pointees must survive submission and cancellation.
+    fn recvMsg(self: *SlotEntry) *linux.msghdr {
+        self.iov = .{ .base = self.buffer.ptr, .len = self.buffer.len };
+        self.msg = .{
+            .name = @ptrCast(&self.addr),
+            .namelen = self.addr.len,
+            .iov = @ptrCast(&self.iov),
+            .iovlen = 1,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        return &self.msg;
+    }
 };
 
 const TestState = struct {
@@ -226,6 +257,7 @@ const RING_POLL_SENTINEL: u32 = std.math.maxInt(u32);
 var probe_socket_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
 var probe_buf: [4]u8 = undefined;
 var probe_addr: linux.sockaddr.un = undefined;
+var probe_recv: SlotEntry = .{};
 
 fn nextGeneration(generation: u32) u32 {
     const next = (generation +% 1) & 0x7fff_ffff;
@@ -294,6 +326,7 @@ fn opcodeFor(op: OpKind) linux.IORING_OP {
         .write => .WRITE,
         .accept => .ACCEPT,
         .connect => .CONNECT,
+        .recvfrom => .RECVMSG,
     };
 }
 
@@ -306,6 +339,54 @@ fn rawPoll(fds: []linux.pollfd, timeout_ms: i32) enum { ready, timeout, interrup
             else => return .timeout,
         }
     }
+}
+
+const RingWait = enum { ready, timeout, interrupted, failed };
+
+/// Wait for the io_uring ring without polling its fd. With
+/// IORING_SETUP_DEFER_TASKRUN, kernel task work and CQEs are only processed
+/// through io_uring_enter(), so polling the ring descriptor is not a valid
+/// readiness mechanism. EXT_ARG supplies the bounded relative timeout.
+fn ringWaitEvent(ring: *IoUring, timeout_ms: i32) RingWait {
+    if (timeout_ms < 0) {
+        _ = ring.enter(0, 1, linux.IORING_ENTER_GETEVENTS) catch |err| switch (err) {
+            error.SignalInterrupt => return .interrupted,
+            else => return .failed,
+        };
+        return .ready;
+    }
+    if (timeout_ms == 0) {
+        _ = ring.enter(0, 0, linux.IORING_ENTER_GETEVENTS) catch |err| switch (err) {
+            error.SignalInterrupt => return .interrupted,
+            else => return .failed,
+        };
+        return .ready;
+    }
+    var ts = linux.kernel_timespec{
+        .sec = @divTrunc(timeout_ms, 1000),
+        .nsec = @as(i64, @rem(timeout_ms, 1000)) * 1_000_000,
+    };
+    var arg = linux.io_uring_getevents_arg{
+        .sigmask = 0,
+        .sigmask_sz = 0,
+        .pad = 0,
+        .ts = @intFromPtr(&ts),
+    };
+    const res = linux.syscall6(
+        .io_uring_enter,
+        @as(u32, @bitCast(ring.fd)),
+        0,
+        1,
+        linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG,
+        @intFromPtr(&arg),
+        @sizeOf(linux.io_uring_getevents_arg),
+    );
+    return switch (linux.errno(res)) {
+        .SUCCESS => .ready,
+        .TIME => .timeout,
+        .INTR => .interrupted,
+        else => .failed,
+    };
 }
 
 fn setNonblocking(fd: posix.fd_t) ?u32 {
@@ -387,8 +468,21 @@ pub const IoService = struct {
         self.probe_info.ring_attempted = true;
         const entries = nextPowerOfTwo(config.max_inflight);
         self.probe_info.entries_requested = entries;
-        var ring = IoUring.init(entries, 0) catch |err| {
-            const reason: FallbackReason = switch (err) {
+        const preferred_setup = linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN;
+        var ring = IoUring.init(entries, preferred_setup) catch |preferred_err| blk: {
+            if (preferred_err == error.ArgumentsInvalid or preferred_err == error.SystemOutdated) {
+                break :blk IoUring.init(entries, 0) catch |err| {
+                    const reason: FallbackReason = switch (err) {
+                        error.PermissionDenied => .ring_denied,
+                        error.SystemOutdated => .kernel_unsupported,
+                        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => .ring_unavailable,
+                        else => .ring_unavailable,
+                    };
+                    self.useFallbackAll(reason);
+                    return self;
+                };
+            }
+            const reason: FallbackReason = switch (preferred_err) {
                 error.PermissionDenied => .ring_denied,
                 error.SystemOutdated => .kernel_unsupported,
                 error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => .ring_unavailable,
@@ -398,6 +492,7 @@ pub const IoService = struct {
             return self;
         };
         errdefer ring.deinit();
+        self.probe_info.setup_flags = ring.flags;
 
         var probe_struct: linux.io_uring_probe = std.mem.zeroes(linux.io_uring_probe);
         const register_rc = linux.io_uring_register(ring.fd, .REGISTER_PROBE, &probe_struct, probe_struct.ops.len);
@@ -415,7 +510,7 @@ pub const IoService = struct {
 
         var supported_opcodes: u16 = 0;
         for (0..self.probe_info.ops.len) |index| {
-            const op: OpKind = @enumFromInt(index);
+            const op: OpKind = @fromBackingInt(@intCast(index));
             const opcode = opcodeFor(op);
             const opcode_supported = probe_struct.is_supported(opcode);
             self.probe_info.ops[index].opcode_supported = opcode_supported;
@@ -439,8 +534,8 @@ pub const IoService = struct {
             return self;
         }
 
-        const read_opcode = self.probe_info.ops[@intFromEnum(OpKind.read)].opcode_supported;
-        const write_opcode = self.probe_info.ops[@intFromEnum(OpKind.write)].opcode_supported;
+        const read_opcode = self.probe_info.ops[@backingInt(OpKind.read)].opcode_supported;
+        const write_opcode = self.probe_info.ops[@backingInt(OpKind.write)].opcode_supported;
         if (!read_opcode or !write_opcode) {
             ring.deinit();
             self.useFallbackAll(.opcode_unsupported);
@@ -449,8 +544,9 @@ pub const IoService = struct {
 
         var read_actual = true;
         var write_actual = true;
-        var accept_actual = self.probe_info.ops[@intFromEnum(OpKind.accept)].opcode_supported;
-        var connect_actual = self.probe_info.ops[@intFromEnum(OpKind.connect)].opcode_supported;
+        var accept_actual = self.probe_info.ops[@backingInt(OpKind.accept)].opcode_supported;
+        var connect_actual = self.probe_info.ops[@backingInt(OpKind.connect)].opcode_supported;
+        var recvfrom_actual = self.probe_info.ops[@backingInt(OpKind.recvfrom)].opcode_supported;
         if (config.run_probe_selftest) {
             read_actual = probeRead(&ring);
             write_actual = probeWrite(&ring);
@@ -466,6 +562,7 @@ pub const IoService = struct {
                 self.useFallbackAll(.operation_unsupported);
                 return self;
             }
+            if (recvfrom_actual) recvfrom_actual = probeRecvfrom(&ring);
             if (accept_actual and connect_actual) {
                 const outcome = probeAcceptConnect(&ring);
                 accept_actual = outcome.accept_ok;
@@ -478,10 +575,11 @@ pub const IoService = struct {
             return self;
         }
 
-        self.probe_info.ops[@intFromEnum(OpKind.read)].actual_supported = read_actual;
-        self.probe_info.ops[@intFromEnum(OpKind.write)].actual_supported = write_actual;
-        self.probe_info.ops[@intFromEnum(OpKind.accept)].actual_supported = accept_actual;
-        self.probe_info.ops[@intFromEnum(OpKind.connect)].actual_supported = connect_actual;
+        self.probe_info.ops[@backingInt(OpKind.read)].actual_supported = read_actual;
+        self.probe_info.ops[@backingInt(OpKind.write)].actual_supported = write_actual;
+        self.probe_info.ops[@backingInt(OpKind.accept)].actual_supported = accept_actual;
+        self.probe_info.ops[@backingInt(OpKind.connect)].actual_supported = connect_actual;
+        self.probe_info.ops[@backingInt(OpKind.recvfrom)].actual_supported = recvfrom_actual;
         for (0..self.probe_info.ops.len) |index| {
             const support = &self.probe_info.ops[index];
             if (support.actual_supported) {
@@ -556,6 +654,14 @@ pub const IoService = struct {
 
     pub fn deinit(self: *IoService) void {
         if (!self.shutting_down) self.shutdown();
+        // An accept may already have completed but not yet been delivered.
+        if (self.test_state == null) {
+            for (0..self.completion_len) |i| {
+                const result = self.completions[(self.completion_head + i) % self.completions.len].result;
+                if (result == .fd) _ = linux.close(result.fd);
+            }
+        }
+        self.completion_len = 0;
         if (self.uring) |*ring| {
             ring.deinit();
             self.uring = null;
@@ -594,42 +700,28 @@ pub const IoService = struct {
         if (self.shutting_down) return;
         self.shutting_down = true;
 
-        if (self.test_state != null or self.probe_info.backend == .fallback) {
-            for (self.slots, 0..) |*slot, index| {
-                if (slot.state == .free) continue;
-                self.completeSlot(@intCast(index), .cancelled, true);
-            }
-            self.pending_submit_len = 0;
-            self.pending_cancel_len = 0;
-            self.active = 0;
-            self.shutting_down_done = true;
-            return;
-        }
-
-        const ring = if (self.uring) |*r| r else {
-            self.shutting_down_done = true;
-            return;
-        };
-
         // Mark cancellations for all active kernel requests and drain completions
         // before any slot buffer or descriptor state is released.
         for (self.slots, 0..) |*slot, index| {
             if (slot.state == .free) continue;
-            if (slot.state == .pending_submit) {
-                // Never reached the kernel; safe to finish locally once drained.
-                if (slot.cancel_reason == null) slot.cancel_reason = .shutdown;
+            // A ring can coexist with per-op fallback (e.g. no RECVMSG).
+            if (slot.backend != .linux_io_uring) {
+                self.completeSlot(index, .cancelled, true);
                 continue;
             }
             if (slot.cancel_reason == null) slot.cancel_reason = .shutdown;
-            self.queueCancelFor(.{ .index = @intCast(index), .generation = slot.generation });
+            if (slot.state == .active) self.queueCancelFor(.{ .index = @intCast(index), .generation = slot.generation });
         }
 
         while (self.active > 0 or self.pending_submit_len > 0 or self.pending_cancel_len > 0) {
             self.flushPending();
             self.drainRingCqes();
             if (self.active == 0 and self.pending_submit_len == 0 and self.pending_cancel_len == 0) break;
-            var pfd = [_]linux.pollfd{.{ .fd = ring.fd, .events = linux.POLL.IN, .revents = 0 }};
-            _ = rawPoll(&pfd, 50);
+            if (self.uring) |*ring| {
+                _ = ringWaitEvent(ring, 50);
+            } else {
+                break;
+            }
         }
         self.pending_submit_len = 0;
         self.pending_cancel_len = 0;
@@ -665,22 +757,18 @@ pub const IoService = struct {
     fn selectedBackend(self: *const IoService, op: OpKind) BackendKind {
         if (self.test_state != null) return .test_backend;
         if (self.probe_info.backend == .fallback) return .fallback;
-        if (self.probe_info.ops[@intFromEnum(op)].backend == .fallback) return .fallback;
+        if (self.probe_info.ops[@backingInt(op)].backend == .fallback) return .fallback;
         return .linux_io_uring;
     }
 
     fn allocateSlot(self: *IoService, priority: Priority) ?u32 {
-        var free_count: usize = 0;
-        var first_free: ?u32 = null;
-        for (self.slots, 0..) |slot, index| {
-            if (slot.state == .free) {
-                free_count += 1;
-                if (first_free == null) first_free = @intCast(index);
-            }
-        }
+        const free_count = self.slots.len - self.active;
         if (free_count == 0) return null;
         if (priority == .normal and free_count <= self.reserved_control) return null;
-        return first_free;
+        for (self.slots, 0..) |*slot, index| {
+            if (slot.state == .free) return @intCast(index);
+        }
+        unreachable;
     }
 
     fn appendPendingSubmit(self: *IoService, slot: Slot) bool {
@@ -731,7 +819,7 @@ pub const IoService = struct {
             return error.BufferTooLarge;
         }
         switch (request.op) {
-            .read, .write => if (request.buffer.len == 0) {
+            .read, .write, .recvfrom => if (request.buffer.len == 0) {
                 self.probe_info.submissions_failed += 1;
                 return error.InvalidBuffer;
             },
@@ -750,7 +838,7 @@ pub const IoService = struct {
             }
         }
         if (self.test_state) |state| {
-            if (state.unsupported_ops[@intFromEnum(request.op)]) {
+            if (state.unsupported_ops[@backingInt(request.op)]) {
                 self.probe_info.submissions_failed += 1;
                 return error.Unsupported;
             }
@@ -763,16 +851,17 @@ pub const IoService = struct {
         };
         const slot = &self.slots[index];
 
-        var internal_buffer: []u8 = &.{};
-        if (request.op == .read or request.op == .write) {
-            internal_buffer = self.allocator.alloc(u8, request.buffer.len) catch {
+        const owns_buffer = !request.borrow_buffer and (request.op == .read or request.op == .write);
+        var buffer = request.buffer;
+        if (owns_buffer) {
+            buffer = self.allocator.alloc(u8, request.buffer.len) catch {
                 self.probe_info.submissions_failed += 1;
                 return error.OutOfMemory;
             };
             if (request.op == .write) {
-                @memcpy(internal_buffer, request.buffer);
+                @memcpy(buffer, request.buffer);
             } else {
-                @memset(internal_buffer, 0);
+                @memset(buffer, 0);
             }
         }
 
@@ -784,8 +873,10 @@ pub const IoService = struct {
             .fd = request.fd,
             .priority = request.priority,
             .backend = self.selectedBackend(request.op),
-            .buffer = internal_buffer,
-            .user_buffer = if (request.op == .read) request.buffer else &.{},
+            .buffer = buffer,
+            .owns_buffer = owns_buffer,
+            .user_buffer = if (owns_buffer and request.op == .read) request.buffer else &.{},
+            .tag = request.tag,
             .offset = request.offset,
             .deadline_ms = request.deadline_mono_ms,
             .addr_len = if (request.op == .connect) @intCast(request.addr.len) else 0,
@@ -797,7 +888,7 @@ pub const IoService = struct {
 
         self.active += 1;
         const slot_id = Slot{ .index = index, .generation = generation };
-        const support = &self.probe_info.ops[@intFromEnum(request.op)];
+        const support = &self.probe_info.ops[@backingInt(request.op)];
         support.submitted += 1;
 
         switch (slot.backend) {
@@ -813,10 +904,7 @@ pub const IoService = struct {
                     slot.state = .pending_submit;
                     if (!self.appendPendingSubmit(slot_id)) {
                         // Every slot holds at most one pending entry, so this is defensive only.
-                        if (slot.buffer.len > 0) {
-                            self.allocator.free(slot.buffer);
-                            slot.buffer = &.{};
-                        }
+                        if (slot.owns_buffer) self.allocator.free(slot.buffer);
                         self.active -= 1;
                         support.submitted -= 1;
                         slot.* = .{ .state = .free, .generation = generation };
@@ -838,6 +926,9 @@ pub const IoService = struct {
         switch (slot.op) {
             .read => {
                 _ = ring.read(user_data, slot.fd, .{ .buffer = slot.buffer }, offset) catch return false;
+            },
+            .recvfrom => {
+                _ = ring.recvmsg(user_data, slot.fd, slot.recvMsg(), linux.MSG.TRUNC) catch return false;
             },
             .write => {
                 _ = ring.write(user_data, slot.fd, slot.buffer, offset) catch return false;
@@ -1003,7 +1094,7 @@ pub const IoService = struct {
         const op = slot.op;
         var final_result = result;
 
-        if (op == .read) {
+        if (slot.user_buffer.len != 0) {
             switch (result) {
                 .ok => |bytes| {
                     const copy_len = @min(@min(bytes, slot.buffer.len), slot.user_buffer.len);
@@ -1018,19 +1109,23 @@ pub const IoService = struct {
             _ = linux.fcntl(slot.fd, linux.F.SETFL, flags);
             slot.orig_flags = null;
         }
-        if (slot.buffer.len > 0) {
-            self.allocator.free(slot.buffer);
-            slot.buffer = &.{};
-        }
+        if (slot.owns_buffer) self.allocator.free(slot.buffer);
         self.active -= 1;
-        const stats = &self.probe_info.ops[@intFromEnum(op)];
+        const stats = &self.probe_info.ops[@backingInt(op)];
         stats.completed += 1;
         switch (final_result) {
             .err, .timeout, .cancelled => stats.errors += 1,
             else => {},
         }
-        if (!drop) {
-            _ = self.pushCompletion(.{ .slot = slot_id, .op = op, .result = final_result });
+        if (drop) {
+            if (final_result == .fd) _ = linux.close(final_result.fd);
+        } else {
+            var completion = Completion{ .slot = slot_id, .op = op, .result = final_result, .tag = slot.tag };
+            if (op == .recvfrom and final_result == .ok and slot.addr_len <= slot.addr.len) {
+                completion.peer_len = slot.addr_len;
+                @memcpy(completion.peer[0..slot.addr_len], slot.addr[0..slot.addr_len]);
+            }
+            _ = self.pushCompletion(completion);
         }
         slot.* = .{ .state = .free, .generation = generation };
     }
@@ -1075,6 +1170,10 @@ pub const IoService = struct {
                 const bytes = @min(value, slot.buffer.len);
                 result = .{ .ok = bytes };
             },
+            .recvfrom => {
+                slot.addr_len = slot.msg.namelen;
+                result = .{ .ok = value };
+            },
             .write => result = .{ .ok = value },
             .accept => result = .{ .fd = @intCast(res) },
             .connect => result = .{ .ok = value },
@@ -1100,7 +1199,9 @@ pub const IoService = struct {
 
     fn drainRingCqes(self: *IoService) void {
         const ring = if (self.uring) |*r| r else return;
-        if (ring.cq_ready() == 0 and ring.cq_ring_needs_flush()) {
+        if (ring.cq_ready() == 0 and
+            ((ring.flags & linux.IORING_SETUP_DEFER_TASKRUN) != 0 or ring.cq_ring_needs_flush()))
+        {
             _ = ring.enter(0, 0, linux.IORING_ENTER_GETEVENTS) catch {};
         }
         while (ring.cq_ready() > 0) {
@@ -1119,12 +1220,15 @@ pub const IoService = struct {
         if (slot.state != .active or slot.backend != .fallback) return;
         if (!self.completionSpace()) return;
         switch (slot.op) {
-            .read => {
+            .read, .recvfrom => {
                 const fd = slot.fd;
-                const restore_flags = setNonblocking(fd);
+                const restore_flags = if (slot.op == .read) setNonblocking(fd) else null;
                 defer restoreFdFlags(fd, restore_flags);
                 while (true) {
-                    const rc = if (slot.offset) |offset|
+                    const rc = if (slot.op == .recvfrom) blk: {
+                        slot.addr_len = slot.addr.len;
+                        break :blk linux.recvfrom(fd, slot.buffer.ptr, slot.buffer.len, linux.MSG.TRUNC | linux.MSG.DONTWAIT, @ptrCast(&slot.addr), &slot.addr_len);
+                    } else if (slot.offset) |offset|
                         linux.pread(slot.fd, slot.buffer.ptr, slot.buffer.len, @intCast(offset))
                     else
                         linux.read(slot.fd, slot.buffer.ptr, slot.buffer.len);
@@ -1268,12 +1372,12 @@ pub const IoService = struct {
                 count += 1;
             }
         }
-        for (self.slots, 0..) |slot, index| {
+        for (self.slots, 0..) |*slot, index| {
             if (slot.state != .active or slot.backend != .fallback) continue;
             if (slot.cancel_reason != null and !(slot.op == .connect and slot.connect_state == .in_progress)) continue;
             var events: i16 = linux.POLL.ERR | linux.POLL.HUP;
             switch (slot.op) {
-                .read, .accept => events |= linux.POLL.IN,
+                .read, .accept, .recvfrom => events |= linux.POLL.IN,
                 .write, .connect => events |= linux.POLL.OUT,
             }
             self.poll_fds[count] = .{ .fd = slot.fd, .events = events, .revents = 0 };
@@ -1296,19 +1400,7 @@ pub const IoService = struct {
     }
 
     fn stepFallbackNonblocking(self: *IoService) void {
-        var count: usize = 0;
-        for (self.slots, 0..) |slot, index| {
-            if (slot.state != .active or slot.backend != .fallback) continue;
-            if (slot.cancel_reason != null and !(slot.op == .connect and slot.connect_state == .in_progress)) continue;
-            var events: i16 = linux.POLL.ERR | linux.POLL.HUP;
-            switch (slot.op) {
-                .read, .accept => events |= linux.POLL.IN,
-                .write, .connect => events |= linux.POLL.OUT,
-            }
-            self.poll_fds[count] = .{ .fd = slot.fd, .events = events, .revents = 0 };
-            self.poll_slots[count] = @intCast(index);
-            count += 1;
-        }
+        const count = self.buildPollFds(false);
         if (count == 0) return;
         switch (rawPoll(self.poll_fds[0..count], 0)) {
             .ready => self.handlePollEvents(count),
@@ -1370,7 +1462,7 @@ pub const IoService = struct {
 
             var wait_ms = remaining_ms;
             var nearest_deadline: ?u64 = null;
-            for (self.slots) |slot| {
+            for (self.slots) |*slot| {
                 if (slot.state == .free) continue;
                 const deadline = slot.deadline_ms orelse continue;
                 if (slot.cancel_reason != null) continue;
@@ -1386,7 +1478,56 @@ pub const IoService = struct {
                 if (wait_ms < 0 or cap < wait_ms) wait_ms = cap;
             }
 
-            const fd_count = self.buildPollFds(true);
+            const fallback_count = self.buildPollFds(false);
+            if (self.uring) |*ring| {
+                const defer_taskrun = (ring.flags & linux.IORING_SETUP_DEFER_TASKRUN) != 0;
+                const ring_active = self.active > fallback_count;
+                if (fallback_count == 0) {
+                    if (!ring_active) {
+                        if (timeout_ms < 0) return 0;
+                        if (wait_ms > 0) {
+                            var dummy: [1]linux.pollfd = undefined;
+                            _ = rawPoll(dummy[0..0], wait_ms);
+                        }
+                        continue;
+                    }
+                    switch (ringWaitEvent(ring, wait_ms)) {
+                        .interrupted => {
+                            self.probe_info.interrupts += 1;
+                            continue;
+                        },
+                        .failed => return error.Unexpected,
+                        .ready, .timeout => continue,
+                    }
+                }
+                if (!ring_active) {
+                    switch (rawPoll(self.poll_fds[0..fallback_count], wait_ms)) {
+                        .interrupted => {
+                            self.probe_info.interrupts += 1;
+                            continue;
+                        },
+                        .timeout => continue,
+                        .ready => {
+                            self.handlePollEvents(fallback_count);
+                            continue;
+                        },
+                    }
+                }
+                // Mixed ring + per-op fallback: enter to run deferred task work,
+                // then wait on fallback fds in short slices so ring completions
+                // are noticed even though DEFER_TASKRUN does not notify the fd.
+                if (defer_taskrun) _ = ring.enter(0, 0, linux.IORING_ENTER_GETEVENTS) catch {};
+                const mixed_wait: i32 = if (wait_ms < 0) 1 else @min(wait_ms, 1);
+                if (mixed_wait > 0) {
+                    switch (rawPoll(self.poll_fds[0..fallback_count], mixed_wait)) {
+                        .interrupted => self.probe_info.interrupts += 1,
+                        .timeout => {},
+                        .ready => self.handlePollEvents(fallback_count),
+                    }
+                }
+                continue;
+            }
+            const fd_count = fallback_count;
             if (fd_count == 0) {
                 if (timeout_ms < 0) return 0;
                 if (wait_ms > 0) {
@@ -1440,10 +1581,19 @@ pub const IoService = struct {
                 switch (slot.op) {
                     .read, .write => if (bytes > slot.buffer.len) return error.InvalidResult,
                     .connect => if (bytes != 0) return error.InvalidResult,
-                    .accept => return error.InvalidResult,
+                    .accept, .recvfrom => return error.InvalidResult,
                 }
                 if (slot.cancel_reason != null) self.probe_info.late_cancel_successes += 1;
                 normalized = .{ .ok = bytes };
+            },
+            .datagram => |packet| {
+                if (slot.op != .recvfrom or packet.peer.len > slot.addr.len) return error.InvalidResult;
+                slot.addr_len = @intCast(packet.peer.len);
+                @memcpy(slot.addr[0..packet.peer.len], packet.peer);
+                const copied = @min(packet.data.len, slot.buffer.len);
+                @memcpy(slot.buffer[0..copied], packet.data[0..copied]);
+                if (slot.cancel_reason != null) self.probe_info.late_cancel_successes += 1;
+                normalized = .{ .ok = packet.data.len };
             },
             .data => |data| {
                 if (slot.op != .read) return error.InvalidResult;
@@ -1483,21 +1633,21 @@ pub const IoService = struct {
 // can safely tear down the ring without dangling kernel references).
 
 fn waitProbeCqe(ring: *IoUring, user_data: u64, timeout_ms: i32) ?i32 {
-    var waited: u32 = 0;
-    while (true) {
+    var waited: i32 = 0;
+    while (waited < timeout_ms) {
         var cqes: [8]linux.io_uring_cqe = undefined;
         const count = ring.copy_cqes(&cqes, 0) catch return null;
         for (cqes[0..count]) |cqe| {
             if (cqe.user_data == user_data) return cqe.res;
         }
-        if (waited >= timeout_ms) return null;
-        var pfd = [_]linux.pollfd{.{ .fd = ring.fd, .events = linux.POLL.IN, .revents = 0 }};
-        switch (rawPoll(&pfd, 10)) {
-            .ready => waited += 10,
-            .timeout => waited += 10,
+        const step: i32 = @min(10, timeout_ms - waited);
+        switch (ringWaitEvent(ring, step)) {
             .interrupted => waited += 1,
+            .failed => return null,
+            .ready, .timeout => waited += step,
         }
     }
+    return null;
 }
 
 fn probeSubmit(ring: *IoUring) bool {
@@ -1544,6 +1694,20 @@ fn probeWrite(ring: *IoUring) bool {
     return linux.errno(got) == .SUCCESS and got == 1 and read_buf[0] == 'y';
 }
 
+fn probeRecvfrom(ring: *IoUring) bool {
+    var fds: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS) return false;
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    if (linux.write(fds[1], "xy", 2) != 2) return false;
+    const marker: u64 = 0x70726f6265_0009;
+    probe_recv.buffer = probe_buf[0..1];
+    _ = ring.recvmsg(marker, fds[0], probe_recv.recvMsg(), linux.MSG.TRUNC) catch return false;
+    if (!probeSubmit(ring)) return false;
+    const res = waitProbeCqe(ring, marker, 500) orelse return false;
+    return res == 2 and probe_buf[0] == 'x';
+}
+
 fn probeCancel(ring: *IoUring) bool {
     var fds: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return false;
@@ -1557,7 +1721,7 @@ fn probeCancel(ring: *IoUring) bool {
     if (!probeSubmit(ring)) return false;
     var read_res: ?i32 = null;
     var cancel_res: ?i32 = null;
-    var waited: u32 = 0;
+    var waited: i32 = 0;
     while ((read_res == null or cancel_res == null) and waited < 500) {
         var cqes: [8]linux.io_uring_cqe = undefined;
         const count = ring.copy_cqes(&cqes, 0) catch break;
@@ -1566,11 +1730,10 @@ fn probeCancel(ring: *IoUring) bool {
             if (cqe.user_data == cancel_marker) cancel_res = cqe.res;
         }
         if (read_res != null and cancel_res != null) break;
-        var pfd = [_]linux.pollfd{.{ .fd = ring.fd, .events = linux.POLL.IN, .revents = 0 }};
-        switch (rawPoll(&pfd, 10)) {
-            .ready => waited += 10,
-            .timeout => waited += 10,
+        switch (ringWaitEvent(ring, 10)) {
             .interrupted => waited += 1,
+            .failed => break,
+            .ready, .timeout => waited += 10,
         }
     }
     if (cancel_res == null) return false;
@@ -1610,7 +1773,7 @@ fn probeAcceptConnect(ring: *IoUring) ProbeAcceptConnect {
 
     var accept_res: ?i32 = null;
     var connect_res: ?i32 = null;
-    var waited: u32 = 0;
+    var waited: i32 = 0;
     while ((accept_res == null or connect_res == null) and waited < 500) {
         var cqes: [8]linux.io_uring_cqe = undefined;
         const count = ring.copy_cqes(&cqes, 0) catch break;
@@ -1619,11 +1782,10 @@ fn probeAcceptConnect(ring: *IoUring) ProbeAcceptConnect {
             if (cqe.user_data == connect_marker) connect_res = cqe.res;
         }
         if (accept_res != null and connect_res != null) break;
-        var pfd = [_]linux.pollfd{.{ .fd = ring.fd, .events = linux.POLL.IN, .revents = 0 }};
-        switch (rawPoll(&pfd, 10)) {
-            .ready => waited += 10,
-            .timeout => waited += 10,
+        switch (ringWaitEvent(ring, 10)) {
             .interrupted => waited += 1,
+            .failed => break,
+            .ready, .timeout => waited += 10,
         }
     }
     outcome.connect_ok = (connect_res orelse -1) == 0;
@@ -1862,6 +2024,14 @@ test "fallback backend completes partial reads, timeout, cancellation and writes
     try testing.expectEqual(@as(usize, 7), log.events_len);
 }
 
+test "io_uring uses single issuer and deferred taskrun when available" {
+    var svc = try IoService.init(testing.allocator, .{ .max_inflight = 4, .reserved_control = 1 });
+    defer svc.deinit();
+    if (svc.probe().backend != .linux_io_uring) return error.SkipZigTest;
+    try testing.expect((svc.probe().setup_flags & std.os.linux.IORING_SETUP_SINGLE_ISSUER) != 0);
+    try testing.expect((svc.probe().setup_flags & std.os.linux.IORING_SETUP_DEFER_TASKRUN) != 0);
+}
+
 test "io_uring and fallback produce identical state and effects" {
     const fallback_log = try runWorkload(testing.allocator, .fallback);
 
@@ -1887,7 +2057,7 @@ fn runAcceptConnect(alloc: std.mem.Allocator, preference: BackendPreference) !vo
     defer svc.deinit();
 
     var name_buf: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buf, "homed-io-{d}-{d}", .{ std.os.linux.getpid(), @intFromEnum(preference) });
+    const name = try std.fmt.bufPrint(&name_buf, "homed-io-{d}-{d}", .{ std.os.linux.getpid(), @backingInt(preference) });
     var addr: std.os.linux.sockaddr.un = undefined;
     const addr_len = makeAbstractAddr(name, &addr);
     const listener = try createAbstractListener(&addr, addr_len);
@@ -1932,6 +2102,96 @@ fn runAcceptConnect(alloc: std.mem.Allocator, preference: BackendPreference) !vo
     try testing.expectEqualStrings("ping", &ping);
 }
 
+test "recvfrom mixed fallback and ring operations can shut down with requests outstanding" {
+    var fds: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer closeFd(fds[0]);
+    defer closeFd(fds[1]);
+    var packets: [2][4]u8 = undefined;
+    var svc = try IoService.init(testing.allocator, .{ .max_inflight = 2, .reserved_control = 0 });
+    defer svc.deinit();
+    svc.probe_info.ops[@backingInt(OpKind.recvfrom)].backend = .fallback;
+    _ = try svc.submit(.{ .op = .recvfrom, .fd = fds[0], .buffer = &packets[0] });
+    _ = try svc.submit(.{ .op = .read, .fd = fds[1], .buffer = &packets[1], .borrow_buffer = true });
+    svc.shutdown();
+    try testing.expectEqual(0, svc.activeCount());
+}
+
+test "nonblocking stream read waits for data rather than completing with would_block" {
+    var fds: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer closeFd(fds[0]);
+    defer closeFd(fds[1]);
+    var buffer: [4]u8 = undefined;
+    for ([_]BackendPreference{ .auto, .fallback }) |backend| {
+        var svc = try IoService.init(testing.allocator, .{ .backend = backend, .max_inflight = 1 });
+        defer svc.deinit();
+        _ = try svc.submit(.{ .op = .read, .fd = fds[0], .buffer = &buffer });
+        var out: [1]Completion = undefined;
+        try testing.expectEqual(0, try svc.poll(&out, 10));
+        try writeRaw(fds[1], "data");
+        _ = try collectCompletions(&svc, &out, 1, 500);
+        try testing.expectEqual(4, out[0].result.ok);
+        try testing.expectEqualStrings("data", &buffer);
+    }
+}
+
+test "recvfrom preserves the UDP peer and reports full datagram length on truncation" {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: linux.fd_t = @intCast(rc);
+    defer closeFd(fd);
+    var local = linux.sockaddr.in{ .addr = @bitCast([4]u8{ 127, 0, 0, 1 }), .port = 0 };
+    var addr_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(fd, @ptrCast(&local), addr_len)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(fd, @ptrCast(&local), &addr_len)));
+
+    for ([_]BackendPreference{ .fallback, .auto }) |backend| {
+        var buffer: [4]u8 = undefined;
+        var svc = try IoService.init(testing.allocator, .{ .backend = backend, .max_inflight = 1 });
+        defer svc.deinit();
+        try testing.expectError(error.InvalidBuffer, svc.submit(.{ .op = .recvfrom, .fd = fd }));
+        for ([_][]const u8{ "abc", "truncated" }) |payload| {
+            const slot = try svc.submit(.{ .op = .recvfrom, .fd = fd, .buffer = &buffer });
+            var out: [1]Completion = undefined;
+            try testing.expectEqual(0, try svc.poll(&out, 0));
+            try testing.expectEqual(payload.len, linux.sendto(fd, payload.ptr, payload.len, 0, @ptrCast(&local), addr_len));
+            _ = try collectCompletions(&svc, &out, 1, 500);
+            try testing.expect(out[0].slot.eql(slot));
+            try testing.expectEqual(payload.len, out[0].result.ok);
+            const copied = @min(payload.len, buffer.len);
+            try testing.expectEqualSlices(u8, payload[0..copied], buffer[0..copied]);
+            try testing.expectEqual(addr_len, out[0].peer_len);
+            try testing.expectEqualSlices(u8, std.mem.asBytes(&local), out[0].peer[0..addr_len]);
+        }
+        _ = try svc.submit(.{ .op = .recvfrom, .fd = fd, .buffer = &buffer });
+        svc.shutdown();
+        try testing.expectEqual(0, svc.activeCount());
+    }
+}
+
+test "recvfrom keeps a late datagram and peer until delivery across slot reuse" {
+    var svc = try IoService.initTest(testing.allocator, .{ .config = .{ .max_inflight = 1 } });
+    defer svc.deinit();
+    var first: [2]u8 = undefined;
+    var second: [2]u8 = undefined;
+    const old = try svc.submit(.{ .op = .recvfrom, .fd = 9, .buffer = &first, .tag = 11 });
+    try svc.cancel(old);
+    try testing.expectError(error.QueueFull, svc.submit(.{ .op = .recvfrom, .fd = 9, .buffer = &second }));
+    try svc.testComplete(old, .{ .datagram = .{ .data = "abc", .peer = "peer1" } });
+    const next = try svc.submit(.{ .op = .recvfrom, .fd = 9, .buffer = &second, .tag = 12 });
+    try svc.testComplete(next, .{ .datagram = .{ .data = "xy", .peer = "peer2" } });
+    var out: [2]Completion = undefined;
+    try testing.expectEqual(2, try svc.poll(&out, 0));
+    try testing.expectEqual(11, out[0].tag);
+    try testing.expectEqual(12, out[1].tag);
+    try testing.expectEqual(3, out[0].result.ok);
+    try testing.expectEqualStrings("ab", &first);
+    try testing.expectEqualStrings("xy", &second);
+    try testing.expectEqualStrings("peer1", out[0].peer[0..out[0].peer_len]);
+    try testing.expectEqualStrings("peer2", out[1].peer[0..out[1].peer_len]);
+}
+
 test "fallback accept and connect work over Unix sockets" {
     try runAcceptConnect(testing.allocator, .fallback);
 }
@@ -1940,8 +2200,8 @@ test "io_uring accept and connect match fallback when ring available" {
     var probe_svc = try IoService.init(testing.allocator, .{ .max_inflight = 4 });
     defer probe_svc.deinit();
     const ring_ops_ready = probe_svc.probe().backend == .linux_io_uring and
-        probe_svc.probe().ops[@intFromEnum(OpKind.accept)].backend == .linux_io_uring and
-        probe_svc.probe().ops[@intFromEnum(OpKind.connect)].backend == .linux_io_uring;
+        probe_svc.probe().ops[@backingInt(OpKind.accept)].backend == .linux_io_uring and
+        probe_svc.probe().ops[@backingInt(OpKind.connect)].backend == .linux_io_uring;
     if (!ring_ops_ready) return error.SkipZigTest;
     try runAcceptConnect(testing.allocator, .auto);
 }
@@ -1949,7 +2209,7 @@ test "io_uring accept and connect match fallback when ring available" {
 test "test backend unsupported opcodes, partial completions and interrupt handling" {
     const alloc = testing.allocator;
     var unsupported: [op_count]bool = @splat(false);
-    unsupported[@intFromEnum(OpKind.accept)] = true;
+    unsupported[@backingInt(OpKind.accept)] = true;
     var svc = try IoService.initTest(alloc, .{
         .config = .{ .max_inflight = 8, .reserved_control = 2, .max_buffer_bytes = 64 },
         .unsupported_ops = unsupported,
@@ -1957,8 +2217,8 @@ test "test backend unsupported opcodes, partial completions and interrupt handli
     defer svc.deinit();
     try testing.expectEqual(BackendKind.test_backend, svc.probe().backend);
     try testing.expectEqual(FallbackReason.test_backend, svc.probe().fallback_reason);
-    try testing.expect(!svc.probe().ops[@intFromEnum(OpKind.accept)].actual_supported);
-    try testing.expect(svc.probe().ops[@intFromEnum(OpKind.read)].actual_supported);
+    try testing.expect(!svc.probe().ops[@backingInt(OpKind.accept)].actual_supported);
+    try testing.expect(svc.probe().ops[@backingInt(OpKind.read)].actual_supported);
 
     try testing.expectError(error.Unsupported, svc.submit(.{ .op = .accept, .fd = 99 }));
     try testing.expectEqual(@as(u32, 0), svc.activeCount());
@@ -1975,7 +2235,7 @@ test "test backend unsupported opcodes, partial completions and interrupt handli
     try testing.expectEqual(@as(usize, 3), out[0].result.ok);
     try testing.expectEqualStrings("abc", user[0..3]);
     try testing.expectEqual(@as(u32, 0), svc.activeCount());
-    try testing.expectEqual(@as(u64, 1), svc.probe().ops[@intFromEnum(OpKind.read)].completed);
+    try testing.expectEqual(@as(u64, 1), svc.probe().ops[@backingInt(OpKind.read)].completed);
 }
 
 test "test backend submission saturation reserves capacity for control and cancellation" {

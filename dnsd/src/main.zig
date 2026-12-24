@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const home_io = @import("home_io");
 const server = @import("server");
 const upstream = @import("upstream");
 const routes = @import("routes");
@@ -632,6 +633,7 @@ fn setSockaddr(address: routes.IpAddress, port: u16, out: *linux.sockaddr.storag
 }
 
 fn decodeSockaddr(addr: *const linux.sockaddr.storage, len: linux.socklen_t) ?PeerAddress {
+    if (len < @sizeOf(@TypeOf(addr.family))) return null;
     if (addr.family == linux.AF.INET and len >= @sizeOf(linux.sockaddr.in)) {
         const sin: *const linux.sockaddr.in = @ptrCast(addr);
         const bytes: [4]u8 = @bitCast(sin.addr);
@@ -740,6 +742,8 @@ const Listener = struct {
     tcp_fd: i32 = -1,
 };
 
+const tcp_read_bytes = 16 * 1024;
+
 const TcpConnection = struct {
     fd: i32 = -1,
     open: bool = false,
@@ -748,16 +752,32 @@ const TcpConnection = struct {
     source: routes.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
     source_port: u16 = 0,
     decoder: wire.TcpFrameDecoder = undefined,
-    decoder_ready: bool = false,
+    input: [tcp_read_bytes]u8 = undefined,
+    read_slot: ?home_io.Slot = null,
+    write_slot: ?home_io.Slot = null,
     out: []u8 = &.{},
     out_len: usize = 0,
-    out_sent: usize = 0,
+    out_head: usize = 0,
     last_activity_ms: u64 = 0,
-    stop_reading: bool = false,
     close_after_flush: bool = false,
-};
 
-const PollKind = enum { udp_listener, tcp_listener, tcp_connection };
+    // Appending a reply must never move bytes borrowed by a pending write.
+    fn enqueue(self: *TcpConnection, bytes: []const u8) bool {
+        if (bytes.len > self.out.len - self.out_len) return false;
+        const tail = (self.out_head + self.out_len) % self.out.len;
+        const first = @min(bytes.len, self.out.len - tail);
+        @memcpy(self.out[tail..][0..first], bytes[0..first]);
+        @memcpy(self.out[0 .. bytes.len - first], bytes[first..]);
+        self.out_len += bytes.len;
+        return true;
+    }
+
+    fn retire(self: *TcpConnection) void {
+        _ = linux.close(self.fd);
+        self.fd = -1;
+        self.decoder.deinit();
+    }
+};
 
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
@@ -772,20 +792,35 @@ const RuntimeState = struct {
     listeners: [max_listener_specs]Listener = @splat(Listener{}),
     listener_count: usize = 0,
     connections: []TcpConnection = &.{},
-    poll_fds: []linux.pollfd = &.{},
-    poll_kinds: []PollKind = &.{},
-    poll_indices: []usize = &.{},
+    receiver: home_io.IoService,
     udp_buffer: []u8 = &.{},
     output_drops: u64 = 0,
 
     fn create(allocator: std.mem.Allocator, io: std.Io, config: server.Config, policy_rules: []const policy.RuleSpec, selected_ids: []const u16) !*RuntimeState {
         const self = try allocator.create(RuntimeState);
-        self.* = .{ .allocator = allocator, .io = io, .config = config };
+        // One accept per listener, a bounded window of independent datagrams,
+        // and at most one read and one write per TCP connection.
+        const datagrams = selected_ids.len * config.limits.udp_batch_limit;
+        const capacity: u32 = @intCast(datagrams + selected_ids.len + 2 * config.limits.max_connections);
+        {
+            errdefer allocator.destroy(self);
+            self.* = .{
+                .allocator = allocator,
+                .io = io,
+                .config = config,
+                .receiver = try home_io.IoService.init(allocator, .{
+                    .max_inflight = capacity + 1,
+                    .reserved_control = 1,
+                    .max_completions = capacity,
+                    .max_buffer_bytes = @max(config.limits.max_query_bytes, config.limits.max_tcp_output_bytes, tcp_read_bytes),
+                }),
+            };
+        }
         errdefer self.deinit();
 
         if (config.routes.public_upstream_set) try self.ensureUpstreamSystem();
 
-        self.udp_buffer = try allocator.alloc(u8, config.limits.max_query_bytes);
+        self.udp_buffer = try allocator.alloc(u8, datagrams * config.limits.max_query_bytes);
         self.connections = try allocator.alloc(TcpConnection, config.limits.max_connections);
         // Initialize every slot before any per-connection allocation can fail:
         // errdefer deinit walks the whole slice.
@@ -793,10 +828,6 @@ const RuntimeState = struct {
         for (self.connections) |*connection| {
             connection.out = try allocator.alloc(u8, config.limits.max_tcp_output_bytes);
         }
-        const poll_capacity = selected_ids.len * 2 + config.limits.max_connections;
-        self.poll_fds = try allocator.alloc(linux.pollfd, poll_capacity);
-        self.poll_kinds = try allocator.alloc(PollKind, poll_capacity);
-        self.poll_indices = try allocator.alloc(usize, poll_capacity);
 
         const options = server.ServiceOptions{
             .clock = .{ .now_fn = realClockNow },
@@ -832,6 +863,9 @@ const RuntimeState = struct {
     }
 
     fn deinit(self: *RuntimeState) void {
+        // Drain original operations, not just cancellation acknowledgements,
+        // before closing descriptors or releasing any borrowed buffers.
+        self.receiver.deinit();
         for (&self.listeners) |*listener| {
             if (listener.udp_fd >= 0) _ = linux.close(listener.udp_fd);
             if (listener.tcp_fd >= 0) _ = linux.close(listener.tcp_fd);
@@ -839,22 +873,12 @@ const RuntimeState = struct {
             listener.tcp_fd = -1;
         }
         for (self.connections) |*connection| {
-            if (connection.fd >= 0) _ = linux.close(connection.fd);
-            connection.fd = -1;
-            connection.open = false;
-            if (connection.decoder_ready) connection.decoder.deinit();
-            connection.decoder_ready = false;
+            if (connection.fd >= 0) connection.retire();
             if (connection.out.len > 0) self.allocator.free(connection.out);
             connection.out = &.{};
         }
-        if (self.poll_indices.len > 0) self.allocator.free(self.poll_indices);
-        if (self.poll_kinds.len > 0) self.allocator.free(self.poll_kinds);
-        if (self.poll_fds.len > 0) self.allocator.free(self.poll_fds);
         if (self.connections.len > 0) self.allocator.free(self.connections);
         if (self.udp_buffer.len > 0) self.allocator.free(self.udp_buffer);
-        self.poll_indices = &.{};
-        self.poll_kinds = &.{};
-        self.poll_fds = &.{};
         self.connections = &.{};
         self.udp_buffer = &.{};
         if (self.service_ready) self.service.deinit();
@@ -887,10 +911,31 @@ const RuntimeState = struct {
     }
 
     fn bindListeners(self: *RuntimeState) !void {
-        for (self.listeners[0..self.listener_count]) |*listener| {
+        const batch = self.config.limits.udp_batch_limit;
+        for (self.listeners[0..self.listener_count], 0..) |*listener, index| {
             listener.udp_fd = try bindOne(listener.address, listener.port, false, self.config.limits.max_connections);
             listener.tcp_fd = try bindOne(listener.address, listener.port, true, self.config.limits.max_connections);
+            try self.armListener(.accept, index);
+            for (0..batch) |i| try self.armListener(.recvfrom, index * batch + i);
         }
+    }
+
+    fn udpSlice(self: *RuntimeState, tag: usize) []u8 {
+        const len = self.config.limits.max_query_bytes;
+        return self.udp_buffer[tag * len ..][0..len];
+    }
+
+    fn armListener(self: *RuntimeState, op: home_io.OpKind, tag: usize) !void {
+        _ = try self.receiver.submit(switch (op) {
+            .accept => .{ .op = .accept, .fd = self.listeners[tag].tcp_fd, .tag = tag },
+            .recvfrom => .{
+                .op = .recvfrom,
+                .fd = self.listeners[tag / self.config.limits.udp_batch_limit].udp_fd,
+                .buffer = self.udpSlice(tag),
+                .tag = tag,
+            },
+            else => unreachable,
+        });
     }
 
     fn findListener(self: *RuntimeState, id: ?u16) ?*Listener {
@@ -911,17 +956,18 @@ const RuntimeState = struct {
     }
 
     fn closeConnection(self: *RuntimeState, index: usize) void {
-        if (index >= self.connections.len) return;
+        // A closing connection is no longer a reply target, but its fd and
+        // storage remain occupied until both original operations retire.
         const connection = &self.connections[index];
-        if (connection.fd >= 0) _ = linux.close(connection.fd);
-        connection.fd = -1;
+        if (!connection.open) return;
         connection.open = false;
-        connection.stop_reading = true;
-        connection.close_after_flush = false;
-        connection.out_len = 0;
-        connection.out_sent = 0;
-        if (connection.decoder_ready) connection.decoder.deinit();
-        connection.decoder_ready = false;
+        for ([_]?home_io.Slot{ connection.read_slot, connection.write_slot }) |pending| {
+            const slot = pending orelse continue;
+            self.receiver.cancel(slot) catch |err| switch (err) {
+                error.NotFound => {}, // The final completion is already queued.
+                error.ShuttingDown => unreachable,
+            };
+        }
     }
 };
 
@@ -961,20 +1007,10 @@ fn realClientDeliver(ptr: ?*anyopaque, reply: *const server.ClientReply) void {
         .tcp => {
             const index: usize = @intCast(reply.client_tag >> 32);
             const connection = self.findConnection(reply.client_tag) orelse return;
-            if (index >= self.connections.len) return;
-            if (connection.out_sent > 0) {
-                const remaining = connection.out_len - connection.out_sent;
-                if (remaining > 0) std.mem.copyForwards(u8, connection.out[0..remaining], connection.out[connection.out_sent..connection.out_len]);
-                connection.out_len = remaining;
-                connection.out_sent = 0;
-            }
-            if (reply.bytes.len > connection.out.len - connection.out_len) {
+            if (!connection.enqueue(reply.bytes)) {
                 self.output_drops +|= 1;
                 self.closeConnection(index);
-                return;
             }
-            @memcpy(connection.out[connection.out_len .. connection.out_len + reply.bytes.len], reply.bytes);
-            connection.out_len += reply.bytes.len;
         },
     }
 }
@@ -983,96 +1019,56 @@ fn appendConnectionToken(index: usize, generation: u32) u64 {
     return (@as(u64, index) << 32) | @as(u64, generation);
 }
 
-fn acceptTcp(self: *RuntimeState, listener_index: usize) void {
-    const listener = &self.listeners[listener_index];
-    if (listener.tcp_fd < 0) return;
-    while (true) {
-        var peer: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
-        var peer_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
-        const rc = linux.accept4(listener.tcp_fd, @ptrCast(&peer), &peer_len, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
-        if (linux.errno(rc) != .SUCCESS) return;
-        const fd: i32 = @intCast(rc);
-        const address = decodeSockaddr(&peer, peer_len) orelse {
-            _ = linux.close(fd);
-            continue;
-        };
-        var same_peer: usize = 0;
-        var free_index: ?usize = null;
-        for (self.connections, 0..) |connection, index| {
-            if (connection.open and connection.source.eql(address.address)) same_peer += 1;
-            if (!connection.open and free_index == null) free_index = index;
-        }
-        if (same_peer >= self.config.limits.max_connections_per_peer or free_index == null) {
-            _ = linux.close(fd);
-            continue;
-        }
-        const index = free_index.?;
-        const connection = &self.connections[index];
-        connection.generation +%= 1;
-        if (connection.generation == 0) connection.generation = 1;
-        connection.fd = fd;
-        connection.open = true;
-        connection.listener_id = listener.id;
-        connection.source = address.address;
-        connection.source_port = address.port;
-        connection.out_len = 0;
-        connection.out_sent = 0;
-        connection.last_activity_ms = realNowMs();
-        connection.stop_reading = false;
-        connection.close_after_flush = false;
-        connection.decoder = wire.TcpFrameDecoder.init(self.allocator, .{
-            .max_frame_len = self.config.limits.max_query_bytes,
-            .stall_timeout_ms = self.config.limits.tcp_idle_timeout_ms,
-        }) catch {
-            self.closeConnection(index);
-            continue;
-        };
-        connection.decoder_ready = true;
+fn acceptTcp(self: *RuntimeState, listener_index: usize, fd: i32) !void {
+    if (linux.errno(linux.fcntl(fd, linux.F.SETFL, linux.SOCK.NONBLOCK)) != .SUCCESS) return error.NonblockingFailed;
+    var peer: linux.sockaddr.storage = undefined;
+    var peer_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    if (linux.errno(linux.getpeername(fd, @ptrCast(&peer), &peer_len)) != .SUCCESS) return error.InvalidPeer;
+    const address = decodeSockaddr(&peer, peer_len) orelse return error.InvalidPeer;
+    var same_peer: usize = 0;
+    var free: ?*TcpConnection = null;
+    for (self.connections) |*connection| {
+        if (connection.open and connection.source.eql(address.address)) same_peer += 1;
+        if (connection.fd < 0 and free == null) free = connection;
     }
+    if (same_peer >= self.config.limits.max_connections_per_peer) return error.TooManyConnections;
+    const connection = free orelse return error.TooManyConnections;
+    connection.decoder = try wire.TcpFrameDecoder.init(self.allocator, .{
+        .max_frame_len = self.config.limits.max_query_bytes,
+        .stall_timeout_ms = self.config.limits.tcp_idle_timeout_ms,
+    });
+    connection.generation +%= 1;
+    if (connection.generation == 0) connection.generation = 1;
+    connection.fd = fd;
+    connection.open = true;
+    connection.listener_id = self.listeners[listener_index].id;
+    connection.source = address.address;
+    connection.source_port = address.port;
+    connection.out_len = 0;
+    connection.out_head = 0;
+    connection.last_activity_ms = realNowMs();
+    connection.close_after_flush = false;
 }
 
-fn handleUdp(self: *RuntimeState, listener_index: usize) void {
-    const listener = &self.listeners[listener_index];
-    if (listener.udp_fd < 0) return;
-    var packets: usize = 0;
-    while (packets < self.config.limits.udp_batch_limit) : (packets += 1) {
-        var source: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
-        var source_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
-        const received = linux.recvfrom(listener.udp_fd, self.udp_buffer.ptr, self.udp_buffer.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, @ptrCast(&source), &source_len);
-        switch (linux.errno(received)) {
-            .SUCCESS => {},
-            .AGAIN, .INTR => return,
-            else => return,
-        }
-        if (received == 0 or received > self.udp_buffer.len) continue;
-        const peer = decodeSockaddr(&source, source_len) orelse continue;
-        _ = self.service.submit(.{
-            .listener_id = listener.id,
-            .source = peer.address,
-            .source_port = peer.port,
-            .transport = .udp,
-            .wire = self.udp_buffer[0..received],
-        });
-    }
+fn handleUdp(self: *RuntimeState, completion: *const home_io.Completion) void {
+    const received = completion.result.ok;
+    const buffer = self.udpSlice(completion.tag);
+    if (received == 0 or received > buffer.len) return;
+    const peer = decodeSockaddr(@ptrCast(&completion.peer), completion.peer_len) orelse return;
+    const listener = &self.listeners[completion.tag / self.config.limits.udp_batch_limit];
+    _ = self.service.submit(.{
+        .listener_id = listener.id,
+        .source = peer.address,
+        .source_port = peer.port,
+        .transport = .udp,
+        .wire = buffer[0..received],
+    });
 }
 
-fn handleTcpRead(self: *RuntimeState, index: usize) void {
-    if (index >= self.connections.len) return;
+fn handleTcpRead(self: *RuntimeState, index: usize, received: usize) void {
     const connection = &self.connections[index];
-    if (!connection.open) return;
-    var buffer: [16 * 1024]u8 = undefined;
-    const received = linux.recvfrom(connection.fd, &buffer, buffer.len, linux.MSG.DONTWAIT, null, null);
-    switch (linux.errno(received)) {
-        .SUCCESS => {},
-        .AGAIN, .INTR => return,
-        else => {
-            self.closeConnection(index);
-            return;
-        },
-    }
     const now_ms = realNowMs();
     if (received == 0) {
-        connection.stop_reading = true;
         connection.close_after_flush = true;
         connection.decoder.finish() catch self.closeConnection(index);
         return;
@@ -1085,7 +1081,7 @@ fn handleTcpRead(self: *RuntimeState, index: usize) void {
             self.closeConnection(index);
             return;
         }
-        const feed = connection.decoder.feed(buffer[offset..received], now_ms) catch {
+        const feed = connection.decoder.feed(connection.input[offset..received], now_ms) catch {
             self.closeConnection(index);
             return;
         };
@@ -1106,6 +1102,7 @@ fn handleTcpRead(self: *RuntimeState, index: usize) void {
                     .wire = frame,
                     .client_tag = appendConnectionToken(index, connection.generation),
                 });
+                if (!connection.open) return;
                 connection.decoder.release();
                 frames += 1;
             },
@@ -1113,110 +1110,116 @@ fn handleTcpRead(self: *RuntimeState, index: usize) void {
     }
 }
 
-fn flushTcp(self: *RuntimeState, index: usize) void {
-    if (index >= self.connections.len) return;
+fn completeTcp(self: *RuntimeState, completion: *const home_io.Completion, draining: bool) void {
+    const index = completion.tag;
     const connection = &self.connections[index];
-    if (!connection.open or connection.out_sent >= connection.out_len) return;
-    while (connection.out_sent < connection.out_len) {
-        const rc = linux.sendto(connection.fd, connection.out[connection.out_sent..connection.out_len].ptr, connection.out_len - connection.out_sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    self.closeConnection(index);
-                    return;
-                }
-                connection.out_sent += rc;
-            },
-            .AGAIN, .INTR => return,
-            else => {
-                self.closeConnection(index);
-                return;
-            },
-        }
+    const reading = completion.op == .read;
+    const pending = if (reading) &connection.read_slot else &connection.write_slot;
+    std.debug.assert(pending.*.?.eql(completion.slot));
+    pending.* = null;
+    if (!connection.open or (draining and reading)) return;
+    switch (completion.result) {
+        .ok => |count| {
+            if (reading) return handleTcpRead(self, index, count);
+            if (count == 0) return self.closeConnection(index);
+            connection.out_len -= count;
+            connection.out_head = if (connection.out_len == 0) 0 else (connection.out_head + count) % connection.out.len;
+        },
+        .err => |err| if (err != .would_block) self.closeConnection(index),
+        else => self.closeConnection(index),
     }
-    connection.out_len = 0;
-    connection.out_sent = 0;
-    if (connection.close_after_flush) self.closeConnection(index);
 }
 
-fn closeIdleTcp(self: *RuntimeState, now_ms: u64) void {
-    for (self.connections, 0..) |connection, index| {
-        if (!connection.open) continue;
-        if (now_ms >= connection.last_activity_ms and now_ms - connection.last_activity_ms >= self.config.limits.tcp_idle_timeout_ms) {
+fn driveTcp(self: *RuntimeState, now_ms: u64, draining: bool) !bool {
+    var writing = false;
+    for (self.connections, 0..) |*connection, index| {
+        if (connection.fd < 0) continue;
+        const idle = now_ms -| connection.last_activity_ms >= self.config.limits.tcp_idle_timeout_ms;
+        if (!draining and (idle or (connection.close_after_flush and connection.out_len == 0))) {
             self.closeConnection(index);
+        }
+        if (!connection.open) {
+            if (connection.read_slot == null and connection.write_slot == null) connection.retire();
             continue;
         }
-        if (connection.close_after_flush and connection.out_sent >= connection.out_len) self.closeConnection(index);
+        if (!draining and !connection.close_after_flush and connection.read_slot == null) {
+            connection.read_slot = try self.receiver.submit(.{
+                .op = .read,
+                .fd = connection.fd,
+                .buffer = &connection.input,
+                .borrow_buffer = true,
+                .tag = index,
+            });
+        }
+        if (connection.out_len == 0) continue;
+        writing = true;
+        if (connection.write_slot == null) {
+            const start = connection.out_head;
+            const end = @min(start + connection.out_len, connection.out.len);
+            connection.write_slot = try self.receiver.submit(.{
+                .op = .write,
+                .fd = connection.fd,
+                .buffer = connection.out[start..end],
+                .borrow_buffer = true,
+                .tag = index,
+            });
+        }
     }
+    return writing;
 }
 
-fn buildPoll(self: *RuntimeState) usize {
-    var count: usize = 0;
-    for (self.listeners[0..self.listener_count], 0..) |listener, index| {
-        if (listener.udp_fd >= 0) {
-            self.poll_fds[count] = .{ .fd = listener.udp_fd, .events = linux.POLL.IN, .revents = 0 };
-            self.poll_kinds[count] = .udp_listener;
-            self.poll_indices[count] = index;
-            count += 1;
-        }
-        if (listener.tcp_fd >= 0) {
-            self.poll_fds[count] = .{ .fd = listener.tcp_fd, .events = linux.POLL.IN, .revents = 0 };
-            self.poll_kinds[count] = .tcp_listener;
-            self.poll_indices[count] = index;
-            count += 1;
+fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
+    var completions: [64]home_io.Completion = undefined;
+    const count = try self.receiver.poll(&completions, timeout_ms);
+    for (completions[0..count]) |*completion| {
+        switch (completion.op) {
+            .recvfrom => if (!draining and completion.result == .ok) handleUdp(self, completion),
+            .accept => if (completion.result == .fd) {
+                const fd = completion.result.fd;
+                if (draining) {
+                    _ = linux.close(fd);
+                } else {
+                    acceptTcp(self, completion.tag, fd) catch {
+                        _ = linux.close(fd);
+                    };
+                }
+            },
+            .read, .write => completeTcp(self, completion, draining),
+            .connect => unreachable,
         }
     }
-    for (self.connections, 0..) |connection, index| {
-        if (!connection.open) continue;
-        var events: i16 = 0;
-        if (!connection.stop_reading) events |= linux.POLL.IN;
-        if (connection.out_sent < connection.out_len) events |= linux.POLL.OUT;
-        if (events == 0) continue;
-        self.poll_fds[count] = .{ .fd = connection.fd, .events = events, .revents = 0 };
-        self.poll_kinds[count] = .tcp_connection;
-        self.poll_indices[count] = index;
-        count += 1;
+    // Take ownership of all accepted fds before any fallible resubmission.
+    if (draining) return;
+    for (completions[0..count]) |*completion| {
+        if (completion.op != .accept and completion.op != .recvfrom) continue;
+        if (completion.result == .err) switch (completion.result.err) {
+            .permission, .invalid_argument, .not_supported => return error.ListenerFailed,
+            else => {},
+        };
+        try self.armListener(completion.op, completion.tag);
     }
-    return count;
 }
 
 fn serveRuntime(self: *RuntimeState) !void {
-    defer self.service.shutdown();
+    errdefer self.service.shutdown();
     while (!shutdown_requested.load(.acquire)) {
-        const count = buildPoll(self);
-        const rc = linux.poll(self.poll_fds.ptr, count, 100);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return error.PollFailed,
-        }
-        if (rc > 0) {
-            for (self.poll_fds[0..count], self.poll_kinds[0..count], self.poll_indices[0..count]) |pfd, kind, index| {
-                if (pfd.revents == 0) continue;
-                switch (kind) {
-                    .udp_listener => handleUdp(self, index),
-                    .tcp_listener => acceptTcp(self, index),
-                    .tcp_connection => {
-                        if (pfd.revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) handleTcpRead(self, index);
-                        if (pfd.revents & linux.POLL.OUT != 0) flushTcp(self, index);
-                    },
-                }
-            }
-        }
+        try pollReceiver(self, 100, false);
         self.service.tick();
         const now_ms = realNowMs();
-        closeIdleTcp(self, now_ms);
-        for (self.connections, 0..) |connection, index| {
-            if (connection.open and connection.out_sent < connection.out_len) flushTcp(self, index);
-        }
+        _ = try driveTcp(self, now_ms, false);
         if (self.service.publishStatsIfDue(self.allocator, now_ms) catch null) |snapshot_value| {
             var snapshot = snapshot_value;
             snapshot.deinit(self.allocator);
         }
     }
     self.service.shutdown();
-    for (self.connections, 0..) |connection, index| {
-        if (connection.open and connection.out_sent < connection.out_len) flushTcp(self, index);
+    // Give queued replies a bounded opportunity to finish, without accepting
+    // new requests. Receiver teardown cancels and drains any remaining I/O.
+    const deadline = realNowMs() +| 100;
+    while (try driveTcp(self, realNowMs(), true)) {
+        const remaining = deadline -| realNowMs();
+        if (remaining == 0) break;
+        try pollReceiver(self, @intCast(remaining), true);
     }
 }
 
@@ -1409,7 +1412,13 @@ fn run(init: std.process.Init) !u8 {
     const args = args_list.items[1..];
     if (std.mem.eql(u8, command, "validate-config")) return runValidateArgs(allocator, init.io, args);
     if (std.mem.eql(u8, command, "explain-route")) return runExplainArgs(allocator, init.io, args);
-    if (std.mem.eql(u8, command, "serve")) return runServeArgs(init.gpa, init.io, init.environ_map, args);
+    if (std.mem.eql(u8, command, "serve")) {
+        // init.gpa is SafeAllocator in Debug/ReleaseSafe; its page-backed
+        // buckets cause mmap/munmap syscalls on every query's short-lived
+        // allocations. Use the thread-safe production allocator for the
+        // long-lived serving runtime; tests still inject their own allocator.
+        return runServeArgs(std.heap.smp_allocator, init.io, init.environ_map, args);
+    }
     try errorText(init.io, "dnsd: unknown command '{s}'\n", .{command});
     try usage(init.io);
     return 2;
