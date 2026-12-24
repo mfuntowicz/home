@@ -46,6 +46,66 @@ pub fn pack(dtype: DataType, columns: usize, data: []const u8, dst: []u8) Error!
     }
 }
 
+/// One caller-owned packed W slot. The caller must pass an exact-size,
+/// 128-byte aligned buffer; fill checks the exact packed length for its key.
+/// Keys are value identities: no borrowed strings or retained raw source.
+pub const PackedCache = struct {
+    pub const alignment = 128;
+
+    pub const Key = struct {
+        model_sha256: [32]u8,
+        tensor_sha256: [32]u8,
+        layout: u32,
+        group: u32,
+        transform: u32,
+        device_sha256: [32]u8,
+        backend_revision: [32]u8,
+        rows: usize,
+        columns: usize,
+    };
+
+    storage: []u8,
+    key: Key = undefined,
+    active: bool = false,
+
+    pub fn init(storage: []u8) PackedCache {
+        std.debug.assert(storage.len != 0 and storage.len % alignment == 0);
+        std.debug.assert(@intFromPtr(storage.ptr) % alignment == 0);
+        return .{ .storage = storage };
+    }
+
+    fn sameKey(a: Key, b: Key) bool {
+        return std.mem.eql(u8, &a.model_sha256, &b.model_sha256) and
+            std.mem.eql(u8, &a.tensor_sha256, &b.tensor_sha256) and
+            a.layout == b.layout and
+            a.group == b.group and
+            a.transform == b.transform and
+            std.mem.eql(u8, &a.device_sha256, &b.device_sha256) and
+            std.mem.eql(u8, &a.backend_revision, &b.backend_revision) and
+            a.rows == b.rows and
+            a.columns == b.columns;
+    }
+
+    pub fn lookup(self: *const PackedCache, key: Key) ?[]const u8 {
+        if (!self.active or !sameKey(self.key, key)) return null;
+        return self.storage;
+    }
+
+    pub fn fill(self: *PackedCache, key: Key, raw_q8: []const u8) Error!void {
+        if (key.group != group_blocks * tile or key.transform != 0) return error.InvalidShape;
+        if (self.storage.len != try packedLen(key.rows, key.columns)) return error.InvalidShape;
+        const stride = try rowBytes(.Q8_0, key.columns);
+        if (raw_q8.len != try std.math.mul(usize, key.rows, stride)) return error.InvalidShape;
+        // Invalidate before packing can touch the slot: a failed replacement
+        // (for example a late nonfinite scale) must not publish partial bytes
+        // under either the old or the new identity.
+        self.active = false;
+        try pack(.Q8_0, key.columns, raw_q8, self.storage);
+        self.key = key;
+        self.active = true;
+    }
+};
+
 const Bytes = @Vector(16, u8);
 const Signed = @Vector(16, i8);
 const Wide = @Vector(16, i16);
