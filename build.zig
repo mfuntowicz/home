@@ -999,6 +999,11 @@ pub fn build(b: *std.Build) void {
     const home_tests = b.addTest(.{ .name = "home_tests", .root_module = home_mod });
     test_step.dependOn(&b.addRunArtifact(home_tests).step);
 
+    const home_io_tests = b.addTest(.{ .name = "home_io_tests", .root_module = home_io });
+    test_step.dependOn(&b.addRunArtifact(home_io_tests).step);
+    const dnsd_receiver_tests = b.addTest(.{ .name = "dnsd_receiver_tests", .root_module = dnsd_exe.root_module });
+    test_step.dependOn(&b.addRunArtifact(dnsd_receiver_tests).step);
+
     // Execute the tests embedded in every compiled driver module (release and
     // fixture registries) rather than only compiling them transitively.
     addIntegrationTestSteps(b, test_step, home_mod, target, optimize, "release", release_registry.modules);

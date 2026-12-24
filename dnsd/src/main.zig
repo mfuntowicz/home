@@ -794,14 +794,15 @@ const RuntimeState = struct {
     connections: []TcpConnection = &.{},
     receiver: home_io.IoService,
     udp_buffer: []u8 = &.{},
+    udp_replies: usize = 0,
     output_drops: u64 = 0,
 
     fn create(allocator: std.mem.Allocator, io: std.Io, config: server.Config, policy_rules: []const policy.RuleSpec, selected_ids: []const u16) !*RuntimeState {
         const self = try allocator.create(RuntimeState);
-        // One accept per listener, a bounded window of independent datagrams,
-        // and at most one read and one write per TCP connection.
+        // Reserve independent windows for receives and replies so output
+        // backpressure cannot prevent listener rearming or TCP progress.
         const datagrams = selected_ids.len * config.limits.udp_batch_limit;
-        const capacity: u32 = @intCast(datagrams + selected_ids.len + 2 * config.limits.max_connections);
+        const capacity: u32 = @intCast(2 * datagrams + selected_ids.len + 2 * config.limits.max_connections);
         {
             errdefer allocator.destroy(self);
             self.* = .{
@@ -812,7 +813,7 @@ const RuntimeState = struct {
                     .max_inflight = capacity + 1,
                     .reserved_control = 1,
                     .max_completions = capacity,
-                    .max_buffer_bytes = @max(config.limits.max_query_bytes, config.limits.max_tcp_output_bytes, tcp_read_bytes),
+                    .max_buffer_bytes = @max(config.limits.max_query_bytes, config.limits.max_udp_response_bytes, config.limits.max_tcp_output_bytes, tcp_read_bytes),
                 }),
             };
         }
@@ -946,6 +947,26 @@ const RuntimeState = struct {
         return null;
     }
 
+    fn queueUdpReply(self: *RuntimeState, reply: *const server.ClientReply) bool {
+        if (self.udp_replies >= self.listener_count * self.config.limits.udp_batch_limit) return false;
+        const listener = self.findListener(reply.listener_id) orelse return false;
+        if (listener.udp_fd < 0 or reply.source_port == 0) return false;
+        var target: linux.sockaddr.storage = undefined;
+        const len = setSockaddr(reply.source, reply.source_port, &target);
+        // The service releases reply.bytes as soon as the sink returns.
+        // IoService copies both this payload and the stack address on submit.
+        _ = self.receiver.submit(.{
+            .op = .sendto,
+            .fd = listener.udp_fd,
+            .buffer = @constCast(reply.bytes),
+            .addr = std.mem.asBytes(&target)[0..len],
+            .tag = reply.bytes.len,
+            .deadline_mono_ms = self.receiver.clock.nowMs() +| self.config.limits.max_total_lifetime_ms,
+        }) catch return false;
+        self.udp_replies += 1;
+        return true;
+    }
+
     fn findConnection(self: *RuntimeState, token: u64) ?*TcpConnection {
         const index: usize = @intCast(token >> 32);
         if (index >= self.connections.len) return null;
@@ -996,13 +1017,8 @@ fn bindOne(address: routes.IpAddress, port: u16, stream: bool, backlog: usize) !
 fn realClientDeliver(ptr: ?*anyopaque, reply: *const server.ClientReply) void {
     const self: *RuntimeState = @ptrCast(@alignCast(ptr.?));
     switch (reply.transport) {
-        .udp => {
-            const listener = self.findListener(reply.listener_id) orelse return;
-            if (listener.udp_fd < 0 or reply.source_port == 0) return;
-            var target: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
-            const target_len = setSockaddr(reply.source, reply.source_port, &target);
-            const rc = linux.sendto(listener.udp_fd, reply.bytes.ptr, reply.bytes.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, @ptrCast(&target), target_len);
-            if (linux.errno(rc) != .SUCCESS or rc != reply.bytes.len) self.output_drops +|= 1;
+        .udp => if (!self.queueUdpReply(reply)) {
+            self.output_drops +|= 1;
         },
         .tcp => {
             const index: usize = @intCast(reply.client_tag >> 32);
@@ -1174,6 +1190,10 @@ fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
     for (completions[0..count]) |*completion| {
         switch (completion.op) {
             .recvfrom => if (!draining and completion.result == .ok) handleUdp(self, completion),
+            .sendto => {
+                self.udp_replies -= 1;
+                if (completion.result != .ok or completion.result.ok != completion.tag) self.output_drops +|= 1;
+            },
             .accept => if (completion.result == .fd) {
                 const fd = completion.result.fd;
                 if (draining) {
@@ -1216,7 +1236,7 @@ fn serveRuntime(self: *RuntimeState) !void {
     // Give queued replies a bounded opportunity to finish, without accepting
     // new requests. Receiver teardown cancels and drains any remaining I/O.
     const deadline = realNowMs() +| 100;
-    while (try driveTcp(self, realNowMs(), true)) {
+    while (try driveTcp(self, realNowMs(), true) or self.udp_replies != 0) {
         const remaining = deadline -| realNowMs();
         if (remaining == 0) break;
         try pollReceiver(self, @intCast(remaining), true);
@@ -1457,4 +1477,143 @@ pub fn installServeSignals() void {
         .flags = 0,
     };
     std.posix.sigaction(.PIPE, &ignore, null);
+}
+
+const testing = std.testing;
+const loopback = routes.IpAddress{ .v4 = .{ 127, 0, 0, 1 } };
+
+fn testReceiver(mock_io: bool) !*RuntimeState {
+    var config = server.Config.init();
+    config.limits = .{
+        .udp_batch_limit = 1,
+        .max_udp_response_bytes = 32 * 1024,
+        .max_connections = 2,
+        .max_connections_per_peer = 1,
+        .max_tcp_output_bytes = 8,
+    };
+    try config.routes.addListener(1, loopback, 53);
+    const state = try RuntimeState.create(testing.allocator, testing.io, config, &.{}, &.{1});
+    errdefer state.deinit();
+    if (mock_io) {
+        const receiver = try home_io.IoService.initTest(testing.allocator, .{ .config = state.receiver.config });
+        state.receiver.deinit();
+        state.receiver = receiver;
+    }
+    state.listeners[0].port = 0; // Kernel-assigned, no shared test ports.
+    try state.bindListeners();
+    return state;
+}
+
+fn testReply(port: u16, bytes: []const u8) server.ClientReply {
+    return .{
+        .client_tag = 0,
+        .listener_id = 1,
+        .source = loopback,
+        .source_port = port,
+        .transport = .udp,
+        .client_id = 1,
+        .bytes = bytes,
+        .truncated = false,
+        .outcome = .failed,
+        .explanation = .{},
+    };
+}
+
+fn testLocalAddress(fd: i32) !linux.sockaddr.in {
+    var local: linux.sockaddr.in = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(fd, @ptrCast(&local), &len)));
+    return local;
+}
+
+test "UDP replies copy ephemeral bytes, drop excess and count failed sends while draining" {
+    const state = try testReceiver(false);
+    defer state.deinit();
+    const client = try bindOne(loopback, 0, false, 1);
+    defer _ = linux.close(client);
+    const addr = try testLocalAddress(client);
+    var payload = "answer".*;
+    var reply = testReply(std.mem.bigToNative(u16, addr.port), &payload);
+    realClientDeliver(state, &reply);
+    @memset(&payload, 0);
+    realClientDeliver(state, &reply);
+    try testing.expectEqual(1, state.udp_replies);
+    try testing.expectEqual(1, state.output_drops);
+    try pollReceiver(state, 500, true);
+    try testing.expectEqual(0, state.udp_replies);
+    var received: [16]u8 = undefined;
+    const n = linux.recvfrom(client, &received, received.len, linux.MSG.DONTWAIT, null, null);
+    try testing.expectEqual(payload.len, n);
+    try testing.expectEqualStrings("answer", received[0..n]);
+    // IPv6 destination on an IPv4 socket fails at completion, not submission.
+    reply.source = .{ .v6 = @splat(0) };
+    realClientDeliver(state, &reply);
+    try testing.expectEqual(1, state.udp_replies);
+    try pollReceiver(state, 500, true);
+    try testing.expectEqual(0, state.udp_replies);
+    try testing.expectEqual(2, state.output_drops);
+    try testing.expectEqual(2, state.receiver.probe().ops[@backingInt(home_io.OpKind.sendto)].completed);
+}
+
+fn testAccept(state: *RuntimeState) !void {
+    const listener = state.listeners[0].tcp_fd;
+    const addr = try testLocalAddress(listener);
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const client: i32 = @intCast(rc);
+    defer _ = linux.close(client);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))));
+    const accepted = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(accepted));
+    const fd: i32 = @intCast(accepted);
+    errdefer _ = linux.close(fd);
+    try acceptTcp(state, 0, fd);
+}
+
+test "full listener and reply windows preserve TCP capacity, pending writes and retirement" {
+    const state = try testReceiver(true);
+    defer state.deinit();
+    try testAccept(state);
+    try testing.expectError(error.TooManyConnections, testAccept(state));
+    state.config.limits.max_connections_per_peer = 2;
+    try testAccept(state);
+    const first = &state.connections[0];
+    const token = appendConnectionToken(0, first.generation);
+    var reply = testReply(53, "udp");
+    realClientDeliver(state, &reply);
+    try testing.expect(first.enqueue("abcd"));
+    try testing.expect(state.connections[1].enqueue("z"));
+    try testing.expect(try driveTcp(state, realNowMs(), false));
+    // Accept, receive, send, and two independent read/write pairs.
+    try testing.expectEqual(7, state.receiver.activeCount());
+    try testing.expectError(error.QueueFull, state.receiver.submit(.{ .op = .accept, .fd = state.listeners[0].tcp_fd }));
+
+    reply.transport = .tcp;
+    reply.client_tag = token;
+    reply.bytes = "ef";
+    realClientDeliver(state, &reply);
+    try state.receiver.testComplete(first.write_slot.?, .{ .ok = 3 });
+    try pollReceiver(state, 0, false);
+    _ = try driveTcp(state, realNowMs(), false);
+    const writing = first.write_slot.?;
+    const reading = first.read_slot.?;
+    reply.bytes = "ghij";
+    realClientDeliver(state, &reply);
+    try testing.expectEqualStrings("def", state.receiver.slots[writing.index].buffer);
+    try testing.expectEqualStrings("ij", first.out[0..2]);
+    reply.bytes = "kl"; // Overflow while both original operations are active.
+    realClientDeliver(state, &reply);
+    try testing.expectEqual(1, state.output_drops);
+    try testing.expect(state.findConnection(token) == null);
+    try state.receiver.testComplete(reading, .cancelled);
+    try pollReceiver(state, 0, false);
+    _ = try driveTcp(state, realNowMs(), false);
+    try testing.expectError(error.TooManyConnections, testAccept(state));
+    try state.receiver.testComplete(writing, .{ .ok = 3 });
+    try pollReceiver(state, 0, false);
+    _ = try driveTcp(state, realNowMs(), false);
+    try testing.expectEqual(-1, first.fd);
+    try testAccept(state);
+    realClientDeliver(state, &reply);
+    try testing.expectEqual(0, first.out_len);
 }

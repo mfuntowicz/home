@@ -730,13 +730,16 @@ pub const Measurement = struct {
                 probe.submissions_failed,
             },
         );
-        const op_names = [_][]const u8{ "read", "write", "accept", "connect" };
-        for (probe.ops, 0..) |support, index| {
+        // The measurement workload covers these four operations, not the
+        // datagram operations used by dnsd on the same backend.
+        const measured_ops = [_]h.io.OpKind{ .read, .write, .accept, .connect };
+        for (measured_ops, 0..) |op, index| {
+            const support = &probe.ops[@backingInt(op)];
             if (index != 0) try writer.writeByte(',');
             try writer.print(
                 "{{\"op\":\"{s}\",\"opcode_supported\":{s},\"actual_supported\":{s},\"backend\":\"{s}\",\"fallback_reason\":\"{s}\",\"submitted\":{d},\"completed\":{d},\"errors\":{d},\"fallback_runs\":{d}}}",
                 .{
-                    op_names[index],
+                    @tagName(op),
                     if (support.opcode_supported) "true" else "false",
                     if (support.actual_supported) "true" else "false",
                     @tagName(support.backend),
