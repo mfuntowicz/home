@@ -48,9 +48,10 @@ GREEN has no production delta).
 | B2.FP16 | Verified on Ventuno V75 | Method-6 FP16_FAST comparator against pinned B2.HVX capture; HMF1, guards, denials, lifecycle; measured accuracy/timing. |
 | C1 | Verified, host portable | Dense and tiled FP64 attention references, masks/GQA/ring/tails; hand-checked 128/128.5 sentinel cases. |
 | C2 | Verified on Ventuno V75 | Method 10 (`0x0a050200`) synchronous HVX128 full/sliding attention, masks, GQA reuse, wrapped DMA spans, VTCM scratch plans, head-0 trace, `ATN1` after cleanup. |
-| A4 | Not started | Persistent sleeping worker, 10,000 mixed submissions, wake/abort and injected queue-fault recovery. |
+| A4 | RED approved; GREEN blocked | `A4.RED.r1` (`1fd768b5ea`, packet `91f827e1...`): test-only host/loopback worker harness, 10,302 A1 submissions/34 restarts, 10,000 mixed loopback submissions, expected `MissingResidentDispatch`/`MissingReaderFaultInjection`; GREEN requires Ventuno hardware and remains blocked while board is unreachable. |
 | B3 | Not started | Declared tuning experiment on approved B2 variant; conversion loss, startup, scratch, packing cache-key mutation evidence. |
-| C3.HVX / C3.INT / C3.FP16 | Not started | Pipelined HVX overlap/reuse/1,000-run repeatability and HMX attention comparators remain unimplemented and unapproved. |
+| C3.HVX | RED approved; GREEN blocked | `C3.HVX.RED.r1` (`37b0090732`, packet `685e6938...`): method-11 PIP1 ABI, independent FP64/stage oracles, overlap/fence/reuse/cancellation/release validators and 1,000-run repeatability frozen; unchanged production fails `C3HvxPipelineMethodUnsupportedOrRejected`; GREEN requires Ventuno hardware and remains blocked. |
+| C3.INT / C3.FP16 | Not started | W8A8 and FP16 HMX attention comparators remain unimplemented and unapproved. |
 | H4.TEXT / H4.VOICE | Not started | No integrated path list, matched text timing, teacher-forced held-out evaluation or Omni voice/controller acceptance claim. |
 | DNS | Commit `28fe0ebbf5` | `dnsd` receiver moved to shared `home_io` io_uring with `SINGLE_ISSUER` + `DEFER_TASKRUN`, legacy ring-fd wait fallback, bounded shutdown drain, staged UDP `sendto` through `IoService`, and `home_io`/`dnsd_receiver` tests wired into `zig build test`. Round-2 dual review PASS (`DNS.RECEIVER.r2`); 20/20 io tests, 752/752 full tests, deployment and DNS gate checks green. |
 
