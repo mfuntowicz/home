@@ -656,81 +656,246 @@ fn socketFamily(address: routes.IpAddress) u32 {
     };
 }
 
+fn armAsyncUdpSocket(self: *RuntimeState, index: usize) !void {
+    const sock = &self.async_udp_sockets[index];
+    if (sock.fd < 0 or sock.recv_slot != null) return;
+    const slot = try self.receiver.submit(.{
+        .op = .recvfrom,
+        .fd = sock.fd,
+        .buffer = sock.buffer,
+        .tag = async_udp_recv_tag_bit | index,
+    });
+    sock.recv_slot = slot;
+}
+
+fn ensureAsyncUdpFamily(self: *RuntimeState, is_v4: bool) !void {
+    const ready = if (is_v4) &self.async_udp_v4_ready else &self.async_udp_v6_ready;
+    if (ready.*) return;
+    const base: usize = if (is_v4) 0 else async_udp_sockets_per_family;
+    const wildcard = if (is_v4) routes.IpAddress{ .v4 = @splat(0) } else routes.IpAddress{ .v6 = @splat(0) };
+    for (0..async_udp_sockets_per_family) |offset| {
+        const index = base + offset;
+        const sock = &self.async_udp_sockets[index];
+        if (sock.fd < 0) {
+            const fd = try bindOne(wildcard, 0, false, 1);
+            sock.fd = fd;
+            sock.buffer = self.allocator.alloc(u8, self.config.limits.max_upstream_response_bytes) catch |err| {
+                _ = linux.close(fd);
+                sock.fd = -1;
+                return err;
+            };
+        }
+        try armAsyncUdpSocket(self, index);
+    }
+    ready.* = true;
+}
+
+fn armPendingAsyncUdpSockets(self: *RuntimeState) void {
+    for (&self.async_udp_sockets, 0..) |*sock, index| {
+        if (sock.fd >= 0 and sock.recv_slot == null) {
+            armAsyncUdpSocket(self, index) catch {
+                self.upstream_udp_drops +|= 1;
+            };
+        }
+    }
+}
+
+fn enqueueAsyncUdp(self: *RuntimeState, req: *const server.ExchangeRequest) server.ExchangeResult {
+    if (req.query.len > upstream.max_query_wire_len) return .{ .failure = .malformed_response };
+    const is_v4 = switch (req.endpoint.address) {
+        .v4 => true,
+        .v6 => false,
+    };
+    ensureAsyncUdpFamily(self, is_v4) catch return .{ .failure = .io_error };
+    var slot_index: ?usize = null;
+    for (&self.async_udp_attempts, 0..) |*attempt, index| {
+        if (!attempt.active and attempt.send_slot == null) {
+            slot_index = index;
+            break;
+        }
+    }
+    const index = slot_index orelse return .{ .failure = .io_error };
+    const base: usize = if (is_v4) 0 else async_udp_sockets_per_family;
+    var random_byte: [1]u8 = undefined;
+    realRandomFill(null, &random_byte);
+    const socket_index = base + (@as(usize, random_byte[0]) % async_udp_sockets_per_family);
+    const sock = &self.async_udp_sockets[socket_index];
+    if (sock.fd < 0 or sock.recv_slot == null) {
+        armAsyncUdpSocket(self, socket_index) catch return .{ .failure = .io_error };
+        if (sock.recv_slot == null) return .{ .failure = .io_error };
+    }
+
+    var target: linux.sockaddr.storage = undefined;
+    const target_len = setSockaddr(req.endpoint.address, req.endpoint.port, &target);
+    const now_ms = realNowMs();
+    const attempt = &self.async_udp_attempts[index];
+    attempt.* = .{
+        .active = true,
+        .token = req.attempt_id,
+        .socket_index = socket_index,
+        .upstream_id = req.upstream_id,
+        .endpoint = req.endpoint,
+        .deadline_ms = now_ms +| req.timeout_ms,
+        .response_cap = req.response_buf.len,
+        .query_len = req.query.len,
+        .send_slot = null,
+    };
+    const send_slot = self.receiver.submit(.{
+        .op = .sendto,
+        .fd = sock.fd,
+        .buffer = @constCast(req.query),
+        .addr = std.mem.asBytes(&target)[0..target_len],
+        .tag = async_udp_send_tag_bit | index,
+        .deadline_mono_ms = self.receiver.clock.nowMs() +| req.timeout_ms,
+    }) catch {
+        attempt.* = .{};
+        return .{ .failure = .io_error };
+    };
+    attempt.send_slot = send_slot;
+    return .{ .pending = .{ .token = req.attempt_id } };
+}
+
+fn handleAsyncUdpSend(self: *RuntimeState, completion: *const home_io.Completion) void {
+    const index = completion.tag & ~async_udp_send_tag_bit;
+    if (index >= self.async_udp_attempts.len) return;
+    const attempt = &self.async_udp_attempts[index];
+    const pending_slot = attempt.send_slot orelse return;
+    if (!pending_slot.eql(completion.slot)) return;
+    attempt.send_slot = null;
+    const failure: ?server.TransportFailure = switch (completion.result) {
+        .ok => |sent| if (sent == attempt.query_len) null else .io_error,
+        .timeout => .timeout,
+        .cancelled => .canceled,
+        .err => .io_error,
+        else => .io_error,
+    };
+    if (failure) |reason| {
+        if (!attempt.active or attempt.token == 0) return;
+        const token = attempt.token;
+        attempt.active = false;
+        attempt.token = 0;
+        _ = self.service.deliverUpstreamFailure(token, reason);
+    }
+}
+
+fn handleAsyncUdpRecv(self: *RuntimeState, completion: *const home_io.Completion, draining: bool) void {
+    const socket_index = completion.tag & ~async_udp_recv_tag_bit;
+    if (socket_index >= self.async_udp_sockets.len) return;
+    const sock = &self.async_udp_sockets[socket_index];
+    if (sock.recv_slot) |slot| {
+        if (!slot.eql(completion.slot)) return;
+        sock.recv_slot = null;
+    }
+    if (completion.result == .ok) {
+        const received = completion.result.ok;
+        const peer = decodeSockaddr(@ptrCast(&completion.peer), completion.peer_len);
+        if (peer) |peer_address| {
+            if (received >= wire.header_len and sock.buffer.len >= wire.header_len) {
+                const response_id: u16 = (@as(u16, sock.buffer[0]) << 8) | sock.buffer[1];
+                var matched: ?usize = null;
+                for (&self.async_udp_attempts, 0..) |*attempt, index| {
+                    if (!attempt.active or attempt.socket_index != socket_index) continue;
+                    if (attempt.upstream_id != response_id) continue;
+                    if (!attempt.endpoint.address.eql(peer_address.address) or attempt.endpoint.port != peer_address.port) continue;
+                    matched = index;
+                    break;
+                }
+                if (matched) |index| {
+                    const attempt = &self.async_udp_attempts[index];
+                    const token = attempt.token;
+                    const response_cap = attempt.response_cap;
+                    const endpoint = attempt.endpoint;
+                    attempt.active = false;
+                    attempt.token = 0;
+                    if (token == 0) {
+                        self.upstream_udp_drops +|= 1;
+                    } else if (received > response_cap or received > sock.buffer.len or received < wire.header_len) {
+                        _ = self.service.deliverUpstreamFailure(token, .malformed_response);
+                    } else {
+                        _ = self.service.deliverUpstream(token, .{
+                            .peer_address = endpoint.address,
+                            .peer_port = endpoint.port,
+                            .transport = .udp,
+                            .tls_authenticated = false,
+                        }, sock.buffer[0..received]);
+                    }
+                } else {
+                    self.upstream_udp_drops +|= 1;
+                }
+            } else {
+                self.upstream_udp_drops +|= 1;
+            }
+        } else {
+            self.upstream_udp_drops +|= 1;
+        }
+    } else if (completion.result != .cancelled and completion.result != .timeout) {
+        self.upstream_udp_drops +|= 1;
+    }
+    if (!draining) {
+        armAsyncUdpSocket(self, socket_index) catch {
+            self.upstream_udp_drops +|= 1;
+        };
+    }
+}
+
+fn expireAsyncUdpAttempts(self: *RuntimeState, now_ms: u64) void {
+    for (&self.async_udp_attempts) |*attempt| {
+        if (attempt.active and now_ms >= attempt.deadline_ms) {
+            attempt.active = false;
+            attempt.token = 0;
+        }
+    }
+}
+
 fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
     const state: *RuntimeState = @ptrCast(@alignCast(ptr orelse return .{ .failure = .tls_unavailable }));
+    if (req.transport == .udp) return enqueueAsyncUdp(state, req);
     if (req.transport == .doq) return .{ .failure = .unsupported_transport };
     const encrypted = req.transport.isEncrypted();
     state.ensureSystemForTransport(encrypted) catch return .{ .failure = if (encrypted) .tls_unavailable else .io_error };
-    const transport = if (state.upstream_system) |*system| system.transport() else return .{ .failure = if (encrypted) .tls_unavailable else .io_error };
-    const address = server.toTypesIp(req.endpoint.address);
-    const framed = req.transport.isFramed();
-    var query_frame: [upstream.max_query_wire_len + wire.tcp_length_prefix_len]u8 = undefined;
-    const payload = if (framed) blk: {
-        const len = wire.writeTcpFrame(req.query, &query_frame) catch return .{ .failure = .malformed_response };
-        break :blk query_frame[0..len];
-    } else req.query;
-    const request = upstream.ExchangeRequest{
-        .endpoint = .{
-            .id = 1,
-            .scope = if (encrypted) .public_recursive else .lan_router,
-            .transport = req.transport,
-            .bootstrap = .{ .address = address, .port = req.endpoint.port },
-            .tls = if (encrypted) upstream.TlsIdentity{
-                .server_name = req.tls_server_name,
-                .trust_anchor_id = upstream.system_trust_anchor_id,
-            } else null,
-            .http_path = req.http_path,
-            .allow_public_plaintext = false,
-        },
-        .transport = req.transport,
-        .payload = payload,
-        .txid = req.upstream_id,
-        .source_port = req.source_port,
-        .started_at_ms = req.now_ms,
-        .deadline_ms = req.now_ms +| req.timeout_ms,
-        .timeout_ms = req.timeout_ms,
-        .cancel = null,
-    };
-
-    // Framed transports carry a prefixed frame in `response_frame`; raw
-    // transports write the DNS body directly into the caller's buffer.
-    var response_frame: [upstream.max_tcp_frame_cap]u8 = undefined;
-    const prefix_len: usize = if (framed) wire.tcp_length_prefix_len else 0;
-    const framed_cap = if (framed)
-        std.math.add(usize, req.response_buf.len, prefix_len) catch return .{ .failure = .malformed_response }
-    else
-        req.response_buf.len;
-    if (framed and framed_cap > response_frame.len) return .{ .failure = .malformed_response };
-    const out = if (framed) response_frame[0..framed_cap] else req.response_buf;
-    var info = upstream.ResponseInfo{};
-    const received = transport.exchange(transport.ctx, &request, out, &info) catch |err| return .{ .failure = switch (err) {
-        error.TlsTrustFailed => .tls_trust_failed,
-        error.TlsHostnameMismatch => .tls_hostname_mismatch,
-        error.TlsHandshakeFailed => .tls_unavailable,
-        error.Timeout => .timeout,
-        error.Unreachable => .@"unreachable",
-        error.ConnectionReset, error.TransportFailure => .io_error,
-        error.MalformedFrame, error.ResponseTooLarge => .malformed_response,
-        error.Cancelled => .canceled,
-        error.UnsupportedTransport => .unsupported_transport,
-    } };
-    if (!info.from.eql(address) or info.port != req.endpoint.port) return .{ .failure = .wrong_peer };
-    if (info.truncated_by_buffer or received > out.len or received < prefix_len + wire.header_len) return .{ .failure = .malformed_response };
-    const len = received - prefix_len;
-    if (framed) {
-        if (wire.tcpLengthFromPrefix(out[0..wire.tcp_length_prefix_len].*) != len) return .{ .failure = .malformed_response };
-        @memcpy(req.response_buf[0..len], out[prefix_len..received]);
+    if (req.tls_server_name.len > server.max_tls_name or
+        req.http_path.len > server.max_tls_name or
+        req.query.len > upstream.max_query_wire_len)
+    {
+        return .{ .failure = .malformed_response };
     }
-    return .{ .response = .{
-        .len = len,
-        .meta = .{
-            .peer_address = req.endpoint.address,
-            .peer_port = req.endpoint.port,
-            .transport = req.transport,
-            .tls_authenticated = encrypted,
-            .tls_server_name = if (encrypted) req.tls_server_name else "",
-        },
-    } };
+    if (state.upstream_pool == null) {
+        state.upstream_pool = UpstreamPool.create(
+            state.allocator,
+            state.io,
+            upstream.system_trust_anchor_id,
+            &state.ca_bundle,
+            &state.ca_lock,
+        ) catch return .{ .failure = .io_error };
+    }
+    const query = state.allocator.dupe(u8, req.query) catch return .{ .failure = .io_error };
+    const job = state.allocator.create(UpstreamJob) catch {
+        state.allocator.free(query);
+        return .{ .failure = .io_error };
+    };
+    job.* = .{
+        .token = req.attempt_id,
+        .endpoint = req.endpoint,
+        .transport = req.transport,
+        .encrypted = encrypted,
+        .tls_name = @splat(0),
+        .tls_name_len = @intCast(req.tls_server_name.len),
+        .http_path = @splat(0),
+        .http_path_len = @intCast(req.http_path.len),
+        .query = query,
+        .upstream_id = req.upstream_id,
+        .source_port = req.source_port,
+        .deadline_ms = req.now_ms +| req.timeout_ms,
+        .response_cap = req.response_buf.len,
+    };
+    @memcpy(job.tls_name[0..job.tls_name_len], req.tls_server_name);
+    @memcpy(job.http_path[0..job.http_path_len], req.http_path);
+    if (!state.upstream_pool.?.enqueue(job)) {
+        state.allocator.free(query);
+        state.allocator.destroy(job);
+        return .{ .failure = .io_error };
+    }
+    return .{ .pending = .{ .token = req.attempt_id } };
 }
 
 // ---------------------------------------------------------------------------
@@ -782,12 +947,344 @@ const TcpConnection = struct {
     }
 };
 
+const upstream_worker_count: usize = 16;
+const upstream_job_capacity: usize = 64;
+const upstream_completion_capacity: usize = 64;
+
+const async_udp_sockets_per_family: usize = 8;
+const async_udp_socket_count: usize = async_udp_sockets_per_family * 2;
+const async_udp_attempt_capacity: usize = 128;
+const async_udp_recv_tag_bit: usize = @as(usize, 1) << 62;
+const async_udp_send_tag_bit: usize = @as(usize, 1) << 63;
+
+const AsyncUdpSocket = struct {
+    fd: i32 = -1,
+    buffer: []u8 = &.{},
+    recv_slot: ?home_io.Slot = null,
+};
+
+const AsyncUdpAttempt = struct {
+    active: bool = false,
+    token: u64 = 0,
+    socket_index: usize = 0,
+    upstream_id: u16 = 0,
+    endpoint: routes.Endpoint = .{},
+    deadline_ms: u64 = 0,
+    response_cap: usize = 0,
+    query_len: usize = 0,
+    send_slot: ?home_io.Slot = null,
+};
+
+const UpstreamJob = struct {
+    token: u64,
+    endpoint: routes.Endpoint,
+    transport: types.Transport,
+    encrypted: bool,
+    tls_name: [server.max_tls_name]u8 = @splat(0),
+    tls_name_len: u8 = 0,
+    http_path: [server.max_tls_name]u8 = @splat(0),
+    http_path_len: u8 = 0,
+    query: []u8,
+    upstream_id: u16,
+    source_port: u16,
+    deadline_ms: u64,
+    response_cap: usize,
+};
+
+const UpstreamResponse = struct {
+    meta: server.ResponseMeta,
+    buffer: []u8,
+    offset: usize,
+    len: usize,
+    tls_name: [server.max_tls_name]u8,
+    tls_name_len: u8,
+};
+
+const UpstreamCompletion = struct {
+    token: u64,
+    result: union(enum) {
+        response: UpstreamResponse,
+        failure: server.TransportFailure,
+    },
+
+    fn deinit(self: *UpstreamCompletion, allocator: std.mem.Allocator) void {
+        switch (self.result) {
+            .response => |response| allocator.free(response.buffer),
+            .failure => {},
+        }
+        self.* = undefined;
+    }
+};
+
+const UpstreamPool = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    trust_anchor_id: []const u8,
+    ca_bundle: *std.crypto.Certificate.Bundle,
+    ca_lock: *std.Io.RwLock,
+    mutex: std.Io.Mutex = .init,
+    jobs_ready: std.Io.Condition = .init,
+    completion_space: std.Io.Condition = .init,
+    jobs: [upstream_job_capacity]?*UpstreamJob = @splat(null),
+    jobs_head: usize = 0,
+    jobs_len: usize = 0,
+    completions: [upstream_completion_capacity]UpstreamCompletion = undefined,
+    completions_head: usize = 0,
+    completions_len: usize = 0,
+    inflight: usize = 0,
+    stopping: bool = false,
+    threads: [upstream_worker_count]std.Thread = undefined,
+    thread_count: usize = 0,
+
+    fn create(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        trust_anchor_id: []const u8,
+        ca_bundle: *std.crypto.Certificate.Bundle,
+        ca_lock: *std.Io.RwLock,
+    ) !*UpstreamPool {
+        const self = try allocator.create(UpstreamPool);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .trust_anchor_id = trust_anchor_id,
+            .ca_bundle = ca_bundle,
+            .ca_lock = ca_lock,
+        };
+        errdefer allocator.destroy(self);
+        for (0..upstream_worker_count) |i| {
+            self.threads[i] = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, upstreamWorkerMain, .{self}) catch {
+                self.mutex.lockUncancelable(self.io);
+                self.stopping = true;
+                self.jobs_ready.broadcast(self.io);
+                self.completion_space.broadcast(self.io);
+                self.mutex.unlock(self.io);
+                for (self.threads[0..self.thread_count]) |thread| thread.join();
+                return error.WorkerSpawnFailed;
+            };
+            self.thread_count += 1;
+        }
+        return self;
+    }
+
+    fn destroy(self: *UpstreamPool) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stopping = true;
+        self.jobs_ready.broadcast(self.io);
+        self.completion_space.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        for (self.threads[0..self.thread_count]) |thread| thread.join();
+        for (0..self.jobs_len) |i| {
+            const index = (self.jobs_head + i) % self.jobs.len;
+            if (self.jobs[index]) |job| {
+                self.allocator.free(job.query);
+                self.allocator.destroy(job);
+            }
+        }
+        for (0..self.completions_len) |i| {
+            const index = (self.completions_head + i) % self.completions.len;
+            var completion = self.completions[index];
+            completion.deinit(self.allocator);
+        }
+        self.jobs_len = 0;
+        self.completions_len = 0;
+        const allocator = self.allocator;
+        allocator.destroy(self);
+    }
+
+    fn enqueue(self: *UpstreamPool, job: *UpstreamJob) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.stopping or self.jobs_len == self.jobs.len) return false;
+        const index = (self.jobs_head + self.jobs_len) % self.jobs.len;
+        self.jobs[index] = job;
+        self.jobs_len += 1;
+        self.inflight += 1;
+        self.jobs_ready.signal(self.io);
+        return true;
+    }
+
+    fn popJob(self: *UpstreamPool) ?*UpstreamJob {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping and self.jobs_len == 0) self.jobs_ready.waitUncancelable(self.io, &self.mutex);
+        if (self.stopping or self.jobs_len == 0) return null;
+        const job = self.jobs[self.jobs_head] orelse return null;
+        self.jobs[self.jobs_head] = null;
+        self.jobs_head = (self.jobs_head + 1) % self.jobs.len;
+        self.jobs_len -= 1;
+        return job;
+    }
+
+    fn pushCompletion(self: *UpstreamPool, completion: UpstreamCompletion) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping and self.completions_len == self.completions.len)
+            self.completion_space.waitUncancelable(self.io, &self.mutex);
+        if (self.inflight > 0) self.inflight -= 1;
+        if (self.stopping) return false;
+        const index = (self.completions_head + self.completions_len) % self.completions.len;
+        self.completions[index] = completion;
+        self.completions_len += 1;
+        return true;
+    }
+
+    fn popCompletion(self: *UpstreamPool) ?UpstreamCompletion {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.completions_len == 0) return null;
+        const completion = self.completions[self.completions_head];
+        self.completions_head = (self.completions_head + 1) % self.completions.len;
+        self.completions_len -= 1;
+        self.completion_space.broadcast(self.io);
+        return completion;
+    }
+
+    fn hasInflight(self: *UpstreamPool) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inflight != 0;
+    }
+};
+
+fn mapUpstreamFailure(err: anyerror) server.TransportFailure {
+    return switch (err) {
+        error.TlsTrustFailed => .tls_trust_failed,
+        error.TlsHostnameMismatch => .tls_hostname_mismatch,
+        error.TlsHandshakeFailed => .tls_unavailable,
+        error.Timeout => .timeout,
+        error.Unreachable => .@"unreachable",
+        error.ConnectionReset, error.TransportFailure => .io_error,
+        error.MalformedFrame, error.ResponseTooLarge => .malformed_response,
+        error.Cancelled => .canceled,
+        error.UnsupportedTransport => .unsupported_transport,
+        else => .io_error,
+    };
+}
+
+fn failedCompletion(token: u64, failure: server.TransportFailure) UpstreamCompletion {
+    return .{ .token = token, .result = .{ .failure = failure } };
+}
+
+fn runUpstreamJob(pool: *UpstreamPool, system: *upstream.SystemTransport, job: *const UpstreamJob) UpstreamCompletion {
+    if (job.query.len > upstream.max_query_wire_len) return failedCompletion(job.token, .malformed_response);
+    const framed = job.transport.isFramed();
+    const prefix: usize = if (framed) wire.tcp_length_prefix_len else 0;
+    var framed_query: [upstream.max_query_wire_len + wire.tcp_length_prefix_len]u8 = undefined;
+    var payload: []const u8 = job.query;
+    if (framed) {
+        const len = wire.writeTcpFrame(job.query, &framed_query) catch return failedCompletion(job.token, .malformed_response);
+        payload = framed_query[0..len];
+    }
+    const out_len = std.math.add(usize, job.response_cap, prefix) catch return failedCompletion(job.token, .malformed_response);
+    const response_buf = pool.allocator.alloc(u8, out_len) catch return failedCompletion(job.token, .io_error);
+    const now_ms = (home_io.Clock{}).nowMs();
+    if (job.deadline_ms <= now_ms) {
+        pool.allocator.free(response_buf);
+        return failedCompletion(job.token, .timeout);
+    }
+    const address = server.toTypesIp(job.endpoint.address);
+    const endpoint_cfg = upstream.EndpointConfig{
+        .id = 1,
+        .scope = if (job.encrypted) .public_recursive else .lan_router,
+        .transport = job.transport,
+        .bootstrap = .{ .address = address, .port = job.endpoint.port },
+        .tls = if (job.encrypted) .{
+            .server_name = job.tls_name[0..job.tls_name_len],
+            .trust_anchor_id = upstream.system_trust_anchor_id,
+        } else null,
+        .http_path = if (job.http_path_len == 0) upstream.default_doh_path else job.http_path[0..job.http_path_len],
+        .allow_public_plaintext = false,
+    };
+    const request = upstream.ExchangeRequest{
+        .endpoint = endpoint_cfg,
+        .transport = job.transport,
+        .payload = payload,
+        .txid = job.upstream_id,
+        .source_port = job.source_port,
+        .started_at_ms = now_ms,
+        .deadline_ms = job.deadline_ms,
+        .timeout_ms = job.deadline_ms - now_ms,
+        .cancel = null,
+    };
+    var info = upstream.ResponseInfo{};
+    const received = system.exchange(&request, response_buf, &info) catch |err| {
+        pool.allocator.free(response_buf);
+        return failedCompletion(job.token, mapUpstreamFailure(err));
+    };
+    if (!info.from.eql(address) or info.port != job.endpoint.port) {
+        pool.allocator.free(response_buf);
+        return failedCompletion(job.token, .wrong_peer);
+    }
+    if (info.truncated_by_buffer or received < prefix + wire.header_len or received > response_buf.len) {
+        pool.allocator.free(response_buf);
+        return failedCompletion(job.token, .malformed_response);
+    }
+    const offset: usize = prefix;
+    const msg_len: usize = received - prefix;
+    if (framed) {
+        if (received < wire.tcp_length_prefix_len) {
+            pool.allocator.free(response_buf);
+            return failedCompletion(job.token, .malformed_response);
+        }
+        const declared = wire.tcpLengthFromPrefix(response_buf[0..wire.tcp_length_prefix_len].*);
+        if (declared != msg_len or msg_len > job.response_cap) {
+            pool.allocator.free(response_buf);
+            return failedCompletion(job.token, .malformed_response);
+        }
+    } else if (msg_len > job.response_cap) {
+        pool.allocator.free(response_buf);
+        return failedCompletion(job.token, .malformed_response);
+    }
+    var tls_name: [server.max_tls_name]u8 = @splat(0);
+    @memcpy(tls_name[0..job.tls_name_len], job.tls_name[0..job.tls_name_len]);
+    return .{
+        .token = job.token,
+        .result = .{ .response = .{
+            .meta = .{
+                .peer_address = job.endpoint.address,
+                .peer_port = job.endpoint.port,
+                .transport = job.transport,
+                .tls_authenticated = job.encrypted,
+            },
+            .buffer = response_buf,
+            .offset = offset,
+            .len = msg_len,
+            .tls_name = tls_name,
+            .tls_name_len = job.tls_name_len,
+        } },
+    };
+}
+
+fn upstreamWorkerMain(pool: *UpstreamPool) void {
+    var system = upstream.SystemTransport.init(
+        pool.io,
+        pool.allocator,
+        pool.trust_anchor_id,
+        pool.ca_bundle,
+        pool.ca_lock,
+    );
+    defer system.deinit();
+    while (true) {
+        const job = pool.popJob() orelse break;
+        var completion = runUpstreamJob(pool, &system, job);
+        pool.allocator.free(job.query);
+        pool.allocator.destroy(job);
+        if (!pool.pushCompletion(completion)) completion.deinit(pool.allocator);
+    }
+}
+
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     ca_bundle: std.crypto.Certificate.Bundle = .empty,
     ca_lock: std.Io.RwLock = .init,
-    upstream_system: ?upstream.SystemTransport = null,
+    upstream_pool: ?*UpstreamPool = null,
+    async_udp_sockets: [async_udp_socket_count]AsyncUdpSocket = undefined,
+    async_udp_attempts: [async_udp_attempt_capacity]AsyncUdpAttempt = undefined,
+    async_udp_v4_ready: bool = false,
+    async_udp_v6_ready: bool = false,
+    upstream_udp_drops: u64 = 0,
     ca_loaded: bool = false,
     config: server.Config,
     service: server.Service = undefined,
@@ -805,7 +1302,11 @@ const RuntimeState = struct {
         // Reserve independent windows for receives and replies so output
         // backpressure cannot prevent listener rearming or TCP progress.
         const datagrams = selected_ids.len * config.limits.udp_batch_limit;
-        const capacity: u32 = @intCast(2 * datagrams + selected_ids.len + 2 * config.limits.max_connections);
+        const capacity: u32 = @intCast(2 * datagrams + selected_ids.len + 2 * config.limits.max_connections + async_udp_socket_count + async_udp_attempt_capacity);
+        const max_buffer_bytes = @max(
+            @max(config.limits.max_query_bytes, config.limits.max_udp_response_bytes),
+            @max(config.limits.max_tcp_output_bytes, @max(tcp_read_bytes, config.limits.max_upstream_response_bytes)),
+        );
         {
             errdefer allocator.destroy(self);
             self.* = .{
@@ -816,9 +1317,11 @@ const RuntimeState = struct {
                     .max_inflight = capacity + 1,
                     .reserved_control = 1,
                     .max_completions = capacity,
-                    .max_buffer_bytes = @max(config.limits.max_query_bytes, config.limits.max_udp_response_bytes, config.limits.max_tcp_output_bytes, tcp_read_bytes),
+                    .max_buffer_bytes = max_buffer_bytes,
                 }),
             };
+            for (&self.async_udp_sockets) |*sock| sock.* = .{};
+            for (&self.async_udp_attempts) |*attempt| attempt.* = .{};
         }
         errdefer self.deinit();
 
@@ -867,9 +1370,20 @@ const RuntimeState = struct {
     }
 
     fn deinit(self: *RuntimeState) void {
+        // Stop and join blocking-upstream workers before tearing down the
+        // shared CA bundle or runtime allocator.
+        if (self.upstream_pool) |pool| {
+            pool.destroy();
+            self.upstream_pool = null;
+        }
         // Drain original operations, not just cancellation acknowledgements,
         // before closing descriptors or releasing any borrowed buffers.
         self.receiver.deinit();
+        for (&self.async_udp_sockets) |*sock| {
+            if (sock.fd >= 0) _ = linux.close(sock.fd);
+            if (sock.buffer.len > 0) self.allocator.free(sock.buffer);
+            sock.* = .{};
+        }
         for (&self.listeners) |*listener| {
             if (listener.udp_fd >= 0) _ = linux.close(listener.udp_fd);
             if (listener.tcp_fd >= 0) _ = linux.close(listener.tcp_fd);
@@ -887,8 +1401,6 @@ const RuntimeState = struct {
         self.udp_buffer = &.{};
         if (self.service_ready) self.service.deinit();
         self.service_ready = false;
-        if (self.upstream_system) |*system| system.deinit();
-        self.upstream_system = null;
         self.ca_loaded = false;
         self.ca_bundle.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -904,14 +1416,6 @@ const RuntimeState = struct {
             self.ca_loaded = true;
         }
         if (requires_tls and self.ca_bundle.map.count() == 0) return error.EmptyCaBundle;
-        if (self.upstream_system != null) return;
-        self.upstream_system = upstream.SystemTransport.init(
-            self.io,
-            self.allocator,
-            upstream.system_trust_anchor_id,
-            &self.ca_bundle,
-            &self.ca_lock,
-        );
     }
 
     fn bindListeners(self: *RuntimeState) !void {
@@ -1192,10 +1696,20 @@ fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
     const count = try self.receiver.poll(&completions, timeout_ms);
     for (completions[0..count]) |*completion| {
         switch (completion.op) {
-            .recvfrom => if (!draining and completion.result == .ok) handleUdp(self, completion),
+            .recvfrom => {
+                if ((completion.tag & async_udp_recv_tag_bit) != 0) {
+                    handleAsyncUdpRecv(self, completion, draining);
+                } else if (!draining and completion.result == .ok) {
+                    handleUdp(self, completion);
+                }
+            },
             .sendto => {
-                self.udp_replies -= 1;
-                if (completion.result != .ok or completion.result.ok != completion.tag) self.output_drops +|= 1;
+                if ((completion.tag & async_udp_send_tag_bit) != 0) {
+                    handleAsyncUdpSend(self, completion);
+                } else {
+                    self.udp_replies -= 1;
+                    if (completion.result != .ok or completion.result.ok != completion.tag) self.output_drops +|= 1;
+                }
             },
             .accept => if (completion.result == .fd) {
                 const fd = completion.result.fd;
@@ -1215,6 +1729,7 @@ fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
     if (draining) return;
     for (completions[0..count]) |*completion| {
         if (completion.op != .accept and completion.op != .recvfrom) continue;
+        if (completion.op == .recvfrom and (completion.tag & async_udp_recv_tag_bit) != 0) continue;
         if (completion.result == .err) switch (completion.result.err) {
             .permission, .invalid_argument, .not_supported => return error.ListenerFailed,
             else => {},
@@ -1223,12 +1738,41 @@ fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
     }
 }
 
+fn drainUpstreamCompletions(self: *RuntimeState) void {
+    const pool = self.upstream_pool orelse return;
+    while (pool.popCompletion()) |completion_value| {
+        var completion = completion_value;
+        defer completion.deinit(self.allocator);
+        switch (completion.result) {
+            .response => |response| {
+                var meta = response.meta;
+                meta.tls_server_name = response.tls_name[0..response.tls_name_len];
+                _ = self.service.deliverUpstream(
+                    completion.token,
+                    meta,
+                    response.buffer[response.offset..response.offset + response.len],
+                );
+            },
+            .failure => |failure| {
+                _ = self.service.deliverUpstreamFailure(completion.token, failure);
+            },
+        }
+    }
+}
+
 fn serveRuntime(self: *RuntimeState) !void {
     errdefer self.service.shutdown();
     while (!shutdown_requested.load(.acquire)) {
-        try pollReceiver(self, 100, false);
+        armPendingAsyncUdpSockets(self);
+        const timeout_ms: i32 = if (self.upstream_pool) |pool|
+            (if (pool.hasInflight()) 2 else 100)
+        else
+            100;
+        try pollReceiver(self, timeout_ms, false);
+        drainUpstreamCompletions(self);
         self.service.tick();
         const now_ms = realNowMs();
+        expireAsyncUdpAttempts(self, now_ms);
         _ = try driveTcp(self, now_ms, false);
         if (self.service.publishStatsIfDue(self.allocator, now_ms) catch null) |snapshot_value| {
             var snapshot = snapshot_value;
@@ -1589,7 +2133,33 @@ test "full listener and reply windows preserve TCP capacity, pending writes and 
     try testing.expect(try driveTcp(state, realNowMs(), false));
     // Accept, receive, send, and two independent read/write pairs.
     try testing.expectEqual(7, state.receiver.activeCount());
-    try testing.expectError(error.QueueFull, state.receiver.submit(.{ .op = .accept, .fd = state.listeners[0].tcp_fd }));
+    // Fill the remaining ring slots (reserved for upstream UDP I/O) and verify
+    // the bounded window still fails closed with QueueFull, then release the
+    // filler completions without rearming listener operations.
+    var filler_slots: [256]home_io.Slot = undefined;
+    var filler_len: usize = 0;
+    while (true) {
+        const filler_slot = state.receiver.submit(.{
+            .op = .recvfrom,
+            .fd = state.listeners[0].udp_fd,
+            .buffer = state.udpSlice(0),
+        }) catch |err| {
+            try testing.expectEqual(error.QueueFull, err);
+            break;
+        };
+        if (filler_len >= filler_slots.len) return error.TestUnexpectedResult;
+        filler_slots[filler_len] = filler_slot;
+        filler_len += 1;
+    }
+    try testing.expect(filler_len > 0);
+    var filler_offset: usize = 0;
+    while (filler_offset < filler_len) {
+        const end = @min(filler_offset + 64, filler_len);
+        for (filler_slots[filler_offset..end]) |slot| try state.receiver.testComplete(slot, .cancelled);
+        try pollReceiver(state, 0, true);
+        filler_offset = end;
+    }
+    try testing.expectEqual(7, state.receiver.activeCount());
 
     reply.transport = .tcp;
     reply.client_tag = token;
@@ -1619,4 +2189,98 @@ test "full listener and reply windows preserve TCP capacity, pending writes and 
     try testAccept(state);
     realClientDeliver(state, &reply);
     try testing.expectEqual(0, first.out_len);
+}
+
+test "async UDP upstream matches peer and transaction id, rearms, and reports send failure" {
+    const state = try testReceiver(true);
+    defer state.deinit();
+    const endpoint = routes.Endpoint{ .address = .{ .v4 = .{ 192, 168, 1, 1 } }, .port = 53 };
+    var query: [12]u8 = @splat(0);
+    query[0] = 0x12;
+    query[1] = 0x34;
+    var response_buf: [512]u8 = undefined;
+    const req = server.ExchangeRequest{
+        .service = &state.service,
+        .attempt_id = 42,
+        .listener_id = null,
+        .endpoint = endpoint,
+        .transport = .udp,
+        .view_id = 0,
+        .now_ms = realNowMs(),
+        .timeout_ms = 1000,
+        .tls_server_name = "",
+        .upstream_id = 0x1234,
+        .source_port = 0,
+        .query = &query,
+        .response_buf = &response_buf,
+    };
+    const result = realUpstreamExchange(state, &req);
+    try testing.expect(result == .pending);
+    try testing.expectEqual(@as(u64, 42), result.pending.token);
+
+    var attempt_index: ?usize = null;
+    for (&state.async_udp_attempts, 0..) |*attempt, index| {
+        if (attempt.active and attempt.token == 42) attempt_index = index;
+    }
+    const index = attempt_index orelse return error.TestUnexpectedResult;
+    const attempt = &state.async_udp_attempts[index];
+    const socket_index = attempt.socket_index;
+    const send_slot = attempt.send_slot orelse return error.TestUnexpectedResult;
+    try state.receiver.testComplete(send_slot, .{ .ok = query.len });
+    try pollReceiver(state, 0, false);
+    try testing.expect(attempt.active);
+    try testing.expect(attempt.send_slot == null);
+
+    const sock = &state.async_udp_sockets[socket_index];
+    const first_recv_slot = sock.recv_slot orelse return error.TestUnexpectedResult;
+    var peer_storage: linux.sockaddr.storage = undefined;
+    const peer_len = setSockaddr(endpoint.address, endpoint.port, &peer_storage);
+    const peer_bytes = std.mem.asBytes(&peer_storage)[0..peer_len];
+    var wrong_id: [12]u8 = @splat(0);
+    wrong_id[0] = 0x99;
+    wrong_id[1] = 0x99;
+    try state.receiver.testComplete(first_recv_slot, .{ .datagram = .{ .data = &wrong_id, .peer = peer_bytes } });
+    try pollReceiver(state, 0, false);
+    try testing.expect(attempt.active);
+    try testing.expect(state.upstream_udp_drops == 1);
+    const second_recv_slot = sock.recv_slot orelse return error.TestUnexpectedResult;
+    try testing.expect(!second_recv_slot.eql(first_recv_slot));
+
+    var response: [12]u8 = @splat(0);
+    response[0] = 0x12;
+    response[1] = 0x34;
+    try state.receiver.testComplete(second_recv_slot, .{ .datagram = .{ .data = &response, .peer = peer_bytes } });
+    try pollReceiver(state, 0, false);
+    try testing.expect(!attempt.active);
+    try testing.expect(state.upstream_udp_drops == 1);
+    try testing.expect(sock.recv_slot != null);
+
+    const req2 = server.ExchangeRequest{
+        .service = &state.service,
+        .attempt_id = 43,
+        .listener_id = null,
+        .endpoint = endpoint,
+        .transport = .udp,
+        .view_id = 0,
+        .now_ms = realNowMs(),
+        .timeout_ms = 1000,
+        .tls_server_name = "",
+        .upstream_id = 0x5678,
+        .source_port = 0,
+        .query = &query,
+        .response_buf = &response_buf,
+    };
+    const result2 = realUpstreamExchange(state, &req2);
+    try testing.expect(result2 == .pending);
+    try testing.expectEqual(@as(u64, 43), result2.pending.token);
+    var second_attempt: ?*AsyncUdpAttempt = null;
+    for (&state.async_udp_attempts) |*candidate| {
+        if (candidate.active and candidate.token == 43) second_attempt = candidate;
+    }
+    const pending_second = second_attempt orelse return error.TestUnexpectedResult;
+    const second_send = pending_second.send_slot orelse return error.TestUnexpectedResult;
+    try state.receiver.testComplete(second_send, .{ .err = .io });
+    try pollReceiver(state, 0, false);
+    try testing.expect(!pending_second.active);
+    try testing.expect(pending_second.send_slot == null);
 }

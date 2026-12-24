@@ -1052,6 +1052,10 @@ pub const Service = struct {
         return serviceDeliverUpstream(self, token, meta, bytes);
     }
 
+    pub fn deliverUpstreamFailure(self: *Service, token: u64, failure: TransportFailure) bool {
+        return serviceDeliverUpstreamFailure(self, token, failure);
+    }
+
     pub fn tick(self: *Service) void {
         serviceTick(self);
     }
@@ -3023,6 +3027,34 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
             return .replied;
         },
     }
+}
+
+fn serviceDeliverUpstreamFailure(self: *Service, token: u64, failure: TransportFailure) bool {
+    if (token == 0) return false;
+    const now_ms = self.options.clock.now();
+    for (self.pending) |slot| {
+        if (!slot.active or !slot.waiting or slot.pending_token != token) continue;
+        const index = findPending(self, slot.lookup_id) orelse return false;
+        const pending = &self.pending[index];
+        pending.waiting = false;
+        pending.pending_token = 0;
+        if (now_ms >= pending.attempt_deadline_ms) {
+            self.integrity_rejections +|= 1;
+            handleAttemptFailure(self, pending.lookup_id, .timeout, .upstream_failure);
+            return true;
+        }
+        handleTransportFailure(self, pending.lookup_id, failure);
+        return true;
+    }
+    for (self.enrichment) |*entry| {
+        if (!entry.active or !entry.waiting or entry.pending_token != token) continue;
+        entry.waiting = false;
+        entry.pending_token = 0;
+        self.enrichment_counters.failed +|= 1;
+        scheduleEnrichmentBackoff(self, entry, now_ms);
+        return true;
+    }
+    return false;
 }
 
 fn serviceDeliverUpstream(self: *Service, token: u64, meta: ResponseMeta, bytes: []const u8) bool {
