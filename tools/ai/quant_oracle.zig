@@ -91,6 +91,7 @@ fn quantizeGroup(comptime Code: type, x: []const f32, scale: ?f32, codes: []Code
     const step = scale orelse peak / 127;
     const zero: Code = if (Code == u8) activation_zero_point else 0;
     if (step == 0) {
+        if (peak != 0) return error.ScaleUnderflow;
         @memset(codes, zero);
         return 0;
     }
