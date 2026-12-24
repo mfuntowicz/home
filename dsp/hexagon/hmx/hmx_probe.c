@@ -1,6 +1,7 @@
 #include "hmx_gemm.h"
 #include "vtcm_probe.h"
 #include "dma_probe.h"
+#include "hvx_projection.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 68
@@ -643,11 +644,11 @@ static int vtcm_release(vtcm_grant *g) {
 }
 
 static uint32_t vtcm_acquire(vtcm_grant *g, uint32_t requested,
-                             home_hmx_hap_reply *report) {
+                             home_hmx_hap_reply *report, int with_hmx) {
     vtcm_grant_reset(g);
     if (!HAP_power_set || !HAP_power_destroy_client || !compute_resource_acquire ||
         !compute_resource_release || !compute_resource_attr_set_vtcm_param_v2 ||
-        !compute_resource_attr_get_vtcm_ptr_v2 || !compute_resource_attr_set_hmx_param)
+        !compute_resource_attr_get_vtcm_ptr_v2 || (with_hmx && !compute_resource_attr_set_hmx_param))
         return HOME_HMX_HAP_UNAVAILABLE;
 #if !HOME_HMX_ARCH
     return HOME_HMX_HAP_UNSUPPORTED;
@@ -685,25 +686,27 @@ static uint32_t vtcm_acquire(vtcm_grant *g, uint32_t requested,
     if (report->hvx_power_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
     g->hvx_up = 1;
 
-    request = (HAP_power_request_t){0};
-    request.type = HAP_power_set_HMX_v2;
-    request.hmx_v2.set_power = 1;
-    request.hmx_v2.power_up = 1;
-    request.hmx_v2.set_clock = 1;
-    request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
-    request.hmx_v2.min_corner = HAP_DCVS_EXP_VCORNER_MAX;
-    request.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
-    request.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
-    report->hmx_v2_rc = HAP_power_set(&g->client, &request);
-    if (report->hmx_v2_rc == 0) {
-        g->hmx_up = HAP_power_set_HMX_v2;
-    } else {
+    if (with_hmx) {
         request = (HAP_power_request_t){0};
-        request.type = HAP_power_set_HMX;
-        request.hmx.power_up = 1;
-        report->hmx_v1_rc = HAP_power_set(&g->client, &request);
-        if (report->hmx_v1_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
-        g->hmx_up = HAP_power_set_HMX;
+        request.type = HAP_power_set_HMX_v2;
+        request.hmx_v2.set_power = 1;
+        request.hmx_v2.power_up = 1;
+        request.hmx_v2.set_clock = 1;
+        request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        request.hmx_v2.min_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        request.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        request.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+        report->hmx_v2_rc = HAP_power_set(&g->client, &request);
+        if (report->hmx_v2_rc == 0) {
+            g->hmx_up = HAP_power_set_HMX_v2;
+        } else {
+            request = (HAP_power_request_t){0};
+            request.type = HAP_power_set_HMX;
+            request.hmx.power_up = 1;
+            report->hmx_v1_rc = HAP_power_set(&g->client, &request);
+            if (report->hmx_v1_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
+            g->hmx_up = HAP_power_set_HMX;
+        }
     }
 
     report->attr_rc = home_hap_attr_init(&attr);
@@ -718,10 +721,12 @@ static uint32_t vtcm_acquire(vtcm_grant *g, uint32_t requested,
         report->attr_rc = rc;
         return HOME_HMX_HAP_ATTR_FAILED;
     }
-    rc = compute_resource_attr_set_hmx_param(&attr, 1);
-    if (rc != 0) {
-        report->attr_rc = rc;
-        return HOME_HMX_HAP_ATTR_FAILED;
+    if (with_hmx) {
+        rc = compute_resource_attr_set_hmx_param(&attr, 1);
+        if (rc != 0) {
+            report->attr_rc = rc;
+            return HOME_HMX_HAP_ATTR_FAILED;
+        }
     }
     g->rctx = compute_resource_acquire(&attr, 1000000u);
     report->rctx = g->rctx;
@@ -811,7 +816,7 @@ static int probe_vtcm(remote_arg *a) {
     uint32_t status = HOME_HMX_ISSUED;
     const uint32_t seed = 0x51A7C0DEu ^ sequence;
     vtcm_grant first;
-    const uint32_t first_status = vtcm_acquire(&first, requested, &result.hap);
+    const uint32_t first_status = vtcm_acquire(&first, requested, &result.hap, 1);
     if (first_status != HOME_HMX_ISSUED) {
         status = first_status;
         if (vtcm_release(&first)) result.first_release_rc = -1;
@@ -846,7 +851,7 @@ static int probe_vtcm(remote_arg *a) {
     vtcm_grant second;
     home_hmx_hap_reply second_report = hap_reply(sequence + 1u);
     second_report.arch = HOME_HMX_ARCH;
-    const uint32_t second_status = vtcm_acquire(&second, requested, &second_report);
+    const uint32_t second_status = vtcm_acquire(&second, requested, &second_report, 1);
     if (second_status == HOME_HMX_ISSUED && second.rctx) {
         result.contention_rc = 0;
         result.contention_size = second.size;
@@ -876,7 +881,7 @@ static int probe_vtcm(remote_arg *a) {
     vtcm_grant third;
     home_hmx_hap_reply third_report = hap_reply(sequence + 2u);
     third_report.arch = HOME_HMX_ARCH;
-    const uint32_t third_status = vtcm_acquire(&third, requested, &third_report);
+    const uint32_t third_status = vtcm_acquire(&third, requested, &third_report, 1);
     if (third_status == HOME_HMX_ISSUED && third.rctx) {
         result.reacquire_rc = 0;
         result.reacquire_size = third.size;
@@ -1020,7 +1025,7 @@ static int probe_dma(const remote_arg *a) {
 #if defined(__hexagon__) && HOME_HMX_ARCH >= 75
         vtcm_grant grant;
         home_hmx_hap_reply report = hap_reply(r.sequence);
-        result.status = vtcm_acquire(&grant, 1u << 20, &report);
+        result.status = vtcm_acquire(&grant, 1u << 20, &report, 1);
         if (result.status == HOME_HMX_ISSUED) {
             result.vtcm_bytes = grant.size;
             result.status = dma_round_trip(&r, a[1].buf.pv, a[3].buf.pv, &grant, &result);
@@ -1035,6 +1040,164 @@ static int probe_dma(const remote_arg *a) {
     publish_reply(a[2].buf.pv, &result, sizeof(result));
 #if defined(__hexagon__) && HOME_HMX_ARCH >= 75
     dma_clean_invalidate(a[2].buf.pv, sizeof(result));
+    hmx_syncht();
+#endif
+    return 0;
+}
+
+/* Method 9. Bound each axis before multiplying. The MAC ceiling limits X
+ * to 512 x 2048 elements; the widest W slab is 32 x 7680 + 4 x 256 bytes. */
+static uint32_t projection_pitch(uint32_t bytes) {
+    return (bytes + 127u) & ~127u;
+}
+
+static int projection_layout(home_hvx_projection *j, const home_hvx_projection_request *r,
+                             const remote_arg *a) {
+    const uint32_t m = r->m, n = r->n, k = r->k, guard = HOME_HVX_PROJECTION_GUARD;
+    if (r->version != HOME_HVX_PROJECTION_VERSION ||
+        r->mode != (HOME_HMX_PREPACKED | HOME_HMX_W8A8_Q8) ||
+        r->group != HOME_HMX_GROUP || r->fwht || !m || m > 512) return 0;
+    if (k == 2048) {
+        if (n != 16 && n != 512 && n != 2048 && n != 6144 && n != 7680) return 0;
+    } else if (k != 7680 || n != 2048) return 0;
+    if ((uint64_t)m * k * n > (1u << 24)) return 0;
+    const uint32_t groups = (k + HOME_HMX_GROUP - 1) / HOME_HMX_GROUP;
+    const uint32_t slab = k * 32 + groups * 256;
+    const uint32_t dx = guard + projection_pitch(m * k) + guard;
+    const uint32_t bias = dx + projection_pitch(4 * m * groups) + guard;
+    const uint32_t raw = bias + projection_pitch(4 * groups * n) + guard;
+    const uint32_t partial = projection_pitch(4 * m * groups * n) + guard;
+    const uint32_t y = raw + 2 * partial;
+    if (a[1].buf.nLen != ((n + 31) / 32) * slab + 2 * guard ||
+        a[2].buf.nLen != 4 * m * k + 2 * guard ||
+        a[4].buf.nLen != y + projection_pitch(4 * m * n) + guard) return 0;
+    uint8_t *trace = a[4].buf.pv;
+    *j = (home_hvx_projection){
+        .m = m, .k = k, .n = n, .groups = groups, .slab_bytes = slab,
+        .codes = trace + guard, .dx = trace + dx, .bias = trace + bias,
+        .raw = trace + raw, .corrected = trace + raw + partial, .y = trace + y,
+    };
+    return 1;
+}
+
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+static uint32_t projection_locked(home_hvx_projection *j, const remote_arg *a,
+                                  const vtcm_grant *g, home_hvx_projection_reply *reply) {
+    const uint32_t guard = HOME_HVX_PROJECTION_GUARD;
+    const uint32_t count = j->m * j->groups;
+    /* Scratch snapshots one group of f32 input, then holds M*G vectors of
+     * corrected partials for the current slab. The two lifetimes never overlap. */
+    const uint32_t scratch = count * 128 > HOME_HMX_GROUP * 4 ? count * 128 : HOME_HMX_GROUP * 4;
+    const uint32_t end = 2 * guard + j->slab_bytes + j->m * j->k + projection_pitch(4 * count) + scratch;
+    if (g->size < end + guard || g->size > HOME_HMX_VTCM_BYTES ||
+        ((uintptr_t)g->vtcm & 127u) || (uintptr_t)g->vtcm > UINTPTR_MAX - g->size)
+        return HOME_HMX_HAP_VTCM_FAILED;
+    uint32_t dm0;
+    __asm__ volatile("%0 = dmpoll" : "=r"(dm0) : : "memory");
+    if (dm0 & 3u) return HOME_HMX_DMA_FAILED;
+    uint8_t *base = g->vtcm;
+    j->w = base + guard;
+    j->a = j->w + j->slab_bytes + guard;
+    j->scales = j->a + j->m * j->k;
+    j->work = j->scales + projection_pitch(4 * count);
+    volatile uint8_t *left = base, *middle = j->w + j->slab_bytes, *right = base + end;
+    for (uint32_t i = 0; i < guard; ++i) {
+        left[i] = 0xa5;
+        middle[i] = 0x5a;
+        right[i] = 0xc3;
+    }
+
+    const uint8_t *x = (const uint8_t *)a[2].buf.pv + guard;
+    const uint8_t *w = (const uint8_t *)a[1].buf.pv + guard;
+    dma_clean_invalidate(a[4].buf.pv, a[4].buf.nLen);
+    uint32_t start = (uint32_t)HAP_perf_get_time_us();
+    dma_clean_invalidate(x, j->m * j->k * 4);
+    hmx_syncht();
+    uint32_t status = home_hvx_pack_locked(j, x);
+    hmx_syncht();
+    reply->x_pack_us = (uint32_t)HAP_perf_get_time_us() - start;
+    for (uint32_t c = 0; !status && c < j->n; c += 32, w += j->slab_bytes) {
+        /* One descriptor, done bit and drain before HVX. The previous slab
+         * has finished all reads before the same guarded slot is refilled. */
+        start = (uint32_t)HAP_perf_get_time_us();
+        dma_clean_invalidate(w, j->slab_bytes);
+        hmx_syncht();
+        if (!dma_transfer(w, j->w, j->slab_bytes)) {
+            status = HOME_HMX_DMA_FAILED;
+            break;
+        }
+        reply->dma_us += (uint32_t)HAP_perf_get_time_us() - start;
+        ++reply->dma_fences;
+        reply->dma_bytes += j->slab_bytes;
+        status = home_hvx_slab_locked(j, c, reply);
+    }
+    hmx_syncht();
+    for (uint32_t i = 0; i < guard; ++i) {
+        reply->guard_bad += left[i] != 0xa5;
+        reply->guard_bad += middle[i] != 0x5a;
+        reply->guard_bad += right[i] != 0xc3;
+    }
+    dma_clean_invalidate(a[4].buf.pv, a[4].buf.nLen);
+    hmx_syncht();
+    return reply->guard_bad ? HOME_HMX_VTCM_MISMATCH : status;
+}
+
+static uint32_t project_hvx(home_hvx_projection *j, const remote_arg *a,
+                            home_hvx_projection_reply *reply) {
+    if (!HAP_perf_get_time_us) return HOME_HMX_HAP_UNAVAILABLE;
+    vtcm_grant grant;
+    home_hmx_hap_reply report = hap_reply(reply->sequence);
+    uint32_t status = vtcm_acquire(&grant, 2u << 20, &report, 0);
+    if (!status) {
+        reply->vtcm_bytes = grant.size;
+        reply->lock_rc = qurt_hvx_lock(1);
+        if (reply->lock_rc) {
+            status = HOME_HMX_HVX_LOCK_DENIED;
+        } else {
+            status = projection_locked(j, a, &grant, reply);
+            reply->unlock_rc = qurt_hvx_unlock();
+            if (reply->unlock_rc) status = HOME_HMX_HVX_UNLOCK_FAILED;
+        }
+    }
+    reply->release_rc = vtcm_release(&grant) ? -1 : 0;
+    if (reply->release_rc) return HOME_HMX_VTCM_CLEANUP;
+    if (!status) reply->kernel = HOME_HVX_PROJECTION_KERNEL;
+    return status;
+}
+#endif
+
+static int probe_projection(const remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(home_hvx_projection_request), 128) ||
+        !valid_range(a[1], 128) || !valid_range(a[2], 128) ||
+        !valid_buffer(a[3], sizeof(home_hvx_projection_reply), 128) ||
+        !valid_range(a[4], 128) || !disjoint_buffers(a, 5)) return 1;
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+    dma_clean_invalidate(a[0].buf.pv, sizeof(home_hvx_projection_request));
+    dma_clean_invalidate(a[3].buf.pv, sizeof(home_hvx_projection_reply));
+    hmx_syncht();
+#endif
+    const volatile home_hvx_projection_request *wire = a[0].buf.pv;
+    const home_hvx_projection_request r = {
+        .version = wire->version, .sequence = wire->sequence, .mode = wire->mode,
+        .m = wire->m, .k = wire->k, .n = wire->n, .group = wire->group, .fwht = wire->fwht,
+    };
+    home_hvx_projection_reply result = {
+        .version = HOME_HVX_PROJECTION_VERSION, .sequence = r.sequence,
+        .status = HOME_HVX_PROJECTION_INVALID,
+    };
+    home_hvx_projection job;
+    if (projection_layout(&job, &r, a)) {
+        result.arch = HOME_HMX_ARCH;
+        result.selected = 1;
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+        result.status = project_hvx(&job, a, &result);
+#else
+        result.status = HOME_HMX_HAP_UNSUPPORTED;
+#endif
+    }
+    publish_reply(a[3].buf.pv, &result, sizeof(result));
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+    dma_clean_invalidate(a[3].buf.pv, sizeof(result));
     hmx_syncht();
 #endif
     return 0;
@@ -1089,6 +1252,7 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
             case HOME_HMX_GEMM: rc = probe_gemm(a, NULL); break;
             case HOME_HMX_VTCM: rc = probe_vtcm(a); break;
             case HOME_HMX_DMA: rc = probe_dma(a); break;
+            case HOME_HVX_PROJECTION: rc = probe_projection(a); break;
             }
         }
     }

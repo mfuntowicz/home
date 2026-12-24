@@ -1,4 +1,5 @@
 #include "hmx_gemm.h"
+#include "hvx_projection.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 73
@@ -773,4 +774,113 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
     }
     return HOME_HMX_ISSUED;
 }
+
+#if defined(__hexagon__) && __HMX_ARCH__ >= 75
+/* Method 9. Dense A8 rows, not HMX activation tiles. Both group lengths
+ * (2048 and 1536) are multiples of 128. Snapshot each group so validation
+ * and rounding always use the same f32 values, even with mutable RPC input. */
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hvx_pack_locked(const home_hvx_projection *j, const void *input) {
+    const volatile hmx_vec *src = input;
+    hmx_vec *tmp = (hmx_vec *)j->work;
+    const HVX_Vector mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector magic = Q6_V_vsplat_R(0x4b400000);
+    for (unsigned r = 0; r < j->m; ++r) {
+        for (unsigned g = 0; g < j->groups; ++g) {
+            const unsigned start = g * HOME_HMX_GROUP, left = j->k - start;
+            const unsigned width = left < HOME_HMX_GROUP ? left : HOME_HMX_GROUP;
+            const unsigned offset = r * j->k + start;
+            HVX_Vector peak = Q6_V_vzero();
+            for (unsigned b = 0; b < width / 32; ++b) {
+                HVX_Vector v = src[offset / 32 + b];
+                tmp[b] = v;
+                peak = Q6_Vw_vmax_VwVw(peak, v & mask);
+            }
+            const fp_bits max = {.bits = max_word(peak)};
+            if (max.bits >= 0x7f800000u) return HOME_HMX_NONFINITE;
+            const fp_bits dx = {.value = max.value / 127.0f};
+            if (max.bits && dx.bits < 0x00800000u) return HOME_HMX_NONFINITE;
+            const fp_bits reciprocal = {.value = max.bits ? 1.0f / dx.value : 0.0f};
+            const HVX_Vector inv = Q6_V_vsplat_R(reciprocal.bits);
+            const unsigned index = r * j->groups + g;
+            ((hmx_bits *)j->scales)[index] = dx.bits;
+            ((hmx_bits *)j->dx)[index] = dx.bits;
+            for (unsigned b = 0; b < width / 32; b += 4) {
+                HVX_Vector q[4];
+#pragma clang loop unroll(full)
+                for (unsigned i = 0; i < 4; ++i) {
+                    const HVX_Vector f = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(tmp[b + i], inv);
+                    const HVX_Vector rounded = __builtin_HEXAGON_V6_vadd_sf_sf_128B(f, magic);
+                    q[i] = Q6_Vw_vsub_VwVw(rounded, Q6_V_vsplat_R(0x4b3fff80));
+                }
+                const HVX_Vector packed = Q6_Vb_vpacke_VhVh(
+                    Q6_Vh_vpacke_VwVw(q[3], q[2]), Q6_Vh_vpacke_VwVw(q[1], q[0]));
+                const unsigned v = offset / 128 + b / 4;
+                ((hmx_vec *)j->a)[v] = packed;
+                ((hmx_vec *)j->codes)[v] = packed;
+            }
+        }
+    }
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hvx_slab_locked(const home_hvx_projection *j, uint32_t channel,
+                              home_hvx_projection_reply *reply) {
+    const uint32_t start = clock_us();
+    const unsigned rows = rows_left(j->n, channel);
+    hmx_vec *w = (hmx_vec *)j->w;
+    /* Validate the DMA snapshot in place. stage_w8 checks the actual signed
+     * sum against the packed metadata and replaces it with 128*sum(w). */
+    const uint32_t status = stage_w8(w, w, rows, j->k, j->k / 32, 0);
+    if (status) return status;
+    const hmx_vec *meta = w + j->k / 4;
+    hmx_vec *partials = (hmx_vec *)j->work;
+    for (unsigned g = 0; g < j->groups; ++g) {
+        const HVX_Vector bias = meta[2 * g + 1];
+        store_row(j->bias + 4 * (g * j->n + channel), bias, rows * 4);
+        const unsigned first = g * (HOME_HMX_GROUP / 4);
+        const unsigned stop = first + HOME_HMX_GROUP / 4;
+        const unsigned end = stop < j->k / 4 ? stop : j->k / 4;
+        for (unsigned r = 0; r < j->m; ++r) {
+            const hmx_bits *a = (const hmx_bits *)(j->a + r * j->k);
+            HVX_Vector raw = Q6_V_vzero();
+            /* Per lane: at most 2048 * 255 * 128. No truncating readout. */
+            for (unsigned p = first; p < end; ++p)
+                raw = Q6_Vw_vrmpyacc_VwVubVb(raw, Q6_V_vsplat_R(a[p]), w[p]);
+            const unsigned rg = r * j->groups + g;
+            const unsigned off = 4 * (rg * j->n + channel);
+            const HVX_Vector corrected = Q6_Vw_vsub_VwVw(raw, bias);
+            partials[rg] = corrected;
+            store_row(j->raw + off, raw, rows * 4);
+            store_row(j->corrected + off, corrected, rows * 4);
+            reply->hvx_vectors += end - first;
+            reply->partials += rows;
+        }
+    }
+    hmx_syncht();
+    const uint32_t split = clock_us();
+    reply->compute_us += split - start;
+    const hmx_bits *dx = (const hmx_bits *)j->scales;
+    HVX_Vector peak = Q6_V_vzero();
+    for (unsigned r = 0; r < j->m; ++r) {
+        HVX_Vector y = Q6_V_vzero();
+        for (unsigned g = 0; g < j->groups; ++g) {
+            const unsigned rg = r * j->groups + g;
+            const HVX_Vector scale = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(
+                meta[2 * g], Q6_V_vsplat_R(dx[rg]));
+            const HVX_Vector term = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(
+                Q6_Vsf_equals_Vw(partials[rg]), scale);
+            y = __builtin_HEXAGON_V6_vadd_sf_sf_128B(y, term);
+        }
+        peak = Q6_Vw_vmax_VwVw(peak, y & Q6_V_vsplat_R(0x7fffffff));
+        store_row(j->y + 4 * (r * j->n + channel), y, rows * 4);
+    }
+    hmx_syncht();
+    reply->rescale_us += clock_us() - split;
+    if (max_word(peak) >= 0x7f800000u) return HOME_HMX_NONFINITE;
+    reply->checked += j->m * rows;
+    return HOME_HMX_ISSUED;
+}
+#endif
 #endif
