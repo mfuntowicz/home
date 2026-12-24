@@ -1,4 +1,5 @@
 #include "hmx_gemm.h"
+#include "vtcm_probe.h"
 #include "hvx_projection.h"
 #include "hvx_attention.h"
 #include "hmx_attention.h"
@@ -1413,18 +1414,294 @@ uint32_t home_hmx_ia_tile_locked(home_hmx_ia_scratch *s, home_hmx_ia_run *run, u
     return HOME_HMX_ISSUED;
 }
 
-__attribute__((noinline, target("hvx-ieee-fp")))
-uint32_t home_hmx_ia_finish_locked(home_hmx_ia_scratch *s, unsigned heads) {
+static inline __attribute__((target("hvx-ieee-fp")))
+uint32_t hmx_attention_normalize(float output[][128], const float *mass, unsigned heads) {
     HVX_Vector peak = Q6_V_vzero();
     for (unsigned h = 0; h < heads; ++h) {
-        const HVX_Vector inv = attention_splat(1.0f / s->mass[h]);
-        hmx_vec *out = (hmx_vec *)s->out[h];
+        const HVX_Vector inv = attention_splat(1.0f / mass[h]);
+        hmx_vec *out = (hmx_vec *)output[h];
         for (unsigned i = 0; i < 4; ++i) {
             out[i] = attention_mul(out[i], inv);
             peak = Q6_Vw_vmax_VwVw(peak, out[i] & Q6_V_vsplat_R(0x7fffffff));
         }
     }
     return max_word(peak) < 0x7f800000u ? HOME_HMX_ISSUED : HOME_HMX_NONFINITE;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hmx_ia_finish_locked(home_hmx_ia_scratch *s, unsigned heads) {
+    return hmx_attention_normalize(s->out, s->mass, heads);
+}
+
+/* Method 13. Check the packed padding itself, including the odd key of
+ * a final halfword pair. K^T pads columns; Q, P and V pad rows. */
+static uint32_t fa_padding(const volatile uint16_t *packed, unsigned live, int columns) {
+    uint32_t bad = 0;
+    for (unsigned i = live; i < 32; ++i)
+        for (unsigned j = 0; j < 32; ++j)
+            bad += packed[columns ? hmx_weight_idx(j, i) : hmx_crouton_idx(i, j)] != 0;
+    return bad;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hmx_fa_init_locked(home_hmx_fa_scratch *s, home_hmx_fa_run *run, const void *input) {
+    const unsigned rows = run->request->shape.rows * 4;
+    const volatile hmx_vec *src = input;
+    const HVX_Vector zero = Q6_V_vzero(), mask = Q6_V_vsplat_R(0x7fffffff);
+    HVX_Vector peak = zero;
+    for (unsigned i = 0; i < sizeof(s->worker) / 128; ++i) ((hmx_vec *)s->worker)[i] = zero;
+    for (unsigned i = 0; i < rows * 16; ++i) ((hmx_vec *)s->out)[i] = zero;
+    for (unsigned i = 0; i < sizeof(s->state) / 128; ++i) ((hmx_vec *)s->state)[i] = zero;
+    for (unsigned i = rows / 2; i < 16; ++i) ((hmx_vec *)s->p)[i] = zero;
+    hmx_identity(s->bias);
+    /* As in method 6, vcvt interleaves a pair of rows in crouton order.
+     * The magnitude check uses exactly the two vectors that were packed. */
+    for (unsigned kv = 0; kv < 4; ++kv) {
+        for (unsigned row = 0; row < 32; row += 2) {
+            const unsigned h = ia_head(kv, row);
+            for (unsigned b = 0; b < 4; ++b) {
+                HVX_Vector x = row < rows ? src[h * 4 + b] : zero;
+                HVX_Vector y = row < rows ? src[(h + 1) * 4 + b] : zero;
+                peak = Q6_Vw_vmax_VwVw(peak, Q6_Vw_vmax_VwVw(x & mask, y & mask));
+                ((hmx_vec *)s->q[kv][b])[row / 2] = __builtin_HEXAGON_V6_vcvt_hf_sf_128B(x, y);
+            }
+        }
+    }
+    hmx_syncht();
+    if (max_word(peak) > 0x41000000u) return HOME_HMX_NONFINITE; /* |Q| <= 8 */
+    for (unsigned kv = 0; kv < 4; ++kv)
+        for (unsigned b = 0; b < 4; ++b)
+            run->reply->resources.padding_bad += fa_padding(s->q[kv][b], rows, 0);
+    return run->reply->resources.padding_bad ? HOME_HMX_VTCM_MISMATCH : HOME_HMX_ISSUED;
+}
+
+/* Validate both private planes, including all masked and future lanes,
+ * before the first product. Every K32 and PV readout is thus bounded by
+ * 32*8*8 = 2048 or 32*1*512 = 16384, well below half saturation. */
+static int fa_panel_valid(const home_hvx_panel *panel, unsigned keys) {
+    const hmx_vec *k = (const hmx_vec *)panel->k, *v = (const hmx_vec *)panel->v;
+    HVX_Vector pk = Q6_V_vzero(), pv = Q6_V_vzero();
+    const HVX_Vector mask = Q6_V_vsplat_R(0x7fffffff);
+    for (unsigned i = 0; i < keys * 16; ++i) {
+        pk = Q6_Vw_vmax_VwVw(pk, k[i] & mask);
+        pv = Q6_Vw_vmax_VwVw(pv, v[i] & mask);
+    }
+    return max_word(pk) <= 0x41000000u && max_word(pv) <= 0x44000000u;
+}
+
+static inline __attribute__((target("hvx-ieee-fp")))
+void fa_weights(home_hmx_fa_scratch *s, const float plane[][4][128], unsigned keys,
+                unsigned kv, unsigned block, int transpose) {
+    hmx_vec *dst = (hmx_vec *)(transpose ? s->product : s->w);
+    for (unsigned i = 0; i < 32; i += 2) {
+        HVX_Vector a = i < keys ? ((const hmx_vec *)plane[i][kv])[block] : Q6_V_vzero();
+        HVX_Vector b = i + 1 < keys ? ((const hmx_vec *)plane[i + 1][kv])[block] : Q6_V_vzero();
+        dst[i / 2] = __builtin_HEXAGON_V6_vcvt_hf_sf_128B(a, b);
+    }
+    hmx_syncht();
+    if (transpose) {
+        for (unsigned lane = 0; lane < 32; ++lane)
+            for (unsigned i = 0; i < 32; ++i)
+                s->w[hmx_weight_idx(lane, i)] = s->product[hmx_crouton_idx(i, lane)];
+        hmx_syncht();
+    }
+}
+
+/* Each HMX call clears, issues exactly one K32 and drains cvt.hf. Sum
+ * widened readouts in slab order, never a four-slab half readout. */
+static __attribute__((target("hvx-ieee-fp")))
+uint32_t fa_qk(home_hmx_fa_scratch *s, home_hmx_fa_run *run, unsigned keys, unsigned kv,
+               home_hmx_fa_tile *tile, home_hmx_fa_group *events) {
+    home_hmx_fa_reply *reply = run->reply;
+    const unsigned rows = run->request->shape.rows * 4;
+    for (unsigned b = 0; b < 4; ++b) {
+        uint32_t start = clock_us();
+        fa_weights(s, s->panel.k, keys, kv, b, 1);
+        reply->resources.padding_bad += fa_padding(s->w, keys, 1);
+        if (reply->resources.padding_bad) return HOME_HMX_VTCM_MISMATCH;
+        reply->us.pack += clock_us() - start;
+        start = clock_us();
+        if (!b) events->qk_issue = ++run->ordinal;
+        hmx_dot_hf(s->q[kv][b], s->w, 1, s->bias, s->product);
+        ++reply->result.work.qk_drains;
+        for (unsigned row = 0; row < rows; ++row) {
+            const uint32_t mask = tile->masks[row / 4];
+            for (uint32_t bits = mask; bits; bits &= bits - 1) {
+                const unsigned i = __builtin_ctz(bits);
+                const float part = hmx_fp16_to_float(s->product[hmx_crouton_idx(row, i)]);
+                if (!__builtin_isfinite(part)) return HOME_HMX_NONFINITE;
+                if (!kv && !row && bits == mask) tile->stage.partials[b] = part;
+                s->scores[row][i] = b ? s->scores[row][i] + part : part;
+            }
+        }
+        reply->us.qk += clock_us() - start;
+    }
+    events->qk_done = ++run->ordinal;
+    return HOME_HMX_ISSUED;
+}
+
+/* Empty rows carry their exact prefix, even if they have no prefix yet.
+ * Mass always uses unrounded weights, while PV sees only packed P. */
+static void fa_softmax(home_hmx_fa_scratch *s, const home_hvx_attention_request *r,
+                       unsigned kv, home_hmx_fa_tile *tile) {
+    for (unsigned row = 0; row < r->rows * 4; ++row) {
+        const unsigned h = ia_head(kv, row);
+        const uint32_t mask = tile->masks[row / 4];
+        float *scores = s->scores[row];
+        float maximum = s->maximum[h];
+        for (unsigned i = 0; i < 32; ++i) {
+            if (!(mask & (1u << i))) {
+                scores[i] = 0.0f;
+                continue;
+            }
+            scores[i] *= r->scale;
+            if (!kv && !row) tile->stage.logits[i] = scores[i];
+            if ((!s->mass[h] && i == __builtin_ctz(mask)) || scores[i] > maximum)
+                maximum = scores[i];
+        }
+        if (!mask) continue;
+        const float alpha = s->mass[h] ? attention_exp(s->maximum[h] - maximum) : 0.0f;
+        float mass = s->mass[h] * alpha;
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+            const unsigned i = __builtin_ctz(bits);
+            scores[i] = attention_exp(scores[i] - maximum);
+            mass += scores[i];
+        }
+        s->mass[h] = mass;
+        s->maximum[h] = maximum;
+        s->correction[h] = alpha;
+        if (!(h % 16)) tile->states[row / 4].correction = alpha;
+    }
+}
+
+static __attribute__((target("hvx-ieee-fp")))
+uint32_t fa_probabilities(home_hmx_fa_scratch *s, home_hmx_fa_run *run, unsigned kv,
+                          home_hmx_fa_tile *tile, home_hmx_fa_group *events) {
+    const home_hvx_pipe_request *req = run->request;
+    home_hmx_fa_reply *reply = run->reply;
+    const unsigned generation = reply->result.work.count + 1, rows = req->shape.rows * 4;
+    const int target = generation == 1 && kv == 3;
+    home_hmx_fa_timing *t = &reply->us;
+    /* P still contains the previous group's bytes. Exercise the same
+     * acquisition that the real reader below must pass. */
+    if (target && req->write_us) {
+        if (attention_read(&s->bank, generation)) return HOME_HMX_BAD_LAYOUT;
+        reply->timeline.read_blocked = ++run->ordinal;
+        attention_hold(run->start_us, req->write_us, &t->write_begin, &t->write_end);
+    }
+    const uint32_t start = clock_us();
+    for (unsigned row = 0; row < rows; row += 2) {
+        const HVX_Vector a = *(const hmx_vec *)s->scores[row];
+        const HVX_Vector b = *(const hmx_vec *)s->scores[row + 1];
+        ((hmx_vec *)s->p)[row / 2] = __builtin_HEXAGON_V6_vcvt_hf_sf_128B(a, b);
+    }
+    hmx_syncht();
+    reply->resources.padding_bad += fa_padding(s->p, rows, 0);
+    for (unsigned row = 0; row < rows; ++row) {
+        for (unsigned i = 0; i < 32; ++i) {
+            const uint16_t p = s->p[hmx_crouton_idx(row, i)];
+            if (!(tile->masks[row / 4] & (1u << i))) reply->resources.padding_bad += p != 0;
+            if (!kv && !row) tile->stage.p[i] = p;
+        }
+    }
+    if (reply->resources.padding_bad) return HOME_HMX_VTCM_MISMATCH;
+    t->pack += clock_us() - start;
+    s->bank.owner = BANK_P_VISIBLE;
+    events->p_visible = ++run->ordinal;
+    if (!attention_read(&s->bank, generation)) return HOME_HMX_BAD_LAYOUT;
+    if (target && req->read_us) {
+        if (home_hvx_claim(&s->bank, generation + 1)) return HOME_HMX_BAD_LAYOUT;
+        reply->timeline.reuse_blocked = ++run->ordinal;
+        if (req->stop) {
+            run->stopped = req->stop == 1 ? HOME_HVX_PIPE_CANCELLED : HOME_HVX_PIPE_RELEASE;
+            reply->timeline.stop = ++run->ordinal;
+        }
+        attention_hold(run->start_us, req->read_us, &t->read_begin, &t->read_end);
+    }
+    return HOME_HMX_ISSUED;
+}
+
+static __attribute__((target("hvx-ieee-fp")))
+uint32_t fa_pv(home_hmx_fa_scratch *s, home_hmx_fa_run *run, unsigned keys, unsigned kv,
+               home_hmx_fa_tile *tile, home_hmx_fa_group *events) {
+    home_hmx_fa_reply *reply = run->reply;
+    const unsigned rows = run->request->shape.rows * 4;
+    for (unsigned b = 0; b < 4; ++b) {
+        uint32_t start = clock_us();
+        fa_weights(s, s->panel.v, keys, kv, b, 0);
+        reply->resources.padding_bad += fa_padding(s->w, keys, 0);
+        if (reply->resources.padding_bad) return HOME_HMX_VTCM_MISMATCH;
+        reply->us.pack += clock_us() - start;
+        start = clock_us();
+        if (!b) events->pv_issue = ++run->ordinal;
+        if (kv == 3 && b == 3) {
+            /* Sample the actual final reader's operands, after any hold. */
+            for (unsigned q = 0; q < rows / 4; ++q) {
+                if (!tile->masks[q]) continue;
+                const unsigned key = __builtin_ctz(tile->masks[q]);
+                tile->stage.v_read = ((volatile uint16_t *)s->w)[hmx_weight_idx(key, 31)];
+                tile->stage.p_read = ((volatile uint16_t *)s->p)[hmx_crouton_idx(q * 4 + 3, key)];
+                break;
+            }
+        }
+        hmx_dot_hf(s->p, s->w, 1, s->bias, s->product);
+        ++reply->result.work.pv_drains;
+        for (unsigned row = 0; row < rows; ++row) {
+            if (!tile->masks[row / 4]) continue;
+            const unsigned h = ia_head(kv, row);
+            float *out = &s->out[h][b * 32];
+            for (unsigned i = 0; i < 32; ++i) {
+                const float pv = hmx_fp16_to_float(s->product[hmx_crouton_idx(row, i)]);
+                if (!__builtin_isfinite(pv)) return HOME_HMX_NONFINITE;
+                out[i] = out[i] * s->correction[h] + pv;
+                if (!(h % 16) && !b && !i) tile->states[row / 4].pv = pv;
+            }
+        }
+        reply->us.pv += clock_us() - start;
+    }
+    hmx_syncht();
+    events->pv_done = ++run->ordinal;
+    s->bank.owner = BANK_QK;
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hmx_fa_tile_locked(home_hmx_fa_scratch *s, home_hmx_fa_run *run, unsigned keys) {
+    home_hmx_fa_reply *reply = run->reply;
+    const unsigned index = reply->result.work.count;
+    home_hmx_fa_tile *tile = &reply->result.tiles[index];
+    home_hmx_fa_events *e = &reply->timeline.tiles[index];
+    if (s->bank.owner != BANK_QK || s->bank.generation != index + 1) return HOME_HMX_BAD_LAYOUT;
+    const uint32_t start = clock_us();
+    if (!fa_panel_valid(&s->panel, keys)) return HOME_HMX_NONFINITE;
+    reply->us.pack += clock_us() - start;
+    for (unsigned kv = 0; kv < 4; ++kv) {
+        home_hmx_fa_group *g = &e->groups[kv];
+        uint32_t status = fa_qk(s, run, keys, kv, tile, g);
+        if (status) return status;
+        const uint32_t softmax = clock_us();
+        fa_softmax(s, &run->request->shape, kv, tile);
+        reply->us.softmax += clock_us() - softmax;
+        status = fa_probabilities(s, run, kv, tile, g);
+        if (!status) status = fa_pv(s, run, keys, kv, tile, g);
+        if (status) return status;
+        e->readers += run->request->shape.rows * 4;
+    }
+    for (unsigned row = 0; row < run->request->shape.rows; ++row) {
+        const unsigned h = row * 16;
+        tile->states[row].maximum = s->maximum[h];
+        tile->states[row].mass = s->mass[h];
+        tile->states[row].numerator = s->out[h][0];
+    }
+    hmx_syncht();
+    e->fenced = ++run->ordinal;
+    s->bank.owner = BANK_FREE;
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hmx_fa_finish_locked(home_hmx_fa_scratch *s, unsigned heads) {
+    return hmx_attention_normalize(s->out, s->mass, heads);
 }
 #endif
 #endif
