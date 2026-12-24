@@ -735,14 +735,8 @@ static uint32_t vtcm_alignment(const void *ptr) {
     return alignment;
 }
 
-static void vtcm_pattern(vtcm_grant *g, uint32_t seed,
-                         uint32_t *pattern_bad, uint32_t *guard_bad) {
-    *pattern_bad = 0;
-    *guard_bad = 0;
-    if (!g->vtcm || g->size < 1024u) {
-        *guard_bad = 1;
-        return;
-    }
+static void vtcm_pattern_write(vtcm_grant *g, uint32_t seed) {
+    if (!g->vtcm || g->size < 1024u) return;
     volatile uint8_t *p = (volatile uint8_t *)g->vtcm;
     const uint32_t guard = 256u;
     for (uint32_t i = 0; i < guard; ++i) {
@@ -752,6 +746,18 @@ static void vtcm_pattern(vtcm_grant *g, uint32_t seed,
     for (uint32_t i = guard; i < g->size - guard; ++i) {
         p[i] = (uint8_t)((i * 37u + seed) ^ (i >> 8));
     }
+}
+
+static void vtcm_pattern_verify(const vtcm_grant *g, uint32_t seed,
+                                uint32_t *pattern_bad, uint32_t *guard_bad) {
+    *pattern_bad = 0;
+    *guard_bad = 0;
+    if (!g->vtcm || g->size < 1024u) {
+        *guard_bad = 1;
+        return;
+    }
+    const volatile uint8_t *p = (const volatile uint8_t *)g->vtcm;
+    const uint32_t guard = 256u;
     for (uint32_t i = guard; i < g->size - guard; ++i) {
         const uint8_t want = (uint8_t)((i * 37u + seed) ^ (i >> 8));
         if (p[i] != want) ++*pattern_bad;
@@ -769,7 +775,7 @@ static int probe_vtcm(remote_arg *a) {
     if ((uintptr_t)r < (uintptr_t)reply + sizeof(*reply) &&
         (uintptr_t)reply < (uintptr_t)r + sizeof(*r)) return 1;
     if (r->version != HOME_HMX_VTCM_VERSION ||
-        r->mode > HOME_HMX_VTCM_MODE_FAULT) return 1;
+        r->mode > HOME_HMX_VTCM_MODE_CORRUPT) return 1;
     const uint32_t sequence = r->sequence;
     const uint32_t mode = r->mode;
     const uint32_t requested = r->requested;
@@ -807,9 +813,14 @@ static int probe_vtcm(remote_arg *a) {
     }
     result.grant_size = first.size;
     result.alignment = vtcm_alignment(first.vtcm);
-    vtcm_pattern(&first, seed, &result.pattern_mismatches, &result.guard_mismatches);
+    vtcm_pattern_write(&first, seed);
+    vtcm_pattern_verify(&first, seed, &result.pattern_mismatches, &result.guard_mismatches);
     if (result.pattern_mismatches != 0 || result.guard_mismatches != 0)
         status = HOME_HMX_VTCM_MISMATCH;
+    if (mode == HOME_HMX_VTCM_MODE_CORRUPT && first.vtcm && first.size > 512u) {
+        volatile uint8_t *p = (volatile uint8_t *)first.vtcm;
+        p[256u + 17u] ^= 0x01u;
+    }
 
     if (mode == HOME_HMX_VTCM_MODE_FAULT) {
         if (vtcm_release(&first)) result.first_release_rc = -1;
@@ -829,9 +840,11 @@ static int probe_vtcm(remote_arg *a) {
     if (second_status == HOME_HMX_ISSUED && second.rctx) {
         result.contention_rc = 0;
         result.contention_size = second.size;
-        uint32_t pb = 0, gb = 0;
-        vtcm_pattern(&second, seed ^ 0x9E3779B9u, &pb, &gb);
-        result.contention_mismatches = pb | gb;
+        uint32_t pb = 0, gb = 0, first_pb = 0, first_gb = 0;
+        vtcm_pattern_verify(&first, seed, &first_pb, &first_gb);
+        vtcm_pattern_write(&second, seed ^ 0x9E3779B9u);
+        vtcm_pattern_verify(&second, seed ^ 0x9E3779B9u, &pb, &gb);
+        result.contention_mismatches = first_pb | first_gb | pb | gb;
         if (second.vtcm == first.vtcm) result.contention_mismatches |= 1u;
         result.contention_release_rc = vtcm_release(&second) ? -1 : 0;
         if (result.contention_release_rc != 0) status = HOME_HMX_VTCM_CLEANUP;
@@ -839,9 +852,10 @@ static int probe_vtcm(remote_arg *a) {
         result.contention_rc = 1;
         result.contention_size = 0;
         uint32_t pb = 0, gb = 0;
-        vtcm_pattern(&first, seed, &pb, &gb);
+        vtcm_pattern_verify(&first, seed, &pb, &gb);
         result.contention_mismatches = pb | gb;
         result.contention_release_rc = vtcm_release(&second) ? -1 : 0;
+        if (result.contention_release_rc != 0) status = HOME_HMX_VTCM_CLEANUP;
     }
     if (result.contention_mismatches != 0 && status == HOME_HMX_ISSUED)
         status = HOME_HMX_VTCM_MISMATCH;
@@ -857,10 +871,9 @@ static int probe_vtcm(remote_arg *a) {
         result.reacquire_rc = 0;
         result.reacquire_size = third.size;
         uint32_t pb = 0, gb = 0;
-        vtcm_pattern(&third, seed ^ 0x1234ABCDu, &pb, &gb);
+        vtcm_pattern_write(&third, seed ^ 0x1234ABCDu);
+        vtcm_pattern_verify(&third, seed ^ 0x1234ABCDu, &pb, &gb);
         result.reacquire_mismatches = pb | gb;
-        if (third.vtcm == first.vtcm && result.contention_rc == 0u)
-            result.reacquire_mismatches |= 1u;
         result.reacquire_release_rc = vtcm_release(&third) ? -1 : 0;
         if (result.reacquire_mismatches != 0 && status == HOME_HMX_ISSUED)
             status = HOME_HMX_VTCM_MISMATCH;
