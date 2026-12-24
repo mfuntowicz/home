@@ -14,6 +14,7 @@ const version: u32 = 1;
 const max_bytes: u32 = 8 << 20;
 const mode_normal: u32 = 0;
 const mode_fault: u32 = 1;
+const mode_corrupt: u32 = 2;
 const status_too_large: u32 = 19;
 const status_invalid: u32 = 20;
 const status_mismatch: u32 = 21;
@@ -140,6 +141,7 @@ fn expectCleanNormal(reply: Reply, requested: u32) !void {
         // A denied second context is acceptable only if the first grant stayed intact.
         try expectEqual(@as(u32, 0), reply.contention_size);
         try expectEqual(@as(u32, 0), reply.contention_mismatches);
+        try expectEqual(@as(i32, 0), reply.contention_release_rc);
     }
     try expectEqual(@as(i32, 0), reply.reacquire_rc);
     try assert(reply.reacquire_size >= requested);
@@ -203,4 +205,21 @@ test "A2.VTCM rejects zero-size requests without acquiring a grant" {
     try expectEqual(@as(u32, 0), reply.hap.rctx);
     const clean = try session.invoke(version, mode_normal, 1 << 20);
     try expectCleanNormal(clean, 1 << 20);
+}
+
+test "A2.VTCM detects deliberate first-grant corruption before contention recheck" {
+    if (!hardwareAvailable()) return error.SkipZigTest;
+    var session = try Session.open();
+    defer session.close();
+    const corrupt = try session.invoke(version, mode_corrupt, max_bytes);
+    print("A2.VTCM corruption status={d} contention_bad={d} first_release_rc={d} reacquire_rc={d}\n", .{
+        corrupt.final_status, corrupt.contention_mismatches, corrupt.first_release_rc, corrupt.reacquire_rc,
+    });
+    try expectEqual(status_mismatch, corrupt.final_status);
+    try assert(corrupt.contention_mismatches != 0);
+    try expectEqual(@as(i32, 0), corrupt.first_release_rc);
+    try expectEqual(@as(i32, 0), corrupt.reacquire_rc);
+    try expectEqual(@as(i32, 0), corrupt.reacquire_release_rc);
+    const clean = try session.invoke(version, mode_normal, max_bytes);
+    try expectCleanNormal(clean, max_bytes);
 }

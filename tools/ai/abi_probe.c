@@ -34,3 +34,5 @@ _Static_assert(sizeof(home_hmx_vtcm_reply) == 144, "VTCM reply bytes");
 _Static_assert(HOME_HMX_VTCM_TOO_LARGE == 19u && HOME_HMX_VTCM_INVALID == 20u &&
                HOME_HMX_VTCM_MISMATCH == 21u && HOME_HMX_VTCM_CLEANUP == 22u &&
                HOME_HMX_VTCM_FAULT_INJECTED == 23u, "VTCM status values");
+_Static_assert(HOME_HMX_VTCM_MODE_NORMAL == 0u && HOME_HMX_VTCM_MODE_FAULT == 1u &&
+               HOME_HMX_VTCM_MODE_CORRUPT == 2u, "VTCM probe modes");
