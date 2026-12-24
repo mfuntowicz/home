@@ -1664,6 +1664,27 @@ static uint32_t int_attention_panels(home_hmx_ia_scratch *s, home_hmx_ia_run *ru
     return home_hmx_ia_finish_locked(s, r->rows * 16);
 }
 
+/* Diagnostics are provisional until the synchronous return. A later panel
+ * can fail validation, or finite operands can overflow a logit or FP32
+ * numerator. Restore the wire's all-ones poison over completed entries;
+ * the failing entry and O have not been stored. */
+static void int_attention_discard(const remote_arg *a, home_hmx_ia_reply *reply) {
+    const unsigned bytes = reply->counts.count * sizeof(home_hmx_ia_tile);
+    if (bytes) {
+        uint8_t *trace = (uint8_t *)a[7].buf.pv + HOME_HVX_ATTENTION_GUARD;
+        volatile uint32_t *words = (volatile uint32_t *)trace;
+        for (unsigned i = 0; i < bytes / sizeof(*words); ++i) words[i] = UINT32_MAX;
+        hmx_syncht();
+        dma_clean_invalidate(trace, bytes);
+        hmx_syncht();
+    }
+    /* Keep grant, guards and lifecycle results, but publish no work,
+     * ownership events or timings for a rejected computation. */
+    reply->selected = 0;
+    volatile uint8_t *raw = (volatile uint8_t *)reply;
+    for (unsigned i = offsetof(home_hmx_ia_reply, counts); i < sizeof(*reply); ++i) raw[i] = 0;
+}
+
 static uint32_t int_attention_locked(home_hmx_ia_scratch *s, home_hmx_ia_run *run,
                                      const remote_arg *a, const attention_masks masks) {
     if (home_hvx_dm_state()) return HOME_HMX_DMA_FAILED;
@@ -1680,8 +1701,11 @@ static uint32_t int_attention_locked(home_hmx_ia_scratch *s, home_hmx_ia_run *ru
     hmx_syncht();
     home_hmx_ia_reply *reply = run->reply;
     home_hmx_ia_timeline *line = &reply->timeline;
-    if (reply->selected) line->drained = ++run->ordinal;
-    else {
+    if (status == HOME_HMX_NONFINITE && reply->selected) {
+        int_attention_discard(a, reply);
+    } else if (reply->selected) {
+        line->drained = ++run->ordinal;
+    } else {
         /* A rejected first K/V snapshot reports only completed transfers. */
         line->tiles[0].claim = 0;
         line->tiles[0].visible = 0;
