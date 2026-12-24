@@ -515,3 +515,75 @@ Added `src/engine/omni_bench.zig` and build step `bench-omni` (engine module imp
 - `10d3387fee` `perf(engine): add model-native HVX Q8 kernel` — FastRPC v3 native activation blocks, HVX `vrmpy` Q8 integer-dot kernel, N=1..16 specialists, model-native Batch routing/fallback safety, native benchmark stages, Ventuno bit-parity and before/after evidence with DeepSeek/Kimi review sign-off.
 - `f646e2aeb9` `feat(dsp): add HMX feasibility probe and R&D note` — standalone LLVM 24 HMX probe skeleton, host capability/status harness and R&D documentation; Ventuno reports no HMX depth/spatial support and no HMX context provider.
 - `6ef437a545` `perf(engine): add multi-HVX Q8 cDSP threads` — FastRPC v4 threads ABI/config/bench, QuRT helper threads with priority-100 stacks and row-tile partitioning, verified join retry/quarantine safety, Ventuno parity and 1-vs-4-thread Q8 model evidence with DeepSeek/Kimi review sign-off.
+
+## Whole-loop performance sprint and accelerator pass (2026-12-24)
+
+### Measurement harness
+
+- `src/engine/omni_bench.zig` now measures actual generation loops and LFM3 projection shapes:
+  - `--decode-tokens N` (default 32): `lfm3_text_decode_loop` times fixed-ID token forwards after a 9-token prefill, matching llama-bench's synthetic-token scope; `lfm3_text_decode_loop_greedy` separately times finite checks and greedy argmax inside each step.
+  - `--long-prefill N` (default 32): `lfm3_text_prefill_long` exercises multi-tile prompts instead of only the 9-token prefill.
+  - `--shapes`: adds Q8_0/Q4_0 products at `2048/7680` shapes with `n=1,8,16`, plus 14 native CPU `Batch(16, 7680)` stages (`batch_q8_0_*`/`batch_q4_0_*`, `n=1,9,16`) so packed kernels are measured directly rather than only strict public products.
+- `tools/ai/bench_compare.py record-llama` records matched `lfm3_text_prefill` (9), `lfm3_text_decode` (1 at depth 9), `lfm3_text_decode_loop` (`N` at depth 9), and `lfm3_text_prefill_long` (`P`), validating metrics per stage. Doctests pass.
+
+### Final Ventuno measurements
+
+Same board, AArch64, 4 threads, placement `highest_capacity`, warmup 1, iterations 3; native and llama-bench pinned to CPUs 0–3. Values are median ns (full model env); llama.cpp reference uses synthetic token IDs.
+
+| Stage (Q4_0) | Baseline ns | Final ns | llama.cpp ns | llama.cpp / final |
+|---|---:|---:|---:|---:|
+| lfm3_text_prefill (9) | 154,208,086 | 150,590,574 | 129,728,257 | 0.861× |
+| lfm3_text_decode (1, ctx 9) | 45,785,367 | 45,786,773 | 42,662,230 | 0.932× |
+| lfm3_text_decode_loop (32, fixed IDs) | 1,485,930,827 | 1,471,444,787 | 1,361,745,218 | 0.925× |
+| lfm3_text_decode_loop_greedy (32) | 1,504,566,308 | 1,496,431,541 | — | — |
+| lfm3_text_prefill_long (32) | 469,016,365 | 468,497,353 | 329,716,309 | 0.704× |
+| mel (1 s) | 963,702 | 699,690 | — | — |
+| lfm3_audio (13 positions) | 21,440,647 | 23,803,311 | — | — |
+| lfm3_depth_pass | 5,146,320 | 5,165,331 | — | — |
+| lfm3_depth_feedback | 9,167 | 5,052 | — | — |
+| liquid_codec (2 frames + flush) | 10,429,254 | 6,751,586 | — | — |
+
+| Stage (Q8_0) | Baseline ns | Final ns | llama.cpp ns | llama.cpp / final |
+|---|---:|---:|---:|---:|
+| lfm3_text_prefill (9) | 137,399,278 | 135,801,773 | 183,226,816 | **1.349×** |
+| lfm3_text_decode (1, ctx 9) | 75,939,013 | 75,828,753 | 71,446,931 | 0.942× |
+| lfm3_text_decode_loop (32, fixed IDs) | 2,430,433,423 | 2,429,471,701 | 2,283,531,865 | 0.940× |
+| lfm3_text_decode_loop_greedy (32) | 2,447,330,461 | 2,441,981,953 | — | — |
+| lfm3_text_prefill_long (32) | 405,975,365 | 408,348,082 | 433,079,160 | 1.061× |
+| mel (1 s) | 961,930 | 698,961 | — | — |
+| lfm3_audio (13 positions) | 23,230,185 | 20,625,957 | — | — |
+| lfm3_depth_pass | 5,854,291 | 5,848,979 | — | — |
+| lfm3_depth_feedback | 10,573 | 5,156 | — | — |
+| liquid_codec (2 frames + flush) | 5,967,625 | 5,788,926 | — | — |
+
+- Board short stages vary with CPU/DSP frequency and load (Q4 audio and codec baselines fluctuated across runs); the paired reports are the primary record.
+- **The 1.5× llama.cpp target is not met.** Measured Ventuno 4×A78C DRAM read ceiling is ~25–27 GB/s (1T ~15 GB/s; 4T ~25–27 GB/s; 8T ~27 GB/s; A55 cluster adds ~6.5 GB/s only when concurrent). Q4 text streams ~1.04 GB and Q8 ~1.84 GB per accepted token, giving decode floors of ~38.5–41.6 ms (Q4) and ~68–73.5 ms (Q8). Final decode is 45.79 ms Q4 (~22.7 GB/s, ~86–91% of ceiling) and 75.83 ms Q8 (~24.4 GB/s, ~90–97% of ceiling). A 1.5× llama decode target would require 37.1/38.5 GB/s at 28.31/47.93 ms, above the verified board bandwidth. Only Q8 9-token prefill approaches 1.5× (1.349×); Q4 prefill9/long and Q8 prefill32 remain below target. This is a hardware roofline result, not a remaining kernel gap.
+
+### CPU AArch64 work
+
+- `quant.zig`/`kernels.zig`: paired Q6_K decode with bounded cross-row prefetch; shared packed activation bindings; Q4_0 n=9 uses 2-row tiles while Q8_0 n=9 keeps 4-row tiles; strict fallback/cap behavior preserved; fixed native token loop bound (`usize`) and widened native arrays capped to `hexagon.native_max_tokens`.
+- `ops.zig`/`lfm3_text.zig`: grouped four-query attention, shared RoPE phase loads, faster normalization/softmax, optimized seven-tap ShortConv, in-place final normalization. `lfm3_text` tile size remains 16 after A/B showed a 32-token one-row tile regressed long prefill due to activation/L1 pressure.
+- `lfm3_audio.zig`/`lfm3_depth.zig`/`liquid_codec.zig`/`mel.zig`: four-channel audio tap reuse, fused projector bias+GELU, depth head-row tiling and column-parallel feedback, codec scratch/twiddle/overlap-add cleanup, paired mel FFT and vectorized windows.
+- Perf analysis by Astra/DeepSeek identified and verified: Q6_K paired decode spills (608 B per 2-row block) and n=9 Q4/Q8 register spills; a 32-token tile failed A/B; decode kernels are spill-free and memory-bandwidth bound. CPU final gains are modest (Q4 prefill9 −2.3%, decode_loop −1.0%; Q8 prefill9 −1.2%, decode_loop flat; mel −27%, Q8 audio −11%, depth feedback ~2× faster).
+
+### Vulkan backend work
+
+- `src/engine/vulkan/backend.zig`/`vk.zig`: device-local weight allocations with bounded staging uploads on discrete/integrated devices; device-local input/output staging on discrete devices with coherent fallback; cached descriptor bindings and reusable command buffers invalidated on buffer destruction; failed upload rollback and pending-upload quarantine; `vkCmdCopyBuffer` loader support; memory-selection/cache-budget/descriptor tests.
+- Hardware Adreno validation remains **[blocked]** by `/dev/dri/renderD128` ACL (`render`/`gdm` only; user lacks `render`). Software lvp pass: `zig test src/engine/kernels.zig -lc -dynamic` with `HOME_TEST_VULKAN=lvp` → **53 passed, 5 skipped, 0 failed**; lvp smoke q8/q4 matvec 4.79/2.55 ms. No hardware speedup claim.
+
+### HVX + FastRPC work
+
+- `dsp/hexagon/home_q8.{c,h}`: avoids helper creation for underfilled grids, balances remainder tiles, shares activation loads across four decode tiles, adds signed-dot bias correction for eligible prefill, splits N=11–16 reductions to reduce register pressure, bounds L2 prefetch, vectorizes output transposition/finite validation.
+- `src/engine/hexagon/fastrpc.zig`: consolidates RPC submission, vectorizes finite checks, eliminates activation staging copies and identical DMA input rewrites; weight identity, deadlines, cancellation, join retry/quarantine and DMA drain preserved.
+- Ventuno verification: `HOME_TEST_HVX=static` with final skeleton → **57 passed, 1 skipped, 0 failed** (strict/native N=1..16 parity, uneven worker ranges, reused inputs, correction-capacity and oversize rejection). Final Q8 text smoke (4 HVX threads, warmup 1, iteration 1): prefill 535 ms, decode 315 ms, native matvec 506 µs, native matmul 635 µs versus prior 658/354 ms and 750/819 µs (~19%/11%/33%/22% faster); CPU remains much faster and is the production path. Dual reviews: DeepSeek PASS; Kimi test-gap findings fixed and re-review PASS.
+
+### HMX R&D work
+
+- Added HAP/CRM GEMM method 5 (`0x05040200`) in `dsp/hexagon/hmx/hmx_gemm.{c,h}` (wired through `hmx_probe.c`), plus `tools/ai/hmx_gemm.zig` and `tools/ai/build_hexagon_hmx_gemm.sh`. Supports FP16, affine FP16, dequantized FP16 and exact Q8_0 signed-dot reconstruction with ordered FP32 per-block scaling and host scalar oracles; bounded VTCM panels, padded tails, one HAP grant/lock per RPC and full cleanup on every exit.
+- Ventuno suite: FP16/affine/Q8 **0 mismatches** on 32³, 35×67×33 tails, 64×64×128, 64×64×256, 256×512×512 and 256×2048×{1,8,16,32} and 2048×2048×{1,8,16,32}; `reject` rejects 4/4 bad cases. Representative medians: FP16 256×512×512 17.08 ms (3.93 GMAC/s), FP16 2048×2048×16 39.02 ms (1.72 GMAC/s), Q8 2048×2048×16 363.46 ms (0.185 GMAC/s). HMX is numerically verified but slower than CPU and not integrated into the production engine; dual reviews passed.
+
+### Final review and remaining limits
+
+- Track reviews: CPU text **DeepSeek PASS / Kimi PASS**; CPU speech **DeepSeek PASS / Kimi PASS**; Vulkan **DeepSeek PASS / Kimi PASS**; HVX **DeepSeek PASS / Kimi PASS** after test fixes; HMX **DeepSeek PASS / Kimi PASS**; final consolidated DeepSeek PASS / Kimi PASS. Perf analysis by Astra and DeepSeek is recorded above and in session artifacts.
+- Host `zig build test-engine`: **156 passed, 26 skipped, 0 failed**; Ventuno Q4+Silero and Q8+Silero engine suites: **176 passed, 6 skipped, 0 failed**; kernels hardware suite HVX **57/1 skipped**, Vulkan lvp **53/5 skipped**; HMX suite/reject passed.
+- Remaining hardware blockers: Adreno Vulkan `render` ACL; no accepted path reaches 1.5× llama.cpp on memory-bound decode; Q8 prefill9 is ~1.35× and Q4 prefill/long-prefill remain below llama.cpp. Further progress requires different precision/model assumptions, speculative decoding, or hardware acceleration with a separate memory path; it cannot be obtained by kernel tuning on four A78C cores.

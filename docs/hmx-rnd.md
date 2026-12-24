@@ -212,3 +212,33 @@ Next work:
    engine only after the resource lifecycle is bounded and contention-tested.
 4. Keep QNN/QAIRT/QAIC out of the path; the HAP runtime symbols are weak and
    missing stages fail closed.
+
+## Implemented HMX GEMM benchmark path
+
+- Added method 5 (`0x05040200`, 24-byte request, 108-byte reply) in
+  `dsp/hexagon/hmx/hmx_gemm.{c,h}`, registered through `hmx_probe.c`.
+  It performs one HAP/CRM grant and same-thread HMX lock per RPC, bounds
+  VTCM panels, pads tails, validates against host scalar oracles, and cleans
+  up power/CRM state on every exit. It supports FP16, affine FP16
+  (scale/bias), dequantized FP16, and an exact Q8_0 signed-dot reconstruction
+  with ordered FP32 per-block scaling and unsigned-activation correction.
+- Added host harnesses `tools/ai/hmx_gemm.zig` and
+  `tools/ai/build_hexagon_hmx_gemm.sh`; `hmx_probe.zig` and its build script
+  share the FastRPC loader/skeleton. Run `fp16`, `affine`, `dequant`, `q8`,
+  `suite --json`, or `reject`.
+- Ventuno results (`DSP_LIBRARY_PATH` set, HAP runtime):
+  - FP16/affine/Q8 suites report **0 mismatches** for 32x32x32, 35x67x33
+    tails, 64x64x128, 64x64x256, 256x512x512, 256x2048x{1,8,16,32}, and
+    2048x2048x{1,8,16,32}. `reject` rejects 4/4 nonfinite/overflow cases.
+  - Representative median blocking RPC times (including HAP/staging/validation):
+    FP16 32x32x32 ~1.9 ms; FP16 256x512x512 ~17.1 ms (3.93 GMAC/s);
+    FP16 2048x2048x16 ~39.0 ms (1.72 GMAC/s); Q8 2048x2048x16 ~363.5 ms
+    (0.185 GMAC/s).
+  - Current HMX is numerically verified but slower than the CPU/HVX paths:
+    scalar VTCM staging, per-block Q8 readback, and low decode-column
+    utilization dominate. It is not integrated into the production engine yet;
+    faster paths require batched/pipelined VTCM staging and packed Q8 epilogues
+    before re-benchmarking on the full LFM3 loop.
+- Reviews: DeepSeek PASS and Kimi PASS on the final HMX implementation; host
+  builds/disassembly confirm real HMX instructions and weak HAP/CRM runtime
+  imports.
