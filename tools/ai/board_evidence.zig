@@ -84,6 +84,14 @@ pub const RawPairs = struct {
     rows: u32,
     rows_sha256: Digest,
     randomized_order: []const u8,
+    /// Both flags must be recorded, even for a fixed one-pair diagnostic.
+    randomized: ?bool,
+    interleaved: ?bool,
+    /// Nonzero for randomized runs.
+    order_seed: u64,
+    /// Bit i is one for llama-first and zero for Zig-first in measured pair i.
+    /// At most 64 pairs; unused high bits are zero.
+    pair_order_bits: u64,
     temperatures: []const u8,
     timeouts: []const u8,
     failures_retained: ?bool,
@@ -215,14 +223,18 @@ pub const ValidationError = error{
     MismatchedRawRows,
     MissingRawPairDigest,
     MissingRandomizedOrder,
+    NonRandomizedPairs,
+    MissingPairOrder,
     MissingTemperatures,
     MissingTimeouts,
     MissingFailureRetention,
     MissingOutliers,
     MissingPromptLength,
     MissingRunSettings,
+    WarmCacheNotAllowed,
     MissingPlacement,
     MissingAccidentalCheck,
+    AccidentalBehaviorDetected,
     MissingIsolationRun,
     MissingProfile,
     OverlappingProfileFractions,
@@ -472,6 +484,10 @@ fn matched(tokens: u32, ids: u8) MatchedPrompt {
             .rows = 30,
             .rows_sha256 = @splat(0x80 + ids),
             .randomized_order = "fixture shuffled AB/BA order, seed 17",
+            .randomized = true,
+            .interleaved = true,
+            .order_seed = 17,
+            .pair_order_bits = 0x2659_a36d,
             .temperatures = "fixture per-pair readings, 40-43 C",
             .timeouts = "fixture 90 s deadline, none timed out",
             .failures_retained = true,
@@ -517,6 +533,20 @@ fn matched(tokens: u32, ids: u8) MatchedPrompt {
 fn setPairCount(measurement: *Measurement, count: u32) void {
     measurement.matched_pair_count = count;
     measurement.raw_pairs.rows = count;
+    if (count < 64) measurement.raw_pairs.pair_order_bits &= (@as(u64, 1) << @intCast(count)) - 1;
+}
+
+fn setDiagnosticPair(prompt: *MatchedPrompt, llama_first: bool) void {
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        const measurement = &@field(prompt.*, engine).measured;
+        setPairCount(measurement, 1);
+        const raw = &measurement.raw_pairs;
+        raw.randomized_order = if (llama_first) "fixture single BA pair" else "fixture single AB pair";
+        raw.randomized = false;
+        raw.interleaved = false;
+        raw.order_seed = 0;
+        raw.pair_order_bits = @intFromBool(llama_first);
+    }
 }
 
 fn trial(process_id: u64, matrix: Backend, attention: Backend) IsolationTrial {
@@ -737,6 +767,24 @@ test "accept larger primary samples and smaller non-primary samples" {
     try validate(&evidence);
 }
 
+test "accept an uncached randomized 30-pair primary with either fixed one-pair diagnostic order" {
+    for ([_]bool{ false, true }) |llama_first| {
+        var evidence = clean;
+        setDiagnosticPair(&evidence.prompts[0], llama_first);
+        try validate(&evidence);
+    }
+}
+
+test "accept a randomized primary using the 64th pair order bit" {
+    var evidence = clean;
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        const primary = &@field(evidence.prompts[1], engine).measured;
+        setPairCount(primary, 64);
+        primary.raw_pairs.pair_order_bits = 0x96a3_c8db_2659_a36d;
+    }
+    try validate(&evidence);
+}
+
 test "reject fewer than five primary warmups on either engine" {
     inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
         var evidence = clean;
@@ -807,6 +855,78 @@ test "reject missing randomized order, temperatures, timeouts or outlier evidenc
     }
 }
 
+test "reject nonrandomized or noninterleaved primary pairs" {
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        inline for (.{ "randomized", "interleaved" }) |field| {
+            var evidence = clean;
+            @field(@field(evidence.prompts[1], engine).measured.raw_pairs, field) = false;
+            try testing.expectError(error.NonRandomizedPairs, validate(&evidence));
+        }
+    }
+}
+
+test "reject missing randomization or interleaving flags at every prompt length" {
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        inline for (.{ "randomized", "interleaved" }) |field| {
+            for (0..prompt_lengths.len) |index| {
+                var evidence = clean;
+                if (index == 0) setDiagnosticPair(&evidence.prompts[index], false);
+                @field(@field(evidence.prompts[index], engine).measured.raw_pairs, field) = null;
+                try testing.expectError(error.MissingPairOrder, validate(&evidence));
+            }
+        }
+    }
+}
+
+test "reject randomized pairs without an order seed" {
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        for (0..prompt_lengths.len) |index| {
+            var evidence = clean;
+            @field(evidence.prompts[index], engine).measured.raw_pairs.order_seed = 0;
+            try testing.expectError(error.MissingPairOrder, validate(&evidence));
+        }
+    }
+}
+
+test "reject more than 64 measured pairs" {
+    var evidence = clean;
+    setPairCount(&evidence.prompts[1].zig.measured, 65);
+    setPairCount(&evidence.prompts[1].llama_cpp_cpu.measured, 65);
+    try testing.expectError(error.MissingPairOrder, validate(&evidence));
+}
+
+test "reject pair order bits outside the measured rows" {
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        for (0..prompt_lengths.len) |index| {
+            var evidence = clean;
+            if (index == 0) setDiagnosticPair(&evidence.prompts[index], true);
+            const raw = &@field(evidence.prompts[index], engine).measured.raw_pairs;
+            raw.pair_order_bits |= @as(u64, 1) << @intCast(raw.rows);
+            try testing.expectError(error.MissingPairOrder, validate(&evidence));
+        }
+    }
+}
+
+test "reject primary pairs run entirely in either order" {
+    inline for (.{ .{ 30, 0x3fff_ffff }, .{ 64, std.math.maxInt(u64) } }) |sample| {
+        for ([_]u64{ 0, sample[1] }) |bits| {
+            var evidence = clean;
+            inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+                const primary = &@field(evidence.prompts[1], engine).measured;
+                setPairCount(primary, sample[0]);
+                primary.raw_pairs.pair_order_bits = bits;
+            }
+            try testing.expectError(error.NonRandomizedPairs, validate(&evidence));
+        }
+    }
+}
+
+test "reject conflicting pair orders between engines" {
+    var evidence = clean;
+    evidence.prompts[1].llama_cpp_cpu.measured.raw_pairs.pair_order_bits ^= 1;
+    try testing.expectError(error.MissingPairOrder, validate(&evidence));
+}
+
 test "reject dropped failures or missing retention evidence" {
     inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
         for (0..prompt_lengths.len) |index| {
@@ -856,6 +976,16 @@ test "reject missing effective run settings" {
         var evidence = clean;
         @field(evidence.prompts[0].zig.measured, field) = 0;
         try testing.expectError(error.MissingRunSettings, validate(&evidence));
+    }
+}
+
+test "reject prompt cache hits on either engine at every prompt length" {
+    inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
+        for (0..prompt_lengths.len) |index| {
+            var evidence = clean;
+            @field(evidence.prompts[index], engine).measured.prompt_cache_hits = 1;
+            try testing.expectError(error.WarmCacheNotAllowed, validate(&evidence));
+        }
     }
 }
 
@@ -910,12 +1040,28 @@ test "reject forced device execution that differs from selection" {
     try testing.expectError(error.MissingPlacement, validate(&evidence));
 }
 
-test "reject unverified actual placement on either engine" {
+fn expectUnsafeCheck(comptime field: []const u8, value: bool) !void {
     inline for (.{ "zig", "llama_cpp_cpu" }) |engine| {
-        var evidence = clean;
-        @field(evidence.prompts[1], engine).measured.checks.actual_placement_verified = false;
-        try testing.expectError(error.MissingPlacement, validate(&evidence));
+        for (0..prompt_lengths.len) |index| {
+            var evidence = clean;
+            @field(@field(evidence.prompts[index], engine).measured.checks, field) = value;
+            try testing.expectError(error.AccidentalBehaviorDetected, validate(&evidence));
+        }
     }
+}
+
+test "reject token-at-a-time prefill, all-token projection, repeated repacking or hidden CPU fallback" {
+    inline for (.{ "token_at_a_time_prefill", "all_token_vocabulary_projection", "repeated_repacking", "hidden_cpu_fallback" }) |field| {
+        try expectUnsafeCheck(field, true);
+    }
+}
+
+test "reject skipped synchronization before tuning on either engine" {
+    try expectUnsafeCheck("synchronization_before_tuning", false);
+}
+
+test "reject unverified actual placement on either engine" {
+    try expectUnsafeCheck("actual_placement_verified", false);
 }
 
 test "require all six accidental-behavior checks on both engines" {
