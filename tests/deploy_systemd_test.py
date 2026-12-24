@@ -125,9 +125,25 @@ def test_dnsd_unit() -> None:
         "RestrictSUIDSGID": "yes",
         "LockPersonality": "yes",
         "RestrictNamespaces": "yes",
+        "RestrictRealtime": "yes",
+        "ProtectClock": "yes",
+        "ProtectHostname": "yes",
+        "ProtectProc": "invisible",
+        "ProcSubset": "pid",
+        "MemoryDenyWriteExecute": "yes",
+        "SystemCallErrorNumber": "EPERM",
         "LimitCORE": "0",
     }.items():
         require(value(unit, "Service", key) == expected, f"dnsd hardening {key}={expected}")
+    filters = values(unit, "Service", "SystemCallFilter")
+    require(filters == [
+        "@system-service io_uring_setup io_uring_enter io_uring_register",
+        "~@privileged @resources",
+    ], f"unexpected dnsd SystemCallFilter entries: {filters!r}")
+    require(token_or_empty(unit, "Service", "SystemCallFilter") == {
+        "@system-service", "io_uring_setup", "io_uring_enter", "io_uring_register",
+        "~@privileged", "@resources",
+    }, "dnsd syscall filter must allow system-service and explicit io_uring syscalls, denying privileged/resources")
     families = tokens(unit, "Service", "RestrictAddressFamilies")
     require({"AF_INET", "AF_INET6"} <= families, "dnsd must allow IPv4/IPv6 sockets")
     require("AF_PACKET" not in families, "dnsd must not allow packet sockets")

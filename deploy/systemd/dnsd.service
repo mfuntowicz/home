@@ -38,6 +38,18 @@ ProtectKernelLogs=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictNamespaces=yes
+RestrictRealtime=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+MemoryDenyWriteExecute=yes
+# Ventuno ships systemd 255, which does not recognize the newer @io-uring
+# group; its @system-service already reaches io_uring via @aio, but naming the
+# three syscalls explicitly keeps verification clean and the filter portable.
+SystemCallFilter=@system-service io_uring_setup io_uring_enter io_uring_register
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # AF_UNIX is required for the sd_notify readiness datagram only.
 

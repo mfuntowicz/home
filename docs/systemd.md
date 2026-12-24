@@ -137,7 +137,13 @@ The LAN template selects FDN DoH (`ns0.fdn.fr`, `80.67.169.12:443`) with
 certificate verification; do not configure a cleartext fallback. `dnsd.service`
 runs as `dnsd:dnsd`, is allowed `CAP_NET_BIND_SERVICE` only so listener port
 `53` can bind after the UID drop, and allows only `AF_UNIX AF_INET AF_INET6`
-(`AF_UNIX` is for the readiness notification). It has no writable state path.
+(`AF_UNIX` is for the readiness notification). The unit also enables systemd
+sandboxing: `MemoryDenyWriteExecute`, `ProtectProc=invisible` / `ProcSubset=pid`,
+`ProtectClock`, `ProtectHostname`, `RestrictRealtime`, and a syscall allow-list
+of `@system-service` plus explicit `io_uring_setup`, `io_uring_enter` and
+`io_uring_register` with `@privileged` and `@resources` denied (`EPERM` on
+blocked calls). Explicit io_uring names are used because Ventuno's systemd 255
+does not recognize the newer `@io-uring` group. It has no writable state path.
 An optional compiled blocklist may be installed as
 `/etc/dnsd/blocklist.bin` (mode 0640, `root:dnsd`) and referenced by
 `blocklist_path`; the daemon only reads it at startup and never fetches feeds.
