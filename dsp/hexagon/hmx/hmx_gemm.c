@@ -1,5 +1,6 @@
 #include "hmx_gemm.h"
 #include "hvx_projection.h"
+#include "hvx_attention.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 73
@@ -881,6 +882,175 @@ uint32_t home_hvx_slab_locked(const home_hvx_projection *j, uint32_t channel,
     if (max_word(peak) >= 0x7f800000u) return HOME_HMX_NONFINITE;
     reply->checked += j->m * rows;
     return HOME_HMX_ISSUED;
+}
+
+/* Method 10. Only non-positive arguments occur: subtract the current
+ * maximum first. Reduce to |r| <= ln(2)/2, split ln(2) to keep n*hi exact,
+ * then evaluate exp(r) through degree 7. The Taylor remainder is < 8e-9.
+ * Split the scale for subnormals; below -104 even rounding up to the
+ * nearest binary32 is zero. No libm or HMX dependency in this kernel. */
+static inline float attention_exp(float x) {
+    if (x <= -104.0f) return 0.0f;
+    const unsigned n = (unsigned)(0.5f - x * 1.4426950408889634f);
+    const float r = (x + (float)n * 0.693145751953125f) + (float)n * 1.428606765330187e-6f;
+    float p = 1.0f / 5040.0f;
+    p = 1.0f / 720.0f + r * p;
+    p = 1.0f / 120.0f + r * p;
+    p = 1.0f / 24.0f + r * p;
+    p = 1.0f / 6.0f + r * p;
+    p = 0.5f + r * p;
+    p = 1.0f + r * p;
+    p = 1.0f + r * p;
+    const fp_bits scale = {.bits = ((n > 126 ? 151u : 127u) - n) << 23};
+    return n > 126 ? (p * 0x1p-24f) * scale.value : p * scale.value;
+}
+
+static inline HVX_Vector attention_splat(float x) {
+    return Q6_V_vsplat_R(((fp_bits){.value = x}).bits);
+}
+
+static inline __attribute__((target("hvx-ieee-fp")))
+HVX_Vector attention_mul(HVX_Vector a, HVX_Vector b) {
+    return __builtin_HEXAGON_V6_vmpy_sf_sf_128B(a, b);
+}
+
+static inline __attribute__((target("hvx-ieee-fp")))
+HVX_Vector attention_add(HVX_Vector a, HVX_Vector b) {
+    return __builtin_HEXAGON_V6_vadd_sf_sf_128B(a, b);
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hvx_attention_init_locked(home_hvx_attention *j, const void *query, float scale) {
+    const volatile hmx_vec *src = query;
+    HVX_Vector peak = Q6_V_vzero();
+    *(hmx_vec *)j->scale = attention_splat(scale);
+    for (unsigned i = 0; i < j->heads * 4; ++i) {
+        const HVX_Vector q = src[i];
+        ((hmx_vec *)j->query)[i] = q;
+        peak = Q6_Vw_vmax_VwVw(peak, q & Q6_V_vsplat_R(0x7fffffff));
+    }
+    for (unsigned h = 0; h < j->heads; ++h) j->mass[h] = 0.0f;
+    return max_word(peak) < 0x7f800000u ? HOME_HMX_ISSUED : HOME_HMX_NONFINITE;
+}
+
+/* One grouped QK and PV reduction. Load each 128-lane key once for four
+ * heads; each V vector likewise feeds four accumulators. The set-bit
+ * traversal never evaluates a masked score, including on boundary tiles. */
+static __attribute__((target("hvx-ieee-fp")))
+uint32_t attention_group(home_hvx_attention *j, unsigned base, unsigned kv,
+                         uint32_t mask, home_hvx_trace *trace) {
+    const hmx_vec *q = (const hmx_vec *)(j->query + base * 128);
+    hmx_vec *out = (hmx_vec *)(j->out + base * 128);
+    hmx_vec *dot = (hmx_vec *)j->dot;
+    float *scores = j->prob + base * 32;
+    float peak[4], correction[4];
+    for (uint32_t bits = mask; bits; bits &= bits - 1) {
+        const unsigned i = __builtin_ctz(bits);
+        const hmx_vec *k = (const hmx_vec *)j->k[i][kv];
+        const HVX_Vector k0 = k[0], k1 = k[1], k2 = k[2], k3 = k[3];
+#pragma clang loop unroll(full)
+        for (unsigned h = 0; h < 4; ++h) {
+            const hmx_vec *v = q + h * 4;
+            const HVX_Vector a = attention_add(attention_mul(v[0], k0), attention_mul(v[1], k1));
+            const HVX_Vector b = attention_add(attention_mul(v[2], k2), attention_mul(v[3], k3));
+            dot[h] = attention_add(a, b);
+        }
+        for (unsigned shift = 64; shift >= 4; shift >>= 1) {
+#pragma clang loop unroll(full)
+            for (unsigned h = 0; h < 4; ++h)
+                dot[h] = attention_add(dot[h], Q6_V_vror_VR(dot[h], shift));
+        }
+        for (unsigned h = 0; h < 4; ++h) {
+            const HVX_Vector scaled = attention_mul(dot[h], *(const hmx_vec *)j->scale);
+            const fp_bits score = {.bits = Q6_R_vextract_VR(scaled, 0)};
+            if ((score.bits & 0x7fffffffu) >= 0x7f800000u) return HOME_HMX_NONFINITE;
+            scores[h * 32 + i] = score.value;
+            if (bits == mask || score.value > peak[h]) peak[h] = score.value;
+        }
+        trace->hvx_dots += 4;
+    }
+
+    for (unsigned h = 0; h < 4; ++h) {
+        const unsigned head = base + h;
+        float mass = j->mass[head], maximum = peak[h];
+        /* Zero mass is the initial state, not a maximum of zero. Don't
+         * inspect the old maximum or numerator until a key has contributed. */
+        correction[h] = 0.0f;
+        if (mass != 0.0f) {
+            const float previous = j->maximum[head];
+            if (previous >= maximum) {
+                maximum = previous;
+                correction[h] = 1.0f;
+            } else {
+                correction[h] = attention_exp(previous - maximum);
+                mass *= correction[h];
+            }
+        }
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+            const unsigned index = h * 32 + __builtin_ctz(bits);
+            const float weight = attention_exp(scores[index] - maximum);
+            scores[index] = weight;
+            mass += weight;
+        }
+        j->mass[head] = mass;
+        j->maximum[head] = maximum;
+    }
+
+    for (unsigned chunk = 0; chunk < 4; ++chunk) {
+        HVX_Vector sum[4];
+#pragma clang loop unroll(full)
+        for (unsigned h = 0; h < 4; ++h)
+            sum[h] = correction[h] == 0.0f ? Q6_V_vzero() :
+                attention_mul(out[h * 4 + chunk], attention_splat(correction[h]));
+        for (uint32_t bits = mask; bits; bits &= bits - 1) {
+            const unsigned i = __builtin_ctz(bits);
+            const HVX_Vector v = ((const hmx_vec *)j->v[i][kv])[chunk];
+#pragma clang loop unroll(full)
+            for (unsigned h = 0; h < 4; ++h) {
+                const HVX_Vector w = attention_splat(scores[h * 32 + i]);
+                sum[h] = attention_add(sum[h], attention_mul(w, v));
+            }
+        }
+#pragma clang loop unroll(full)
+        for (unsigned h = 0; h < 4; ++h) out[h * 4 + chunk] = sum[h];
+    }
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hvx_attention_tile_locked(home_hvx_attention *j, const home_hvx_tile *tile,
+                                        home_hvx_trace *trace) {
+    for (unsigned row = 0; row < j->heads / 16; ++row) {
+        const uint32_t mask = tile->masks[row];
+        if (!mask) continue; /* carry this row intact across another row's tile */
+        for (unsigned kv = 0; kv < 4; ++kv) {
+            const uint32_t status = attention_group(j, row * 16 + kv * 4, kv, mask, trace);
+            if (status) return status;
+        }
+    }
+    return HOME_HMX_ISSUED;
+}
+
+__attribute__((noinline, target("hvx-ieee-fp")))
+uint32_t home_hvx_attention_finish_locked(home_hvx_attention *j) {
+    hmx_vec *out = (hmx_vec *)j->out;
+    HVX_Vector peak = Q6_V_vzero();
+    for (unsigned h = 0; h < j->heads; ++h) {
+        const HVX_Vector inv = attention_splat(1.0f / j->mass[h]);
+        for (unsigned chunk = 0; chunk < 4; ++chunk) {
+            const unsigned i = h * 4 + chunk;
+            const HVX_Vector y = attention_mul(out[i], inv);
+            peak = Q6_Vw_vmax_VwVw(peak, y & Q6_V_vsplat_R(0x7fffffff));
+            out[i] = y;
+        }
+    }
+    return max_word(peak) < 0x7f800000u ? HOME_HMX_ISSUED : HOME_HMX_NONFINITE;
+}
+
+__attribute__((noinline))
+void home_hvx_attention_store_locked(const home_hvx_attention *j, void *output) {
+    const hmx_vec *out = (const hmx_vec *)j->out;
+    for (unsigned i = 0; i < j->heads * 4; ++i) ((volatile hmx_vec *)output)[i] = out[i];
 }
 #endif
 #endif

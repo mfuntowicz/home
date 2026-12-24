@@ -2,6 +2,7 @@
 #include "vtcm_probe.h"
 #include "dma_probe.h"
 #include "hvx_projection.h"
+#include "hvx_attention.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 68
@@ -1203,6 +1204,222 @@ static int probe_projection(const remote_arg *a) {
     return 0;
 }
 
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+typedef uint32_t attention_masks[HOME_HVX_ATTENTION_TILES][HOME_HVX_ATTENTION_ROWS];
+
+/* Bound the wire axes before forming any products or offsets. A nonzero
+ * origin must retain the entire window of the oldest query, not merely
+ * the window of the last row in the block. Snapshot each mask byte once. */
+static uint32_t attention_validate(const home_hvx_attention_request *r,
+                                   const remote_arg *a, attention_masks masks) {
+    if (r->version != HOME_HVX_ATTENTION_VERSION ||
+        !r->rows || r->rows > HOME_HVX_ATTENTION_ROWS ||
+        !r->slots || r->slots > HOME_HVX_ATTENTION_TILES * HOME_HVX_ATTENTION_KEYS ||
+        r->tile != HOME_HVX_ATTENTION_KEYS || r->first_slot >= r->slots ||
+        (r->window && r->window != 256) || !__builtin_isfinite(r->scale) ||
+        r->key_start > UINT32_MAX - (r->slots - 1) || r->query_start < r->key_start)
+        return HOME_HVX_ATTENTION_INVALID;
+    const uint32_t past = r->query_start - r->key_start;
+    if (past >= r->slots || r->rows > r->slots - past ||
+        (r->key_start && (!r->window || past + 1 < r->window)))
+        return HOME_HVX_ATTENTION_INVALID;
+    const uint32_t guard = HOME_HVX_ATTENTION_GUARD;
+    const uint32_t q = 2 * guard + r->rows * 8192, kv = 2 * guard + r->slots * 2048;
+    if (a[1].buf.nLen != q || a[2].buf.nLen != kv || a[3].buf.nLen != kv ||
+        a[4].buf.nLen != 2 * guard + r->rows * r->slots || a[6].buf.nLen != q)
+        return HOME_HVX_ATTENTION_INVALID;
+
+    const uint8_t *input = (const uint8_t *)a[4].buf.pv + guard;
+    dma_clean_invalidate(input, r->rows * r->slots);
+    hmx_syncht();
+    int empty = 0;
+    for (uint32_t row = 0; row < r->rows; ++row) {
+        const volatile uint8_t *mask = input + row * r->slots;
+        const uint32_t end = past + row + 1;
+        const uint32_t start = r->window && end > r->window ? end - r->window : 0;
+        uint32_t any = 0;
+        for (uint32_t i = 0; i < r->slots; ++i) {
+            const uint8_t bit = mask[i];
+            if (bit > 1) return HOME_HVX_ATTENTION_INVALID;
+            uint32_t *word = &masks[i / 32][row];
+            if (!(i & 31)) *word = 0;
+            if (bit && i >= start && i < end) {
+                *word |= 1u << (i & 31);
+                any = 1;
+            }
+        }
+        empty |= !any;
+    }
+    return empty ? HOME_HVX_ATTENTION_EMPTY : HOME_HMX_ISSUED;
+}
+
+/* A tile stays resident until all rows and all four consumers per KV head
+ * finish. Each span is one 1-D descriptor per plane, never a padded tail.
+ * The trace records only transfers whose completion and DONE were observed. */
+static uint32_t attention_panel(home_hvx_attention *job, const remote_arg *a,
+                                uint32_t slots, uint32_t slot, uint32_t count,
+                                home_hvx_tile *tile, home_hvx_trace *trace) {
+    for (unsigned span = 0, loaded = 0; loaded < count; ++span) {
+        const uint32_t left = count - loaded;
+        const uint32_t n = left < slots - slot ? left : slots - slot;
+        const uint32_t offset = HOME_HVX_ATTENTION_GUARD + slot * 2048;
+        const uint32_t bytes = n * 2048;
+        const uint8_t *k = (const uint8_t *)a[2].buf.pv + offset;
+        const uint8_t *v = (const uint8_t *)a[3].buf.pv + offset;
+        dma_clean_invalidate(k, bytes);
+        dma_clean_invalidate(v, bytes);
+        hmx_syncht();
+        if (!dma_transfer(k, job->k[loaded], bytes)) return HOME_HMX_DMA_FAILED;
+        trace->k_bytes += bytes;
+        ++trace->k_fences;
+        if (!dma_transfer(v, job->v[loaded], bytes)) return HOME_HMX_DMA_FAILED;
+        trace->v_bytes += bytes;
+        ++trace->v_fences;
+        tile->spans[span] = (home_hvx_span){offset, bytes};
+        loaded += n;
+        slot = 0; /* count <= slots, so at most one wrap */
+    }
+    return HOME_HMX_ISSUED;
+}
+
+static uint32_t attention_locked(const home_hvx_attention_request *r, const remote_arg *a,
+                                 const attention_masks masks, const vtcm_grant *g,
+                                 home_hvx_attention_reply *reply) {
+    uint32_t dm0;
+    __asm__ volatile("%0 = dmpoll" : "=r"(dm0) : : "memory");
+    if (dm0 & 3u) return HOME_HMX_DMA_FAILED;
+    const uint32_t guard = HOME_HVX_ATTENTION_GUARD;
+    uint8_t *base = g->vtcm;
+    volatile uint8_t *lo = base, *hi = base + reply->planned - guard;
+    for (unsigned i = 0; i < guard; ++i) {
+        lo[i] = 0xa5;
+        hi[i] = 0x5a;
+    }
+    home_hvx_attention *job = (home_hvx_attention *)(base + guard);
+    job->heads = r->rows * 16;
+    job->query = job->data;
+    job->out = job->query + job->heads * 128;
+    job->prob = job->out + job->heads * 128;
+    job->maximum = job->prob + job->heads * 32;
+    job->mass = job->maximum + ((job->heads + 31) & ~31u);
+
+    const uint8_t *query = (const uint8_t *)a[1].buf.pv + guard;
+    dma_clean_invalidate(query, r->rows * 8192);
+    hmx_syncht();
+    uint32_t status = home_hvx_attention_init_locked(job, query, r->scale);
+    home_hvx_trace *trace = &reply->trace;
+    for (uint32_t first = 0; !status && first < r->slots; first += 32) {
+        const uint32_t *bits = masks[first / 32];
+        uint32_t any = 0;
+        for (unsigned row = 0; row < r->rows; ++row) any |= bits[row];
+        if (!any) continue;
+        home_hvx_tile *tile = &trace->tiles[trace->count];
+        tile->first = r->key_start + first;
+        for (unsigned row = 0; row < r->rows; ++row) tile->masks[row] = bits[row];
+        uint32_t slot = r->first_slot + first;
+        if (slot >= r->slots) slot -= r->slots;
+        const uint32_t left = r->slots - first;
+        status = attention_panel(job, a, r->slots, slot, left < 32 ? left : 32, tile, trace);
+        if (status) break;
+        status = home_hvx_attention_tile_locked(job, tile, trace);
+        hmx_syncht(); /* all panel reads and numerator stores before reuse */
+        if (status) break;
+        for (unsigned row = 0; row < r->rows; ++row) {
+            const unsigned h = row * 16;
+            if (job->mass[h] != 0)
+                tile->states[row] = (home_hvx_state){job->maximum[h], job->mass[h], job->out[h * 128]};
+        }
+        ++trace->count;
+    }
+    if (!status) status = home_hvx_attention_finish_locked(job);
+    hmx_syncht();
+    for (unsigned i = 0; i < guard; ++i) {
+        reply->guard_mismatches += lo[i] != 0xa5;
+        reply->guard_mismatches += hi[i] != 0x5a;
+    }
+    if (reply->guard_mismatches) return HOME_HMX_VTCM_MISMATCH;
+    if (status) return status;
+
+    /* Publish only finite, guard-checked results. The last HVX pass is
+     * read-only in VTCM and writes only the exact host payload. */
+    uint8_t *out = (uint8_t *)a[6].buf.pv + guard;
+    dma_clean_invalidate(out, r->rows * 8192);
+    hmx_syncht();
+    home_hvx_attention_store_locked(job, out);
+    hmx_syncht();
+    dma_clean_invalidate(out, r->rows * 8192);
+    hmx_syncht();
+    return HOME_HMX_ISSUED;
+}
+
+static uint32_t attention_execute(const home_hvx_attention_request *r, const remote_arg *a,
+                                  const attention_masks masks, home_hvx_attention_reply *reply) {
+    /* With rows bounded to 1..4 and tile fixed at 32, heads <= 64,
+     * pitch <= 64 and the complete plan is at most 206336 bytes. */
+    const uint32_t heads = r->rows * 16, pitch = (heads + 31) & ~31u;
+    reply->planned = 2 * HOME_HVX_ATTENTION_GUARD + offsetof(home_hvx_attention, data) +
+                     sizeof(float) * (heads * (128 + 128 + 32) + 2 * pitch);
+    reply->arch = HOME_HMX_ARCH;
+    vtcm_grant grant;
+    home_hmx_hap_reply report = hap_reply(r->sequence);
+    uint32_t status = vtcm_acquire(&grant, 1u << 20, &report, 0);
+    if (!status) {
+        reply->grant = grant.size;
+        reply->alignment = vtcm_alignment(grant.vtcm);
+        reply->usable = grant.size < r->scratch_cap ? grant.size : r->scratch_cap;
+        if (grant.size > HOME_HMX_VTCM_BYTES || reply->alignment < 128 ||
+            (uintptr_t)grant.vtcm > UINTPTR_MAX - grant.size) {
+            status = HOME_HMX_HAP_VTCM_FAILED;
+        } else if (reply->usable < reply->planned) {
+            status = HOME_HVX_ATTENTION_SPACE;
+        } else {
+            reply->lock_rc = qurt_hvx_lock(1);
+            if (reply->lock_rc) {
+                status = HOME_HMX_HVX_LOCK_DENIED;
+            } else {
+                status = attention_locked(r, a, masks, &grant, reply);
+                reply->unlock_rc = qurt_hvx_unlock();
+                if (reply->unlock_rc) status = HOME_HMX_HVX_UNLOCK_FAILED;
+            }
+        }
+    }
+    reply->release_rc = vtcm_release(&grant) ? -1 : 0;
+    if (reply->release_rc) return HOME_HMX_VTCM_CLEANUP;
+    if (!status) reply->kernel_id = HOME_HVX_ATTENTION_KERNEL;
+    return status;
+}
+
+static int probe_attention(const remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(home_hvx_attention_request), 128) ||
+        !valid_range(a[1], 128) || !valid_range(a[2], 128) || !valid_range(a[3], 128) ||
+        !valid_range(a[4], 128) || !valid_buffer(a[5], sizeof(home_hvx_attention_reply), 128) ||
+        !valid_range(a[6], 128) || !disjoint_buffers(a, 7)) return 1;
+    dma_clean_invalidate(a[0].buf.pv, sizeof(home_hvx_attention_request));
+    dma_clean_invalidate(a[5].buf.pv, sizeof(home_hvx_attention_reply));
+    hmx_syncht();
+    const volatile home_hvx_attention_request *w = a[0].buf.pv;
+    const home_hvx_attention_request r = {
+        .version = w->version, .sequence = w->sequence, .rows = w->rows, .slots = w->slots,
+        .query_start = w->query_start, .key_start = w->key_start, .first_slot = w->first_slot,
+        .window = w->window, .tile = w->tile, .scratch_cap = w->scratch_cap, .scale = w->scale,
+    };
+    /* Keep control and all trace state private until teardown. Use scalar
+     * stores here: even compiler-generated vector operations need a lock. */
+    home_hvx_attention_reply result;
+    volatile uint8_t *bytes = (volatile uint8_t *)&result;
+    for (unsigned i = 0; i < sizeof(result); ++i) bytes[i] = 0;
+    result.version = HOME_HVX_ATTENTION_VERSION;
+    result.sequence = r.sequence;
+    attention_masks masks;
+    result.status = attention_validate(&r, a, masks);
+    if (!result.status) result.status = attention_execute(&r, a, masks, &result);
+    publish_reply(a[5].buf.pv, &result, sizeof(result));
+    dma_clean_invalidate(a[5].buf.pv, sizeof(result));
+    hmx_syncht();
+    return 0;
+}
+#endif
+
 /* Bounded handle table. Fail concurrent invocation/close rather than
  * touching another RPC's grant. Never decode a host value as a pointer. */
 static struct {
@@ -1253,6 +1470,9 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
             case HOME_HMX_VTCM: rc = probe_vtcm(a); break;
             case HOME_HMX_DMA: rc = probe_dma(a); break;
             case HOME_HVX_PROJECTION: rc = probe_projection(a); break;
+#if defined(__hexagon__) && HOME_HMX_ARCH >= 75
+            case HOME_HVX_ATTENTION: rc = probe_attention(a); break;
+#endif
             }
         }
     }
