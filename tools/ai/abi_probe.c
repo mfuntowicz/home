@@ -28,7 +28,7 @@ _Static_assert(HOME_HMX_GROUP == 2048u, "HMX group size");
 _Static_assert(HOME_HMX_MAX_DIM == 8192u, "HMX dimension limit");
 _Static_assert(HOME_HMX_PREFILL_MAX_N == 4096u, "HMX prefill token limit");
 _Static_assert(HOME_HMX_VTCM_BYTES == (8u << 20), "HMX scratch limit");
-_Static_assert(HOME_HMX_VTCM == 0x07020100u, "VTCM probe method");
+_Static_assert(HOME_HMX_VTCM == 0x07010100u, "VTCM probe method");
 _Static_assert(sizeof(home_hmx_vtcm_request) == 16, "VTCM request bytes");
 _Static_assert(sizeof(home_hmx_vtcm_reply) == 144, "VTCM reply bytes");
 _Static_assert(HOME_HMX_VTCM_TOO_LARGE == 19u && HOME_HMX_VTCM_INVALID == 20u &&

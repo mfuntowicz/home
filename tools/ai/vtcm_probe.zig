@@ -9,7 +9,7 @@ const print = std.debug.print;
 const assert = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
-const method: u32 = 0x07020100;
+const method: u32 = 0x07010100;
 const version: u32 = 1;
 const max_bytes: u32 = 8 << 20;
 const mode_normal: u32 = 0;

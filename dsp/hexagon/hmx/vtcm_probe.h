@@ -7,7 +7,7 @@
 
 /* Method 7: bounded VTCM grant/pattern/contention/re-acquisition probe.
  * No VTCM address or CRM handle crosses the RPC. */
-#define HOME_HMX_VTCM 0x07020100u
+#define HOME_HMX_VTCM 0x07010100u
 #define HOME_HMX_VTCM_VERSION 1u
 #define HOME_HMX_VTCM_MODE_NORMAL 0u
 #define HOME_HMX_VTCM_MODE_FAULT 1u
