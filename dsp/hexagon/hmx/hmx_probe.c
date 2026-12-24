@@ -1,4 +1,5 @@
 #include "hmx_gemm.h"
+#include "vtcm_probe.h"
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 68
@@ -584,6 +585,299 @@ static int probe_gemm(remote_arg *a, hap_session *session) {
     return 0;
 }
 
+/* A2.VTCM: acquire the supported VTCM grant, exercise guarded read/write,
+ * attempt a second context while the first is held, release, reacquire and
+ * verify cleanup. No pointer, resource id or allocation crosses the RPC. */
+typedef struct {
+    uint64_t client;
+    unsigned int rctx;
+    void *vtcm;
+    uint32_t size;
+    HAP_Power_request_type hmx_up;
+    int hvx_up;
+    int power_up;
+} vtcm_grant;
+
+static void vtcm_grant_reset(vtcm_grant *g) {
+    *g = (vtcm_grant){0};
+}
+
+static int vtcm_power_down(vtcm_grant *g) {
+    int failed = 0;
+    if (g->hmx_up) {
+        HAP_power_request_t request = {.type = g->hmx_up};
+        if (g->hmx_up == HAP_power_set_HMX_v2) request.hmx_v2.set_power = 1;
+        if (HAP_power_set(&g->client, &request) != 0) failed = 1;
+        g->hmx_up = 0;
+    }
+    if (g->hvx_up) {
+        HAP_power_request_t request = {.type = HAP_power_set_HVX};
+        if (HAP_power_set(&g->client, &request) != 0) failed = 1;
+        g->hvx_up = 0;
+    }
+    if (g->power_up) {
+        if (HAP_power_destroy_client(&g->client) != 0) failed = 1;
+        g->power_up = 0;
+    }
+    return failed;
+}
+
+static int vtcm_release(vtcm_grant *g) {
+    int failed = 0;
+    if (g->rctx) {
+        if (compute_resource_release(g->rctx) != 0) failed = 1;
+        g->rctx = 0;
+    }
+    if (vtcm_power_down(g)) failed = 1;
+    return failed;
+}
+
+static uint32_t vtcm_acquire(vtcm_grant *g, uint32_t requested,
+                             home_hmx_hap_reply *report) {
+    vtcm_grant_reset(g);
+    if (!HAP_power_set || !HAP_power_destroy_client || !compute_resource_acquire ||
+        !compute_resource_release || !compute_resource_attr_set_vtcm_param_v2 ||
+        !compute_resource_attr_get_vtcm_ptr_v2 || !compute_resource_attr_set_hmx_param)
+        return HOME_HMX_HAP_UNAVAILABLE;
+#if !HOME_HMX_ARCH
+    return HOME_HMX_HAP_UNSUPPORTED;
+#else
+    compute_res_attr_t attr = {0};
+    HAP_power_request_t request = {0};
+    request.type = HAP_power_set_apptype;
+    request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    report->power_rc = HAP_power_set(&g->client, &request);
+    if (report->power_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
+    g->power_up = 1;
+
+    request = (HAP_power_request_t){0};
+    request.type = HAP_power_set_DCVS_v3;
+    request.dcvs_v3.set_dcvs_enable = 1;
+    request.dcvs_v3.dcvs_enable = 0;
+    request.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
+    request.dcvs_v3.set_core_params = 1;
+    request.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.set_bus_params = 1;
+    request.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.set_sleep_disable = 1;
+    request.dcvs_v3.sleep_disable = 1;
+    report->dcvs_rc = HAP_power_set(&g->client, &request);
+    if (report->dcvs_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
+
+    request = (HAP_power_request_t){0};
+    request.type = HAP_power_set_HVX;
+    request.hvx.power_up = 1;
+    report->hvx_power_rc = HAP_power_set(&g->client, &request);
+    if (report->hvx_power_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
+    g->hvx_up = 1;
+
+    request = (HAP_power_request_t){0};
+    request.type = HAP_power_set_HMX_v2;
+    request.hmx_v2.set_power = 1;
+    request.hmx_v2.power_up = 1;
+    request.hmx_v2.set_clock = 1;
+    request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    request.hmx_v2.min_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    request.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    request.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+    report->hmx_v2_rc = HAP_power_set(&g->client, &request);
+    if (report->hmx_v2_rc == 0) {
+        g->hmx_up = HAP_power_set_HMX_v2;
+    } else {
+        request = (HAP_power_request_t){0};
+        request.type = HAP_power_set_HMX;
+        request.hmx.power_up = 1;
+        report->hmx_v1_rc = HAP_power_set(&g->client, &request);
+        if (report->hmx_v1_rc != 0) return HOME_HMX_HAP_POWER_FAILED;
+        g->hmx_up = HAP_power_set_HMX;
+    }
+
+    report->attr_rc = home_hap_attr_init(&attr);
+    if (report->attr_rc != 0) return HOME_HMX_HAP_ATTR_FAILED;
+    if (compute_resource_attr_set_serialize &&
+        compute_resource_attr_set_serialize(&attr, 0) != 0) {
+        report->attr_rc = -1;
+        return HOME_HMX_HAP_ATTR_FAILED;
+    }
+    int rc = compute_resource_attr_set_vtcm_param_v2(&attr, requested, 1u * 1024u * 1024u, 0);
+    if (rc != 0) {
+        report->attr_rc = rc;
+        return HOME_HMX_HAP_ATTR_FAILED;
+    }
+    rc = compute_resource_attr_set_hmx_param(&attr, 1);
+    if (rc != 0) {
+        report->attr_rc = rc;
+        return HOME_HMX_HAP_ATTR_FAILED;
+    }
+    g->rctx = compute_resource_acquire(&attr, 1000000u);
+    report->rctx = g->rctx;
+    if (!g->rctx) return HOME_HMX_HAP_ACQUIRE_FAILED;
+    void *vtcm = 0;
+    unsigned int size = 0;
+    report->vtcm_rc = compute_resource_attr_get_vtcm_ptr_v2(&attr, &vtcm, &size);
+    g->vtcm = vtcm;
+    g->size = size;
+    report->vtcm_size = size;
+    if (report->vtcm_rc != 0 || !vtcm || size == 0) return HOME_HMX_HAP_VTCM_FAILED;
+    return HOME_HMX_ISSUED;
+#endif
+}
+
+static uint32_t vtcm_alignment(const void *ptr) {
+    const uintptr_t raw = (uintptr_t)ptr;
+    if (!raw) return 0;
+    uint32_t alignment = 1;
+    while (alignment < 4096u && (raw & alignment) == 0) alignment <<= 1;
+    return alignment;
+}
+
+static void vtcm_pattern(vtcm_grant *g, uint32_t seed,
+                         uint32_t *pattern_bad, uint32_t *guard_bad) {
+    *pattern_bad = 0;
+    *guard_bad = 0;
+    if (!g->vtcm || g->size < 1024u) {
+        *guard_bad = 1;
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)g->vtcm;
+    const uint32_t guard = 256u;
+    for (uint32_t i = 0; i < guard; ++i) {
+        p[i] = 0xA5u;
+        p[g->size - 1u - i] = 0x5Au;
+    }
+    for (uint32_t i = guard; i < g->size - guard; ++i) {
+        p[i] = (uint8_t)((i * 37u + seed) ^ (i >> 8));
+    }
+    for (uint32_t i = guard; i < g->size - guard; ++i) {
+        const uint8_t want = (uint8_t)((i * 37u + seed) ^ (i >> 8));
+        if (p[i] != want) ++*pattern_bad;
+    }
+    for (uint32_t i = 0; i < guard; ++i) {
+        if (p[i] != 0xA5u || p[g->size - 1u - i] != 0x5Au) ++*guard_bad;
+    }
+}
+
+static int probe_vtcm(remote_arg *a) {
+    if (!valid_buffer(a[0], sizeof(home_hmx_vtcm_request), 4) ||
+        !valid_buffer(a[1], sizeof(home_hmx_vtcm_reply), 4)) return 1;
+    const volatile home_hmx_vtcm_request *r = a[0].buf.pv;
+    home_hmx_vtcm_reply *reply = a[1].buf.pv;
+    if ((uintptr_t)r < (uintptr_t)reply + sizeof(*reply) &&
+        (uintptr_t)reply < (uintptr_t)r + sizeof(*r)) return 1;
+    if (r->version != HOME_HMX_VTCM_VERSION ||
+        r->mode > HOME_HMX_VTCM_MODE_FAULT) return 1;
+    const uint32_t sequence = r->sequence;
+    const uint32_t mode = r->mode;
+    const uint32_t requested = r->requested;
+    home_hmx_vtcm_reply result = {0};
+    result.hap = hap_reply(sequence);
+    result.hap.arch = HOME_HMX_ARCH;
+    result.requested = requested;
+    result.first_release_rc = 0;
+    result.contention_rc = 1;
+    result.reacquire_rc = 1;
+    result.fault_release_rc = 0;
+    if (requested == 0) {
+        result.final_status = HOME_HMX_VTCM_INVALID;
+        publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
+        return 0;
+    }
+    if (requested > HOME_HMX_VTCM_BYTES) {
+        result.final_status = HOME_HMX_VTCM_TOO_LARGE;
+        publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
+        return 0;
+    }
+
+    uint32_t status = HOME_HMX_ISSUED;
+    const uint32_t seed = 0x51A7C0DEu ^ sequence;
+    vtcm_grant first;
+    const uint32_t first_status = vtcm_acquire(&first, requested, &result.hap);
+    if (first_status != HOME_HMX_ISSUED) {
+        status = first_status;
+        if (vtcm_release(&first)) result.first_release_rc = -1;
+        result.final_status = status;
+        result.hap.status = status;
+        result.hap.release_rc = result.first_release_rc;
+        publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
+        return 0;
+    }
+    result.grant_size = first.size;
+    result.alignment = vtcm_alignment(first.vtcm);
+    vtcm_pattern(&first, seed, &result.pattern_mismatches, &result.guard_mismatches);
+    if (result.pattern_mismatches != 0 || result.guard_mismatches != 0)
+        status = HOME_HMX_VTCM_MISMATCH;
+
+    if (mode == HOME_HMX_VTCM_MODE_FAULT) {
+        if (vtcm_release(&first)) result.first_release_rc = -1;
+        result.fault_release_rc = result.first_release_rc;
+        if (status == HOME_HMX_ISSUED) status = HOME_HMX_VTCM_FAULT_INJECTED;
+        result.final_status = status;
+        result.hap.status = status;
+        result.hap.release_rc = result.first_release_rc;
+        publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
+        return 0;
+    }
+
+    vtcm_grant second;
+    home_hmx_hap_reply second_report = hap_reply(sequence + 1u);
+    second_report.arch = HOME_HMX_ARCH;
+    const uint32_t second_status = vtcm_acquire(&second, requested, &second_report);
+    if (second_status == HOME_HMX_ISSUED && second.rctx) {
+        result.contention_rc = 0;
+        result.contention_size = second.size;
+        uint32_t pb = 0, gb = 0;
+        vtcm_pattern(&second, seed ^ 0x9E3779B9u, &pb, &gb);
+        result.contention_mismatches = pb | gb;
+        if (second.vtcm == first.vtcm) result.contention_mismatches |= 1u;
+        result.contention_release_rc = vtcm_release(&second) ? -1 : 0;
+        if (result.contention_release_rc != 0) status = HOME_HMX_VTCM_CLEANUP;
+    } else {
+        result.contention_rc = 1;
+        result.contention_size = 0;
+        uint32_t pb = 0, gb = 0;
+        vtcm_pattern(&first, seed, &pb, &gb);
+        result.contention_mismatches = pb | gb;
+        result.contention_release_rc = vtcm_release(&second) ? -1 : 0;
+    }
+    if (result.contention_mismatches != 0 && status == HOME_HMX_ISSUED)
+        status = HOME_HMX_VTCM_MISMATCH;
+
+    result.first_release_rc = vtcm_release(&first) ? -1 : 0;
+    if (result.first_release_rc != 0) status = HOME_HMX_VTCM_CLEANUP;
+
+    vtcm_grant third;
+    home_hmx_hap_reply third_report = hap_reply(sequence + 2u);
+    third_report.arch = HOME_HMX_ARCH;
+    const uint32_t third_status = vtcm_acquire(&third, requested, &third_report);
+    if (third_status == HOME_HMX_ISSUED && third.rctx) {
+        result.reacquire_rc = 0;
+        result.reacquire_size = third.size;
+        uint32_t pb = 0, gb = 0;
+        vtcm_pattern(&third, seed ^ 0x1234ABCDu, &pb, &gb);
+        result.reacquire_mismatches = pb | gb;
+        if (third.vtcm == first.vtcm && result.contention_rc == 0u)
+            result.reacquire_mismatches |= 1u;
+        result.reacquire_release_rc = vtcm_release(&third) ? -1 : 0;
+        if (result.reacquire_mismatches != 0 && status == HOME_HMX_ISSUED)
+            status = HOME_HMX_VTCM_MISMATCH;
+        if (result.reacquire_release_rc != 0) status = HOME_HMX_VTCM_CLEANUP;
+    } else {
+        result.reacquire_rc = 1;
+        result.reacquire_size = 0;
+        result.reacquire_release_rc = vtcm_release(&third) ? -1 : 0;
+        if (status == HOME_HMX_ISSUED) status = HOME_HMX_VTCM_CLEANUP;
+    }
+    result.final_status = status;
+    result.hap.status = status;
+    result.hap.release_rc = result.first_release_rc;
+    publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
+    return 0;
+}
+
 /* Bounded handle table. Fail concurrent invocation/close rather than
  * touching another RPC's grant. Never decode a host value as a pointer. */
 static struct {
@@ -631,6 +925,7 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
             case HOME_HMX_HVX_INIT: rc = probe(a, sc == HOME_HMX_HVX_INIT); break;
             case HOME_HMX_HAP_INIT: rc = probe_hap(a); break;
             case HOME_HMX_GEMM: rc = probe_gemm(a, NULL); break;
+            case HOME_HMX_VTCM: rc = probe_vtcm(a); break;
             }
         }
     }
