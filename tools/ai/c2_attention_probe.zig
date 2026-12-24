@@ -88,19 +88,26 @@ comptime {
 }
 
 const Case = struct {
-    pattern: enum { rise, full, sliding, mixed, one },
-    fault: enum { none, short, oversize, wrap_tile, slot, width, prefix, overflow, mask_value, empty, mask_length } = .none,
+    pattern: enum { rise, carry, full, sliding, mixed, one, two },
+    cap: ?u32 = null,
+    fault: enum {
+        none, short, oversize, wrap_tile, slot, width, prefix, overflow, mask_value, empty, mask_length,
+        zero_rows, many_rows, zero_slots, many_slots, q_short, q_long, k_short, k_long, v_short, v_long,
+    } = .none,
     status: u32 = 0,
 
     fn request(self: Case, seq: usize) Request {
         var r: Request = switch (self.pattern) {
             .rise => .{ .rows = 3, .slots = 67, .query_start = 64, .scale = 1 },
+            .carry => .{ .rows = 2, .slots = 66, .query_start = 64, .scale = 1 },
             .full => .{ .rows = 4, .slots = 321, .query_start = 256 },
             .sliding => .{ .rows = 4, .slots = 321, .query_start = 256, .first_slot = 319, .window = 256, .scratch_cap = 206336 },
             .mixed => .{ .rows = 4, .slots = 353, .query_start = 588, .key_start = 300, .first_slot = 300, .window = 256 },
             .one => .{ .rows = 1, .slots = 1, .query_start = 0, .scratch_cap = 150784 },
+            .two => .{ .rows = 2, .slots = 33, .query_start = 31, .scratch_cap = 169216 },
         };
         r.sequence = @intCast(seq);
+        if (self.cap) |cap| r.scratch_cap = cap;
         switch (self.fault) {
             .short => r.scratch_cap -= 1,
             .oversize => r.tile = 4096, // K/V alone exceed even the maximum grant
@@ -112,13 +119,32 @@ const Case = struct {
                 r.query_start = 1;
             },
             .overflow => r.query_start = 0xfffffffe,
+            .zero_rows => r.rows = 0,
+            .many_rows => r.rows = max_rows + 1,
+            .zero_slots => r.slots = 0,
+            .many_slots => r.slots = max_slots + 1,
             else => {},
         }
         return r;
     }
 
-    fn maskLen(self: Case, r: Request) u32 {
-        return 2 * guard + r.rows * r.slots - @as(u32, @intFromBool(self.fault == .mask_length));
+    // Q, K, V, mask, O nLen. Geometry denials use exactly sized buffers;
+    // length denials mutate one input only, leaving output capacity intact.
+    fn lengths(self: Case, r: Request) [5]u32 {
+        const q = 2 * guard + r.rows * q_width * 4;
+        const kv = 2 * guard + r.slots * kv_width * 4;
+        var n = [_]u32{ q, kv, kv, 2 * guard + r.rows * r.slots, q };
+        switch (self.fault) {
+            .q_short => n[0] -= 1,
+            .q_long => n[0] += 1,
+            .k_short => n[1] -= 1,
+            .k_long => n[1] += 1,
+            .v_short => n[2] -= 1,
+            .v_long => n[2] += 1,
+            .mask_length => n[3] -= 1,
+            else => {},
+        }
+        return n;
     }
 };
 const cases = [_]Case{
@@ -139,6 +165,21 @@ const cases = [_]Case{
     .{ .pattern = .rise, .fault = .empty, .status = empty_mask },
     .{ .pattern = .sliding, .fault = .empty, .status = empty_mask },
     .{ .pattern = .one, .fault = .mask_length, .status = invalid },
+    .{ .pattern = .two, .fault = .short, .status = insufficient },
+    .{ .pattern = .two },
+    .{ .pattern = .rise, .cap = 187904, .fault = .short, .status = insufficient },
+    .{ .pattern = .rise, .cap = 187904 },
+    .{ .pattern = .carry },
+    .{ .pattern = .full, .fault = .zero_rows, .status = invalid },
+    .{ .pattern = .full, .fault = .many_rows, .status = invalid },
+    .{ .pattern = .one, .fault = .zero_slots, .status = invalid },
+    .{ .pattern = .one, .fault = .many_slots, .status = invalid },
+    .{ .pattern = .two, .fault = .q_short, .status = invalid },
+    .{ .pattern = .two, .fault = .q_long, .status = invalid },
+    .{ .pattern = .two, .fault = .k_short, .status = invalid },
+    .{ .pattern = .two, .fault = .k_long, .status = invalid },
+    .{ .pattern = .two, .fault = .v_short, .status = invalid },
+    .{ .pattern = .two, .fault = .v_long, .status = invalid },
     .{ .pattern = .rise }, // same mappings after denials, fresh sequence
 };
 
@@ -146,11 +187,15 @@ fn integer(n: usize) f32 {
     return @floatFromInt(n);
 }
 const tags = [_]f32{ 11, -23, 37, 91 };
+// Reserve the first illegal dimensions only in host fixtures and mappings.
+// The accepted geometry, reference workspace and wire ABI do not grow.
+const fixture_rows = max_rows + 1;
+const fixture_slots = max_slots + 1;
 const Fixture = struct {
-    q: [max_rows * q_width]f32,
-    k: [max_slots * kv_width]f32,
-    v: [max_slots * kv_width]f32,
-    mask: [max_rows * max_slots]u8,
+    q: [fixture_rows * q_width]f32,
+    k: [fixture_slots * kv_width]f32,
+    v: [fixture_slots * kv_width]f32,
+    mask: [fixture_rows * fixture_slots]u8,
 
     fn data(f: *const Fixture, r: Request) [4][]const u8 {
         return .{ std.mem.sliceAsBytes(f.q[0 .. r.rows * q_width]), std.mem.sliceAsBytes(f.k[0 .. r.slots * kv_width]), std.mem.sliceAsBytes(f.v[0 .. r.slots * kv_width]), f.mask[0 .. r.rows * r.slots] };
@@ -161,7 +206,7 @@ const Fixture = struct {
             for (0..16) |h| {
                 const q = f.q[row * q_width + h * 128 ..][0..128];
                 @memset(q, 0);
-                if (c.pattern == .rise) q[0] = ([_]f32{ 1, -1, 0.5, 2 })[h % 4];
+                if (c.pattern == .rise or c.pattern == .carry) q[0] = ([_]f32{ 1, -1, 0.5, 2 })[h % 4];
                 if (c.pattern == .mixed) for (q, 0..) |*x, l| {
                     x.* = (integer((row * 17 + h * 13 + l * 7 + (l * h) % 17) % 29) - 14) / 16;
                 };
@@ -173,6 +218,7 @@ const Fixture = struct {
                         1 => i == 32 or i == 64 or i == 65,
                         else => i == 66,
                     },
+                    .carry => if (row == 0) i == 0 or i == 31 or i == 64 else i == 32 or i == 63 or i == 65,
                     .mixed => (i < 64 or i >= 96) and (row != 0 or i >= 96) and (i + 3 * row) % 11 != 5,
                     else => true,
                 };
@@ -189,8 +235,16 @@ const Fixture = struct {
                 for (v, 0..) |*x, l| x.* = (integer((i * 7 + h * 11 + l * 19 + (i * l) % 23) % 47) - 23) / 16;
                 v[1] = tags[h];
                 switch (c.pattern) {
-                    .rise => {
-                        k[0] = switch (i) { 0, 31 => 0, 32, 63 => 1, 64 => 2, 65 => 200, 66 => -200, else => 80 };
+                    .rise, .carry => {
+                        k[0] = switch (i) {
+                            0 => if (c.pattern == .carry) -2 else 0,
+                            31 => if (c.pattern == .carry) -1 else 0,
+                            32, 63 => 1,
+                            64 => 2,
+                            65 => 200,
+                            66 => -200,
+                            else => 80,
+                        };
                         v[0] = switch (i) { 0 => 1, 31 => 3, 32 => 4, 63 => 6, 64 => 9, 65 => -9, 66 => 7, else => 40 };
                     },
                     .mixed => {
@@ -353,15 +407,24 @@ test "C2 frozen input SHA-256, independent FP64 oracles, hand-checked masks, res
     const ref = try testing.allocator.create(Reference);
     defer testing.allocator.destroy(ref);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var exact: [max_rows]bool = @splat(false);
+    var below: [max_rows]bool = @splat(false);
     for (cases, 1..) |c, seq| {
         const r = c.request(seq);
         f.seed(c, r);
-        // Per invocation: LE request, LE mask nLen, then Q,K,V and mask live bytes.
+        // LE request, five LE nLen words, then Q,K,V and mask live bytes.
         hash.update(std.mem.asBytes(&r));
-        const mask_len = c.maskLen(r);
-        hash.update(std.mem.asBytes(&mask_len));
+        const lengths = c.lengths(r);
+        hash.update(std.mem.asBytes(&lengths));
         for (f.data(r)) |bytes| hash.update(bytes);
+        if (r.rows == 0 or r.rows > max_rows or r.slots == 0 or r.slots > max_slots) {
+            try testing.expectEqual(@as(u32, invalid), c.status);
+            continue;
+        }
         try ref.compute(f, c, r);
+        const minimum = required[r.rows - 1];
+        if (r.scratch_cap == minimum and c.status == 0) exact[r.rows - 1] = true;
+        if (r.scratch_cap == minimum - 1 and c.status == insufficient) below[r.rows - 1] = true;
         if (c.status != 0) continue;
         const t = &ref.trace;
         for (0..r.rows) |row| {
@@ -369,6 +432,7 @@ test "C2 frozen input SHA-256, independent FP64 oracles, hand-checked masks, res
                 const out = ref.output[row * q_width + h * 128 ..][0..128];
                 try testing.expectApproxEqAbs(@as(f64, tags[h / 4]), out[1], 2e-11);
                 if (c.pattern == .full) try testing.expectEqual(128 + integer(row) / 2, out[0]);
+                if (c.pattern == .two) try testing.expectEqual(15.5 + integer(row) / 2, out[0]);
                 if (c.pattern == .sliding) {
                     try testing.expectEqual(128.5 + integer(row), out[0]);
                     for (1..4) |j| try testing.expectEqual(if (row < j) integer(j) else 0, out[j + 1]);
@@ -376,6 +440,33 @@ test "C2 frozen input SHA-256, independent FP64 oracles, hand-checked masks, res
             }
         }
         switch (c.pattern) {
+            .two => {
+                // Only the second query can consume the one-key tail.
+                try testing.expectEqualSlices(u32, &.{ 0xffffffff, 0xffffffff, 0, 0 }, &t.tiles[0].masks);
+                try testing.expectEqualSlices(u32, &.{ 0, 1, 0, 0 }, &t.tiles[1].masks);
+                try testing.expect(t.count == 2 and t.k_fences == 2 and t.v_bytes == 67584 and t.hvx_dots == 1040);
+            },
+            .carry => {
+                // Row 1 brings tile 1 in; row 0 must keep its negative maximum
+                // and both sums untouched, then rescale them from -1 to +2.
+                try testing.expect(t.count == 3 and t.tiles[1].first == 32);
+                try testing.expectEqualSlices(u32, &.{ 0x80000001, 0, 0, 0 }, &t.tiles[0].masks);
+                try testing.expectEqualSlices(u32, &.{ 0, 0x80000001, 0, 0 }, &t.tiles[1].masks);
+                try testing.expectEqualSlices(u32, &.{ 1, 2, 0, 0 }, &t.tiles[2].masks);
+                const e = @exp(@as(f64, -1));
+                const before = t.tiles[0].states[0];
+                try closeEnough(-1, before.maximum);
+                try closeEnough(1 + e, before.mass);
+                try closeEnough(3 + e, before.numerator);
+                try testing.expectEqual(before, t.tiles[1].states[0]);
+                const mass = 1 + (1 + e) * @exp(@as(f64, -3));
+                const numerator = 9 + (3 + e) * @exp(@as(f64, -3));
+                const after = t.tiles[2].states[0];
+                try closeEnough(2, after.maximum);
+                try closeEnough(mass, after.mass);
+                try closeEnough(numerator, after.numerator);
+                try testing.expectApproxEqAbs(numerator / mass, ref.output[0], 2e-11);
+            },
             .rise => {
                 const e = @exp(@as(f64, -1));
                 try testing.expectApproxEqAbs((4 * e * e + 10 * e + 9) / (2 * e * e + 2 * e + 1), ref.output[0], 2e-11);
@@ -398,7 +489,8 @@ test "C2 frozen input SHA-256, independent FP64 oracles, hand-checked masks, res
             else => {},
         }
     }
-    try testing.expectEqualStrings("d4a45512b944358bb6db948eb2f7a8c05f33e08aeaff16b9637235c54bf55308", &std.fmt.bytesToHex(hash.finalResult(), .lower));
+    try testing.expect(std.mem.allEqual(bool, &exact, true) and std.mem.allEqual(bool, &below, true));
+    try testing.expectEqualStrings("210bd7f9512815668752d2b609e4a369cb2b688069f002f5b2f5e7e338a210b9", &std.fmt.bytesToHex(hash.finalResult(), .lower));
 }
 
 test "C2 catches premature replacement of the oldest live keys and incorrect GQA selection" {
@@ -465,18 +557,40 @@ test "C2 rejects fallback, duplicate DMA, bad spans, wrong masks, stale state, l
     bad.grant = good.planned - 1;
     bad.usable = bad.grant;
     try testing.expectError(error.BadGrant, checkReply(r, 0, &want, &bad));
-    const short = (Case{ .pattern = .one, .fault = .short }).request(2);
-    const no_work = std.mem.zeroes(Trace);
+    const carry = Case{ .pattern = .carry };
+    const gap = carry.request(1);
+    f.seed(carry, gap);
+    const carried = traceOracle(f, gap);
     bad = good;
-    bad.sequence = short.sequence;
-    bad.status = insufficient;
-    bad.kernel_id = 0;
-    bad.planned = 150784;
-    bad.usable = 150783;
-    bad.trace = no_work;
-    try checkReply(short, insufficient, &no_work, &bad);
-    bad.trace.v_fences = 1;
-    try testing.expectError(error.WrongWork, checkReply(short, insufficient, &no_work, &bad));
+    bad.planned = 169216;
+    bad.trace = carried;
+    bad.trace.tiles[1].states[0] = std.mem.zeroes(State);
+    try testing.expectError(error.ValueMismatch, checkReply(gap, 0, &carried, &bad));
+    const no_work = std.mem.zeroes(Trace);
+    for (cases, 1..) |c, seq| {
+        if (c.status == invalid) {
+            const denied = c.request(seq);
+            bad = std.mem.zeroes(Reply);
+            bad.version = 1;
+            bad.sequence = denied.sequence;
+            bad.status = invalid;
+            try checkReply(denied, invalid, &no_work, &bad);
+            bad.trace.k_bytes = 1;
+            try testing.expectError(error.DirtyRejection, checkReply(denied, invalid, &no_work, &bad));
+        }
+        if (c.status != insufficient) continue;
+        const short = c.request(seq);
+        bad = good;
+        bad.sequence = short.sequence;
+        bad.status = insufficient;
+        bad.kernel_id = 0;
+        bad.planned = short.scratch_cap + 1;
+        bad.usable = short.scratch_cap;
+        bad.trace = no_work;
+        try checkReply(short, insufficient, &no_work, &bad);
+        bad.trace.v_fences = 1;
+        try testing.expectError(error.WrongWork, checkReply(short, insufficient, &no_work, &bad));
+    }
     try testing.expectError(error.NonFinite, closeEnough(1, std.math.nan(f32)));
     var page: [257]u8 = @splat(0xff);
     page[129] = 0;
@@ -519,9 +633,10 @@ fn run(api: probe.Api, handle: u64, b: Buffers) !void {
         @memcpy(b[0][0..@sizeOf(Request)], std.mem.asBytes(&r));
         for (data, b[1..5]) |src, page| @memcpy(page[guard..][0..src.len], src);
         const live = data[0].len;
+        const n = c.lengths(r);
         var args = [_]probe.RemoteArg{
-            arg(b[0], @sizeOf(Request)), arg(b[1], live + 2 * guard), arg(b[2], data[1].len + 2 * guard),
-            arg(b[3], data[2].len + 2 * guard), arg(b[4], c.maskLen(r)), arg(b[5], @sizeOf(Reply)), arg(b[6], live + 2 * guard),
+            arg(b[0], @sizeOf(Request)), arg(b[1], n[0]), arg(b[2], n[1]), arg(b[3], n[2]),
+            arg(b[4], n[3]), arg(b[5], @sizeOf(Reply)), arg(b[6], n[4]),
         };
         const rc = api.remote_handle64_invoke(handle, method, &args);
         if (rc != 0) {
@@ -573,9 +688,9 @@ test "C2 forced synchronous HVX128 full/sliding attention on cDSP, DMA evidence 
     const free = lib.lookup(*const fn (*anyopaque) callconv(.c) void, "rpcmem_free") orelse return error.MissingRpcmem;
     if (!api.enableUnsigned()) return error.UnsignedSession;
     if ((api.query(.UNSIGNED_PD_SUPPORT) orelse return error.QueryFailed) != 1) return error.UnsignedDenied;
-    const q_bytes = 2 * guard + max_rows * q_width * 4;
-    const kv_bytes = 2 * guard + max_slots * kv_width * 4;
-    const sizes = [_]usize{ @sizeOf(Request), q_bytes, kv_bytes, kv_bytes, 2 * guard + max_rows * max_slots, @sizeOf(Reply), q_bytes };
+    const q_bytes = 2 * guard + fixture_rows * q_width * 4;
+    const kv_bytes = 2 * guard + fixture_slots * kv_width * 4;
+    const sizes = [_]usize{ @sizeOf(Request), q_bytes, kv_bytes, kv_bytes, 2 * guard + fixture_rows * fixture_slots, @sizeOf(Reply), q_bytes };
     var buffers: Buffers = undefined;
     var allocated: usize = 0;
     defer for (buffers[0..allocated]) |page| free(page.ptr);
