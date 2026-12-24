@@ -10,6 +10,9 @@ model files and build options fixed. Omit --no-placement to test placement.
     python3 tools/ai/bench_compare.py record-llama --llama-bench /path/to/llama-bench --backbone "$HOME_LFM3_BACKBONE" -o llama.json
     python3 tools/ai/bench_compare.py compare before.json after.json --llama llama.json --markdown report.md --json report.json
 
+Add --long-prefill 4096 --long-decode 32 to both native runs and record-llama
+to time 32 fixed-ID forwards with a 4096-token context already in the cache.
+
 The reference uses llama-bench's synthetic token IDs, matching the native
 prefill length and decode context length, not token contents. Optional mtmd
 and TTS measurements include process startup and loading. They are NOT
@@ -62,13 +65,16 @@ ValueError: candidate: duplicate stage lfm3_text_prefill
 Traceback (most recent call last):
 ...
 ValueError: candidate: invalid summary
->>> def extended(decode, prefill):
+>>> def extended(decode, prefill, long_decode=0):
 ...     record = run(100)
 ...     text_stage = record['stages'][0]
 ...     record['stages'].extend([
 ...         dict(text_stage, name='lfm3_text_decode_loop', metrics=dict(tokens=decode, context_tokens=9)),
 ...         dict(text_stage, name='lfm3_text_prefill_long', metrics=dict(tokens=prefill))])
-...     record['summary']['measured'] = 3
+...     if long_decode:
+...         record['stages'].append(dict(text_stage, name='lfm3_text_decode_after_prefill',
+...             metrics=dict(tokens=long_decode, context_tokens=prefill, prefill_tokens=prefill)))
+...     record['summary']['measured'] = len(record['stages'])
 ...     return record
 >>> compare(extended(32, 32), extended(16, 8))['summary']['unmatched']
 ['lfm3_text_decode_loop', 'lfm3_text_prefill_long']
@@ -83,6 +89,38 @@ ValueError: candidate: invalid lfm3_text_decode_loop.context_tokens
 Traceback (most recent call last):
 ...
 ValueError: candidate: invalid lfm3_text_decode_loop_greedy.context_tokens
+>>> long_run = extended(32, 16384, 16384)
+>>> row = compare(extended(32, 16384, 32), long_run, dict(long_run, engine='llama.cpp'))['stages'][-1]
+>>> row['baseline_speedup'] is None, row['llama_speedup']
+(True, 1.0)
+>>> validate(extended(32, 16384, 16385), 'candidate')
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid lfm3_text_decode_after_prefill.tokens
+>>> bad = extended(32, 4096, 32)
+>>> bad['stages'][-1]['metrics']['context_tokens'] = 1024
+>>> validate(bad, 'candidate')
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid lfm3_text_decode_after_prefill.prefill_tokens
+>>> bad['stages'][-1]['metrics']['prefill_tokens'] = 1024
+>>> validate(bad, 'candidate')
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid lfm3_text_decode_after_prefill.prefill_tokens
+>>> bad['stages'][-1]['metrics']['extra'] = 1
+>>> validate(bad, 'candidate')
+Traceback (most recent call last):
+...
+ValueError: candidate: invalid lfm3_text_decode_after_prefill.metrics
+>>> llama_shapes(32, 4096, 32)['lfm3_text_decode_after_prefill']
+(0, 32, 4096)
+>>> 'lfm3_text_decode_after_prefill' in llama_shapes(32, 32768, 0)
+False
+>>> llama_shapes(32, 1, 32760)
+Traceback (most recent call last):
+...
+ValueError: --long-decode must be between 0 and 32759 for --long-prefill 1
 >>> raw = [dict(n_prompt=0, n_gen=1, n_depth=9, n_threads=4, n_gpu_layers=0,
 ...             samples_ns=[900, 12, 15], model_type='lfm3 2B Q8_0')]
 >>> llama_sample(raw, (0, 1, 9), threads=4, warmup=1, iterations=2)
@@ -113,6 +151,7 @@ import time
 
 MAX_SEQ = 32768
 BASE_TOKENS = 9
+LONG_DECODE_STAGE = "lfm3_text_decode_after_prefill"
 MEL_SAMPLE_RATE = 16000
 MEL_WINDOW = 400
 MEL_HOP = 160
@@ -127,6 +166,10 @@ def integer(value, minimum=0):
 
 def text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def long_decode_limit(prefill):
+    return MAX_SEQ - max(BASE_TOKENS, prefill)
 
 
 def stage_seconds(name, prefix, label="record"):
@@ -210,12 +253,20 @@ def validate(run, label):
         for key, value in metrics.items():
             require(text(key) and (integer(value) or text(value) or
                                    (key == "flush" and type(value) is bool)), f"{name}.{key}")
-        is_decode = name in ("lfm3_text_decode", "lfm3_text_decode_loop", "lfm3_text_decode_loop_greedy")
+        is_decode = name in ("lfm3_text_decode", "lfm3_text_decode_loop",
+                             "lfm3_text_decode_loop_greedy", LONG_DECODE_STAGE)
         if is_decode or name in ("lfm3_text_prefill", "lfm3_text_prefill_long"):
             require(stage.get("model") == "lfm3_text", f"{name}.model")
             require(integer(metrics.get("tokens"), 1), f"{name}.tokens")
             if is_decode:
                 require(integer(metrics.get("context_tokens")), f"{name}.context_tokens")
+        if name == LONG_DECODE_STAGE:
+            context = metrics["context_tokens"]
+            require(1 <= context < MAX_SEQ, f"{name}.context_tokens")
+            require(integer(metrics.get("prefill_tokens"), 1) and
+                    metrics["prefill_tokens"] == context, f"{name}.prefill_tokens")
+            require(metrics["tokens"] <= long_decode_limit(context), f"{name}.tokens")
+            require(metrics.keys() == {"tokens", "context_tokens", "prefill_tokens"}, f"{name}.metrics")
         if mel_seconds is not None or audio_seconds is not None:
             seconds = mel_seconds if mel_seconds is not None else audio_seconds
             samples, expected_frames, positions = audio_duration_shape(seconds)
@@ -256,6 +307,12 @@ def validate(run, label):
             require(text(metrics.get("depth_dtype")), f"{name}.depth_dtype")
             require(text(metrics.get("codec_dtype")), f"{name}.codec_dtype")
         measured += 1
+    long_decode = stages.get(LONG_DECODE_STAGE)
+    long_prefill = stages.get("lfm3_text_prefill_long")
+    if (long_decode and long_decode["status"] == "measured" and
+            long_prefill and long_prefill["status"] == "measured"):
+        require(long_decode["metrics"]["prefill_tokens"] == long_prefill["metrics"]["tokens"],
+                f"{LONG_DECODE_STAGE}.prefill_tokens")
     summary = run.get("summary")
     require(isinstance(summary, dict) and summary.get("statistic") == "median" and
             integer(summary.get("measured")) and summary["measured"] == measured and
@@ -360,6 +417,26 @@ def median_ns(samples, warmup, iterations):
     return (measured[(iterations - 1) // 2] + measured[iterations // 2]) // 2
 
 
+def llama_shapes(decode_tokens, long_prefill, long_decode):
+    """Map each comparable text stage to llama-bench (prompt, generation, depth)."""
+    if not 1 <= decode_tokens <= MAX_SEQ - BASE_TOKENS:
+        raise ValueError(f"--decode-tokens must be between 1 and {MAX_SEQ - BASE_TOKENS}")
+    if not 1 <= long_prefill <= MAX_SEQ:
+        raise ValueError(f"--long-prefill must be between 1 and {MAX_SEQ}")
+    limit = long_decode_limit(long_prefill)
+    if not 0 <= long_decode <= limit:
+        raise ValueError(f"--long-decode must be between 0 and {limit} for --long-prefill {long_prefill}")
+    shapes = {
+        "lfm3_text_prefill": (BASE_TOKENS, 0, 0),
+        "lfm3_text_decode": (0, 1, BASE_TOKENS),
+        "lfm3_text_decode_loop": (0, decode_tokens, BASE_TOKENS),
+        "lfm3_text_prefill_long": (long_prefill, 0, 0),
+    }
+    if long_decode:
+        shapes[LONG_DECODE_STAGE] = (0, long_decode, long_prefill)
+    return shapes
+
+
 def llama_sample(raw, shape, threads, warmup, iterations):
     if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict):
         raise ValueError("llama-bench: expected one JSON result")
@@ -405,10 +482,7 @@ def record_llama(args):
     if not (1 <= args.iterations <= 65535 and 0 <= args.warmup <= 65535 and
             1 <= args.threads <= 65535 and args.timeout > 0):
         raise ValueError("invalid threads, warmup, iterations or timeout")
-    if not 1 <= args.decode_tokens <= MAX_SEQ - BASE_TOKENS:
-        raise ValueError(f"--decode-tokens must be between 1 and {MAX_SEQ - BASE_TOKENS}")
-    if not 1 <= args.long_prefill <= MAX_SEQ:
-        raise ValueError(f"--long-prefill must be between 1 and {MAX_SEQ}")
+    shapes = llama_shapes(args.decode_tokens, args.long_prefill, args.long_decode)
     if bool(args.llama_mtmd_cli) != bool(args.audio):
         raise ValueError("--llama-mtmd-cli and --audio must be supplied together")
     if (args.llama_mtmd_cli or args.llama_tts) and not args.mmproj:
@@ -438,12 +512,7 @@ def record_llama(args):
     model_type = None
     # Separate invocations: -d populates the KV cache outside the decode timer.
     # Discard full repetitions rather than llama-bench's partial warmup.
-    for name, shape in (
-        ("lfm3_text_prefill", (BASE_TOKENS, 0, 0)),
-        ("lfm3_text_decode", (0, 1, BASE_TOKENS)),
-        ("lfm3_text_decode_loop", (0, args.decode_tokens, BASE_TOKENS)),
-        ("lfm3_text_prefill_long", (args.long_prefill, 0, 0)),
-    ):
+    for name, shape in shapes.items():
         prompt, generated, depth = shape
         command = [args.llama_bench, *common, "--no-warmup", "-o", "json", "-r", str(count),
                    "-p", str(prompt), "-n", str(generated), "-d", str(depth)]
@@ -453,6 +522,8 @@ def record_llama(args):
             raise ValueError("llama-bench: model_type changed between measurements")
         model_type = model
         metrics = dict(tokens=prompt) if prompt else dict(tokens=generated, context_tokens=depth)
+        if name == LONG_DECODE_STAGE:
+            metrics["prefill_tokens"] = depth
         stages.append(dict(name=name, status="measured", model="lfm3_text", median_ns=ns, metrics=metrics))
 
     def process(name, command, metrics, output=None):
@@ -528,8 +599,11 @@ def main():
     rec.add_argument("--iterations", type=int, default=3)
     rec.add_argument("--decode-tokens", type=int, default=32, metavar="N",
                      help=f"decode loop tokens after a {BASE_TOKENS}-token context (1..{MAX_SEQ - BASE_TOKENS}, default: 32)")
-    rec.add_argument("--long-prefill", type=int, default=32, metavar="N",
+    rec.add_argument("--long-prefill", type=int, default=32, metavar="P",
                      help=f"long prefill tokens (1..{MAX_SEQ}, default: 32)")
+    rec.add_argument("--long-decode", type=int, default=0, metavar="N",
+                     help=f"decode N tokens after --long-prefill P, excluding setup "
+                          f"(0..{MAX_SEQ - BASE_TOKENS}, P + N <= {MAX_SEQ}, default: 0, disabled)")
     rec.add_argument("--timeout", type=int, default=300, help="per-process timeout in seconds (default: 300)")
     rec.add_argument("-o", "--output", default="-", help="record JSON path (default: stdout)")
     args = parser.parse_args()

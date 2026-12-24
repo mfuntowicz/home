@@ -848,6 +848,10 @@ pub const KVCache = struct {
             try self.checkExternal(used);
             try disjoint(used, query);
             try disjoint(used, output);
+            // All KV heads reuse the same score runs, including a partial
+            // final query group. Bind their bases once per attention call.
+            var runs: [4][]f32 = undefined;
+            for (0..max_lanes) |h| runs[h] = used[h * count ..][0..count];
             for (0..self.kv_heads) |kv| {
                 var base: usize = 0;
                 while (base < group) : (base += max_lanes) {
@@ -857,9 +861,8 @@ pub const KVCache = struct {
                     const out = output[head * dim ..][0 .. lanes * dim];
                     switch (lanes) {
                         1 => try self.attentionHead(q, out, kv, first_slot, split, count, scale, scores),
-                        2 => try self.attentionGroup(2, q, out, kv, first_slot, split, count, scale, used),
-                        3 => try self.attentionGroup(3, q, out, kv, first_slot, split, count, scale, used),
-                        else => try self.attentionGroup(4, q, out, kv, first_slot, split, count, scale, used),
+                        inline 2, 3, 4 => |n| try self.attentionGroup(n, q, out, kv, first_slot, split, scale, runs[0..n]),
+                        else => unreachable,
                     }
                 }
             }
@@ -885,25 +888,21 @@ pub const KVCache = struct {
         try mixValues(self.values[start..], self.values[base..], stride, scores[0..count], split, out);
     }
 
-    fn attentionGroup(self: *const KVCache, comptime lanes: usize, q: []const f32, out: []f32, kv: usize, first_slot: usize, split: usize, count: usize, scale: f32, scores: []f32) Error!void {
+    fn attentionGroup(self: *const KVCache, comptime lanes: usize, q: []const f32, out: []f32, kv: usize, first_slot: usize, split: usize, scale: f32, scores: *const [lanes][]f32) Error!void {
         const dim = self.head_dim;
         const stride = self.kv_heads * dim;
         const base = kv * dim;
         const start = first_slot * stride + base;
-        const group_scores = scores[0 .. lanes * count];
-        var maximum: [lanes]f32 = undefined;
-        const first_maximum = try scoreSpanGrouped(lanes, q, self.keys[start..], stride, scale, group_scores, count, split);
+        const count = scores[0].len;
+        var queries: [lanes][]const f32 = undefined;
+        inline for (0..lanes) |h| queries[h] = q[h * dim ..][0..dim];
+        var maximum = try scoreSpanGrouped(lanes, &queries, self.keys[start..], stride, scale, scores, 0, split);
         if (split != count) {
-            const wrapped_maximum = try scoreSpanGrouped(lanes, q, self.keys[base..], stride, scale, group_scores[split..], count, count - split);
-            inline for (0..lanes) |h| maximum[h] = @max(first_maximum[h], wrapped_maximum[h]);
-        } else {
-            inline for (0..lanes) |h| maximum[h] = first_maximum[h];
+            const wrapped = try scoreSpanGrouped(lanes, &queries, self.keys[base..], stride, scale, scores, split, count - split);
+            inline for (0..lanes) |h| maximum[h] = @max(maximum[h], wrapped[h]);
         }
-        inline for (0..lanes) |h| {
-            const lane_scores = group_scores[h * count ..][0..count];
-            softmaxFromMaximum(lane_scores, lane_scores, null, maximum[h]);
-        }
-        try mixValuesGrouped(lanes, self.values[start..], self.values[base..], stride, group_scores, count, split, out);
+        inline for (0..lanes) |h| softmaxFromMaximum(scores[h], scores[h], null, maximum[h]);
+        try mixValuesGrouped(lanes, self.values[start..], self.values[base..], stride, scores, split, out);
     }
 
     fn scoreSpan(q: []const f32, keys: []const f32, stride: usize, scale: f32, scores: []f32) Error!f32 {
@@ -943,42 +942,50 @@ pub const KVCache = struct {
         return maximum;
     }
 
-    // Score one contiguous KV span for several query heads of the same KV
-    // head. `scores` holds one contiguous `span_len` run per lane, with
-    // `score_stride` floats between lane runs. Each lane still accumulates
-    // its four-float groups in the same order as scoreSpan.
-    fn scoreSpanGrouped(comptime lanes: usize, q: []const f32, keys: []const f32, stride: usize, scale: f32, scores: []f32, score_stride: usize, span_len: usize) Error![lanes]f32 {
+    // Slots, never reduction terms, occupy SIMD lanes. Pair two four-row
+    // transposes so each query broadcast feeds eight independent dots.
+    fn scoreSpanGrouped(comptime lanes: usize, queries: *const [lanes][]const f32, keys: []const f32, stride: usize, scale: f32, scores: *const [lanes][]f32, offset: usize, span_len: usize) Error![lanes]f32 {
         @setFloatMode(.strict);
-        const dim = q.len / lanes;
+        const dim = queries[0].len;
+        std.debug.assert(dim % 4 == 0);
         var i: usize = 0;
         var maxima: [lanes]F4 = @splat(@as(F4, @splat(-std.math.inf(f32))));
         var range: FiniteRange = .{};
-        if (dim % 4 == 0) {
-            inline for (.{ 2, 1 }) |groups| {
-                while (span_len - i >= 4 * groups) : (i += 4 * groups) {
-                    var sums: [groups][lanes]F4 = undefined;
-                    inline for (0..groups) |g| {
-                        inline for (0..lanes) |h| sums[g][h] = @splat(0);
+        inline for (.{ 8, 4 }) |slots| {
+            const V = @Vector(slots, f32);
+            const factor: V = @splat(scale);
+            while (span_len - i >= slots) : (i += slots) {
+                const rows = keys[i * stride ..];
+                // Start the next tile's row streams only inside this physical
+                // span. The cache may contain later, uninitialized slots.
+                if (slots == 8 and span_len - i >= 2 * slots) {
+                    inline for (0..slots) |r| @prefetch(&rows[(slots + r) * stride], .{ .locality = 1 });
+                }
+                const upper = if (slots == 8) rows[4 * stride ..] else {};
+                var sums: [lanes]V = @splat(@as(V, @splat(0)));
+                var j: usize = 0;
+                while (j < dim) : (j += 4) {
+                    const lo = columns4(rows[j..], stride);
+                    const hi = if (slots == 8) columns4(upper[j..], stride) else {};
+                    var qs: [lanes]F4 = undefined;
+                    inline for (0..lanes) |h| qs[h] = load4(queries[h], j);
+                    // Interleave heads at each dimension, keeping every
+                    // accumulator's left-to-right addition chain intact.
+                    inline for (0..4) |d| {
+                        const k = if (slots == 8)
+                            @shuffle(f32, lo[d], hi[d], @Vector(8, i32){ 0, 1, 2, 3, -1, -2, -3, -4 })
+                        else
+                            lo[d];
+                        inline for (0..lanes) |h| sums[h] += @as(V, @splat(qs[h][d])) * k;
                     }
-                    var j: usize = 0;
-                    while (j < dim) : (j += 4) {
-                        var qs: [lanes]F4 = undefined;
-                        inline for (0..lanes) |h| qs[h] = load4(q[h * dim ..], j);
-                        inline for (0..groups) |g| {
-                            const rows = keys[(i + 4 * g) * stride + j ..];
-                            const cols = columns4(rows, stride);
-                            inline for (0..lanes) |h| {
-                                inline for (cols, 0..) |k, lane| sums[g][h] += @as(F4, @splat(qs[h][lane])) * k;
-                            }
-                        }
-                    }
-                    inline for (0..groups) |g| {
-                        inline for (0..lanes) |h| {
-                            const scaled = sums[g][h] * @as(F4, @splat(scale));
-                            range.observe(scaled);
-                            scores[h * score_stride + i + 4 * g ..][0..4].* = scaled;
-                            maxima[h] = @max(maxima[h], scaled);
-                        }
+                }
+                inline for (0..lanes) |h| {
+                    const scaled: [slots]f32 = sums[h] * factor;
+                    scores[h][offset + i ..][0..slots].* = scaled;
+                    inline for (0..slots / 4) |g| {
+                        const part = load4(&scaled, 4 * g);
+                        range.observe(part);
+                        maxima[h] = @max(maxima[h], part);
                     }
                 }
             }
@@ -987,68 +994,49 @@ pub const KVCache = struct {
         var maximum: [lanes]f32 = undefined;
         inline for (0..lanes) |h| maximum[h] = @reduce(.Max, maxima[h]);
         while (i < span_len) : (i += 1) {
+            const key = keys[i * stride ..][0..dim];
             inline for (0..lanes) |h| {
-                const score = try dot(q[h * dim ..][0..dim], keys[i * stride ..][0..dim], scale);
-                scores[h * score_stride + i] = score;
+                const score = try dot(queries[h], key, scale);
+                scores[h][offset + i] = score;
                 maximum[h] = @max(maximum[h], score);
             }
         }
         return maximum;
     }
 
-    // Mix one contiguous values span for several query heads of the same
-    // KV head. Each lane accumulates slots in chronological order, as in
-    // mixValues, while one value vector is loaded for all lanes.
-    fn mixValuesGrouped(comptime lanes: usize, first: []const f32, wrapped: []const f32, stride: usize, scores: []const f32, count: usize, split: usize, out: []f32) Error!void {
+    // Share each cache line across heads, and each probability across the
+    // whole line. Carry the same accumulators through both physical spans.
+    fn mixValuesGrouped(comptime lanes: usize, first: []const f32, wrapped: []const f32, stride: usize, scores: *const [lanes][]f32, split: usize, out: []f32) Error!void {
         @setFloatMode(.strict);
         var range: FiniteRange = .{};
         const dim = out.len / lanes;
+        const count = scores[0].len;
+        std.debug.assert(dim % 4 == 0);
         var j: usize = 0;
-        while (dim - j >= 8) : (j += 8) {
-            var sums: [2][lanes]F4 = undefined;
-            inline for (0..2) |v| {
-                inline for (0..lanes) |h| sums[v][h] = @splat(0);
-            }
-            for (0..split) |i| {
-                const values = first[i * stride + j ..];
-                const v0 = load4(values, 0);
-                const v1 = load4(values, 4);
-                inline for (0..lanes) |h| {
-                    const p: F4 = @splat(scores[h * count + i]);
-                    sums[0][h] += p * v0;
-                    sums[1][h] += p * v1;
+        inline for (.{ 16, 8, 4 }) |width| {
+            const V = @Vector(width, f32);
+            while (dim - j >= width) : (j += width) {
+                var sums: [lanes]V = @splat(@as(V, @splat(0)));
+                inline for (.{ first, wrapped }, .{ 0, split }, .{ split, count }) |span, begin, end| {
+                    var start = j;
+                    for (begin..end) |i| {
+                        const ahead = 8;
+                        if (width == 16 and end - i > ahead) {
+                            @prefetch(&span[start + ahead * stride], .{ .locality = 1 });
+                        }
+                        const values: V = span[start..][0..width].*;
+                        inline for (0..lanes) |h| sums[h] += @as(V, @splat(scores[h][i])) * values;
+                        start += stride;
+                    }
                 }
-            }
-            for (split..count) |i| {
-                const values = wrapped[(i - split) * stride + j ..];
-                const v0 = load4(values, 0);
-                const v1 = load4(values, 4);
                 inline for (0..lanes) |h| {
-                    const p: F4 = @splat(scores[h * count + i]);
-                    sums[0][h] += p * v0;
-                    sums[1][h] += p * v1;
-                }
-            }
-            inline for (0..2) |v| {
-                inline for (0..lanes) |h| {
-                    range.observe(sums[v][h]);
-                    out[h * dim + j + 4 * v ..][0..4].* = sums[v][h];
+                    const result: [width]f32 = sums[h];
+                    inline for (0..width / 4) |v| range.observe(load4(&result, 4 * v));
+                    out[h * dim + j ..][0..width].* = result;
                 }
             }
         }
         try range.check();
-        while (j < dim) : (j += 1) {
-            var sums: [lanes]f32 = @splat(0);
-            for (0..split) |i| {
-                const value = first[i * stride + j];
-                inline for (0..lanes) |h| sums[h] += scores[h * count + i] * value;
-            }
-            for (split..count) |i| {
-                const value = wrapped[(i - split) * stride + j];
-                inline for (0..lanes) |h| sums[h] += scores[h * count + i] * value;
-            }
-            inline for (0..lanes) |h| out[h * dim + j] = try finite(sums[h]);
-        }
     }
 
     // Keep a cache line of outputs in registers throughout the chronological
@@ -1258,6 +1246,38 @@ test "growing attention prefixes match scalar reductions across four- and eight-
     }
     query[3 * dim] = std.math.inf(f32);
     try std.testing.expectError(error.NonFinite, cache.attention(&query, slots - 1, 0.25, null, &scores, &actual));
+}
+
+test "grouped GQA preserves wrapped score tails and partial value blocks with limited scratch" {
+    const dim = 28; // 16 + 8 + 4 columns
+    const slots = 31;
+    const stride = 4 * dim;
+    var keys: [slots * stride]f32 = undefined;
+    var values: [keys.len]f32 = undefined;
+    var cache = try KVCache.init(4, dim, &keys, &values);
+    var key: [stride]f32 = undefined;
+    var value: [stride]f32 = undefined;
+    // The full window spans 18 and 13 slots, both with scalar score tails.
+    for (0..slots + 13) |t| {
+        for (&key, &value, 0..) |*k, *v, i| {
+            k.* = @as(f32, @floatFromInt((t * 7 + i) % 29)) / 17 - 1;
+            v.* = @as(f32, @floatFromInt((t * 11 + i) % 31)) / 19 - 1;
+        }
+        _ = try cache.append(&key, &value);
+    }
+    var query: [16 * dim]f32 = undefined;
+    for (&query, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 23)) / 13 - 1;
+    var scores: [4 * slots]f32 = undefined;
+    var expected: [query.len]f32 = undefined;
+    var actual: [query.len]f32 = undefined;
+    const position = cache.next_position - 1;
+    try cache.attention(&query, position, 0.125, slots, scores[0..slots], &expected);
+    for (2..5) |lanes| {
+        try cache.attention(&query, position, 0.125, slots, scores[0 .. lanes * slots], &actual);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+    }
+    values[stride - 1] = std.math.nan(f32);
+    try std.testing.expectError(error.NonFinite, cache.attention(&query, position, 0.125, slots, &scores, &actual));
 }
 
 fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void {

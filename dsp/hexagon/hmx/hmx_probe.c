@@ -97,6 +97,8 @@ static int hmx_fp16_tile_test(void *vtcm_ptr, uint32_t vtcm_size,
                               uint32_t *mismatches, uint32_t *sample_bits) {
     if (!vtcm_ptr) return -1;
     const uintptr_t raw = (uintptr_t)vtcm_ptr;
+    if (vtcm_size > HOME_HMX_VTCM_BYTES || raw > UINTPTR_MAX - vtcm_size)
+        return -1;
     const uintptr_t base = (raw + 2047u) & ~(uintptr_t)2047u;
     if (base < raw || base > UINTPTR_MAX - 8192u ||
         base + 8192u > raw + (uintptr_t)vtcm_size)
@@ -145,6 +147,8 @@ static int hmx_fp16_tile_test(void *vtcm_ptr, uint32_t vtcm_size,
 static uint32_t hmx_execute_layout(uint32_t layout, void *vtcm_ptr, uint32_t vtcm_size,
                                    home_hmx_hap_reply *reply, home_hmx_gemm_job *job) {
 #if HOME_HMX_ARCH >= 73
+    if (job && job->mode >= HOME_HMX_FP16_FAST)
+        return home_hmx_prefill_locked(job, vtcm_ptr, vtcm_size);
     if (job) return home_hmx_gemm_locked(job, vtcm_ptr, vtcm_size);
     if (layout == HOME_HMX_ACC_GEMM) {
         uint32_t mismatches = 0xffffffffu;
@@ -169,8 +173,47 @@ static uint32_t hmx_execute_layout(uint32_t layout, void *vtcm_ptr, uint32_t vtc
 #endif
 }
 
+/* Durable storage is DSP-private. A CRM grant and power identity can
+ * survive RPC thread migration; HVX and HMX locks and RPC buffers cannot. */
+typedef struct {
+    uint64_t client;
+    void *vtcm;
+    home_hmx_hap_reply grant;
+} hap_session;
+
+static int power_down(void *ctx, HAP_Power_request_type hmx_up, int hvx_up,
+                      home_hmx_gemm_reply *report) {
+    int hmx_down = -1, hvx_down = -1;
+    if (hmx_up) {
+        HAP_power_request_t request = {.type = hmx_up};
+        if (hmx_up == HAP_power_set_HMX_v2) request.hmx_v2.set_power = 1;
+        hmx_down = HAP_power_set(ctx, &request);
+    }
+    if (hvx_up) {
+        HAP_power_request_t request = {.type = HAP_power_set_HVX};
+        hvx_down = HAP_power_set(ctx, &request);
+    }
+    const int destroy = HAP_power_destroy_client(ctx);
+    if (report) {
+        report->hmx_down_rc = hmx_down;
+        report->hvx_down_rc = hvx_down;
+        report->destroy_rc = destroy;
+    }
+    return (hmx_up && hmx_down) || (hvx_up && hvx_down) || destroy;
+}
+
+static int end_session(hap_session *s) {
+    if (!s->grant.rctx) return 0;
+    int failed = compute_resource_release(s->grant.rctx) != 0;
+    failed |= power_down(&s->client, s->grant.hmx_v2_rc == 0 ?
+                         HAP_power_set_HMX_v2 : HAP_power_set_HMX, 1, NULL);
+    *s = (hap_session){0};
+    return failed;
+}
+
 static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
-                                     home_hmx_gemm_job *job) {
+                                     home_hmx_gemm_job *job, hap_session *session,
+                                     uint32_t *setup_us) {
     if (layout != HOME_HMX_ACC_INT && layout != HOME_HMX_ACC_HF &&
         layout != HOME_HMX_ACC_GEMM)
         return HOME_HMX_BAD_LAYOUT;
@@ -178,28 +221,42 @@ static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
 #if !HOME_HMX_ARCH
     return HOME_HMX_HAP_UNSUPPORTED;
 #else
-    if (!HAP_power_set || !compute_resource_acquire ||
+    if (!HAP_power_set || !HAP_power_destroy_client || !compute_resource_acquire ||
         !compute_resource_release || !compute_resource_hmx_lock ||
         !compute_resource_hmx_unlock)
         return HOME_HMX_HAP_UNAVAILABLE;
-    if (job && (!HAP_power_destroy_client || !compute_resource_attr_set_serialize ||
-                !compute_resource_attr_get_vtcm_ptr_v2))
+    if (job && (!compute_resource_attr_set_serialize || !compute_resource_attr_get_vtcm_ptr_v2))
         return HOME_HMX_HAP_UNAVAILABLE;
 
     uint32_t status = HOME_HMX_HAP_UNAVAILABLE;
     int power_client = 0;
     unsigned int rctx = 0;
-    int power_v2 = 0;
+    int hvx_up = 0, hvx_locked = 0;
+    HAP_Power_request_type hmx_up = 0;
     void *vtcm_ptr = 0;
     unsigned int vtcm_size = 0;
     compute_res_attr_t attr = {0};
     HAP_power_request_t request = {0};
-    reply->hmx_v2_rc = -1;
-    reply->lock2_rc = -1;
-    reply->lock3_rc = -1;
     /* A client identity and CRM grant must never come from shared memory. */
     uint64_t client = 0;
-    void *power_ctx = &client;
+    void *power_ctx = session ? &session->client : &client;
+    const uint32_t start = setup_us && HAP_perf_get_time_us ? HAP_perf_get_time_us() : 0;
+    if (session && session->grant.rctx) {
+        const uint32_t seq = reply->sequence;
+        *reply = session->grant;
+        reply->sequence = seq;
+        rctx = reply->rctx;
+        vtcm_ptr = session->vtcm;
+        vtcm_size = reply->vtcm_size;
+        power_client = hvx_up = 1;
+        hmx_up = reply->hmx_v2_rc == 0 ? HAP_power_set_HMX_v2 : HAP_power_set_HMX;
+        if (qurt_hvx_lock(1) != 0) {
+            status = HOME_HMX_HVX_LOCK_DENIED;
+            goto cleanup;
+        }
+        hvx_locked = 1;
+        goto lock_hmx;
+    }
 
     request.type = HAP_power_set_apptype;
     request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
@@ -239,27 +296,31 @@ static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
         status = HOME_HMX_HAP_POWER_FAILED;
         goto cleanup;
     }
+    hvx_up = 1;
 
     request = (HAP_power_request_t){0};
-    request.type = HAP_power_set_HMX;
-    request.hmx.power_up = 1;
-    reply->hmx_v1_rc = HAP_power_set(power_ctx, &request);
-    if (reply->hmx_v1_rc != 0) {
+    /* A successful v1 vote powers the unit but never asks for a clock. */
+    request.type = HAP_power_set_HMX_v2;
+    request.hmx_v2.set_power = 1;
+    request.hmx_v2.power_up = 1;
+    request.hmx_v2.set_clock = 1;
+    request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    request.hmx_v2.min_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    request.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
+    request.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+    reply->hmx_v2_rc = HAP_power_set(power_ctx, &request);
+    if (reply->hmx_v2_rc == 0) {
+        hmx_up = HAP_power_set_HMX_v2;
+    } else {
         request = (HAP_power_request_t){0};
-        request.type = HAP_power_set_HMX_v2;
-        request.hmx_v2.set_power = 1;
-        request.hmx_v2.power_up = 1;
-        request.hmx_v2.set_clock = 1;
-        request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
-        request.hmx_v2.min_corner = HAP_DCVS_EXP_VCORNER_MAX;
-        request.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
-        request.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
-        reply->hmx_v2_rc = HAP_power_set(power_ctx, &request);
-        if (reply->hmx_v2_rc != 0) {
+        request.type = HAP_power_set_HMX;
+        request.hmx.power_up = 1;
+        reply->hmx_v1_rc = HAP_power_set(power_ctx, &request);
+        if (reply->hmx_v1_rc != 0) {
             status = HOME_HMX_HAP_POWER_FAILED;
             goto cleanup;
         }
-        power_v2 = 1;
+        hmx_up = HAP_power_set_HMX;
     }
 
     reply->attr_rc = home_hap_attr_init(&attr);
@@ -304,6 +365,16 @@ static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
         goto cleanup;
     }
 
+    /* Power is not a vector context. Take HVX before CRM/HMX and release
+     * in reverse order. Dense half and the diagnostic probes stay scalar. */
+    if (job && (job->packed_stride || job->mode == HOME_HMX_Q8 || setup_us)) {
+        if (qurt_hvx_lock(1) != 0) {
+            status = HOME_HMX_HVX_LOCK_DENIED;
+            goto cleanup;
+        }
+        hvx_locked = 1;
+    }
+
     rctx = compute_resource_acquire(&attr, 1000000u);
     reply->rctx = rctx;
     if (rctx == 0) {
@@ -325,10 +396,16 @@ static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
         status = HOME_HMX_HAP_VTCM_FAILED;
         goto cleanup;
     }
+    if (session) {
+        session->vtcm = vtcm_ptr;
+        session->grant = *reply;
+    }
+lock_hmx:;
 
     int locked = 0;
     reply->lock_rc = compute_resource_hmx_lock(rctx);
     if (reply->lock_rc == 0) {
+        if (setup_us && HAP_perf_get_time_us) *setup_us = (uint32_t)HAP_perf_get_time_us() - start;
         status = hmx_execute_layout(layout, vtcm_ptr, vtcm_size, reply, job);
         reply->unlock_rc = compute_resource_hmx_unlock(rctx);
         locked = 1;
@@ -363,32 +440,21 @@ static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
         status = HOME_HMX_HAP_RELEASE_FAILED;
 
 cleanup:
+    if (session && status == HOME_HMX_ISSUED) {
+        if (qurt_hvx_unlock() == 0) return status;
+        hvx_locked = 0;
+        status = HOME_HMX_HVX_UNLOCK_FAILED;
+    }
     if (rctx) {
         reply->release_rc = compute_resource_release(rctx);
         if (reply->release_rc != 0)
             status = HOME_HMX_HAP_RELEASE_FAILED;
     }
-    if (power_client) {
-        request = (HAP_power_request_t){0};
-        if (power_v2) {
-            request.type = HAP_power_set_HMX_v2;
-            request.hmx_v2.set_power = 1;
-        } else {
-            request.type = HAP_power_set_HMX;
-        }
-        const int hmx_down = HAP_power_set(power_ctx, &request);
-        request = (HAP_power_request_t){0};
-        request.type = HAP_power_set_HVX;
-        request.hvx.power_up = 0;
-        const int hvx_down = HAP_power_set(power_ctx, &request);
-        const int destroy = HAP_power_destroy_client ? HAP_power_destroy_client(power_ctx) : -1;
-        if (job) {
-            job->reply.hmx_down_rc = hmx_down;
-            job->reply.hvx_down_rc = hvx_down;
-            job->reply.destroy_rc = destroy;
-            if (hmx_down || hvx_down || destroy) status = HOME_HMX_HAP_RELEASE_FAILED;
-        }
-    }
+    if (hvx_locked && qurt_hvx_unlock() != 0)
+        status = HOME_HMX_HVX_UNLOCK_FAILED;
+    if (power_client && power_down(power_ctx, hmx_up, hvx_up, job ? &job->reply : NULL))
+        status = HOME_HMX_HAP_RELEASE_FAILED;
+    if (session) *session = (hap_session){0};
     return status;
 #endif
 }
@@ -410,6 +476,21 @@ static int probe(remote_arg *a, int with_hvx) {
     return 0;
 }
 
+static home_hmx_hap_reply hap_reply(uint32_t sequence) {
+    return (home_hmx_hap_reply){
+        .version = HOME_HMX_VERSION, .sequence = sequence, .arch = HOME_HMX_ARCH,
+        .power_rc = -1, .dcvs_rc = -1, .hvx_power_rc = -1,
+        .hmx_v1_rc = -1, .hmx_v2_rc = -1, .attr_rc = -1, .vtcm_rc = -1,
+        .lock_rc = -1, .lock2_rc = -1, .lock3_rc = -1, .unlock_rc = -1, .release_rc = -1,
+    };
+}
+
+/* Never consult host-writable stage codes during acquisition or teardown. */
+static void publish_reply(volatile uint8_t *dst, const void *reply, size_t size) {
+    const uint8_t *src = reply;
+    for (size_t i = 0; i < size; ++i) dst[i] = src[i];
+}
+
 static int probe_hap(remote_arg *a) {
     const size_t out_size = sizeof(home_hmx_hap_reply);
     if (!valid_buffer(a[0], sizeof(home_hmx_request), 4) ||
@@ -419,95 +500,140 @@ static int probe_hap(remote_arg *a) {
     if ((uintptr_t)r < (uintptr_t)reply + out_size &&
         (uintptr_t)reply < (uintptr_t)r + sizeof(*r)) return 1;
     if (r->version != HOME_HMX_VERSION) return 1;
-    *reply = (home_hmx_hap_reply){0};
-    reply->version = HOME_HMX_VERSION;
-    reply->sequence = r->sequence;
-    reply->arch = HOME_HMX_ARCH;
+    home_hmx_hap_reply result = hap_reply(r->sequence);
     const uint32_t layout = r->layout;
     const float fill = r->fill;
     if (layout != HOME_HMX_ACC_INT && layout != HOME_HMX_ACC_HF &&
         layout != HOME_HMX_ACC_GEMM) {
-        reply->status = HOME_HMX_BAD_LAYOUT;
+        result.status = HOME_HMX_BAD_LAYOUT;
     } else if (!__builtin_isfinite(fill)) {
-        reply->status = HOME_HMX_NONFINITE;
+        result.status = HOME_HMX_NONFINITE;
     } else if (fill != 0.0f) {
-        reply->status = HOME_HMX_UNSUPPORTED;
+        result.status = HOME_HMX_UNSUPPORTED;
     } else {
-        reply->status = hap_init_accumulator(layout, reply, NULL);
+        result.status = hap_init_accumulator(layout, &result, NULL, NULL, NULL);
     }
+    publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
     return 0;
 }
 
-static int probe_gemm(remote_arg *a) {
+static int probe_gemm(remote_arg *a, hap_session *session) {
+    const int fast = session != NULL;
     if (!valid_buffer(a[0], sizeof(home_hmx_gemm_request), 4)) return 1;
     const volatile home_hmx_gemm_request *r = a[0].buf.pv;
     /* Snapshot the dispatch and dimensions once; the host cannot change a
      * bound while HMX is locked. Per-axis limits make all products below
      * (including rounded tile counts and wire sizes) fit in 32 bits. */
-    const uint32_t version = r->version, sequence = r->sequence, mode = r->mode;
+    const uint32_t version = r->version, sequence = r->sequence, wire_mode = r->mode;
+    const uint32_t mode = wire_mode & ~(HOME_HMX_PREPACKED | (fast ? HOME_HMX_FRESH : 0));
     const uint32_t m = r->m, k = r->k, n = r->n;
-    if (version != HOME_HMX_VERSION || mode < HOME_HMX_HALF_EXACT || mode > HOME_HMX_HALF_AFFINE ||
-        !m || !n || !k || m > HOME_HMX_MAX_DIM || k > HOME_HMX_MAX_DIM || n > HOME_HMX_MAX_DIM)
+    const uint32_t min_mode = fast ? HOME_HMX_FP16_FAST : HOME_HMX_HALF_EXACT;
+    const uint32_t max_mode = fast ? HOME_HMX_W8A8_Q8 : HOME_HMX_HALF_AFFINE;
+    if (version != HOME_HMX_VERSION || mode < min_mode || mode > max_mode ||
+        !m || !n || !k || m > HOME_HMX_MAX_DIM || k > HOME_HMX_MAX_DIM ||
+        n > (fast ? HOME_HMX_PREFILL_MAX_N : HOME_HMX_MAX_DIM))
         return 1;
     const uint32_t kt = (k + 31) >> 5;
-    if (((m + 31) >> 5) * ((n + 31) >> 5) * kt > HOME_HMX_MAX_TILES) return 1;
+    const uint32_t mt = (m + 31) >> 5;
+    if (mt * ((n + 31) >> 5) * kt > (fast ? HOME_HMX_PREFILL_MAX_TILES : HOME_HMX_MAX_TILES))
+        return 1;
+    const int grouped = mode == HOME_HMX_W8A8_Q4 || mode == HOME_HMX_W8A8_Q8;
+    uint32_t packed_stride = 0;
+    if (wire_mode & HOME_HMX_PREPACKED) {
+        packed_stride = grouped ? kt * 1024 + ((kt + 63) >> 6) * 256 :
+            kt * (mode == HOME_HMX_Q8 ? HOME_HMX_Q8_WEIGHT_BYTES : HOME_HMX_TILE_BYTES);
+    } else if (grouped) return 1;
     const uint32_t row = mode == HOME_HMX_Q8 ? kt * 34 : k * 2;
-    const uint32_t width = mode == HOME_HMX_Q8 ? 4 : 2;
-    if (!valid_buffer(a[1], m * row, 2) || !valid_buffer(a[2], n * row, 2) ||
-        !valid_buffer(a[3], n * m * 4, 4) ||
-        !valid_buffer(a[4], sizeof(home_hmx_gemm_reply), 4) ||
-        !valid_buffer(a[5], n * m * width, width)) return 1;
-    for (unsigned i = 0; i < 6; ++i) {
+    const uint32_t width = grouped || mode == HOME_HMX_Q8 ? 4 : 2;
+    const uint32_t report = fast ? 3 : 4;
+    if (!valid_buffer(a[1], packed_stride ? mt * packed_stride : m * row, packed_stride ? 128 : 2) ||
+        !valid_buffer(a[2], n * (fast ? k * 4 : row), fast ? 4 : 2) ||
+        (!fast && !valid_buffer(a[3], n * m * 4, 4)) ||
+        !valid_buffer(a[report], fast ? sizeof(home_hmx_prefill_reply) : sizeof(home_hmx_gemm_reply), 4) ||
+        !valid_buffer(a[report + 1], n * m * width, width)) return 1;
+    for (unsigned i = 0; i < report + 2; ++i) {
         for (unsigned j = 0; j < i; ++j) {
             const uintptr_t x = (uintptr_t)a[i].buf.pv, y = (uintptr_t)a[j].buf.pv;
             if (x < y + a[j].buf.nLen && y < x + a[i].buf.nLen) return 1;
         }
     }
     home_hmx_gemm_job job = {
-        .mode = mode, .m = m, .k = k, .n = n,
+        .mode = mode, .m = m, .k = k, .n = n, .packed_stride = packed_stride,
         .weights = a[1].buf.pv, .input = a[2].buf.pv,
-        .oracle = a[3].buf.pv, .output = a[5].buf.pv,
+        .oracle = fast ? NULL : a[3].buf.pv, .output = a[report + 1].buf.pv,
         .reply = {
-            .hap = {
-                .version = version, .sequence = sequence, .arch = HOME_HMX_ARCH,
-                .power_rc = -1, .dcvs_rc = -1, .hvx_power_rc = -1,
-                .hmx_v1_rc = -1, .hmx_v2_rc = -1, .attr_rc = -1, .vtcm_rc = -1,
-                .lock_rc = -1, .lock2_rc = -1, .lock3_rc = -1, .unlock_rc = -1, .release_rc = -1,
-            },
+            .hap = hap_reply(sequence),
             .hmx_down_rc = -1, .hvx_down_rc = -1, .destroy_rc = -1,
             .staging_us = UINT32_MAX, .locked_us = UINT32_MAX,
         },
     };
-    /* Unlike the diagnostic probe, method 5 never retries a refused lock.
-     * The same RPC thread must acquire, issue, drain, unlock and release. */
-    job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job);
-    volatile uint8_t *dst = a[4].buf.pv;
-    const uint8_t *src = (const uint8_t *)&job.reply;
-    for (unsigned i = 0; i < sizeof(job.reply); ++i) dst[i] = src[i];
+    /* No lock retries. Always acquire, issue, drain and unlock here. */
+    if (fast) {
+        const int fresh = (wire_mode & HOME_HMX_FRESH) != 0;
+        if (fresh && end_session(session)) return 1;
+        home_hmx_prefill_reply result = {.setup_us = UINT32_MAX,
+                                         .reused = session->grant.rctx != 0};
+        job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job,
+                                                   fresh ? NULL : session, &result.setup_us);
+        result.gemm = job.reply;
+        publish_reply(a[report].buf.pv, &result, sizeof(result));
+    } else {
+        job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job, NULL, NULL);
+        publish_reply(a[report].buf.pv, &job.reply, sizeof(job.reply));
+    }
     return 0;
 }
 
+/* Bounded handle table. Fail concurrent invocation/close rather than
+ * touching another RPC's grant. Never decode a host value as a pointer. */
+static struct {
+    uint32_t busy, generation, open;
+    hap_session session;
+} slots[4];
+
 int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
     if (!a) return 1;
-    switch (sc) {
-    case HOME_HMX_OPEN: {
+    if (sc == HOME_HMX_OPEN) {
         if (handle || !valid_buffer(a[0], 4, 4)) return 1;
         uint32_t len = *(const uint32_t *)a[0].buf.pv;
         if (len < 2 || len > 4096 || !valid_buffer(a[1], len, 1) ||
             ((const char *)a[1].buf.pv)[len - 1] != '\0') return 1;
-        a[2].h64 = HOME_HMX_HANDLE;
-        return 0;
-    }
-    case HOME_HMX_CLOSE:
-        return !handle && a[0].h64 == HOME_HMX_HANDLE ? 0 : 1;
-    case HOME_HMX_INIT:
-    case HOME_HMX_HVX_INIT:
-        return handle == HOME_HMX_HANDLE ? probe(a, sc == HOME_HMX_HVX_INIT) : 1;
-    case HOME_HMX_HAP_INIT:
-        return handle == HOME_HMX_HANDLE ? probe_hap(a) : 1;
-    case HOME_HMX_GEMM:
-        return handle == HOME_HMX_HANDLE ? probe_gemm(a) : 1;
-    default:
+        for (unsigned i = 0; i < 4; ++i) {
+            if (__atomic_exchange_n(&slots[i].busy, 1, __ATOMIC_ACQUIRE)) continue;
+            const int free = !slots[i].open;
+            if (free) {
+                slots[i].open = 1;
+                a[2].h64 = ((uint64_t)++slots[i].generation << 32) | (HOME_HMX_HANDLE + i);
+            }
+            __atomic_store_n(&slots[i].busy, 0, __ATOMIC_RELEASE);
+            if (free) return 0;
+        }
         return 1;
     }
+    if (sc == HOME_HMX_CLOSE) {
+        if (handle) return 1;
+        handle = a[0].h64;
+    }
+    const uint32_t i = (uint32_t)handle - HOME_HMX_HANDLE;
+    if (i >= 4 || __atomic_exchange_n(&slots[i].busy, 1, __ATOMIC_ACQUIRE)) return 1;
+    int rc = 1;
+    if (slots[i].open && (handle >> 32) == slots[i].generation) {
+        hap_session *s = &slots[i].session;
+        if (sc == HOME_HMX_CLOSE) {
+            rc = end_session(s);
+            slots[i].open = 0;
+        } else if (sc == HOME_HMX_PREFILL) {
+            rc = probe_gemm(a, s);
+            if (rc) end_session(s);
+        } else if (!end_session(s)) {
+            switch (sc) {
+            case HOME_HMX_INIT:
+            case HOME_HMX_HVX_INIT: rc = probe(a, sc == HOME_HMX_HVX_INIT); break;
+            case HOME_HMX_HAP_INIT: rc = probe_hap(a); break;
+            case HOME_HMX_GEMM: rc = probe_gemm(a, NULL); break;
+            }
+        }
+    }
+    __atomic_store_n(&slots[i].busy, 0, __ATOMIC_RELEASE);
+    return rc;
 }

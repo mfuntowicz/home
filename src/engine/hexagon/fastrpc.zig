@@ -73,6 +73,7 @@ const max_weights = 512 << 20;
 const max_floats = 16 << 20;
 const max_macs = 1 << 32;
 const page = 4096;
+const hvx_tile_bytes = 9 * 128;
 
 // Keep in sync with dsp/hexagon/home_q8.h. These are native remote_arg
 // buffers, not remote_arg64: size_t and the pointer are both 32 bits on DSP.
@@ -158,6 +159,10 @@ const Sizes = struct {
     input: usize,
     output: usize,
 
+    fn tiledBytes(s: Shape) usize {
+        return (std.mem.alignForward(usize, s.m, 32) / 32) * (s.k / 32) * hvx_tile_bytes;
+    }
+
     fn checked(weights: []const u8, input: []const f32, output: []f32, s: Shape, mode: Mode) Error!Sizes {
         if (s.m == 0 or s.n == 0) return error.InvalidShape;
         const w = try std.math.mul(usize, s.m, try Q8.rowBytes(s.k));
@@ -169,9 +174,7 @@ const Sizes = struct {
             return error.UnsupportedShape;
         try quant.disjoint(output, weights);
         try quant.disjoint(output, std.mem.sliceAsBytes(input));
-        // HVX lanes own rows. Each 32x32 tile has 32 f32 scales and
-        // eight vectors of four adjacent codes per lane.
-        const bytes = if (mode == .scalar) w else std.mem.alignForward(usize, s.m, 32) * (s.k / 32) * 36;
+        const bytes = if (mode == .scalar) w else tiledBytes(s);
         if (bytes > max_weights) return error.UnsupportedShape;
         return .{ .weights = bytes, .input = x * 4, .output = @sizeOf(Reply) + y * 4 };
     }
@@ -191,7 +194,7 @@ const Sizes = struct {
             return error.UnsupportedShape;
         try quant.disjoint(output, weights);
         try quant.disjoint(output, input);
-        const bytes = std.mem.alignForward(usize, s.m, 32) * (s.k / 32) * 36;
+        const bytes = tiledBytes(s);
         if (bytes > max_weights) return error.UnsupportedShape;
         return .{ .weights = bytes, .input = input_bytes, .output = @sizeOf(Reply) + y * 4 };
     }
@@ -229,25 +232,64 @@ fn validateNativeScales(input: []const u8) Error!void {
     if (peak >= 0x7f80_0000) return error.NonFinite;
 }
 
+// Transpose four source rows at a time into contiguous 16-byte writes.
+// Each word is four opaque signed codes; no arithmetic or alignment
+// assumption on the possibly unaligned GGUF source. Decode and prefill
+// share these exact tiles, even across a strict/native mode change.
+fn packWeightQuad(tile: *[hvx_tile_bytes]u8, lane: usize, src: []const u8, stride: usize) void {
+    const Words = @Vector(4, u32);
+    const lo = @Vector(4, i32){ 0, -1, 1, -2 };
+    const hi = @Vector(4, i32){ 2, -3, 3, -4 };
+    var codes: [4][2]Words = undefined;
+    inline for (0..4) |j| {
+        const block = src[j * stride ..][0..Q8.block_bytes];
+        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+        std.mem.writeInt(u32, tile[(lane + j) * 4 ..][0..4], @bitCast(d), .little);
+        codes[j][0] = @bitCast(block[2..18].*);
+        codes[j][1] = @bitCast(block[18..34].*);
+    }
+    inline for (0..2) |part| {
+        const ac0 = @shuffle(u32, codes[0][part], codes[2][part], lo);
+        const ac1 = @shuffle(u32, codes[0][part], codes[2][part], hi);
+        const bd0 = @shuffle(u32, codes[1][part], codes[3][part], lo);
+        const bd1 = @shuffle(u32, codes[1][part], codes[3][part], hi);
+        const columns = [4]Words{
+            @shuffle(u32, ac0, bd0, lo), @shuffle(u32, ac0, bd0, hi),
+            @shuffle(u32, ac1, bd1, lo), @shuffle(u32, ac1, bd1, hi),
+        };
+        inline for (columns, 0..) |words, i| {
+            const offset = (1 + 4 * part + i) * 128 + lane * 4;
+            tile[offset..][0..16].* = @bitCast(words);
+        }
+    }
+}
+
 fn packWeights(dst: []u8, src: []const u8, s: Shape, mode: Mode) void {
     if (mode == .scalar) {
         @memcpy(dst, src);
         return;
     }
     const blocks = s.k / 32;
+    const stride = blocks * Q8.block_bytes;
     var row: usize = 0;
     while (row < s.m) : (row += 32) {
-        const count = @min(32, s.m - row);
+        const count: usize = @min(32, s.m - row);
         for (0..blocks) |b| {
-            const tile = dst[(row / 32 * blocks + b) * 1152 ..][0..1152];
-            if (count < 32) @memset(tile, 0);
-            for (0..count) |j| {
-                const block = src[((row + j) * blocks + b) * Q8.block_bytes ..][0..Q8.block_bytes];
+            const tile = dst[(row / 32 * blocks + b) * hvx_tile_bytes ..][0..hvx_tile_bytes];
+            const start = row * stride + b * Q8.block_bytes;
+            var lane: usize = 0;
+            while (lane + 4 <= count) : (lane += 4)
+                packWeightQuad(tile, lane, src[start + lane * stride ..], stride);
+            for (lane..count) |j| {
+                const block = src[start + j * stride ..][0..Q8.block_bytes];
                 const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
                 std.mem.writeInt(u32, tile[j * 4 ..][0..4], @bitCast(d), .little);
                 inline for (0..8) |i| {
                     tile[(i + 1) * 128 + j * 4 ..][0..4].* = block[2 + 4 * i ..][0..4].*;
                 }
+            }
+            if (count < 32) {
+                inline for (0..9) |v| @memset(tile[v * 128 + count * 4 ..][0 .. (32 - count) * 4], 0);
             }
         }
     }
@@ -376,7 +418,18 @@ const Cache = struct {
         // matmulCancelable checks the page-rounded matrix fits before DMA.
         // Subtract first so the admission check cannot overflow.
         const remaining = w.config.cache_bytes - len;
-        while (self.count == self.entries.len or self.bytes > remaining) try self.evict(w, self.oldest());
+        while (self.count == self.entries.len or self.bytes > remaining) {
+            const victim = self.oldest();
+            if (self.entries[victim].buffer.bytes.len == len) {
+                // Keep the evicted page span and its STATIC mapping. The
+                // previous invocation has drained, and the owner repacks
+                // every wire byte (including padding) before submission.
+                self.entries[victim].key = key;
+                self.touch(victim);
+                return victim;
+            }
+            try self.evict(w, victim);
+        }
         const slot = self.count;
         var buffer: Buffer = .{};
         try buffer.allocate(w, len, w.config.pre_map);
@@ -778,7 +831,7 @@ test "HVX tiles preserve scale bits, signed codes, K order and partial rows" {
         std.mem.writeInt(u16, src[b * 34 ..][0..2], scales[b % scales.len], .little);
         for (0..32) |i| src[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
     }
-    var dst: [4 * 1152]u8 align(128) = undefined;
+    var dst: [4 * 1152]u8 align(128) = @splat(0xa5);
     packWeights(&dst, src, shape, .hvx128);
     for (0..64) |r| {
         for (0..2) |k| {
@@ -852,6 +905,32 @@ test "packNativeInput packs block-major token-minor Q8 activation blocks" {
         input[0] = -std.math.inf(f32);
         try std.testing.expectError(error.NonFinite, packNativeInput(&input, n, dst[0..]));
     }
+}
+
+test "optional cDSP one-page LRU recycles mappings across different partial decode tiles" {
+    if (!supported) return error.SkipZigTest;
+    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
+    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static"), .cache_bytes = page });
+    errdefer backend.close() catch {};
+    var w: [95 * Q8.block_bytes]u8 = undefined;
+    for (0..95) |row| {
+        const block = w[row * Q8.block_bytes ..][0..Q8.block_bytes];
+        std.mem.writeInt(u16, block[0..2], 0x3c00, .little);
+        @memset(block[2..], @intCast(row + 1));
+    }
+    var input: [native_block_bytes]u8 = @splat(1);
+    std.mem.writeInt(u32, input[32..36], @bitCast(@as(f32, 1)), .little);
+    var output: [95]f32 = undefined;
+    errdefer backend.clearWeights() catch {};
+    for ([_]usize{ 95, 33, 65, 95 }) |m| {
+        const start = 95 - m;
+        try backend.matmulNativeCancelable(w[start * Q8.block_bytes ..], &input, output[0..m], .{ .m = m, .k = 32, .n = 1 }, null);
+        for (output[0..m], 0..) |actual, i| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(32 * (start + i + 1))), actual);
+        }
+    }
+    try backend.clearWeights();
+    try backend.close();
 }
 
 test "optional cDSP native HVX matches CPU integer dot for n=1..16" {
@@ -965,16 +1044,15 @@ fn runThreadedShape(backend: *Backend, w: []const u8, shape: Shape, scratch: *Th
     try backend.matmulNativeCancelable(w, native_input, native_out, shape, null);
 }
 
-fn checkThreadedParity(w: []const u8, k: usize, scratch: *ThreadedInput, pre_map: bool) !void {
-    const m = threaded_rows;
-    var single_strict: [native_max_tokens][m * native_max_tokens]f32 = undefined;
-    var single_native: [native_max_tokens][m * native_max_tokens]f32 = undefined;
+fn checkThreadedParity(w: []const u8, k: usize, scratch: *ThreadedInput, pre_map: bool, comptime m: usize, comptime max_n: usize) !void {
+    var single_strict: [max_n][m * max_n]f32 = undefined;
+    var single_native: [max_n][m * max_n]f32 = undefined;
     var backend = try Backend.open(.{ .pre_map = pre_map, .threads = 1 });
     errdefer backend.close() catch {};
     errdefer backend.clearWeights() catch {};
     try std.testing.expectEqual(@as(u8, 1), backend.effectiveThreads());
     const units = backend.capabilities().?.hvx128_units;
-    for (1..native_max_tokens + 1) |n| {
+    for (1..max_n + 1) |n| {
         const shape: Shape = .{ .m = m, .k = k, .n = n };
         try runThreadedShape(&backend, w, shape, scratch, single_strict[n - 1][0 .. m * n], single_native[n - 1][0 .. m * n]);
     }
@@ -994,9 +1072,9 @@ fn checkThreadedParity(w: []const u8, k: usize, scratch: *ThreadedInput, pre_map
         }
         backend = try Backend.open(config);
         try std.testing.expectEqual(threads, backend.effectiveThreads());
-        var multi_strict: [m * native_max_tokens]f32 = undefined;
-        var multi_native: [m * native_max_tokens]f32 = undefined;
-        for (1..native_max_tokens + 1) |n| {
+        var multi_strict: [m * max_n]f32 = undefined;
+        var multi_native: [m * max_n]f32 = undefined;
+        for (1..max_n + 1) |n| {
             const shape: Shape = .{ .m = m, .k = k, .n = n };
             const strict = multi_strict[0 .. m * n];
             const native = multi_native[0 .. m * n];
@@ -1017,7 +1095,8 @@ test "optional cDSP HVX threads=1 and threads=4 match bitwise on partial tiles" 
     const scratch = try allocator.create(ThreadedInput);
     defer allocator.destroy(scratch);
     for (&scratch.tokens, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
-    const count = threaded_rows * (threaded_max_k / 32);
+    const decode_rows = 485;
+    const count = decode_rows * (threaded_max_k / 32);
     const w = try allocator.alloc(u8, count * Q8.block_bytes);
     defer allocator.free(w);
     for (0..count) |b| {
@@ -1025,11 +1104,12 @@ test "optional cDSP HVX threads=1 and threads=4 match bitwise on partial tiles" 
         std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
         for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
     }
-    // Eight tiles (five live rows in the last) × 256 or 257 K blocks
-    // meets the four-worker threshold even at N=1. Three workers split
-    // 3/3/2; N=16 straddles the correction capacity on the two K sizes.
+    // Keep eight tiles (3/3/2 for three prefill workers), including the
+    // N=16 correction boundary. Also exercise three/four decode workers
+    // with sixteen tiles and five live rows in the last one.
     for ([_]usize{ 8192, threaded_max_k }) |k| {
-        try checkThreadedParity(w[0 .. threaded_rows * (k / 32) * Q8.block_bytes], k, scratch, pre_map);
+        try checkThreadedParity(w[0 .. threaded_rows * (k / 32) * Q8.block_bytes], k, scratch, pre_map, threaded_rows, native_max_tokens);
+        try checkThreadedParity(w[0 .. decode_rows * (k / 32) * Q8.block_bytes], k, scratch, pre_map, decode_rows, 1);
     }
 }
 
@@ -1093,8 +1173,9 @@ test "optional cDSP native uneven worker ranges, reused RHS and oversized correc
     const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
     var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
     errdefer backend.close() catch {};
-    // 34 tiles x 65 blocks clears the four-worker threshold. The final
-    // range includes a partial tile, and decode has both 4- and 2-tile groups.
+    // Four decode workers on 67 tiles, including a partial four-tile group;
+    // two decode and four prefill workers on 34 tiles.
+    try checkNativeEdges(&backend, 2113, 65, &.{1});
     try checkNativeEdges(&backend, 1057, 65, &.{ 1, 8, 13, 16, 16 });
     // One block over the K=8192 limit for the shared 16-token corrections.
     try checkNativeEdges(&backend, 33, 257, &.{16});

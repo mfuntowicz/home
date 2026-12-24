@@ -11,8 +11,8 @@ fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 out=${1:-"$root/zig-out/hmx"}
 zig=${ZIG:-"$HOME/.zig/latest/zig"}
-# One skeleton for probe methods 2-4 and GEMM method 5. The shared build
-# honors CLANG/ZIG and links without SDK libraries, a CRT or a provider.
+# One skeleton for probe methods 2-4, diagnostic GEMM (5) and prefill (6).
+# The shared build honors CLANG/ZIG and links without SDK libraries, a CRT or a provider.
 HMX_CONTEXT_OBJ= "$root/tools/ai/build_hexagon_hmx_probe.sh" "$out"
-"$zig" build-exe "$root/tools/ai/hmx_gemm.zig" -target aarch64-linux-gnu \
+"$zig" build-exe "$root/tools/ai/hmx_gemm.zig" -target aarch64-linux-gnu -mcpu=baseline+dotprod+fullfp16 \
     -lc -dynamic -O ReleaseFast -femit-bin="$out/hmx_gemm"

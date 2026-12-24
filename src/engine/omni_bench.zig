@@ -1,6 +1,7 @@
 //! CPU stage benchmark: --warmup 1 --iterations 3 --threads 4.
 //! Opt into Q8_0 cDSP products with --q8-npu. Set DSP_LIBRARY_PATH to
 //! the trusted directory containing libhome_q8_skel.so before launch.
+//! --hmx-q4 / --hmx-q8 use libhome_hmx_probe.so for approximate long prefill.
 //! --gpu requires hardware Vulkan; --gpu-software permits a CPU ICD for
 //! validation. No benchmark silently falls back on accelerator failure.
 //! Set HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and/or HOME_LFM3_TOKENIZER
@@ -9,6 +10,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const hexagon = engine.kernels.hexagon;
+const hmx = engine.kernels.hmx;
 const vulkan = engine.vulkan;
 const tokenizer = engine.tokenizer;
 const text = engine.lfm3_text;
@@ -27,6 +29,8 @@ const max_cache_mb = hexagon.max_cache_bytes >> 20;
 const prompt = "Éteins la lumière de la cuisine.";
 const prompt_ids = [_]u32{ 5148, 91636, 443, 46924, 324, 443, 26883, 22 };
 const base_tokens = [_]u32{124894} ++ prompt_ids;
+const max_decode_tokens = text.max_seq - base_tokens.len;
+const long_decode_stage = "lfm3_text_decode_after_prefill";
 const frames = mel.frameCount(mel.sample_rate_hz) catch unreachable;
 const frame = .{ 0, 2015, 99, 1, 47, 1500, 81, 3, 2, 101, 982, 800 };
 
@@ -63,6 +67,10 @@ const Bench = struct {
     threads: usize = 4,
     decode_tokens: usize = 32,
     long_prefill: usize = 32,
+    long_decode: usize = 0,
+    hmx_dtype: ?engine.tensor.DataType = null,
+    hmx_prepack_ns: ?u64 = null,
+    long_prefill_top_token: ?u32 = null,
     audio_seconds: [7]u8 = @splat(0),
     audio_count: usize = 0,
     times: []u64 = undefined,
@@ -117,6 +125,12 @@ const Bench = struct {
             }
             if (std.mem.eql(u8, arg, "--q8-npu")) {
                 q8_npu = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--hmx-q4") or std.mem.eql(u8, arg, "--hmx-q8")) {
+                const dtype: engine.tensor.DataType = if (std.mem.eql(u8, arg, "--hmx-q4")) .Q4_0 else .Q8_0;
+                if (self.hmx_dtype != null and self.hmx_dtype != dtype) return error.ConflictingAccelerators;
+                self.hmx_dtype = dtype;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--q8-pre-map")) {
@@ -193,6 +207,8 @@ const Bench = struct {
                 &self.decode_tokens
             else if (std.mem.eql(u8, arg, "--long-prefill"))
                 &self.long_prefill
+            else if (std.mem.eql(u8, arg, "--long-decode"))
+                &self.long_decode
             else
                 return error.UnknownOption;
             const value = args.next() orelse return error.MissingValue;
@@ -203,6 +219,10 @@ const Bench = struct {
                 \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
                 \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] [--q8-threads N]
                 \\           (q8 cache 1..{d} MiB, default {d}; q8 threads 0..4, default 0 auto; adds q8_0_native_matvec/matmul)
+                \\         --hmx-q4 | --hmx-q8 (approximate W8A8 for matching text weights, >= {d} tokens)
+                \\           set DSP_LIBRARY_PATH to the directory containing libhome_hmx_probe.so
+                \\           e.g. --hmx-q4 --long-prefill 512; short prompts and decode remain on CPU
+                \\           hmx_prepack_ns is per text model, summed across model loads in JSON
                 \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
                 \\         --gpu-software permits a software ICD when no GPU is visible
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
@@ -210,27 +230,30 @@ const Bench = struct {
                 \\           matmul n=1,8,16; native CPU Batch n=9,16 plus 2048x2048x1
                 \\         --decode-tokens N (32, 1..{d}) after 9 tokens: lfm3_text_decode_loop (fixed IDs)
                 \\           and lfm3_text_decode_loop_greedy (finite check and argmax)
-                \\         --long-prefill N (32, 1..{d}) tokens for lfm3_text_prefill_long
+                \\         --long-prefill P (32, 1..{d}) tokens for lfm3_text_prefill_long
+                \\         --long-decode N (0, 0..{d}, P + N <= {d}) adds lfm3_text_decode_after_prefill
+                \\           (fixed IDs after P tokens; prefill excluded from timing)
                 \\         --audio-seconds-list D1,D2,.. (optional, each 1..7; default none) adds
                 \\           mel_<D>s, lfm3_audio_<D>s, lfm3_text_prefill_audio_<D>s (text model
                 \\           over cached audio rows), and lfm3_speech_output_<D>s (nominal seconds,
                 \\           rounded up to complete 80 ms codec frames; exact samples in metrics)
                 \\For Q8_0 cDSP: set DSP_LIBRARY_PATH to the directory containing libhome_q8_skel.so
                 \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
-            , .{ max_cache_mb, default_cache_mb, text.max_seq - base_tokens.len, text.max_seq });
+            , .{ max_cache_mb, default_cache_mb, engine.kernels.hmx_min_tokens, max_decode_tokens, text.max_seq, max_decode_tokens, text.max_seq });
             if (self.json == null) return self.line("{s}", .{usage});
             try json.write(.{ .schema_version = 1, .help = usage });
             try out.writeByte('\n');
             return std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
         }
         if (self.iterations == 0) return error.InvalidIterations;
-        if (self.decode_tokens == 0 or self.decode_tokens > text.max_seq - base_tokens.len) return error.InvalidDecodeTokens;
+        if (self.decode_tokens == 0 or self.decode_tokens > max_decode_tokens) return error.InvalidDecodeTokens;
         if (self.long_prefill == 0 or self.long_prefill > text.max_seq) return error.InvalidLongPrefill;
+        if (self.long_decode > max_decode_tokens or self.long_decode > text.max_seq - self.long_prefill) return error.InvalidLongDecode;
         if (cache_mb != null and !q8_npu) return error.Q8CacheRequiresQ8Npu;
         if (pre_map and !q8_npu) return error.PreMapRequiresQ8Npu;
         if (q8_threads != null and !q8_npu) return error.Q8ThreadsRequiresQ8Npu;
         if (gpu_options and !gpu) return error.GpuOptionRequiresGpu;
-        if (gpu and q8_npu) return error.ConflictingAccelerators;
+        if ((gpu and q8_npu) or (self.hmx_dtype != null and (gpu or q8_npu))) return error.ConflictingAccelerators;
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
         self.exec.pool = &self.pool;
@@ -248,6 +271,13 @@ const Bench = struct {
             self.exec.q8_backend = &backend;
         }
         errdefer if (self.exec.q8_backend) |q8| q8.close() catch {};
+        var hmx_backend: hmx.Backend = .{};
+        if (self.hmx_dtype != null) {
+            self.current = "HMX open cDSP (check libcdsprpc.so.1 and DSP_LIBRARY_PATH for libhome_hmx_probe.so)";
+            hmx_backend = try hmx.Backend.open(.{});
+            self.exec.hmx_backend = &hmx_backend;
+        }
+        errdefer if (self.exec.hmx_backend) |accelerator| accelerator.close() catch {};
         var gpu_backend: vulkan.Backend = .{};
         if (gpu) {
             self.current = "Vulkan open (check libvulkan.so.1, ICD and render permissions)";
@@ -258,6 +288,8 @@ const Bench = struct {
         const gpu_caps = gpu_backend.capabilities();
         const backend_name: []const u8 = if (gpu_caps) |info|
             (if (info.software) "cpu+vulkan-software" else "cpu+vulkan")
+        else if (self.hmx_dtype) |dtype|
+            (if (dtype == .Q4_0) "cpu+hmx-w8a8-q4" else "cpu+hmx-w8a8-q8")
         else if (q8_npu) "cpu+q8-cdsp" else "cpu";
         const caps = backend.capabilities();
         const q8_effective_threads = backend.effectiveThreads();
@@ -324,6 +356,7 @@ const Bench = struct {
             try self.skip("HOME_LFM3_BACKBONE", &.{
                 "lfm3_text_prefill", "lfm3_text_decode", "lfm3_text_decode_loop", "lfm3_text_decode_loop_greedy", "lfm3_text_prefill_long",
             });
+            if (self.long_decode != 0) try self.skipOne("HOME_LFM3_BACKBONE", long_decode_stage);
             for (self.audio_seconds[0..self.audio_count]) |d| {
                 var stage_buffer: [48]u8 = undefined;
                 const stage = try std.fmt.bufPrint(&stage_buffer, "lfm3_text_prefill_audio_{d}s", .{d});
@@ -417,11 +450,18 @@ const Bench = struct {
             self.exec.q8_backend = null;
             try q8.close();
         }
+        if (self.exec.hmx_backend) |accelerator| {
+            self.current = "hmx_close";
+            self.exec.hmx_backend = null;
+            try accelerator.close();
+        }
         if (self.json != null) {
             self.current = "json";
             try json.endArray();
             try writeFields(&json, .{
                 .models = self.models,
+                .hmx_prepack_ns = self.hmx_prepack_ns,
+                .long_prefill_top_token = self.long_prefill_top_token,
                 .summary = .{ .measured = self.measured, .skipped = self.skipped, .statistic = "median" },
             });
             try json.endObject();
@@ -459,6 +499,18 @@ const Bench = struct {
     fn elapsed(self: *const Bench, begin: std.Io.Timestamp) !u64 {
         const ns = begin.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
         return std.math.cast(u64, ns) orelse error.InvalidClock;
+    }
+
+    fn prepackHmx(self: *Bench, model: *text.Model, tokens: usize) !void {
+        const dtype = self.hmx_dtype orelse return;
+        self.current = "hmx_prepack";
+        if (model.layers[0].up.dtype != dtype) return error.HmxWeightTypeMismatch;
+        if (tokens < engine.kernels.hmx_min_tokens) return;
+        const begin = self.start("hmx_prepack");
+        try model.enableHmxW8(allocator);
+        const ns = try self.elapsed(begin);
+        self.hmx_prepack_ns = (self.hmx_prepack_ns orelse 0) + ns;
+        if (self.json == null) try self.line("hmx_prepack_ns={d}", .{ns});
     }
 
     fn load(self: *Bench, comptime T: type, comptime stage: ModelStage, path: []const u8) !T {
@@ -588,8 +640,9 @@ fn greedyToken(logits: []const f32) !u32 {
     return @intCast(best);
 }
 
-fn benchText(b: *Bench, model: *const text.Model) !void {
-    const capacity = @max(base_tokens.len + b.decode_tokens, b.long_prefill);
+fn benchText(b: *Bench, model: *text.Model) !void {
+    try b.prepackHmx(model, b.long_prefill);
+    const capacity = @max(base_tokens.len + b.decode_tokens, b.long_prefill + b.long_decode);
     var session = try text.Session.init(allocator, model, capacity);
     defer session.deinit();
     session.exec = b.exec;
@@ -637,14 +690,30 @@ fn benchText(b: *Bench, model: *const text.Model) !void {
     }
 
     const long_tokens = tokens[0..b.long_prefill];
-    for (b.times) |*ns| {
+    // Pair each long prefill with its optional decode, just like the short
+    // prompt above. Reuse the two sample buffers and keep setup off the decode clock.
+    for (b.times, decode_times) |*prefill_ns, *decode_ns| {
         session.reset();
         const begin = b.start("lfm3_text_prefill_long");
         try session.prefill(long_tokens, logits);
-        ns.* = try b.elapsed(begin);
-        _ = try greedyToken(logits);
+        prefill_ns.* = try b.elapsed(begin);
+        b.long_prefill_top_token = try greedyToken(logits);
+        if (b.long_decode != 0) {
+            const decode_start = b.start(long_decode_stage);
+            for (0..b.long_decode) |step| {
+                const position = long_tokens.len + step;
+                try session.forwardToken(tokens[position], position, logits);
+            }
+            decode_ns.* = try b.elapsed(decode_start);
+            try checkFinite(logits);
+        }
     }
     try b.report("lfm3_text_prefill_long", b.times, .lfm3_text, .{ .tokens = long_tokens.len });
+    if (b.long_decode != 0) try b.report(long_decode_stage, decode_times, .lfm3_text, .{
+        .tokens = b.long_decode,
+        .context_tokens = long_tokens.len,
+        .prefill_tokens = long_tokens.len,
+    });
 }
 
 const AudioShape = struct {
@@ -761,12 +830,13 @@ fn benchAudioSweep(b: *Bench, model: *const audio.Model, tables: *const mel.Tabl
 // Combined prefill reads the projected rows cached by the audio-duration
 // sweep, so the text model is loaded only after those timings and the audio
 // model has been released.
-fn benchCombinedAudio(b: *Bench, model: *const text.Model, outputs: *const [7]?[]f32) !void {
+fn benchCombinedAudio(b: *Bench, model: *text.Model, outputs: *const [7]?[]f32) !void {
     var max_positions: usize = 0;
     for (b.audio_seconds[0..b.audio_count]) |seconds| {
         max_positions = @max(max_positions, audioShape(seconds).positions);
     }
     const capacity = audio_prefix.len + max_positions + audio_suffix.len;
+    try b.prepackHmx(model, capacity);
     var session = try text.Session.init(allocator, model, capacity);
     defer session.deinit();
     session.exec = b.exec;

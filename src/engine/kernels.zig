@@ -1,4 +1,4 @@
-//! Allocation-free CPU products and opt-in Vulkan / Q8 cDSP dispatch.
+//! Allocation-free CPU products and opt-in Vulkan / cDSP dispatch.
 //! All matrices are row-major.
 //! Products use weights[m,k] (one row per output feature), input[k,n]
 //! (one column per example) and output[m,n]. A matvec is the n=1 case.
@@ -17,8 +17,10 @@ const Q6 = quant.Layout(.Q6_K);
 const Q8 = quant.Layout(.Q8_0);
 
 pub const hexagon = @import("hexagon/fastrpc.zig");
+pub const hmx = @import("hexagon/hmx.zig");
+const hmx_prefill = @import("hmx_prefill.zig");
 pub const vulkan = @import("vulkan/backend.zig");
-pub const Error = workers.RunError || hexagon.Error || vulkan.Error;
+pub const Error = workers.RunError || hexagon.Error || hmx.Error || vulkan.Error;
 pub const Shape = hexagon.Shape;
 
 pub const Q8Fallback = union(enum) {
@@ -40,12 +42,22 @@ pub const Execution = struct {
     /// Cached weights must stay immutable until clearWeights() or close().
     q8_backend: ?*hexagon.Backend = null,
     q8_fallback: Q8Fallback = .fail,
+    /// Approximate W8A8 for explicitly prepacked long model projections only.
+    hmx_backend: ?*hmx.Backend = null,
     gpu_backend: ?*vulkan.Backend = null,
     gpu_fallback: GpuFallback = .fail,
     /// Only graph projections may quantize the activations. Public matvec,
     /// matmul and dot always use f32 activations on CPU.
     model_precision: enum { native, strict } = .native,
 };
+
+/// Amortize RPC and weight staging over at least two 64-token HMX tiles.
+pub const hmx_min_tokens: usize = 128;
+
+fn hmxEligible(exec: Execution, n: usize, dtype: DataType) bool {
+    return exec.model_precision == .native and n >= hmx_min_tokens and exec.hmx_backend != null and
+        (dtype == .Q4_0 or dtype == .Q8_0);
+}
 
 // Bound work between cancellation checks; keep SIMD row groups intact.
 pub const parallel_min_macs = 32 * 1024;
@@ -544,7 +556,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                     .pairs = packed_pairs,
                     .tail = packed_tail,
                 };
-            } else if (n > 1) {
+            } else if (n > 1 and !hmxEligible(exec, n, dtype)) {
                 self.work = .{ .dense = undefined };
                 transpose(input, self.work.dense.rhs[0..input.len], n, k);
             }
@@ -574,7 +586,33 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 try quant.disjoint(output, std.mem.sliceAsBytes(self.input));
                 try quant.disjoint(output, weights);
                 try quant.disjoint(output, std.mem.asBytes(self.batch));
+                const MatrixType = switch (@typeInfo(@TypeOf(matrix))) {
+                    .pointer => |ptr| ptr.child,
+                    else => @TypeOf(matrix),
+                };
+                const panels: ?[]const u8 = if (@hasField(MatrixType, "prefill_blocks")) matrix.prefill_blocks else null;
+                if (panels) |bytes| {
+                    if (self.dtype != .Q4_0 and self.dtype != .Q8_0) return error.InvalidShape;
+                    try quant.disjoint(output, bytes);
+                }
                 const shape: Shape = .{ .m = m, .k = self.k, .n = self.n };
+                const hmx_w8: ?[]const u8 = if (@hasField(MatrixType, "hmx_w8")) matrix.hmx_w8 else null;
+                if (hmx_w8) |bytes| try quant.disjoint(output, bytes);
+                if (hmxEligible(self.exec, self.n, self.dtype)) {
+                    if (hmx_w8) |bytes| {
+                        const stride = try hmx_prefill.rowBytes(self.dtype, self.k);
+                        if (weights.len != try std.math.mul(usize, m, stride) or
+                            bytes.len != try hmx_prefill.byteLen(self.dtype, self.k, weights.len)) return error.InvalidShape;
+                        if (self.exec.cancel) |cancel| try cancel.check();
+                        try self.exec.hmx_backend.?.matmulW8(self.dtype, bytes, self.input, output, shape);
+                        if (self.exec.cancel) |cancel| try cancel.check();
+                        return;
+                    }
+                    // A binding can fan out to unpacked matrices too. Delay the
+                    // dense transpose until such a projection actually needs it.
+                    self.batch.work = .{ .dense = undefined };
+                    transpose(self.input, self.batch.work.dense.rhs[0..self.input.len], self.n, self.k);
+                }
                 if (self.dtype == .Q8_0 and self.exec.q8_backend != null and self.exec.q8_fallback == .cpu)
                     self.exec.q8_fallback.cpu.* = null;
                 if (self.native_input) |native| {
@@ -603,7 +641,17 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                         .tail = input.tail,
                         .pairs = input.pairs,
                     };
-                    try schedule(self.exec, m, job.grainSize(), &job, input.kernel);
+                    // The panel kernel consumes exactly the existing quartets
+                    // and tail. Keep the original dtype for binding, device
+                    // dispatch (including Q8 fallback), and folded Q4 decode.
+                    var kernel = input.kernel;
+                    if (self.n > 1 and panels != null) {
+                        if (panels.?.len != try quant.Prefill.byteLen(self.dtype, self.k, weights.len)) return error.InvalidShape;
+                        job.stride = try Q8.rowBytes(self.k);
+                        job.lhs = panels.?;
+                        kernel = PackedJob.panelTile(max_tokens, self.n);
+                    }
+                    try schedule(self.exec, m, job.grainSize(), &job, kernel);
                     if (job.invalid.load(.monotonic)) return error.NonFinite;
                     return;
                 }
@@ -623,6 +671,54 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             }
         };
     };
+}
+
+test "HMX long bindings validate packed and original shapes, preserve CPU-only fanout and fail closed" {
+    const n = hmx_min_tokens;
+    var batch: Batch(n, 32) = undefined;
+    var backend: hmx.Backend = .{};
+    var cancel: workers.CancelToken = .{};
+    const input: [n * 32]f32 = @splat(1);
+    var output: [n]f32 = undefined;
+    var data: [34]u8 = @splat(1);
+    std.mem.writeInt(u16, data[0..2], 0x3c00, .little);
+    var bytes: [1280]u8 align(4) = undefined;
+    try hmx_prefill.pack(.Q8_0, 32, &data, &bytes);
+    var matrix: struct { dtype: DataType, data: []const u8, hmx_w8: ?[]const u8 = null } = .{ .dtype = .Q8_0, .data = &data };
+    const exec: Execution = .{ .hmx_backend = &backend, .cancel = &cancel };
+    const x = try batch.bind(exec, n, .Q8_0, &input);
+    try x.project(matrix, &output);
+    try std.testing.expect(std.mem.allEqual(f32, &output, 32));
+    matrix.hmx_w8 = bytes[1..];
+    try std.testing.expectError(error.InvalidShape, x.project(matrix, &output));
+    matrix.hmx_w8 = &bytes;
+    var wrong_rows: [2 * n]f32 = undefined;
+    try std.testing.expectError(error.InvalidShape, x.project(matrix, &wrong_rows));
+    try std.testing.expectError(error.AliasedOutput, x.project(matrix, @ptrCast(bytes[0 .. n * 4])));
+    try std.testing.expectError(error.Unavailable, x.project(matrix, &output));
+    try batch.project(exec, n - 1, matrix, input[0 .. (n - 1) * 32], output[0 .. n - 1]);
+    try std.testing.expect(std.mem.allEqual(f32, output[0 .. n - 1], 32));
+    const next = try batch.bind(exec, n, .Q8_0, &input);
+    cancel.cancel();
+    try std.testing.expectError(error.Cancelled, next.project(matrix, &output));
+}
+
+test "HMX packed long projections honor strict CPU precision with an unavailable backend" {
+    const n = hmx_min_tokens;
+    var batch: Batch(n, 32) = undefined;
+    var backend: hmx.Backend = .{};
+    var data: [18]u8 = @splat(0x99);
+    std.mem.writeInt(u16, data[0..2], 0x3c00, .little);
+    var bytes: [1280]u8 = undefined;
+    try hmx_prefill.pack(.Q4_0, 32, &data, &bytes);
+    const matrix = .{ .dtype = DataType.Q4_0, .data = &data, .hmx_w8 = &bytes };
+    var input: [n * 32]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 29)) / 32;
+    var expected: [n]f32 = undefined;
+    var output: [n]f32 = undefined;
+    try batch.project(.{ .model_precision = .strict }, n, matrix, &input, &expected);
+    try batch.project(.{ .model_precision = .strict, .hmx_backend = &backend }, n, matrix, &input, &output);
+    try std.testing.expectEqualSlices(f32, &expected, &output);
 }
 
 test "model Q8 activation products recover signed integer rows across packed token quartets" {
@@ -782,6 +878,49 @@ const PackedJob = struct {
         unreachable;
     }
 
+    fn panelTile(comptime max_tokens: usize, n: usize) workers.Kernel {
+        const limit: usize = @min(max_tokens, hexagon.native_max_tokens);
+        inline for (1..limit + 1) |tokens| {
+            if (tokens > 1 and n == tokens) return struct {
+                fn compute(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+                    // Both full-panel stores and four checked scalar lanes
+                    // are unrolled for each of up to sixteen tokens.
+                    @setEvalBranchQuota(4_000);
+                    const self: *PackedJob = @ptrCast(@alignCast(raw));
+                    if (self.invalid.load(.monotonic)) return;
+                    // grainSize returns either the whole matrix or a multiple
+                    // of four. Only the very last panel can have padded rows.
+                    const nr = quant.Prefill.rows;
+                    std.debug.assert(begin % nr == 0);
+                    var row = begin;
+                    while (row < end) : (row += nr) {
+                        const panel = self.lhs[row * self.stride ..][0 .. nr * self.stride];
+                        const full = tokens == quant.Prefill.full_tokens;
+                        const step = if (full) quant.Prefill.full_tokens else quant.Prefill.tokens;
+                        inline for (0..(tokens + step - 1) / step) |tile_index| {
+                            const first = tile_index * step;
+                            const sums = if (full)
+                                quant.Prefill.dotFullUnchecked(panel, self.groups)
+                            else
+                                quant.Prefill.dot(tokens, first, panel, self.groups, self.tail);
+                            inline for (sums, 0..) |values, t| {
+                                const offset = (first + t) * self.shape.m + row;
+                                if (end - row >= nr) {
+                                    self.store(nr, offset, values);
+                                } else {
+                                    inline for (0..nr) |r| {
+                                        if (r < end - row) self.store(1, offset + r, .{values[r]});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }.compute;
+        }
+        unreachable;
+    }
+
     fn kernel(comptime dtype: DataType, comptime tokens: usize) workers.Kernel {
         // Q4 needs room for nibble unpacking alongside the ninth token.
         // Q8 still benefits from four rows across two quartets and a tail.
@@ -877,9 +1016,53 @@ test "native projections preserve block rounding across odd K, row and token tai
             try batch.project(.{}, count, matrix, input[0 .. count * k], output[0 .. count * m]);
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0 .. count * m]), std.mem.sliceAsBytes(output[0 .. count * m]));
         }
+        {
+            var panels: [8 * blocks * q8_block_bytes]u8 = undefined;
+            try quant.Prefill.pack(dtype, k, weights, &panels);
+            const cached = .{ .dtype = dtype, .data = weights, .prefill_blocks = &panels };
+            // A Q8-only backend must not see the expanded Q4 representation.
+            var backend: hexagon.Backend = .{};
+            const exec: Execution = if (dtype == .Q4_0) .{ .q8_backend = &backend } else .{};
+            for (1..n + 1) |count| {
+                try batch.project(exec, count, cached, input[0 .. count * k], output[0 .. count * m]);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0 .. count * m]), std.mem.sliceAsBytes(output[0 .. count * m]));
+            }
+        }
         std.mem.writeInt(u16, weights[weights.len - bytes ..][0..2], 0x7c00, .little);
         try std.testing.expectError(error.NonFinite, batch.project(.{}, 1, matrix, input[0..k], output[0..m]));
         try std.testing.expectError(error.NonFinite, batch.project(.{}, 9, matrix, input[0 .. 9 * k], output[0 .. 9 * m]));
+    }
+}
+
+test "Q4 cache is disjoint from output and only selected for packed CPU prefill" {
+    var batch: Batch(2, 32) = undefined;
+    const input: [64]f32 = @splat(1);
+    var output: [2]f32 = undefined;
+    var weights: [q4_block_bytes]u8 = @splat(0);
+    weights[1] = 0x3c;
+    var panels: [4 * q8_block_bytes]u8 align(4) = undefined;
+    try quant.Prefill.pack(.Q4_0, 32, &weights, &panels);
+    const cached = .{ .dtype = DataType.Q4_0, .data = &weights, .prefill_blocks = &panels };
+    const alias = std.mem.bytesAsSlice(f32, panels[0..8]);
+    try std.testing.expectError(error.AliasedOutput, batch.project(.{}, 2, cached, &input, alias));
+
+    // Poison only the expanded scale to distinguish the two layouts.
+    panels[1] = 0x7c;
+    try batch.project(.{}, 1, cached, input[0..32], output[0..1]);
+    try batch.project(.{ .model_precision = .strict }, 2, cached, &input, &output);
+    try std.testing.expectEqualSlices(f32, &.{ -256, -256 }, &output);
+    var gpu: vulkan.Backend = .{};
+    var reason: ?vulkan.Error = null;
+    try batch.project(.{ .gpu_backend = &gpu, .gpu_fallback = .{ .cpu = &reason } }, 2, cached, &input, &output);
+    try std.testing.expectEqual(error.Unavailable, reason.?);
+    try std.testing.expectEqualSlices(f32, &.{ -256, -256 }, &output);
+    if (quant.has_dotprod) {
+        try std.testing.expectError(error.NonFinite, batch.project(.{}, 2, cached, &input, &output));
+        const short = .{ .dtype = DataType.Q4_0, .data = &weights, .prefill_blocks = panels[1..] };
+        try std.testing.expectError(error.InvalidShape, batch.project(.{}, 2, short, &input, &output));
+    } else {
+        try batch.project(.{}, 2, cached, &input, &output);
+        try std.testing.expectEqualSlices(f32, &.{ -256, -256 }, &output);
     }
 }
 

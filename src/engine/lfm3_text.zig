@@ -1,5 +1,6 @@
 //! Causal LFM3-Omni text graph over read-only GGUF weights. A Model owns the
-//! mapping; a Session borrows it and owns one sequence, its caches and scratch.
+//! mapping and any prefill layouts; a Session borrows it and owns one
+//! sequence, its caches and scratch.
 const std = @import("std");
 const omni = @import("lfm3_omni_config.zig");
 const spec = omni.graph.text;
@@ -8,7 +9,9 @@ const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
 const ops = @import("ops.zig");
-const disjoint = @import("quant.zig").disjoint;
+const quant = @import("quant.zig");
+const hmx_prefill = @import("hmx_prefill.zig");
+const disjoint = quant.disjoint;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -160,6 +163,11 @@ test "LFM3 pinned backbone embedding prefill matches tokens, preserves rejected 
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(session.scratch.hidden[(tile_size - 1) * width ..], logits));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(model.output_norm, logits));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(audio, session.storage[0..vocab_size]));
+    if (model.prefill) |cache| {
+        const alias = floats(cache.storage[0 .. vocab_size * @sizeOf(f32)]);
+        try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(alias[0..width], logits));
+        try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(audio, @constCast(alias)));
+    }
     // The entire batch must be checked before its first row updates the caches.
     for ([_]f32{ std.math.nan(f32), std.math.inf(f32) }) |bad| {
         embeddings[embeddings.len - 1] = bad;
@@ -263,6 +271,65 @@ test "LFM3 pinned backbone audio span prefill matches three calls and rejects th
     try testing.expect(std.mem.allEqual(f32, logits, 0));
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(0, counter.deallocations);
+}
+
+test "LFM3 HMX panels avoid a short final projection across split boundaries" {
+    for ([_]struct { count: usize, lengths: []const usize }{
+        .{ .count = 128, .lengths = &.{128} },
+        .{ .count = 129, .lengths = &.{129} },
+        .{ .count = 512, .lengths = &.{512} },
+        .{ .count = 513, .lengths = &.{ 384, 129 } },
+        .{ .count = 639, .lengths = &.{ 384, 255 } },
+        .{ .count = 640, .lengths = &.{ 512, 128 } },
+        .{ .count = 1024, .lengths = &.{ 512, 512 } },
+        .{ .count = 1025, .lengths = &.{ 512, 384, 129 } },
+        .{ .count = 1664, .lengths = &.{ 512, 512, 512, 128 } },
+    }) |case| {
+        var remaining = case.count;
+        for (case.lengths) |expected| {
+            const n = panelLength(panel_size, remaining);
+            try testing.expectEqual(expected, n);
+            try testing.expect(n >= kernels.hmx_min_tokens);
+            remaining -= n;
+        }
+        try testing.expectEqual(0, remaining);
+    }
+    try testing.expectEqual(tile_size, panelLength(tile_size, tile_size + 1));
+    try testing.expectEqual(1, panelLength(tile_size, 1));
+}
+
+test "LFM3 HMX panel rejects aliases and wipes the turn on an unavailable backend" {
+    if (testing.environ.getPosix("HOME_TEST_HMX_ENGINE") == null) return error.SkipZigTest;
+    const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var model = try Model.init(allocator, testing.io, path, .{});
+    defer model.deinit();
+    try model.enableHmxW8(allocator);
+    var session = try Session.init(allocator, &model, panel_size);
+    defer session.deinit();
+    var backend: kernels.hmx.Backend = .{};
+    session.exec.hmx_backend = &backend;
+    const logits = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(logits);
+    const tokens: [panel_size]u32 = @splat(124894);
+    try testing.expect(session.panel != null);
+    const panel = session.panel.?;
+    @memset(std.mem.asBytes(panel), 0xaa);
+    session.reset();
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(panel), 0));
+
+    try session.prefill(tokens[0..1], logits);
+    try testing.expectError(error.AliasedOutput, session.prefill(tokens[1..], panel.hidden[0..vocab_size]));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(panel.hidden[0..width], logits));
+    const cached = floats(model.hmx.?.storage[0 .. width * @sizeOf(f32)]);
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(cached, logits));
+    try testing.expectEqual(1, session.next_position);
+    try testing.expectError(error.Unavailable, session.prefill(tokens[1..], logits));
+    try testing.expectEqual(0, session.next_position);
+    try testing.expect(std.mem.allEqual(f32, session.storage, 0));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.scratch), 0));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(panel), 0));
+    try testing.expect(std.mem.allEqual(f32, logits, 0));
 }
 
 test "LFM3 full attention uses split halves, full frequency spacing and a masked tail" {
@@ -507,6 +574,9 @@ fn floats(bytes: []const u8) []const f32 {
 const Matrix = struct {
     dtype: tensor.DataType,
     data: []const u8,
+    columns: usize,
+    prefill_blocks: ?[]const u8 = null,
+    hmx_w8: ?[]const u8 = null,
 
     // Only the selected row of the tied vocabulary matrix is decoded.
     fn embed(self: Matrix, id: u32, output: *[width]f32) Error!void {
@@ -574,7 +644,7 @@ const Loader = struct {
 
     fn matrix(self: *Loader, comptime recipe: omni.Tensor) Error!Matrix {
         const view = try self.weight(recipe);
-        return .{ .dtype = view.dtype, .data = view.data };
+        return .{ .dtype = view.dtype, .data = view.data, .columns = @intCast(recipe.dims[0]) };
     }
 
     fn fixed(self: *Loader, comptime recipe: omni.Tensor) Error![]const f32 {
@@ -615,6 +685,48 @@ const Loader = struct {
     }
 };
 
+// One immutable allocation shared by all sessions. Only validated block
+// projections participate: never expand the tied vocabulary or fixed tensors.
+const PrefillCache = ProjectionCache(quant.Prefill, "prefill_blocks", 64);
+const HmxCache = ProjectionCache(hmx_prefill, "hmx_w8", 128);
+
+fn ProjectionCache(comptime Layout: type, comptime field: []const u8, comptime alignment: usize) type {
+    return struct {
+        allocator: Allocator,
+        storage: []align(alignment) const u8,
+
+        fn init(allocator: Allocator, layers: *[block_count]Layer) Error!@This() {
+            var buffer: [5 * spec.conv_count + 8 * spec.attention_count]*Matrix = undefined;
+            var matrices: std.ArrayList(*Matrix) = .initBuffer(&buffer);
+            for (layers) |*layer| {
+                matrices.appendSliceAssumeCapacity(&.{ &layer.gate, &layer.up, &layer.down });
+                switch (layer.op) {
+                    .conv => |*c| matrices.appendSliceAssumeCapacity(&.{ &c.input, &c.output }),
+                    .attention => |*a| matrices.appendSliceAssumeCapacity(&.{ &a.q, &a.k, &a.v, &a.gate, &a.output }),
+                }
+            }
+            var total: usize = 0;
+            for (matrices.items) |matrix| {
+                if (Layout == hmx_prefill and matrix.dtype != buffer[0].dtype) return error.TensorMismatch;
+                total = try std.math.add(usize, total, try Layout.byteLen(matrix.dtype, matrix.columns, matrix.data.len));
+            }
+            const storage = try allocator.alignedAlloc(u8, .fromByteUnits(alignment), total);
+            errdefer {
+                for (matrices.items) |matrix| @field(matrix, field) = null;
+                allocator.free(storage);
+            }
+            var remaining: []u8 = storage;
+            for (matrices.items) |matrix| {
+                const len = try Layout.byteLen(matrix.dtype, matrix.columns, matrix.data.len);
+                try Layout.pack(matrix.dtype, matrix.columns, matrix.data, remaining[0..len]);
+                @field(matrix, field) = remaining[0..len];
+                remaining = remaining[len..];
+            }
+            return .{ .allocator = allocator, .storage = storage };
+        }
+    };
+}
+
 pub const Model = struct {
     file: gguf.Model,
     config: Config,
@@ -623,6 +735,8 @@ pub const Model = struct {
     layers: [block_count]Layer,
     full_schedule: FullSchedule,
     sliding_schedule: SlidingSchedule,
+    prefill: ?PrefillCache = null,
+    hmx: ?HmxCache = null,
 
     /// Supply the immutable release's size and digest through options for
     /// activation. Graph checks alone do not authenticate model bytes.
@@ -655,10 +769,23 @@ pub const Model = struct {
             .embedding_length = width,
             .embedding_dtype = model.token_embd.dtype,
         };
+        model.prefill = if (quant.has_dotprod and (loader.dtype == .Q4_0 or loader.dtype == .Q8_0))
+            try PrefillCache.init(allocator, &model.layers)
+        else
+            null;
+        model.hmx = null;
         return model;
     }
 
+    /// Opt in before creating sessions. The original weights and CPU cache
+    /// remain available for short prompts, decode and the tied vocabulary.
+    pub fn enableHmxW8(self: *Model, allocator: Allocator) Error!void {
+        if (self.hmx == null) self.hmx = try HmxCache.init(allocator, &self.layers);
+    }
+
     pub fn deinit(self: *Model) void {
+        if (self.hmx) |cache| cache.allocator.free(cache.storage);
+        if (self.prefill) |cache| cache.allocator.free(cache.storage);
         self.file.deinit();
         self.* = undefined;
     }
@@ -669,12 +796,26 @@ const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
 // Bound scratch independently of context length. The tile spans ordinary
 // short prompts; longer turns carry exactly the same KV and bx state across it.
 const tile_size = 16;
-const Scratch = struct {
-    hidden: [tile_size * width]f32,
-    full: [tile_size * pairs]ops.Rope.Phase,
-    sliding: [tile_size * pairs]ops.Rope.Phase,
-    graph: kernels.CausalBatch(spec, tile_size, ffn_width, max_seq),
-};
+// Eight native 64-token tiles amortize staging with bounded session scratch
+// (~69 MiB), independent of the prompt length and only for opted-in models.
+const panel_size = 512;
+
+fn panelLength(capacity: usize, remaining: usize) usize {
+    // Keep a full HMX-eligible final panel rather than forcing a short
+    // remainder into the dense CPU path of the large scratch.
+    if (capacity == panel_size and remaining > capacity and remaining - capacity < kernels.hmx_min_tokens)
+        return capacity - kernels.hmx_min_tokens;
+    return @min(capacity, remaining);
+}
+
+fn Scratch(comptime capacity: usize) type {
+    return struct {
+        hidden: [capacity * width]f32,
+        full: [capacity * pairs]ops.Rope.Phase,
+        sliding: [capacity * pairs]ops.Rope.Phase,
+        graph: kernels.CausalBatch(spec, capacity, ffn_width, max_seq),
+    };
+}
 
 pub const Session = struct {
     model: *const Model,
@@ -685,7 +826,8 @@ pub const Session = struct {
     exec: kernels.Execution = .{},
     storage: []f32,
     states: [block_count]State = undefined,
-    scratch: *Scratch,
+    scratch: *Scratch(tile_size),
+    panel: ?*Scratch(panel_size) = null,
 
     /// Keep model at a stable address until deinit. All state sizes are bounded
     /// by the fixed graph and the 32K local turn cap before allocating.
@@ -695,7 +837,7 @@ pub const Session = struct {
         for (&model.layers) |*layer| count += layer.stateLen(capacity);
         const storage = try allocator.alloc(f32, count);
         errdefer allocator.free(storage);
-        const scratch = try allocator.create(Scratch);
+        const scratch = try allocator.create(Scratch(tile_size));
         errdefer allocator.destroy(scratch);
         var session: Session = .{
             .model = model,
@@ -714,11 +856,14 @@ pub const Session = struct {
                 .attention => .{ .attention = try ops.KVCache.init(kv_heads, head_dim, data[0 .. len / 2], data[len / 2 ..]) },
             };
         }
+        if (model.hmx != null and capacity >= kernels.hmx_min_tokens)
+            session.panel = try allocator.create(Scratch(panel_size));
         return session;
     }
 
     pub fn deinit(self: *Session) void {
         self.reset();
+        if (self.panel) |panel| self.allocator.destroy(panel);
         self.allocator.destroy(self.scratch);
         self.allocator.free(self.storage);
         self.* = undefined;
@@ -730,6 +875,7 @@ pub const Session = struct {
             .attention => |*cache| cache.reset(),
         };
         std.crypto.secureZero(u8, std.mem.asBytes(self.scratch));
+        if (self.panel) |panel| std.crypto.secureZero(u8, std.mem.asBytes(panel));
         self.next_position = 0;
     }
 
@@ -742,7 +888,7 @@ pub const Session = struct {
         if (self.exec.cancel) |cancel| try cancel.check();
         const hidden = self.scratch.hidden[0..width];
         try self.model.token_embd.embed(token_id, hidden);
-        try self.runTile(hidden);
+        try self.runTile(self.scratch, hidden);
         try self.projectLast(hidden, logits_out);
     }
 
@@ -792,14 +938,22 @@ pub const Session = struct {
         }
 
         errdefer self.abortPrefill(logits_out);
+        if (self.exec.model_precision == .native and self.exec.hmx_backend != null and count >= kernels.hmx_min_tokens) {
+            if (self.panel) |panel| return self.prefillTiles(panel, count, prefix, embeddings, suffix, logits_out);
+        }
+        return self.prefillTiles(self.scratch, count, prefix, embeddings, suffix, logits_out);
+    }
+
+    fn prefillTiles(self: *Session, scratch: anytype, count: usize, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
+        const capacity = scratch.hidden.len / width;
         var before = prefix;
         var media = embeddings;
         var after = suffix;
         var remaining = count;
         while (remaining != 0) {
             if (self.exec.cancel) |cancel| try cancel.check();
-            const n: usize = @min(tile_size, remaining);
-            const hidden = self.scratch.hidden[0 .. n * width];
+            const n = panelLength(capacity, remaining);
+            const hidden = scratch.hidden[0 .. n * width];
             // Split once per tile. Consecutive audio rows are one bulk copy.
             const p = @min(n, before.len);
             const m = @min((n - p) * width, media.len);
@@ -810,7 +964,7 @@ pub const Session = struct {
             before = before[p..];
             media = media[m..];
             after = after[s..];
-            try self.runTile(hidden);
+            try self.runTile(scratch, hidden);
             remaining -= n;
             if (remaining == 0) try self.projectLast(hidden, logits_out);
         }
@@ -830,8 +984,11 @@ pub const Session = struct {
         try disjoint(buffer, std.mem.asBytes(self));
         try disjoint(buffer, std.mem.sliceAsBytes(self.storage));
         try disjoint(buffer, std.mem.asBytes(self.scratch));
+        if (self.panel) |panel| try disjoint(buffer, std.mem.asBytes(panel));
         try disjoint(buffer, std.mem.asBytes(self.model));
         try disjoint(buffer, self.model.file.mapping);
+        if (self.model.prefill) |cache| try disjoint(buffer, cache.storage);
+        if (self.model.hmx) |cache| try disjoint(buffer, cache.storage);
     }
 
     fn abortPrefill(self: *Session, logits_out: []f32) void {
@@ -839,8 +996,7 @@ pub const Session = struct {
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(logits_out));
     }
 
-    fn runTile(self: *Session, hidden: []f32) Error!void {
-        const s = self.scratch;
+    fn runTile(self: *Session, s: anytype, hidden: []f32) Error!void {
         const n = hidden.len / width;
         const full = try self.model.full_schedule.precompute(self.next_position, s.full[0 .. n * pairs]);
         const sliding = try self.model.sliding_schedule.precompute(self.next_position, s.sliding[0 .. n * pairs]);

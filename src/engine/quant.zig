@@ -17,10 +17,38 @@ const simd_width = switch (cpu.arch) {
 pub const Error = error{ InvalidShape, Overflow, AliasedOutput, NonFinite };
 
 pub fn disjoint(output: []f32, input: []const u8) error{AliasedOutput}!void {
+    return disjointBytes(std.mem.sliceAsBytes(output), input);
+}
+
+fn disjointBytes(output: []const u8, input: []const u8) error{AliasedOutput}!void {
     const a = @intFromPtr(output.ptr);
     const b = @intFromPtr(input.ptr);
-    const overlap = if (a <= b) b - a < std.mem.sliceAsBytes(output).len else a - b < input.len;
+    const overlap = if (a <= b) b - a < output.len else a - b < input.len;
     if (overlap) return error.AliasedOutput;
+}
+
+pub fn expandedQ4Bytes(len: usize) Error!usize {
+    const bytes = Layout(.Q4_0).block_bytes;
+    if (len == 0 or len % bytes != 0) return error.InvalidShape;
+    return std.math.mul(usize, len / bytes, Layout(.Q8_0).block_bytes);
+}
+
+/// Store exactly the signed codes consumed by Q4 dotBatch in Q8_0 blocks.
+/// Copy the scale bits, including signed zeros and exceptional values; the
+/// product still checks finiteness. Neither span needs any alignment.
+pub fn expandQ4_0(weights: []const u8, output: []u8) Error!void {
+    const Q4 = Layout(.Q4_0);
+    const Q8 = Layout(.Q8_0);
+    if (output.len != try expandedQ4Bytes(weights.len)) return error.InvalidShape;
+    try disjointBytes(output, weights);
+    for (0..weights.len / Q4.block_bytes) |i| {
+        const src = weights[i * Q4.block_bytes ..][0..Q4.block_bytes];
+        const dst = output[i * Q8.block_bytes ..][0..Q8.block_bytes];
+        const codes = Q4.weightCodes(src, false);
+        dst[0..2].* = src[0..2].*;
+        dst[2..18].* = @bitCast(codes[0]);
+        dst[18..34].* = @bitCast(codes[1]);
+    }
 }
 
 const Writer = struct {
@@ -798,28 +826,334 @@ pub const Quartet = struct {
 
     pub fn pack(input: []const f32, stride: usize, count: usize) Error!Quartet {
         var result: Quartet = undefined;
-        var blocks: [4]Activation = undefined;
+        var codes: [4][2]Bytes16 = undefined;
         inline for (0..4) |t| {
-            blocks[t] = if (t < count) try Activation.pack(input[t * stride ..][0..32]) else .{ .codes = @splat(@splat(0)), .d = 0 };
-            result.d[t] = blocks[t].d;
+            const block: Activation = if (t < count) try Activation.pack(input[t * stride ..][0..32]) else .{ .codes = @splat(@splat(0)), .d = 0 };
+            result.d[t] = block.d;
+            codes[t] = block.codes;
         }
+        result.codes = interleaveCodes(codes);
+        return result;
+    }
+
+    // Transpose four independent streams in 4-byte lanes. For activations
+    // the streams are tokens, for the immutable prefill layout they are rows.
+    inline fn interleaveCodes(codes: [4][2]Bytes16) [8]Bytes16 {
+        var result: [8]Bytes16 = undefined;
         inline for (0..2) |half| {
-            const a: Int4 = @bitCast(blocks[0].codes[half]);
-            const b: Int4 = @bitCast(blocks[1].codes[half]);
-            const c: Int4 = @bitCast(blocks[2].codes[half]);
-            const e: Int4 = @bitCast(blocks[3].codes[half]);
+            const a: Int4 = @bitCast(codes[0][half]);
+            const b: Int4 = @bitCast(codes[1][half]);
+            const c: Int4 = @bitCast(codes[2][half]);
+            const e: Int4 = @bitCast(codes[3][half]);
             const ac0 = @shuffle(i32, a, c, Int4{ 0, -1, 1, -2 });
             const ac1 = @shuffle(i32, a, c, Int4{ 2, -3, 3, -4 });
             const be0 = @shuffle(i32, b, e, Int4{ 0, -1, 1, -2 });
             const be1 = @shuffle(i32, b, e, Int4{ 2, -3, 3, -4 });
-            result.codes[half * 4] = @bitCast(@shuffle(i32, ac0, be0, Int4{ 0, -1, 1, -2 }));
-            result.codes[half * 4 + 1] = @bitCast(@shuffle(i32, ac0, be0, Int4{ 2, -3, 3, -4 }));
-            result.codes[half * 4 + 2] = @bitCast(@shuffle(i32, ac1, be1, Int4{ 0, -1, 1, -2 }));
-            result.codes[half * 4 + 3] = @bitCast(@shuffle(i32, ac1, be1, Int4{ 2, -3, 3, -4 }));
+            result[half * 4] = @bitCast(@shuffle(i32, ac0, be0, Int4{ 0, -1, 1, -2 }));
+            result[half * 4 + 1] = @bitCast(@shuffle(i32, ac0, be0, Int4{ 2, -3, 3, -4 }));
+            result[half * 4 + 2] = @bitCast(@shuffle(i32, ac1, be1, Int4{ 0, -1, 1, -2 }));
+            result[half * 4 + 3] = @bitCast(@shuffle(i32, ac1, be1, Int4{ 2, -3, 3, -4 }));
         }
         return result;
     }
 };
+
+/// One four-row panel per CPU prefill stream. First all [K/32][4] f16
+/// scales, then [K/32][8][4 rows][4 codes]. Each code vector is aligned
+/// on the text graph, with no gaps or scale loads in the code stream.
+pub const Prefill = struct {
+    pub const rows = 4;
+    pub const tokens = 8;
+    pub const full_tokens = 16;
+    const scale_bytes = rows * 2;
+    const code_bytes = rows * 32;
+
+    pub fn byteLen(dtype: DataType, k: usize, len: usize) Error!usize {
+        const stride = switch (dtype) {
+            inline .Q4_0, .Q8_0 => |kind| try Layout(kind).rowBytes(k),
+            else => return error.InvalidShape,
+        };
+        if (len == 0 or len % stride != 0) return error.InvalidShape;
+        // The divisor is at least 18, so rounding up cannot wrap.
+        const panels = (len / stride + rows - 1) / rows;
+        return std.math.mul(usize, panels * rows, try Layout(.Q8_0).rowBytes(k));
+    }
+
+    pub fn pack(dtype: DataType, k: usize, weights: []const u8, output: []u8) Error!void {
+        if (output.len != try byteLen(dtype, k, weights.len)) return error.InvalidShape;
+        try disjointBytes(output, weights);
+        switch (dtype) {
+            inline .Q4_0, .Q8_0 => |kind| packChecked(kind, k, weights, output),
+            else => unreachable,
+        }
+    }
+
+    fn packChecked(comptime dtype: DataType, k: usize, weights: []const u8, output: []u8) void {
+        const Q = Layout(dtype);
+        const blocks = k / Q.block_len;
+        const stride = blocks * Q.block_bytes;
+        const m = weights.len / stride;
+        const panel_bytes = blocks * (scale_bytes + code_bytes);
+        for (0..output.len / panel_bytes) |p| {
+            const panel = output[p * panel_bytes ..][0..panel_bytes];
+            const codes = panel[blocks * scale_bytes ..];
+            for (0..blocks) |i| {
+                var vectors: [rows][2]Bytes16 = undefined;
+                inline for (0..rows) |r| {
+                    const row = p * rows + r;
+                    const scale = panel[i * scale_bytes + r * 2 ..][0..2];
+                    if (row < m) {
+                        const src = weights[row * stride + i * Q.block_bytes ..][0..Q.block_bytes];
+                        scale.* = src[0..2].*;
+                        vectors[r] = Q.weightCodes(src, false);
+                    } else {
+                        scale.* = .{ 0, 0 };
+                        vectors[r] = @splat(@splat(0));
+                    }
+                }
+                codes[i * code_bytes ..][0..code_bytes].* = @bitCast(Quartet.interleaveCodes(vectors));
+            }
+        }
+    }
+
+    // Keep an entire four-row panel block in v16..v23 while four successive
+    // quartets update disjoint sums v0..v15. Each SDOT consumes one transposed
+    // weight vector and one activation lane; result lanes are output rows.
+    fn fourDots(comptime w: []const u8, comptime x: []const u8) []const u8 {
+        return "sdot v24.4s, " ++ w ++ ".16b, " ++ x ++ ".4b[0]\n" ++
+            "sdot v25.4s, " ++ w ++ ".16b, " ++ x ++ ".4b[1]\n" ++
+            "sdot v26.4s, " ++ w ++ ".16b, " ++ x ++ ".4b[2]\n" ++
+            "sdot v27.4s, " ++ w ++ ".16b, " ++ x ++ ".4b[3]\n";
+    }
+
+    fn addQuartet(comptime out: [4][]const u8) []const u8 {
+        // v24..v27: four independent dot chains, then converted products.
+        // v28/v29: pairs of activation vectors, then two scale products.
+        // v30: shared row scales. v31: this quartet's activation scales.
+        const start =
+            \\ldp q28, q29, [x9]
+            \\movi v24.4s, #0
+            \\movi v25.4s, #0
+            \\movi v26.4s, #0
+            \\movi v27.4s, #0
+            \\ldr q31, [x9, #128]
+        ;
+        // As in dotBatch, round weight_scale * activation_scale, then
+        // converted_dot * factor, then the running sum. Never contract.
+        const products =
+            \\add x9, x9, #144
+            \\fmul v28.4s, v30.4s, v31.s[0]
+            \\fmul v29.4s, v30.4s, v31.s[1]
+            \\scvtf v24.4s, v24.4s
+            \\scvtf v25.4s, v25.4s
+            \\scvtf v26.4s, v26.4s
+            \\scvtf v27.4s, v27.4s
+            \\fmul v24.4s, v24.4s, v28.4s
+            \\fmul v25.4s, v25.4s, v29.4s
+            \\fmul v28.4s, v30.4s, v31.s[2]
+            \\fmul v29.4s, v30.4s, v31.s[3]
+        ;
+        return start ++ "\n" ++
+            fourDots("v16", "v28") ++ fourDots("v17", "v29") ++
+            "ldp q28, q29, [x9, #32]\n" ++
+            fourDots("v18", "v28") ++ fourDots("v19", "v29") ++
+            "ldp q28, q29, [x9, #64]\n" ++
+            fourDots("v20", "v28") ++ fourDots("v21", "v29") ++
+            "ldp q28, q29, [x9, #96]\n" ++
+            fourDots("v22", "v28") ++ fourDots("v23", "v29") ++
+            products ++ "\n" ++
+            "fadd " ++ out[0] ++ ".4s, " ++ out[0] ++ ".4s, v24.4s\n" ++
+            "fadd " ++ out[1] ++ ".4s, " ++ out[1] ++ ".4s, v25.4s\n" ++
+            "fmul v26.4s, v26.4s, v28.4s\n" ++
+            "fmul v27.4s, v27.4s, v29.4s\n" ++
+            "fadd " ++ out[2] ++ ".4s, " ++ out[2] ++ ".4s, v26.4s\n" ++
+            "fadd " ++ out[3] ++ ".4s, " ++ out[3] ++ ".4s, v27.4s\n";
+    }
+
+    // All 32 NEON registers are live, so own the K loop to avoid spilling
+    // weights or sums. x9 walks quartets, x10 walks code blocks, x11 walks
+    // f16 row scales, x12 counts remaining K blocks including this one.
+    const fullStart =
+        \\mov x9, %[activations]
+        \\mov x10, %[codes]
+        \\mov x11, %[scales]
+        \\mov x12, %[blocks]
+        \\movi v0.4s, #0
+        \\movi v1.4s, #0
+        \\movi v2.4s, #0
+        \\movi v3.4s, #0
+        \\movi v4.4s, #0
+        \\movi v5.4s, #0
+        \\movi v6.4s, #0
+        \\movi v7.4s, #0
+        \\movi v8.4s, #0
+        \\movi v9.4s, #0
+        \\movi v10.4s, #0
+        \\movi v11.4s, #0
+        \\movi v12.4s, #0
+        \\movi v13.4s, #0
+        \\movi v14.4s, #0
+        \\movi v15.4s, #0
+        \\1:
+        \\ldp q16, q17, [x10]
+        \\ldp q18, q19, [x10, #32]
+        \\ldr d30, [x11], #8
+        \\ldp q20, q21, [x10, #64]
+        \\ldp q22, q23, [x10, #96]
+        \\fcvtl v30.4s, v30.4h
+        \\cmp x12, #2
+        \\b.ls 2f
+        \\prfm pldl1strm, [x10, #256]
+        \\prfm pldl1strm, [x10, #320]
+        \\2:
+        \\add x10, x10, #128
+    ;
+    const fullEnd =
+        \\sub x12, x12, #1
+        \\cbnz x12, 1b
+        \\stp q0, q1, [%[out]]
+        \\stp q2, q3, [%[out], #32]
+        \\stp q4, q5, [%[out], #64]
+        \\stp q6, q7, [%[out], #96]
+        \\stp q8, q9, [%[out], #128]
+        \\stp q10, q11, [%[out], #160]
+        \\stp q12, q13, [%[out], #192]
+        \\stp q14, q15, [%[out], #224]
+    ;
+    const fullLoop = fullStart ++ "\n" ++
+        addQuartet(.{ "v0", "v1", "v2", "v3" }) ++
+        addQuartet(.{ "v4", "v5", "v6", "v7" }) ++
+        addQuartet(.{ "v8", "v9", "v10", "v11" }) ++
+        addQuartet(.{ "v12", "v13", "v14", "v15" }) ++ fullEnd;
+
+    /// One validated, nonempty panel and four contiguous quartets per block.
+    /// Write only local sums; the caller checks finiteness and row tails.
+    pub inline fn dotFullUnchecked(panel: []const u8, input: []const Quartet) [full_tokens]Float4 {
+        comptime {
+            std.debug.assert(@sizeOf(Quartet) == 144 and @offsetOf(Quartet, "codes") == 0 and @offsetOf(Quartet, "d") == 128);
+        }
+        const blocks = panel.len / (scale_bytes + code_bytes);
+        std.debug.assert(blocks != 0 and input.len == blocks * 4);
+        var result: [full_tokens]Float4 = undefined;
+        asm volatile (fullLoop
+            :
+            : [activations] "r" (input.ptr),
+              [codes] "r" (panel[blocks * scale_bytes ..].ptr),
+              [scales] "r" (panel.ptr),
+              [blocks] "r" (blocks),
+              [out] "r" (&result),
+            : .{
+              .memory = true,
+              .nzcv = true,
+              .x9 = true,
+              .x10 = true,
+              .x11 = true,
+              .x12 = true,
+              .v0 = true,
+              .v1 = true,
+              .v2 = true,
+              .v3 = true,
+              .v4 = true,
+              .v5 = true,
+              .v6 = true,
+              .v7 = true,
+              .v8 = true,
+              .v9 = true,
+              .v10 = true,
+              .v11 = true,
+              .v12 = true,
+              .v13 = true,
+              .v14 = true,
+              .v15 = true,
+              .v16 = true,
+              .v17 = true,
+              .v18 = true,
+              .v19 = true,
+              .v20 = true,
+              .v21 = true,
+              .v22 = true,
+              .v23 = true,
+              .v24 = true,
+              .v25 = true,
+              .v26 = true,
+              .v27 = true,
+              .v28 = true,
+              .v29 = true,
+              .v30 = true,
+              .v31 = true,
+            });
+        return result;
+    }
+
+    /// Partial tiles use up to eight independent SDOT chains, including
+    /// token-major activation tails. Vector lanes are always output rows.
+    pub inline fn dot(comptime n: usize, comptime first: usize, panel: []const u8, input: []const Quartet, tail: []const Activation) [@min(tokens, n - first)]Float4 {
+        @setFloatMode(.strict);
+        const count: usize = @min(tokens, n - first);
+        const groups: usize = count / 4;
+        const blocks = panel.len / (scale_bytes + code_bytes);
+        const codes = panel[blocks * scale_bytes ..];
+        var sums: [count]Float4 = @splat(@splat(0));
+        for (0..blocks) |i| {
+            const w: *align(1) const [8]Bytes16 = @ptrCast(codes[i * code_bytes ..][0..code_bytes]);
+            const start = i * (n / 4) + first / 4;
+            var dots: [count]Int4 = @splat(@splat(0));
+            inline for (0..8) |j| {
+                const chunk = w[j];
+                inline for (0..groups) |g| {
+                    const x = input[start + g].codes[j];
+                    inline for (0..4) |lane| {
+                        const t = 4 * g + lane;
+                        dots[t] = dotLane(lane, dots[t], chunk, x);
+                    }
+                }
+                inline for (0..count % 4) |t| {
+                    const lane = groups * 4 + t;
+                    dots[lane] = dotLane(j % 4, dots[lane], chunk, tail[t * blocks + i].codes[j / 4]);
+                }
+            }
+            const scales: @Vector(rows, f16) = @bitCast(panel[i * scale_bytes ..][0..scale_bytes].*);
+            const d: Float4 = @floatCast(scales);
+            inline for (0..count) |t| {
+                const dx = if (t < groups * 4) input[start + t / 4].d[t % 4] else tail[(t % 4) * blocks + i].d;
+                const factor = d * @as(Float4, @splat(dx));
+                sums[t] += @as(Float4, @floatFromInt(dots[t])) * factor;
+            }
+        }
+        return sums;
+    }
+};
+
+test "blocked prefill preserves GGUF row scales, signed chunk order and a partial panel" {
+    const k = 64;
+    const m = 5;
+    const Q4 = Layout(.Q4_0);
+    const Q8 = Layout(.Q8_0);
+    var compact: [m * 2 * Q4.block_bytes]u8 = undefined;
+    for (&compact, 0..) |*b, i| b.* = @truncate(13 * i + i / 7);
+    var expanded: [m * 2 * Q8.block_bytes]u8 = undefined;
+    try expandQ4_0(&compact, &expanded);
+    var storage: [1 + 8 * 2 * Q8.block_bytes]u8 align(4) = undefined;
+    const dst = storage[1..];
+    try std.testing.expectError(error.InvalidShape, Prefill.pack(.Q4_0, k, compact[1..], dst));
+    try std.testing.expectError(error.InvalidShape, Prefill.pack(.Q4_0, k, &compact, dst[1..]));
+    try std.testing.expectError(error.AliasedOutput, Prefill.pack(.Q4_0, k, storage[0..compact.len], dst));
+    inline for (.{ DataType.Q4_0, DataType.Q8_0 }) |dtype| {
+        try Prefill.pack(dtype, k, if (dtype == .Q4_0) &compact else &expanded, dst);
+        for (0..8) |r| {
+            const panel = dst[r / 4 * 8 * Q8.block_bytes ..];
+            for (0..2) |i| {
+                const zero: [Q8.block_bytes]u8 = @splat(0);
+                const block = if (r < m) expanded[(r * 2 + i) * Q8.block_bytes ..][0..Q8.block_bytes] else &zero;
+                try std.testing.expectEqualSlices(u8, block[0..2], panel[i * 8 + r % 4 * 2 ..][0..2]);
+                for (0..8) |j| {
+                    const offset = 16 + i * 128 + j * 16 + r % 4 * 4;
+                    try std.testing.expectEqualSlices(u8, block[2 + j * 4 ..][0..4], panel[offset..][0..4]);
+                }
+            }
+        }
+    }
+}
 
 test "Q4_0 decodes every nibble pair in low-half then high-half order" {
     const Q4 = Layout(.Q4_0);
@@ -841,6 +1175,30 @@ test "Q4_0 decodes every nibble pair in low-half then high-half order" {
     try std.testing.expectEqualSlices(f32, &expected, &decoded);
     const ones: [512]f32 = @splat(1);
     try std.testing.expectEqual(-256.0, try Q4.dot(row, &ones));
+
+    const Q8 = Layout(.Q8_0);
+    var expanded: [1 + 16 * Q8.block_bytes]u8 align(4) = undefined;
+    try expandQ4_0(row, expanded[1..]);
+    try Q8.dequantize(expanded[1..], &decoded);
+    try std.testing.expectEqualSlices(f32, &expected, &decoded);
+}
+
+test "Q4 expansion preserves scale bits and rejects partial or overlapping blocks before writing" {
+    const Q4 = Layout(.Q4_0);
+    const Q8 = Layout(.Q8_0);
+    var src: [2 * Q4.block_bytes]u8 = @splat(0);
+    std.mem.writeInt(u16, src[0..2], 0x8000, .little);
+    std.mem.writeInt(u16, src[Q4.block_bytes..][0..2], 0x7d55, .little);
+    var dst: [2 * Q8.block_bytes]u8 = @splat(7);
+    try std.testing.expectError(error.InvalidShape, expandQ4_0(src[1..], &dst));
+    try std.testing.expectError(error.InvalidShape, expandQ4_0(&src, dst[1..]));
+    try std.testing.expectError(error.AliasedOutput, expandQ4_0(dst[0..Q4.block_bytes], dst[1..][0..Q8.block_bytes]));
+    try std.testing.expect(std.mem.allEqual(u8, &dst, 7));
+    try expandQ4_0(&src, &dst);
+    try std.testing.expectEqualSlices(u8, src[0..2], dst[0..2]);
+    try std.testing.expectEqualSlices(u8, src[Q4.block_bytes..][0..2], dst[Q8.block_bytes..][0..2]);
+    const max = std.math.maxInt(usize);
+    try std.testing.expectError(error.Overflow, expandedQ4Bytes(max - max % Q4.block_bytes));
 }
 
 test "Q6_K separates ql nibbles, qh bit pairs and all sixteen signed scales" {

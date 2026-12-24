@@ -2,6 +2,15 @@
 #include "hap_runtime.h"
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 73
+#include <hexagon_types.h>
+#include <hexagon_protos.h>
+
+_Static_assert(sizeof(HVX_Vector) == 128, "HMX staging requires 128-byte HVX");
+typedef HVX_Vector hmx_vec __attribute__((may_alias));
+typedef int32_t hmx_bits __attribute__((may_alias));
+
+/* Two 2048-byte CM planes per slot; shrink to the actual CRM grant. */
+#define Q8_BATCH_MAX 8u
 
 static inline uint32_t rows_left(uint32_t count, uint32_t start) {
     return count - start < 32u ? count - start : 32u;
@@ -66,6 +75,79 @@ static inline int pack_q8(uint8_t *dst, const q8_block *src, uint32_t rows,
     return 1;
 }
 
+/* One word per M lane, containing two adjacent halves or four signed codes.
+ * Neither a padded row nor a partial word may supply extra products. */
+static inline HVX_Vector weight_padding(HVX_Vector v, uint32_t rows, uint32_t col,
+                                        uint32_t k, uint32_t step) {
+    HVX_Vector bad = Q6_V_vzero();
+    if (rows < 32) bad = Q6_V_vand_QnV(Q6_Q_vsetq_R(rows * 4), v);
+    if (col + step > k) {
+        const uint32_t bits = col < k ? (k - col) * (step == 4 ? 8u : 16u) : 0;
+        bad |= v & Q6_V_vsplat_R((int)(UINT32_MAX << bits));
+    }
+    return bad;
+}
+
+/* A widened half has 13 zero fraction bits, plus one more for each exponent
+ * below -14. The least nonzero one is 2^-24. Check the upper bound separately
+ * so Inf/NaN still reports NONFINITE rather than a malformed layout. */
+static inline HVX_Vector invalid_scale_bits(HVX_Vector mag) {
+    const HVX_Vector exp = Q6_Vuw_vlsr_VuwR(mag, 23);
+    const HVX_Vector clipped = Q6_Vw_vmin_VwVw(Q6_V_vsplat_R(113),
+        Q6_Vw_vmax_VwVw(exp, Q6_V_vsplat_R(103)));
+    const HVX_Vector shift = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(126), clipped);
+    const HVX_Vector one = Q6_V_vsplat_R(1);
+    const HVX_Vector mask = Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwVw(one, shift), one);
+    return (mag & mask) | Q6_V_vand_QnV(Q6_Q_vcmp_gt_VwVw(exp, Q6_V_vsplat_R(102)), mag);
+}
+
+/* Validate the very vectors copied into VTCM, never a second RPC load.
+ * In particular, do not trust a host correction as an arbitrary signed
+ * subtrahend. vrmpy sums four signed bytes per lane without transposing W.
+ * Keep all HVX instructions, including spills, inside the vector lock. */
+static __attribute__((noinline)) uint32_t stage_weights(
+        uint8_t *w, const uint8_t *src, uint32_t rows, uint32_t k, uint32_t kt, int q8) {
+    const volatile hmx_vec *in = (const volatile hmx_vec *)src;
+    hmx_vec *out = (hmx_vec *)w;
+    HVX_Vector maximum = Q6_V_vzero(), bad = Q6_V_vzero();
+    const uint32_t groups = q8 ? 8 : 16, step = q8 ? 4 : 2;
+    for (uint32_t b = 0; b < kt; ++b) {
+        HVX_Vector sum = Q6_V_vzero();
+        for (uint32_t g = 0; g < groups; ++g) {
+            const HVX_Vector v = in[b * groups + g];
+            out[b * 16 + g] = v;
+            bad |= weight_padding(v, rows, b * 32 + g * step, k, step);
+            if (q8) {
+                sum = Q6_Vw_vrmpyacc_VwVbVb(sum, v, Q6_V_vsplat_R(0x01010101));
+            } else {
+                maximum = Q6_Vh_vmax_VhVh(maximum, v & Q6_V_vsplat_R(0x7fff7fff));
+            }
+        }
+        if (q8) {
+            const HVX_Vector d = in[kt * 8 + b], correction = in[kt * 9 + b];
+            out[kt * 16 + b] = d;
+            out[kt * 17 + b] = correction;
+            bad |= correction ^ Q6_Vw_vasl_VwR(sum, 7);
+            if (rows < 32) bad |= Q6_V_vand_QnV(Q6_Q_vsetq_R(rows * 4), d);
+            const HVX_Vector mag = d & Q6_V_vsplat_R(0x7fffffff);
+            maximum = Q6_Vw_vmax_VwVw(maximum, mag);
+            bad |= invalid_scale_bits(mag);
+        }
+    }
+    union { HVX_Vector v; uint32_t w[32]; uint16_t h[64]; } peak = {.v = maximum}, invalid = {.v = bad};
+    uint32_t malformed = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        if (q8) {
+            if (peak.w[i] >= 0x7f800000u) return HOME_HMX_NONFINITE;
+            malformed |= peak.w[i] > 0x477fe000u; /* 65504 */
+        } else if (peak.h[i] >= 0x7c00u || peak.h[i + 32] >= 0x7c00u) {
+            return HOME_HMX_NONFINITE;
+        }
+        malformed |= invalid.w[i];
+    }
+    return malformed ? HOME_HMX_BAD_LAYOUT : HOME_HMX_ISSUED;
+}
+
 /* Exact i24 extraction, as in the v73+ XNNPACK QS8 GEMM technique:
  * https://github.com/google/XNNPACK/blob/master/src/qs8-gemm/c4-hmx.c.in
  * S=16, retain and disable ReLU: low two bytes in even/odd CM positions.
@@ -91,29 +173,63 @@ static inline void dot_q8_block(const uint8_t *a, const uint8_t *w,
         "mxmem(%6, %3):cm = cvt\n\t"
         : : "r"(bs), "r"(3u), "r"(lo), "r"(0x7ffu),
             "r"(bs + 32), "r"(2u), "r"(hi) : "memory");
-    hmx_syncht();
 }
 
-static void dot_q8(const uint8_t *a, const uint8_t *w, uint32_t kt,
-                   uint32_t nr, uint32_t mr, const uint32_t *bs, uint8_t *c) {
-    uint8_t *hi = c + HOME_HMX_TILE_BYTES;
-    float *acc = (float *)(hi + HOME_HMX_TILE_BYTES);
-    const float *ad = (const float *)(a + kt * HOME_HMX_TILE_BYTES);
-    const float *wd = (const float *)(w + kt * HOME_HMX_TILE_BYTES);
-    const int32_t *correction = (const int32_t *)(wd + kt * 32);
-    for (uint32_t b = 0; b < kt; ++b) {
-        dot_q8_block(a + b * HOME_HMX_TILE_BYTES, w + b * HOME_HMX_TILE_BYTES, bs, c, hi);
-        for (uint32_t n = 0; n < nr; ++n) {
-            for (uint32_t m = 0; m < mr; ++m) {
-                const uint32_t i = n * 64 + m;
-                const int32_t raw = c[i] + 256 * c[i + 32] + 65536 * (int8_t)hi[i + 32];
-                const int32_t dot = raw - correction[b * 32 + m];
-                const float scale = wd[b * 32 + m] * ad[b * 32 + n];
-                const uint32_t j = n * 32 + m;
-                acc[j] = (b ? acc[j] : 0.0f) + (float)dot * scale;
+/* Interleave the two planes to [low, unused, middle, high] per word.
+ * Arithmetic shift sign-extends the high byte; restore the low byte. */
+static inline HVX_Vector unpack_i24(HVX_Vector pair) {
+    const HVX_Vector bytes = Q6_Vh_vshuff_Vh(pair);
+    const HVX_Vector mask = Q6_V_vsplat_R(255);
+    return (bytes & mask) | (Q6_Vw_vasr_VwR(bytes, 8) & ~mask);
+}
+
+/* The shared probe build does not enable HVX FP globally. Select the same
+ * IEEE sf builtins as Q6_Vsf_vmpy_VsfVsf / Q6_Vsf_vadd_VsfVsf locally:
+ * never QFloat, never a fused add, never a horizontal reduction over K. */
+static __attribute__((noinline, target("hvx-ieee-fp")))
+void dot_q8(const uint8_t *a, const uint8_t *w, uint32_t kt, uint32_t nr,
+            uint32_t batch, const uint32_t *bs, uint8_t *c) {
+    const uint32_t tile = HOME_HMX_TILE_BYTES;
+    hmx_vec *acc = (hmx_vec *)c;
+    uint8_t *planes = c + 2 * tile;
+    const hmx_bits *ad = (const hmx_bits *)(a + kt * tile);
+    const hmx_vec *wd = (const hmx_vec *)(w + kt * tile);
+    const hmx_vec *correction = wd + kt;
+    for (uint32_t first = 0; first < kt; first += batch) {
+        const uint32_t count = kt - first < batch ? kt - first : batch;
+        /* Disjoint output pairs. Drain before touching any result or
+         * reusing a slot; no error exit or unlock with pending stores. */
+        for (uint32_t s = 0; s < count; ++s) {
+            uint8_t *lo = planes + s * 2 * tile;
+            const uint32_t off = (first + s) * tile;
+            dot_q8_block(a + off, w + off, bs, lo, lo + tile);
+        }
+        hmx_syncht();
+        /* A vector contains two CM rows. The last partner of an odd nr
+         * is zero-padded in A and never leaves the 32-row scratch tile. */
+        for (uint32_t n = 0; n < nr; n += 2) {
+            HVX_Vector sum[2] = {first ? acc[n] : Q6_V_vzero(),
+                                 first ? acc[n + 1] : Q6_V_vzero()};
+            for (uint32_t s = 0; s < count; ++s) {
+                const uint32_t b = first + s;
+                const hmx_vec *p = (const hmx_vec *)(planes + s * 2 * tile) + n / 2;
+                const HVX_VectorPair pair = Q6_W_vshuff_VVR(p[16], p[0], -1);
+#pragma clang loop unroll(full)
+                for (unsigned row = 0; row < 2; ++row) {
+                    const HVX_Vector raw = unpack_i24(row ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair));
+                    const HVX_Vector dot = Q6_Vw_vsub_VwVw(raw, correction[b]);
+                    const HVX_Vector scale = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(
+                        wd[b], Q6_V_vsplat_R(ad[b * 32 + n + row]));
+                    const HVX_Vector term = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(
+                        Q6_Vsf_equals_Vw(dot), scale);
+                    sum[row] = __builtin_HEXAGON_V6_vadd_sf_sf_128B(sum[row], term);
+                }
             }
+            acc[n] = sum[0];
+            acc[n + 1] = sum[1];
         }
     }
+    hmx_syncht();
 }
 
 /* No success on a partial, nonfinite or unvalidated output. In dequant mode
@@ -128,7 +244,7 @@ static int readback(home_hmx_gemm_job *j, const uint8_t *c, uint32_t n0,
             const float ref = j->oracle[i];
             float got;
             if (j->mode == HOME_HMX_Q8) {
-                const float *acc = (const float *)(c + 2 * HOME_HMX_TILE_BYTES);
+                const float *acc = (const float *)c;
                 got = acc[n * 32 + m];
                 ((float *)j->output)[i] = got;
                 if (!i) {
@@ -176,9 +292,17 @@ uint32_t home_hmx_gemm_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
     const uint32_t kt = (j->k + 31) >> 5;
     const uint32_t meta = q8 ? (kt * 256u + tile - 1) & ~(tile - 1) : 0;
     const uint32_t slab = kt * tile + meta;
-    const uint32_t scratch = (q8 ? 4u : 1u) * tile;
+    /* Reserve one W, one X, bias and output before sizing the queue.
+     * One slot is the original Q8 scratch requirement on small grants. */
+    const uint32_t output = (q8 ? 2u : 1u) * tile;
+    const uint32_t minimum = output + tile + 2 * slab;
+    if (capacity < minimum) return HOME_HMX_HAP_VTCM_FAILED;
+    uint32_t batch = q8 ? (capacity - minimum) / (2 * tile) : 0;
+    if (q8 && !batch) return HOME_HMX_HAP_VTCM_FAILED;
+    if (batch > kt) batch = kt;
+    if (batch > Q8_BATCH_MAX) batch = Q8_BATCH_MAX;
+    const uint32_t scratch = output + batch * 2 * tile;
     const uint32_t fixed = scratch + tile + slab;
-    if (capacity < fixed + slab) return HOME_HMX_HAP_VTCM_FAILED;
     uint8_t *c = (uint8_t *)base;
     uint32_t *bs = (uint32_t *)(c + scratch);
     uint8_t *w = c + scratch + tile;
@@ -221,22 +345,26 @@ uint32_t home_hmx_gemm_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
         }
         for (uint32_t m = 0; m < j->m; m += 32) {
             const uint32_t mr = rows_left(j->m, m);
-            if (q8) {
+            uint32_t status = HOME_HMX_ISSUED;
+            if (j->packed_stride) {
+                const uint8_t *src = (const uint8_t *)j->weights + (m >> 5) * j->packed_stride;
+                status = stage_weights(w, src, mr, j->k, kt, q8);
+            } else if (q8) {
                 if (!pack_q8(w, (const q8_block *)j->weights + m * kt, mr, j->k, kt, 1))
                     return HOME_HMX_NONFINITE;
-                staged += kt * (1024 + 256);
             } else {
                 if (!pack_half((uint16_t *)w, (const uint16_t *)j->weights + m * j->k, mr, j->k, 1))
                     return HOME_HMX_NONFINITE;
-                staged += kt * tile;
             }
             hmx_syncht();
+            if (status != HOME_HMX_ISSUED) return status;
+            staged += kt * (q8 ? HOME_HMX_Q8_WEIGHT_BYTES : tile);
             staging_us += clock_us() - stage_start;
             for (uint32_t t = 0; t < count; ++t) {
                 const uint32_t n = n0 + t * 32, nr = rows_left(j->n, n);
                 const uint8_t *a = x + t * slab;
                 if (q8)
-                    dot_q8(a, w, kt, nr, mr, bs, c);
+                    dot_q8(a, w, kt, nr, batch, bs, c);
                 else
                     hmx_dot_hf((const uint16_t *)a, (const uint16_t *)w, kt, bs, (uint16_t *)c);
                 if (!readback(j, c, n, m, nr, mr)) return HOME_HMX_NONFINITE;
@@ -252,6 +380,397 @@ uint32_t home_hmx_gemm_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
     }
     if (reply->checked != j->m * j->n || reply->hap.mismatches)
         return HOME_HMX_HAP_TILE_MISMATCH;
+    return HOME_HMX_ISSUED;
+}
+
+/* Method 6. Keep HVX (including all compiler spills) in the locked call.
+ * The only partial loads are at the end of a K row; never overread the
+ * final DMA buffer, even for K=1. */
+typedef HVX_UVector hmx_unaligned __attribute__((may_alias));
+typedef union { float value; uint32_t bits; } fp_bits;
+
+static inline HVX_Vector load_x(const float *x, uint32_t width) {
+    if (width == 32) return *(const hmx_unaligned *)x;
+    HVX_Vector v = Q6_V_vzero();
+    __builtin_memcpy(&v, x, width * sizeof(float));
+    return v;
+}
+
+/* Predicated, byte-exact stores including row strides not divisible by
+ * 128. For half tiles v contains a pair of rows, one in each half. */
+static inline void store_row(uint8_t *ptr, HVX_Vector v, uint32_t bytes) {
+    if (bytes == 128) {
+        *(hmx_unaligned *)ptr = v;
+        return;
+    }
+    const unsigned off = (uintptr_t)ptr & 127;
+    hmx_vec *p = (hmx_vec *)((uintptr_t)ptr & ~(uintptr_t)127);
+    const HVX_Vector aligned = Q6_V_vror_VR(v, -off);
+    const HVX_VectorPred prefix = Q6_Q_vsetq_R(off);
+    if (off + bytes >= 128) {
+        Q6_vmem_QnRIV(prefix, p, aligned);
+        if (off + bytes > 128) Q6_vmem_QRIV(Q6_Q_vsetq_R(off + bytes - 128), p + 1, aligned);
+    } else {
+        Q6_vmem_QRIV(Q6_Q_and_QQn(Q6_Q_vsetq_R(off + bytes), prefix), p, aligned);
+    }
+}
+
+static inline uint32_t max_word(HVX_Vector mag) {
+    for (unsigned i = 64; i >= 4; i >>= 1)
+        mag = Q6_Vw_vmax_VwVw(mag, Q6_V_vror_VR(mag, i));
+    return Q6_R_vextract_VR(mag, 0);
+}
+
+static inline int any_bits(HVX_Vector v) {
+    for (unsigned i = 64; i >= 4; i >>= 1) v |= Q6_V_vror_VR(v, i);
+    return Q6_R_vextract_VR(v, 0) != 0;
+}
+
+static __attribute__((noinline, target("hvx-ieee-fp")))
+int pack_fp16_x(hmx_vec *dst, const float *x, uint32_t nr, uint32_t k) {
+    HVX_Vector peak = Q6_V_vzero();
+    const HVX_Vector mask = Q6_V_vsplat_R(0x7fffffff);
+    for (unsigned r = 0; r < 32; r += 2) {
+        if (r + 3 < nr && k >= 16)
+            Q6_l2fetch_AP((void *)(x + (r + 2) * k), ((uint64_t)128 << 32) | (128 << 16) | (k / 16));
+        for (unsigned p = 0; p < k; p += 32) {
+            const unsigned width = rows_left(k, p);
+            HVX_Vector a = r < nr ? load_x(x + r * k + p, width) : Q6_V_vzero();
+            HVX_Vector b = r + 1 < nr ? load_x(x + (r + 1) * k + p, width) : Q6_V_vzero();
+            peak = Q6_Vw_vmax_VwVw(peak, Q6_Vw_vmax_VwVw(a & mask, b & mask));
+            /* vcvt places the first operand in even halfword lanes. */
+            dst[p / 2 + r / 2] = __builtin_HEXAGON_V6_vcvt_hf_sf_128B(a, b);
+        }
+    }
+    return max_word(peak) < 0x477ff000u; /* first half overflow: 65520 */
+}
+
+/* Snapshot four token rows of one group so the max and the quantizer
+ * see identical bytes. Each CM vector holds 4 adjacent rows of 32 bytes.
+ * At |q| <= 127, adding 1.5*2^23 rounds to an integer, ties to even. */
+static __attribute__((noinline, target("hvx-ieee-fp")))
+int pack_w8_x(hmx_vec *dst, hmx_vec *tmp, const float *x, uint32_t nr, uint32_t k) {
+    fp_bits *scales = (fp_bits *)(dst + ((k + 31) >> 5) * 16);
+    const HVX_Vector mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector magic = Q6_V_vsplat_R(0x4b400000);
+    for (unsigned start = 0; start < k; start += HOME_HMX_GROUP) {
+        const unsigned width = k - start < HOME_HMX_GROUP ? k - start : HOME_HMX_GROUP;
+        const unsigned blocks = (width + 31) >> 5;
+        for (unsigned r = 0; r < 64; r += 4) {
+            if (r + 7 < nr)
+                Q6_l2fetch_AP((void *)(x + (r + 4) * k + start),
+                              ((uint64_t)(k * 4) << 32) | ((width * 4) << 16) | 4);
+            HVX_Vector inv[4];
+            for (unsigned i = 0; i < 4; ++i) {
+                HVX_Vector peak = Q6_V_vzero();
+                for (unsigned b = 0; b < blocks; ++b) {
+                    HVX_Vector v = r + i < nr ?
+                        load_x(x + (r + i) * k + start + b * 32, rows_left(width, b * 32)) : Q6_V_vzero();
+                    tmp[i * 64 + b] = v;
+                    peak = Q6_Vw_vmax_VwVw(peak, v & mask);
+                }
+                const fp_bits max = {.bits = max_word(peak)};
+                if (max.bits >= 0x7f800000) return 0;
+                fp_bits dx = {.value = max.value / 127.0f};
+                if (max.bits && dx.bits < 0x00800000u) return 0;
+                const fp_bits reciprocal = {.value = max.bits ? 1.0f / dx.value : 0.0f};
+                inv[i] = Q6_V_vsplat_R(reciprocal.bits);
+                scales[r + i] = dx;
+            }
+            for (unsigned b = 0; b < blocks; ++b) {
+                HVX_Vector q[4];
+#pragma clang loop unroll(full)
+                for (unsigned i = 0; i < 4; ++i) {
+                    const HVX_Vector f = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(tmp[i * 64 + b], inv[i]);
+                    const HVX_Vector rounded = __builtin_HEXAGON_V6_vadd_sf_sf_128B(f, magic);
+                    q[i] = Q6_Vw_vsub_VwVw(rounded, Q6_V_vsplat_R(0x4b3fff80));
+                }
+                dst[(start / 32 + b) * 16 + r / 4] = Q6_Vb_vpacke_VhVh(
+                    Q6_Vh_vpacke_VwVw(q[3], q[2]), Q6_Vh_vpacke_VwVw(q[1], q[0]));
+            }
+        }
+        scales += 64;
+    }
+    return 1;
+}
+
+static inline void prefetch_weights(const uint8_t *src, unsigned bytes) {
+    Q6_l2fetch_AP((void *)src, ((uint64_t)128 << 32) | (128 << 16) | (bytes >> 7));
+}
+
+/* Large K=7680 half slabs exceed the useful fetch window. Stream
+ * bounded chunks, prefetching one ahead through the M slab boundary. */
+static uint32_t stage_fp16(uint8_t *w, const uint8_t *src, unsigned rows,
+                           unsigned k, unsigned kt, int more) {
+    for (unsigned first = 0; first < kt; first += 64) {
+        const unsigned count = kt - first < 64 ? kt - first : 64;
+        const unsigned next = first + count;
+        const unsigned left = next < kt ? kt - next : (more ? kt : 0);
+        if (left) prefetch_weights(src + next * 2048, (left < 64 ? left : 64) * 2048);
+        uint32_t status = stage_weights(w + first * 2048, src + first * 2048,
+                                       rows, k - first * 32, count, 0);
+        if (status != HOME_HMX_ISSUED) return status;
+    }
+    return HOME_HMX_ISSUED;
+}
+
+/* Validate padding, scale bounds and group sums on the exact bytes
+ * copied. A zero scale is valid only for an all-zero group. */
+static uint32_t stage_w8(hmx_vec *w, const volatile hmx_vec *src, unsigned rows,
+                         unsigned k, unsigned kt, int q4) {
+    const unsigned nvec = kt * 8;
+    const HVX_Vector zero = Q6_V_vzero(), ones = Q6_V_vsplat_R(0x01010101);
+    HVX_Vector bad = zero, peak = zero;
+    const fp_bits limit = {.value = 65504.0f * (q4 ? 8.0f : 128.0f) / 127.0f};
+    const fp_bits minimum = {.value = 0x1p-24f * (q4 ? 8.0f : 128.0f) / 127.0f};
+    for (unsigned first = 0, meta = nvec; first < nvec; first += 512, meta += 2) {
+        HVX_Vector sum = zero, codes = zero;
+        const unsigned end = first + 512 < nvec ? first + 512 : nvec;
+        for (unsigned i = first; i < end; ++i) {
+            HVX_Vector v = src[i];
+            w[i] = v;
+            codes |= v;
+            sum = Q6_Vw_vrmpyacc_VwVbVb(sum, v, ones);
+            if (rows < 32 || i * 4 + 4 > k) bad |= weight_padding(v, rows, i * 4, k, 4);
+        }
+        HVX_Vector d = src[meta];
+        peak = Q6_Vw_vmax_VwVw(peak, d & Q6_V_vsplat_R(0x7fffffff));
+        bad |= sum ^ src[meta + 1];
+        bad |= Q6_V_vand_QV(Q6_Q_vcmp_eq_VwVw(d, zero), codes);
+        bad |= Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(d, Q6_V_vsplat_R(limit.bits)), d);
+        bad |= Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(Q6_V_vsplat_R(minimum.bits), d), d);
+        if (rows < 32) bad |= Q6_V_vand_QnV(Q6_Q_vsetq_R(rows * 4), d);
+        w[meta] = d;
+        w[meta + 1] = Q6_Vw_vasl_VwR(sum, 7);
+    }
+    if (max_word(peak) >= 0x7f800000u) return HOME_HMX_NONFINITE;
+    return any_bits(bad) ? HOME_HMX_BAD_LAYOUT : HOME_HMX_ISSUED;
+}
+
+/* Never ask HMX for a single transfer spanning two CRM pages. In
+ * particular a :deep packet straddling a 4 MiB VTCM boundary can
+ * terminate the unsigned PD on v75. CRM requests 1 MiB minimum pages. */
+static inline unsigned page_tiles(const uint8_t *p, unsigned bytes) {
+    const unsigned page = 1u << 20;
+    return (page - ((uintptr_t)p & (page - 1))) / bytes;
+}
+
+static inline unsigned packet_tiles(const uint8_t *a, const uint8_t *w, unsigned wb,
+                                    unsigned remaining) {
+    unsigned n = remaining < 32 ? remaining : 32;
+    const unsigned na = page_tiles(a, 2048), nw = page_tiles(w, wb);
+    if (na < n) n = na;
+    return nw < n ? nw : n;
+}
+
+/* dC is five bits: 1..32 contiguous croutons, no clear at a packet
+ * boundary. FP16 retains the method-5 masks and explicit conversion. */
+static inline void issue_fp16(const uint8_t *a, const uint8_t *w, unsigned kt,
+                              const uint8_t *bias, uint8_t *out) {
+    __asm__ volatile("mxclracc.hf" ::: "memory");
+    for (unsigned b = 0; b < kt;) {
+        const unsigned count = packet_tiles(a + b * 2048, w + b * 2048, 2048, kt - b);
+        __asm__ volatile(
+            "{\n\tactivation.hf = mxmem(%0, %1):deep\n\tweight.hf = mxmem(%2, %3)\n\t}\n"
+            : : "r"(a + b * 2048), "r"(((count - 1) << 11) | 0x77c),
+                "r"(w + b * 2048), "r"(count * 2048 - 1) : "memory");
+        b += count;
+    }
+    __asm__ volatile("bias = mxmem2(%0)\n\tcvt.hf = acc(%1)\n\tmxmem(%2, %3) = cvt\n"
+                     : : "r"(bias), "r"(2), "r"(out), "r"(0x700) : "memory");
+}
+
+/* All 64 CM positions are live. |raw| <= 2048*255*128 = 66,846,720.
+ * An i24 readout would wrap. Read four byte planes, S=24,16,8,0
+ * with saturation off, retaining the accumulator until the last byte.
+ * No bias rounding, group truncation or precision loss in the readout. */
+static inline void issue_w8(const uint8_t *a, const uint8_t *w, unsigned kt,
+                            const uint8_t *bias, uint8_t *out) {
+    __asm__ volatile("mxclracc" ::: "memory");
+    for (unsigned b = 0; b < kt;) {
+        const unsigned count = packet_tiles(a + b * 2048, w + b * 1024, 1024, kt - b);
+        __asm__ volatile(
+            "{\n\tactivation.ub = mxmem(%0, %1):deep:cm\n\tweight.b = mxmem(%2, %3)\n\t}\n"
+            : : "r"(a + b * 2048), "r"(count * 2048 - 1),
+                "r"(w + b * 1024), "r"(count * 1024 - 1) : "memory");
+        b += count;
+    }
+#pragma clang loop unroll(full)
+    for (unsigned i = 0; i < 4; ++i) {
+        __asm__ volatile("bias = mxmem(%0)\n\tcvt.ub = acc(%1)\n\tmxmem(%2, %3):cm = cvt\n"
+                         : : "r"(bias + i * 128), "r"(i == 3 ? 2 : 3),
+                             "r"(out + i * 2048), "r"(0x7ff) : "memory");
+    }
+}
+
+/* Compare signed words after moving the larger magnitude of each adjacent
+ * pair to the high half. All sign bits have already been masked out. */
+static inline unsigned max_half(HVX_Vector peak) {
+    return max_word(Q6_Vh_vmax_VhVh(peak, Q6_V_vror_VR(peak, 2))) >> 16;
+}
+
+/* Rs[6]=0 requests infinity, but USR[20] is read-only on v75 and can
+ * force saturation (80-N2040-57 USR, 80-N2040-62 table 7). Only a tile
+ * containing +/-65504 is ambiguous. Replay it from the same VTCM inputs
+ * with an exact factor of 1/2 before conversion, reusing its drained slot.
+ * The overflow midpoint 65520 maps to 32760, rounding to 32768 (0x7800);
+ * values just below it round to 32752. Even saturation is now detectable. */
+static __attribute__((noinline)) int fp16_in_range(
+        const uint8_t *a, const uint8_t *w, unsigned kt, hmx_vec *scale, hmx_vec *p) {
+    scale[0] = Q6_V_vsplat_R(0x3800);
+    scale[1] = Q6_V_vzero();
+    hmx_syncht();
+    issue_fp16(a, w, kt, (const uint8_t *)scale, (uint8_t *)p);
+    hmx_syncht();
+    HVX_Vector peak = Q6_V_vzero();
+    for (unsigned i = 0; i < 16; ++i)
+        peak = Q6_Vh_vmax_VhVh(peak, p[i] & Q6_V_vsplat_R(0x7fff7fff));
+    return max_half(peak) < 0x7800;
+}
+
+static unsigned finish_fp16(const hmx_vec *p, uint8_t *y, unsigned m, unsigned mr, unsigned nr) {
+    HVX_Vector peak = Q6_V_vzero();
+    for (unsigned r = 0; r < nr; r += 2) {
+        const HVX_Vector rows = Q6_Vh_vdeal_Vh(p[r / 2]);
+        peak = Q6_Vh_vmax_VhVh(peak, rows & Q6_V_vsplat_R(0x7fff7fff));
+        uint8_t *row = y + r * m * 2;
+        store_row(row, rows, mr * 2);
+        if (r + 1 < nr) store_row(row + m * 2, Q6_V_vror_VR(rows, 64), mr * 2);
+    }
+    return max_half(peak);
+}
+
+static __attribute__((noinline, target("hvx-ieee-fp")))
+int finish_w8(const hmx_vec *p, const hmx_vec *meta, const hmx_bits *dx, unsigned ng,
+              uint8_t *y, unsigned m, unsigned mr, unsigned nr) {
+    HVX_Vector peak = Q6_V_vzero();
+    for (unsigned r = 0; r < nr; r += 4) {
+        HVX_Vector acc[4] = {0};
+        for (unsigned g = 0; g < ng; ++g) {
+            const hmx_vec *v = p + g * 64 + r / 4;
+            const HVX_VectorPair lo = Q6_W_vshuff_VVR(v[16], v[0], -1);
+            const HVX_VectorPair hi = Q6_W_vshuff_VVR(v[48], v[32], -1);
+            const HVX_VectorPair a = Q6_W_vshuff_VVR(Q6_V_lo_W(hi), Q6_V_lo_W(lo), -2);
+            const HVX_VectorPair b = Q6_W_vshuff_VVR(Q6_V_hi_W(hi), Q6_V_hi_W(lo), -2);
+            const HVX_Vector raw[4] = {Q6_V_lo_W(a), Q6_V_hi_W(a), Q6_V_lo_W(b), Q6_V_hi_W(b)};
+#pragma clang loop unroll(full)
+            for (unsigned i = 0; i < 4; ++i) {
+                HVX_Vector dot = Q6_Vw_vsub_VwVw(raw[i], meta[2 * g + 1]);
+                HVX_Vector scale = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(
+                    meta[2 * g], Q6_V_vsplat_R(dx[g * 64 + r + i]));
+                HVX_Vector term = __builtin_HEXAGON_V6_vmpy_sf_sf_128B(Q6_Vsf_equals_Vw(dot), scale);
+                acc[i] = __builtin_HEXAGON_V6_vadd_sf_sf_128B(acc[i], term);
+            }
+        }
+        for (unsigned i = 0; i < 4 && r + i < nr; ++i) {
+            peak = Q6_Vw_vmax_VwVw(peak, acc[i] & Q6_V_vsplat_R(0x7fffffff));
+            store_row(y + (r + i) * m * 4, acc[i], mr * 4);
+        }
+    }
+    return max_word(peak) < 0x7f800000u;
+}
+
+/* Panel one pass over X; reuse each staged W slab across the entire
+ * resident panel. Distinct slots for every pending tile/group. A drain
+ * precedes all HVX reads, scratch reuse and exits with outstanding work. */
+uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
+    const uint32_t start = clock_us();
+    const uintptr_t raw = (uintptr_t)vtcm;
+    if (!raw || size > HOME_HMX_VTCM_BYTES || size < 2048 || raw > UINTPTR_MAX - size)
+        return HOME_HMX_HAP_VTCM_FAILED;
+    uint8_t *bias = (uint8_t *)((raw + 2047) & ~(uintptr_t)2047);
+    const unsigned capacity = size - ((uintptr_t)bias - raw);
+    const int w8 = j->mode != HOME_HMX_FP16_FAST;
+    const unsigned kt = (j->k + 31) >> 5, ng = (kt + 63) >> 6;
+    const unsigned step = w8 ? 64 : 32;
+    const unsigned sw = j->packed_stride ? j->packed_stride : kt * 2048;
+    const unsigned sx = kt * 2048 + (w8 ? 2048 : 0);
+    const unsigned slot = w8 ? ng * 8192 : 2048;
+    const unsigned tmp_size = w8 ? 4 * HOME_HMX_GROUP * sizeof(float) : 0;
+    const unsigned fixed = 2048 + tmp_size + ((sw + 2047) & ~2047u);
+    if (capacity < fixed + sx + slot) return HOME_HMX_HAP_VTCM_FAILED;
+    unsigned batch = (capacity - fixed - sx) / slot;
+    if (batch > 4) batch = 4;
+    const unsigned panel = (capacity - fixed - batch * slot) / sx;
+    /* With tiny grants never let the cumulative staging counter wrap. */
+    const unsigned panels = (j->n + panel * step - 1) / (panel * step);
+    const unsigned wbytes = ((j->m + 31) >> 5) * sw;
+    const unsigned xbytes = ((j->n + step - 1) / step) * (kt * 2048 + (w8 ? ng * 256 : 0));
+    const unsigned descriptors = w8 ? 512 : 256;
+    if (panels > (UINT32_MAX - xbytes - descriptors) / wbytes) return HOME_HMX_HAP_VTCM_FAILED;
+    uint8_t *w = bias + 2048 + tmp_size, *c = bias + fixed, *x = c + batch * slot;
+    if (w8) {
+        for (unsigned i = 0; i < 4; ++i)
+            ((hmx_vec *)bias)[i] = Q6_V_vsplat_R((24 - i * 8) << 10);
+    } else hmx_identity((uint32_t *)bias);
+    uint32_t staging = 0, mark = start;
+    for (unsigned n0 = 0; n0 < j->n; n0 += panel * step) {
+        unsigned count = (j->n - n0 + step - 1) / step;
+        if (count > panel) count = panel;
+        for (unsigned t = 0; t < count; ++t) {
+            const unsigned n = n0 + t * step;
+            const unsigned nr = j->n - n < step ? j->n - n : step;
+            hmx_vec *dst = (hmx_vec *)(x + t * sx);
+            const float *src = (const float *)j->input + n * j->k;
+            if (w8 ? !pack_w8_x(dst, (hmx_vec *)(bias + 2048), src, nr, j->k)
+                   : !pack_fp16_x(dst, src, nr, j->k)) {
+                hmx_syncht();
+                return HOME_HMX_NONFINITE;
+            }
+        }
+        for (unsigned m = 0; m < j->m; m += 32) {
+            const unsigned mr = rows_left(j->m, m);
+            uint32_t rc = HOME_HMX_ISSUED;
+            if (j->packed_stride) {
+                const uint8_t *src = (const uint8_t *)j->weights + (m >> 5) * sw;
+                if (w8) {
+                    if (m + 32 < j->m) prefetch_weights(src + sw, sw);
+                    rc = stage_w8((hmx_vec *)w, (const hmx_vec *)src, mr, j->k, kt,
+                                  j->mode == HOME_HMX_W8A8_Q4);
+                } else rc = stage_fp16(w, src, mr, j->k, kt, m + 32 < j->m);
+            } else if (!pack_half((uint16_t *)w, (const uint16_t *)j->weights + m * j->k,
+                                  mr, j->k, 1)) rc = HOME_HMX_NONFINITE;
+            hmx_syncht();
+            if (rc != HOME_HMX_ISSUED) return rc;
+            staging += clock_us() - mark;
+            for (unsigned first = 0; first < count; first += batch) {
+                const unsigned len = count - first < batch ? count - first : batch;
+                for (unsigned i = 0; i < len; ++i) {
+                    const uint8_t *a = x + (first + i) * sx;
+                    uint8_t *p = c + i * slot;
+                    if (w8) {
+                        for (unsigned b = 0; b < kt; b += 64, p += 8192)
+                            issue_w8(a + b * 2048, w + b * 1024, kt - b < 64 ? kt - b : 64, bias, p);
+                    } else issue_fp16(a, w, kt, bias, p);
+                }
+                hmx_syncht();
+                for (unsigned i = 0; i < len; ++i) {
+                    const unsigned n = n0 + (first + i) * step;
+                    const unsigned nr = j->n - n < step ? j->n - n : step;
+                    hmx_vec *p = (hmx_vec *)(c + i * slot);
+                    uint8_t *y = (uint8_t *)j->output + (n * j->m + m) * (w8 ? 4 : 2);
+                    const uint8_t *a = x + (first + i) * sx;
+                    if (w8) {
+                        const hmx_bits *dx = (const hmx_bits *)(a + kt * 2048);
+                        if (!finish_w8(p, (hmx_vec *)(w + kt * 1024), dx, ng, y, j->m, mr, nr))
+                            return HOME_HMX_NONFINITE;
+                    } else {
+                        const unsigned peak = finish_fp16(p, y, j->m, mr, nr);
+                        if (peak > 0x7bff || (peak == 0x7bff &&
+                            !fp16_in_range(a, w, kt, (hmx_vec *)(bias + 256), p)))
+                            return HOME_HMX_NONFINITE;
+                    }
+                }
+            }
+            mark = clock_us();
+        }
+    }
+    j->reply.checked = j->n * j->m;
+    j->reply.staged_bytes = descriptors + xbytes + panels * wbytes;
+    if (HAP_perf_get_time_us) {
+        j->reply.staging_us = staging;
+        j->reply.locked_us = mark - start;
+    }
     return HOME_HMX_ISSUED;
 }
 #endif

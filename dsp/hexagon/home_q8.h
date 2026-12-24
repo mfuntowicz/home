@@ -29,8 +29,9 @@ typedef union {
  * block-major, token-minor, each block 32 signed int8 codes in K order
  * followed by a little-endian binary32 activation scale. Scalar W
  * is M*K/32 consecutive GGUF blocks: binary16 scale, then 32 signed bytes.
- * HVX128 W is tiled by groups of 32 rows, then K/32 blocks. One tile
- * consists of a 128-byte vector of binary32 scales and eight 128-byte
+ * Strict HVX128 and native (including decode) share the same W: groups
+ * of 32 rows, then K/32 blocks. Each 1152-byte tile consists of a
+ * 128-byte vector of binary32 scales and eight 128-byte
  * code vectors. Word j of vector 1+i/4 contains four consecutive signed
  * codes starting at K offset (i & ~3) for row j. Zero-pad partial tiles.
  * threads includes the RPC thread. HVX/native require 1..4; this is a

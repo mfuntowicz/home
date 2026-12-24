@@ -27,6 +27,56 @@ extern int qurt_thread_create(qurt_thread_t *tid, qurt_thread_attr_t *attr,
                               void (*entry)(void *), void *arg);
 extern int qurt_thread_join(qurt_thread_t tid, int *status);
 #define QURT_ENOTHREAD 30
+
+#ifndef HOME_Q8_HAP
+#define HOME_Q8_HAP 1
+#endif
+#if HOME_Q8_HAP
+/* Only the power subset of the public v75 HAP ABI. The standalone HMX
+ * probe's header is probe-only; no SDK, HMX or CRM dependency here. */
+enum {
+    HAP_power_set_HVX = 2,
+    HAP_power_set_apptype = 3,
+    HAP_power_set_DCVS_v3 = 12,
+    HAP_POWER_COMPUTE_CLIENT_CLASS = 4,
+    HAP_DCVS_V2_PERFORMANCE_MODE = 0x10,
+    HAP_DCVS_VCORNER_MAX = 255,
+};
+typedef struct {
+    uint32_t target_corner, min_corner, max_corner, reserved[3];
+} q8_corners;
+typedef union {
+    uint64_t words[15];
+    struct {
+        uint32_t type;
+        union {
+            uint64_t align8;
+            uint32_t apptype;
+            struct { uint8_t power_up; } hvx;
+            struct {
+                uint8_t set_dcvs_enable, dcvs_enable;
+                uint32_t dcvs_option;
+                uint8_t set_latency;
+                uint32_t latency;
+                uint8_t set_core_params;
+                q8_corners core_params;
+                uint8_t set_bus_params;
+                q8_corners bus_params;
+                uint8_t set_dcvs_v3_params;
+                uint32_t reserved[6];
+                uint8_t set_sleep_disable, sleep_disable;
+            } dcvs_v3;
+        };
+    };
+} q8_power_request;
+_Static_assert(sizeof(q8_power_request) == 120 &&
+               offsetof(q8_power_request, hvx) == 8 &&
+               offsetof(q8_power_request, dcvs_v3.core_params) == 28 &&
+               offsetof(q8_power_request, dcvs_v3.bus_params) == 56 &&
+               offsetof(q8_power_request, dcvs_v3.sleep_disable) == 109, "HAP power ABI");
+extern int HAP_power_set(void *, q8_power_request *) __attribute__((weak, visibility("default")));
+extern int HAP_power_destroy_client(void *) __attribute__((weak, visibility("default")));
+#endif
 #endif
 
 _Static_assert(sizeof(home_q8_request) == 28, "request ABI");
@@ -311,12 +361,12 @@ int store_native(float *y, HVX_Vector *sum, unsigned n, unsigned rows, HVX_Vecto
     return HOME_Q8_OK;
 }
 
-/* Decode four full row tiles in parallel, sharing all nine RHS loads and
- * broadcasts. Issue one stream's lookahead per iteration instead of
- * replacing an outstanding L2FETCH immediately with another one. */
+/* Share all nine RHS loads and broadcasts across up to four tiles,
+ * including the last partial one. Issue one stream's lookahead per
+ * iteration rather than immediately replacing an outstanding L2FETCH. */
 static inline __attribute__((always_inline))
-HVX_Vector decode_tiles(const HVX_Vector *tiles, const native_word *a, float *y,
-                        uint32_t blocks, unsigned count, HVX_Vector maximum) {
+int decode_tiles(const HVX_Vector *tiles, const native_word *a, float *y,
+                 uint32_t blocks, unsigned count, unsigned last_rows, HVX_Vector *maximum) {
     const uint32_t stride = blocks * 9;
     HVX_Vector sum[4];
 #pragma clang loop unroll(full)
@@ -347,35 +397,31 @@ HVX_Vector decode_tiles(const HVX_Vector *tiles, const native_word *a, float *y,
     }
 #pragma clang loop unroll(full)
     for (unsigned j = 0; j < count; ++j) {
-        maximum = max_magnitude(maximum, sum[j]);
-        *(HVX_UVector *)(y + 32 * j) = sum[j];
+        unsigned rows = j + 1 == count ? last_rows : 32;
+        if (store_native(y + 32 * j, &sum[j], 1, rows, maximum)) return HOME_Q8_NONFINITE;
     }
-    return maximum;
+    return HOME_Q8_OK;
 }
 
 static __attribute__((noinline))
 int hvx_native_1(const home_q8_request *r, const HVX_Vector *tiles,
                  const uint8_t *input, float *y, uint32_t row, uint32_t end) {
     const uint32_t blocks = r->k >> 5, stride = blocks * 9;
-    tiles += (size_t)(row >> 5) * stride;
+    const native_word *a = (const native_word *)input;
     HVX_Vector maximum = Q6_V_vzero();
-    for (; end - row >= 128; row += 128, tiles += 4 * stride)
-        maximum = decode_tiles(tiles, (const native_word *)input, y + row, blocks, 4, maximum);
-    if (end - row >= 64) {
-        maximum = decode_tiles(tiles, (const native_word *)input, y + row, blocks, 2, maximum);
-        row += 64;
-        tiles += 2 * stride;
-    }
-    for (; row < end; row += 32, tiles += stride) {
-        HVX_Vector sum = Q6_V_vzero();
-        const native_word *a = (const native_word *)input;
-        for (uint32_t b = 0; b < blocks; ++b, a += NATIVE_WORDS) {
-            const HVX_Vector *p = tiles + 9 * b;
-            prefetch_weights(p, b, blocks);
-            native_block(&sum, p, a, 1, 0);
-        }
-        unsigned rows = end - row < 32 ? end - row : 32;
-        if (store_native(y + row, &sum, 1, rows, &maximum)) return HOME_Q8_NONFINITE;
+    for (; row < end; row += 128) {
+        const HVX_Vector *p = tiles + (size_t)(row >> 5) * stride;
+        const uint32_t left = end - row;
+        int status;
+        if (left > 96)
+            status = decode_tiles(p, a, y + row, blocks, 4, left >= 128 ? 32 : left - 96, &maximum);
+        else if (left > 64)
+            status = decode_tiles(p, a, y + row, blocks, 3, left - 64, &maximum);
+        else if (left > 32)
+            status = decode_tiles(p, a, y + row, blocks, 2, left - 32, &maximum);
+        else
+            status = decode_tiles(p, a, y + row, blocks, 1, left, &maximum);
+        if (status) return status;
     }
     return finite_status(maximum);
 }
@@ -516,6 +562,78 @@ static int claim_pool(void) {
     return stored && !old;
 }
 
+static void release_pool(void) {
+    memory_barrier();
+    if (!pool_poisoned) pool_busy = 0;
+}
+
+#if HOME_Q8_HAP
+/* One private client per skeleton, serialized by pool_busy. Vote lazily
+ * on the first HVX call, not on scalar opens or once per projection.
+ * The v4 handle is shared: any close drops the votes; another live user
+ * can reacquire them on its next product. No DMA address is a client ID. */
+static uint64_t power_client;
+static enum { POWER_OFF, POWER_CLIENT, POWER_HVX } power_state;
+
+static void init_power_request(q8_power_request *r, uint32_t type) {
+    /* No libc memset or unlocked vector stores in this freestanding image. */
+    volatile uint64_t *words = r->words;
+    for (unsigned i = 0; i < sizeof(r->words) / sizeof(*words); ++i) words[i] = 0;
+    r->type = type;
+}
+
+static int stop_power(void) {
+    if (power_state == POWER_OFF) return 0;
+    int down = 0;
+    if (power_state == POWER_HVX) {
+        q8_power_request r;
+        init_power_request(&r, HAP_power_set_HVX);
+        r.hvx.power_up = 0;
+        down = HAP_power_set(&power_client, &r);
+    }
+    /* Destroy also releases DCVS, sleep and class votes, even if the
+     * explicit HVX power-down failed. Never reuse an ambiguous client. */
+    const int destroy = HAP_power_destroy_client(&power_client);
+    power_state = POWER_OFF;
+    if (!down && !destroy) return 0;
+    pool_poisoned = 1;
+    return INVALID;
+}
+
+static int start_power(void) {
+    /* Without both weak imports use the original QuRT lock path. An
+     * explicit failure from an available runtime is not permission. */
+    if (power_state == POWER_HVX || !HAP_power_set || !HAP_power_destroy_client) return 0;
+    q8_power_request r;
+    init_power_request(&r, HAP_power_set_apptype);
+    r.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    if (HAP_power_set(&power_client, &r)) return INVALID;
+    power_state = POWER_CLIENT;
+
+    init_power_request(&r, HAP_power_set_DCVS_v3);
+    r.dcvs_v3.set_dcvs_enable = 1;
+    r.dcvs_v3.dcvs_enable = 0;
+    r.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
+    r.dcvs_v3.set_core_params = 1;
+    r.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.set_bus_params = 1;
+    r.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.set_sleep_disable = 1;
+    r.dcvs_v3.sleep_disable = 1;
+    if (HAP_power_set(&power_client, &r)) return INVALID;
+
+    init_power_request(&r, HAP_power_set_HVX);
+    r.hvx.power_up = 1;
+    if (HAP_power_set(&power_client, &r)) return INVALID;
+    power_state = POWER_HVX;
+    return 0;
+}
+#endif
+
 /* Keep both noinline HVX kernels and their spills inside the lock. Only a
  * lock refusal is recoverable; an unlock or protocol failure fails the RPC. */
 static int run_range(const home_q8_request *r, const void *tiles,
@@ -572,14 +690,20 @@ static void init_worker_attr(qurt_thread_attr_t *attr, unsigned index) {
     attr->stack_addr = worker_stacks[index];
 }
 
-/* Keep the RPC thread alone for underfilled grids. On Ventuno spawning
- * three helpers lost to one thread at 8 tiles x 64 blocks for both decode
- * and eight-token prefill. Budget 512 blocks (576 KiB) per native worker,
- * halving that for wider batches. Strict does much more work per block. */
+/* A helper costs a create, lock, join and 32 KiB stack scrub. Decode
+ * streams weights just once: budget 1024 blocks (1.125 MiB) and at
+ * least two row tiles per worker to share broadcasts. Prefill reuses
+ * weights across tokens; strict does much more work per block. */
 static unsigned worker_count(const home_q8_request *r, uint32_t tiles) {
     if (r->threads == 1 || tiles < r->threads) return 1;
     const uint32_t blocks = tiles * (r->k >> 5);
-    unsigned work = blocks >> (r->flags == HOME_Q8_HVX128 ? 5 : r->n > 8 ? 8 : 9);
+    unsigned work;
+    if (r->flags == HOME_Q8_NATIVE && r->n == 1) {
+        work = blocks >> 10;
+        if (work > (tiles >> 1)) work = tiles >> 1;
+    } else {
+        work = blocks >> (r->flags == HOME_Q8_HVX128 ? 5 : r->n > 8 ? 8 : 9);
+    }
     if (work < 2) return 1;
     return work < r->threads ? work : r->threads;
 }
@@ -676,18 +800,27 @@ static int hvx_parallel(const home_q8_request *r, const void *tiles,
 static int dispatch(const home_q8_request *r, const void *tiles,
                     const void *input, float *y, int *status) {
     if (!claim_pool()) return INVALID;
+#if HOME_Q8_HAP
+    if (start_power()) {
+        stop_power();
+        release_pool();
+        return INVALID;
+    }
+#endif
     const uint32_t tile_count = (r->m + 31u) >> 5;
     const unsigned workers = worker_count(r, tile_count);
     const uint32_t count = use_bias(r) ? (r->k >> 5) * r->n : 0;
     if (count) prepare_bias(input, count);
-    const int rc = workers == 1
+    int rc = workers == 1
         ? run_range(r, tiles, input, y, 0, r->m, status)
         : hvx_parallel(r, tiles, input, y, tile_count, workers, status);
     /* All helpers have terminated, including on an anomalous join. */
     volatile int *scratch = native_bias;
     for (uint32_t i = 0; i < count; ++i) scratch[i] = 0;
-    memory_barrier();
-    if (!pool_poisoned) pool_busy = 0;
+#if HOME_Q8_HAP
+    if ((rc || *status != HOME_Q8_OK) && stop_power()) rc = INVALID;
+#endif
+    release_pool();
     return rc;
 }
 #endif
@@ -767,8 +900,18 @@ int home_q8_skel_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
         a[2].h64 = HOME_Q8_HANDLE;
         return 0;
     }
-    case HOME_Q8_CLOSE:
-        return !handle && a[0].h64 == HOME_Q8_HANDLE ? 0 : INVALID;
+    case HOME_Q8_CLOSE: {
+        if (handle || a[0].h64 != HOME_Q8_HANDLE) return INVALID;
+#if defined(__hexagon__) && HOME_Q8_HAP
+        if (!HAP_power_set || !HAP_power_destroy_client) return 0;
+        if (!claim_pool()) return INVALID;
+        int rc = stop_power();
+        release_pool();
+        return rc;
+#else
+        return 0;
+#endif
+    }
     case HOME_Q8_PRODUCT:
         return handle == HOME_Q8_HANDLE ? product(a) : INVALID;
     default:
