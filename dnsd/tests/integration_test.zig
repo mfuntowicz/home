@@ -1770,6 +1770,59 @@ test "EDNS cookie and padding are hop-by-hop cache keys; ECS and unknown options
     try testing.expectEqual(@as(usize, 4), env.cluster.public.packetCount());
 }
 
+fn responseAnswerTtl(reply: *const server.OwnedReply) !u32 {
+    const base: usize = if (reply.meta.transport == .udp) 0 else 2;
+    if (reply.bytes.len < base + 12) return error.TruncatedResponse;
+    if (get16(reply.bytes, base + 6) == 0) return error.MissingAnswer;
+    var pos = base + 12;
+    pos = try skipQueryName(reply.bytes, pos);
+    if (reply.bytes.len - pos < 4) return error.TruncatedResponse;
+    pos += 4;
+    pos = try skipQueryName(reply.bytes, pos);
+    if (reply.bytes.len - pos < 10) return error.TruncatedResponse;
+    return get32(reply.bytes, pos + 4);
+}
+
+test "C01 cache hit TTL prefetch returns cached wire reply and refreshes before expiry" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+
+    var first = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
+    defer first.deinit();
+    try testing.expectEqual(@as(u32, 60), try responseAnswerTtl(&first));
+    env.clearPackets();
+
+    // Move to 9.998% remaining TTL: hit returns immediately and refreshes in
+    // the background without producing a second client reply.
+    env.clock.elapse(54_001);
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 0x4100, .a, "www.example.com."));
+    var cached_reply = try env.pop();
+    defer cached_reply.deinit();
+    try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&cached_reply));
+    try testing.expect(cached_reply.meta.explanation.cached);
+    try testing.expectEqual(@as(u32, 6), try responseAnswerTtl(&cached_reply));
+    try testing.expectEqual(@as(u16, 0x4100), responseId(&cached_reply));
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    try testing.expect(env.transport.pending.active);
+    try testing.expectEqual(@as(usize, 0), env.driver.pendingReplies());
+
+    try env.deliverPending();
+    try testing.expectEqual(@as(usize, 0), env.driver.pendingReplies());
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    env.transport.hold_next = false;
+
+    // Old entry expired at +60s; the prefetched entry is valid for +60s from
+    // refresh, and is served from cache without another upstream send.
+    env.clock.elapse(6_001);
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 0x4101, .a, "www.example.com."));
+    var refreshed = try env.pop();
+    defer refreshed.deinit();
+    try testing.expect(refreshed.meta.explanation.cached);
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    try testing.expectEqual(@as(u32, 54), try responseAnswerTtl(&refreshed));
+}
+
 test "F01 WAN outage leaves router names available and recovery needs no restart" {
     const env = try TestEnv.create(testing.allocator, &.{});
     defer env.destroy();

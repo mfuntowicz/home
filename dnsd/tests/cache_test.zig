@@ -1081,3 +1081,52 @@ test "C02 CNAME answers never cross view policy route or stale boundaries" {
     }
     try expectMiss(&cache, &alias, 30_000);
 }
+
+test "C01 hash lookup, lazy expiry, TTL offsets and prefetch threshold" {
+    var cache = try c.Cache.init(testing.allocator, .{
+        .max_entries = 8,
+        .max_bytes = 1024,
+        .max_reply_bytes = 128,
+    });
+    defer cache.deinit();
+
+    var key = try makeKey("prefetch.example.", 1);
+    const ttl = [_]u32{10};
+    const offsets = [_]u16{ 4, 12 };
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, .{
+        .payload = "0123456789abcdef",
+        .ttl_values_sec = &ttl,
+        .ttl_offsets = &offsets,
+    }, 0));
+    {
+        var hit = try expectHit(&cache, &key, 0);
+        defer hit.deinit();
+        try testing.expect(!hit.prefetch_due);
+        try testing.expectEqualSlices(u16, &offsets, hit.reply.ttl_offsets);
+    }
+    {
+        var hit = try expectHit(&cache, &key, 9000);
+        defer hit.deinit();
+        try testing.expect(!hit.prefetch_due);
+    }
+    {
+        var hit = try expectHit(&cache, &key, 9001);
+        defer hit.deinit();
+        try testing.expect(hit.prefetch_due);
+    }
+    try expectMiss(&cache, &key, 10_000);
+    try testing.expectEqual(@as(usize, 0), cache.entryCount());
+
+    var no_prefetch = try c.Cache.init(testing.allocator, .{
+        .max_entries = 2,
+        .prefetch_percent = 0,
+    });
+    defer no_prefetch.deinit();
+    var k2 = try makeKey("noprefetch.example.", 1);
+    try testing.expectEqual(c.PutResult.inserted, try putPositive(&no_prefetch, &k2, "x", 10, 0));
+    {
+        var hit = try expectHit(&no_prefetch, &k2, 9001);
+        defer hit.deinit();
+        try testing.expect(!hit.prefetch_due);
+    }
+}

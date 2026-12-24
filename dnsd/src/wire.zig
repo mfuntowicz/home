@@ -802,6 +802,67 @@ pub fn decodeQuery(allocator: Allocator, wire: []const u8) DecodeError!Message {
     return msg;
 }
 
+/// Scan an encoded response once and record every RR TTL field offset in wire
+/// order. Excludes OPT pseudo-records (which have no cacheable TTL). Callers
+/// can then age cached responses in place without decoding or re-encoding.
+pub fn collectTtlOffsets(message: []const u8, out: []u16) !usize {
+    if (message.len < header_len) return error.TruncatedMessage;
+    const qdcount = readU16(message, 4);
+    const ancount = readU16(message, 6);
+    const nscount = readU16(message, 8);
+    const arcount = readU16(message, 10);
+    if (@as(usize, qdcount) > max_questions) return error.TooManyRecords;
+    if (@as(usize, ancount) > max_records_per_section or
+        @as(usize, nscount) > max_records_per_section or
+        @as(usize, arcount) > max_records_per_section) return error.TooManyRecords;
+    const total = @as(usize, ancount) + @as(usize, nscount) + @as(usize, arcount);
+    if (total > max_total_records) return error.TooManyRecords;
+
+    var pos: usize = header_len;
+    for (0..qdcount) |_| {
+        pos = try skipEncodedName(message, pos);
+        if (message.len - pos < 4) return error.TruncatedMessage;
+        pos += 4;
+    }
+    var count: usize = 0;
+    for (0..total) |_| {
+        pos = try skipEncodedName(message, pos);
+        if (message.len - pos < 10) return error.TruncatedMessage;
+        const rtype = readU16(message, pos);
+        const rdlen: usize = readU16(message, pos + 8);
+        const ttl_offset = pos + 4;
+        if (rtype != type_opt) {
+            if (count >= out.len) return error.TooManyRecords;
+            if (ttl_offset > std.math.maxInt(u16)) return error.MessageTooLarge;
+            out[count] = @intCast(ttl_offset);
+            count += 1;
+        }
+        pos += 10;
+        if (rdlen > message.len - pos) return error.TruncatedMessage;
+        pos += rdlen;
+    }
+    if (pos != message.len) return error.TrailingBytes;
+    return count;
+}
+
+fn skipEncodedName(message: []const u8, start: usize) !usize {
+    if (start >= message.len) return error.TruncatedMessage;
+    var pos = start;
+    while (pos < message.len) {
+        const length = message[pos];
+        if (length == 0) return pos + 1;
+        if (length & 0xc0 == 0xc0) {
+            if (message.len - pos < 2) return error.TruncatedMessage;
+            return pos + 2;
+        }
+        if (length & 0xc0 != 0) return error.InvalidMessage;
+        const next = pos + 1 + length;
+        if (next > message.len) return error.TruncatedMessage;
+        pos = next;
+    }
+    return error.TruncatedMessage;
+}
+
 // ---------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------

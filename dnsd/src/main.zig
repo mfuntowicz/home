@@ -571,7 +571,10 @@ fn runExplainRoute(allocator: std.mem.Allocator, io: std.Io, path: []const u8, s
 
 fn realNowMs() u64 {
     var ts: linux.timespec = std.mem.zeroes(linux.timespec);
-    _ = linux.clock_gettime(.BOOTTIME, &ts);
+    // DNS TTLs have one-second resolution; CLOCK_MONOTONIC_COARSE is served
+    // from the vDSO without a syscall and is accurate enough for cache TTL,
+    // prefetch-threshold and request-deadline arithmetic.
+    _ = linux.clock_gettime(.MONOTONIC_COARSE, &ts);
     const sec: u64 = if (ts.sec < 0) 0 else @intCast(ts.sec);
     const nsec: u64 = if (ts.nsec < 0) 0 else @intCast(ts.nsec);
     return std.math.add(u64, std.math.mul(u64, sec, 1_000) catch std.math.maxInt(u64), nsec / 1_000_000) catch std.math.maxInt(u64);

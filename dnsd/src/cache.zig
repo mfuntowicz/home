@@ -239,6 +239,9 @@ pub const ReplySpec = struct {
     rcode: u16 = rcode_noerror,
     flags: ReplyFlags = .{},
     ttl_values_sec: []const u32 = &.{},
+    /// Optional pre-recorded big-endian TTL offsets in `payload` (RR TTL
+    /// fields in wire order). Enables zero-decode wire patching on cache hits.
+    ttl_offsets: []const u16 = &.{},
     soa: ?Soa = null,
     nodata: bool = false,
     cname_chain: []const []const u8 = &.{},
@@ -256,6 +259,7 @@ pub const OwnedReply = struct {
     allocator: std.mem.Allocator,
     payload: []u8,
     cname_chain: []Name,
+    ttl_offsets: []u16 = &.{},
     rcode: u16,
     flags: ReplyFlags,
 
@@ -285,10 +289,18 @@ pub const OwnedReply = struct {
             chain[i] = try Name.init(spec.cname_chain[i]);
         }
 
+        var offsets: []u16 = &.{};
+        if (spec.ttl_offsets.len > 0) {
+            offsets = try allocator.alloc(u16, spec.ttl_offsets.len);
+            errdefer allocator.free(offsets);
+            @memcpy(offsets, spec.ttl_offsets);
+        }
+
         return .{
             .allocator = allocator,
             .payload = payload,
             .cname_chain = chain,
+            .ttl_offsets = offsets,
             .rcode = spec.rcode,
             .flags = spec.flags,
         };
@@ -306,10 +318,18 @@ pub const OwnedReply = struct {
             chain[i] = self.cname_chain[i];
         }
 
+        var offsets: []u16 = &.{};
+        if (self.ttl_offsets.len > 0) {
+            offsets = try self.allocator.alloc(u16, self.ttl_offsets.len);
+            errdefer self.allocator.free(offsets);
+            @memcpy(offsets, self.ttl_offsets);
+        }
+
         return .{
             .allocator = self.allocator,
             .payload = payload,
             .cname_chain = chain,
+            .ttl_offsets = offsets,
             .rcode = self.rcode,
             .flags = self.flags,
         };
@@ -318,10 +338,13 @@ pub const OwnedReply = struct {
     pub fn deinit(self: *OwnedReply) void {
         const payload = self.payload;
         const chain = self.cname_chain;
+        const offsets = self.ttl_offsets;
         self.payload = payload[0..0];
         self.cname_chain = chain[0..0];
+        self.ttl_offsets = offsets[0..0];
         self.allocator.free(payload);
         self.allocator.free(chain);
+        if (offsets.len > 0) self.allocator.free(offsets);
     }
 
     pub fn payloadSlice(self: *const OwnedReply) []const u8 {
@@ -352,10 +375,27 @@ pub const CachedReply = struct {
     initial_ttl_sec: u32,
     remaining_ttl_sec: u32,
     elapsed_sec: u64,
+    prefetch_due: bool = false,
 
     pub fn deinit(self: *CachedReply) void {
         self.reply.deinit();
     }
+};
+
+/// Borrowed cache-hit view for the hot server path. Valid only until the next
+/// cache mutation; callers must copy/consume it before re-entering the service.
+pub const CachedView = struct {
+    payload: []const u8,
+    cname_chain: []const Name,
+    ttl_offsets: []const u16,
+    kind: EntryKind,
+    matched_name: Name,
+    initial_ttl_sec: u32,
+    remaining_ttl_sec: u32,
+    elapsed_sec: u64,
+    prefetch_due: bool = false,
+    rcode: u16,
+    flags: ReplyFlags,
 };
 
 pub const CacheConfig = struct {
@@ -368,6 +408,9 @@ pub const CacheConfig = struct {
     max_negative_ttl_sec: u32 = 3_600,
     max_failure_ttl_sec: u32 = 5,
     default_failure_ttl_sec: u32 = 5,
+    /// Fire a background refresh when a hit has less than this percent of
+    /// its original TTL remaining. 0 disables TTL-threshold prefetching.
+    prefetch_percent: u8 = 10,
 };
 
 pub const PutResult = enum {
@@ -408,6 +451,7 @@ const Cacheable = struct {
 
 const Entry = struct {
     occupied: bool = false,
+    hash: u64 = 0,
     key: Key = undefined,
     kind: EntryKind = .positive,
     negative_scope: NegativeScope = .exact,
@@ -420,13 +464,63 @@ const Entry = struct {
     byte_cost: usize = 0,
 };
 
+const empty_slot: u32 = std.math.maxInt(u32);
+
+const Slot = struct {
+    hash: u64 = 0,
+    index: u32 = empty_slot,
+};
+
+fn hashBytes(seed: u64, bytes: []const u8) u64 {
+    var h = seed;
+    for (bytes) |byte| {
+        h ^= @as(u64, byte);
+        h *%= 1099511628211;
+    }
+    return h;
+}
+
+fn hashInt(comptime T: type, seed: u64, value: T) u64 {
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &bytes, value, .little);
+    return hashBytes(seed, &bytes);
+}
+
+fn keyHash(key: *const Key) u64 {
+    var h: u64 = 1469598103934665603;
+    h = hashBytes(h, key.name.slice());
+    h = hashInt(u16, h, key.qtype);
+    h = hashInt(u16, h, key.qclass);
+    h = hashInt(u32, h, key.view);
+    h = hashInt(u64, h, key.route_generation);
+    h = hashInt(u64, h, key.policy.scope_id);
+    h = hashInt(u64, h, key.policy.revision);
+    h = hashInt(u64, h, key.policy.pause_generation);
+    h = hashInt(u8, h, @intFromBool(key.policy.bypass_deadline_ms != null));
+    if (key.policy.bypass_deadline_ms) |deadline| h = hashInt(u64, h, deadline);
+    h = hashInt(u8, h, @intFromBool(key.flags.recursion_desired));
+    h = hashInt(u8, h, @intFromBool(key.flags.checking_disabled));
+    h = hashInt(u8, h, @intFromBool(key.flags.authentic_data));
+    h = hashInt(u8, h, key.flags.opcode);
+    h = hashInt(u8, h, @intFromBool(key.options.edns_present));
+    h = hashInt(u8, h, @intFromBool(key.options.dnssec_ok));
+    h = hashInt(u8, h, key.options.edns_version);
+    h = hashInt(u16, h, key.options.edns_udp_size);
+    h = hashInt(u64, h, key.options.option_fingerprint);
+    h = hashInt(u8, h, @intFromBool(key.options.unmodeled));
+    return h;
+}
+
 /// Bounded deterministic cache. The caller serializes access.
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     config: CacheConfig,
     entries: []Entry,
+    slots: []Slot,
+    slot_mask: usize,
     entry_count: usize = 0,
     failure_count: usize = 0,
+    negative_subtree_count: usize = 0,
     used_bytes: usize = 0,
     sequence: u64 = 0,
 
@@ -439,6 +533,7 @@ pub const Cache = struct {
         if (config.max_reply_bytes > hard_max_reply_bytes) return error.InvalidConfig;
         if (config.max_reply_bytes > config.max_bytes) return error.InvalidConfig;
         if (config.max_cname_names > hard_max_cname_names) return error.InvalidConfig;
+        if (config.prefetch_percent > 100) return error.InvalidConfig;
 
         // The default failure budget must also work for deliberately small
         // caches. Clamp it to the hard entry bound rather than allowing a
@@ -454,17 +549,26 @@ pub const Cache = struct {
         while (i < entries.len) : (i += 1) {
             entries[i] = .{};
         }
+        var table_len: usize = 2;
+        while (table_len < effective_config.max_entries * 2) table_len <<= 1;
+        const slots = try allocator.alloc(Slot, table_len);
+        @memset(slots, Slot{});
         return .{
             .allocator = allocator,
             .config = effective_config,
             .entries = entries,
+            .slots = slots,
+            .slot_mask = table_len - 1,
         };
     }
 
     pub fn deinit(self: *Cache) void {
         self.clear();
         const entries = self.entries;
+        const slots = self.slots;
         self.entries = entries[0..0];
+        self.slots = slots[0..0];
+        self.allocator.free(slots);
         self.allocator.free(entries);
     }
 
@@ -481,10 +585,15 @@ pub const Cache = struct {
     }
 
     pub fn clear(self: *Cache) void {
-        var i: usize = 0;
-        while (i < self.entries.len) : (i += 1) {
-            if (self.entries[i].occupied) self.removeEntry(i);
+        for (self.entries) |*entry| {
+            if (entry.occupied) entry.reply.deinit();
+            entry.* = .{};
         }
+        @memset(self.slots, Slot{});
+        self.entry_count = 0;
+        self.failure_count = 0;
+        self.negative_subtree_count = 0;
+        self.used_bytes = 0;
     }
 
     pub fn purgeExpired(self: *Cache, now_ms: u64) usize {
@@ -537,33 +646,35 @@ pub const Cache = struct {
         const chain_cost = maybe_reply.?.cname_chain.len * @sizeOf(Name);
         if (chain_cost > self.config.max_bytes) return error.ReplyTooLarge;
         const payload_len = maybe_reply.?.payload.len;
-        if (payload_len > self.config.max_bytes - chain_cost) return error.ReplyTooLarge;
-        const byte_cost = chain_cost + payload_len;
-
-        _ = self.purgeExpired(now_ms);
+        const offsets_cost = maybe_reply.?.ttl_offsets.len * @sizeOf(u16);
+        if (offsets_cost > self.config.max_bytes - chain_cost) return error.ReplyTooLarge;
+        if (payload_len > self.config.max_bytes - chain_cost - offsets_cost) return error.ReplyTooLarge;
+        const byte_cost = chain_cost + payload_len + offsets_cost;
 
         var replaced = false;
-        if (self.findExactOccupied(key)) |idx| {
+        if (self.findExactOccupied(key, keyHash(key))) |idx| {
             self.removeEntry(idx);
             replaced = true;
         }
 
         if (cls.kind == .failure) {
             while (self.failure_count >= self.config.max_failure_entries) {
-                if (!self.evictOne(true)) return .skipped_failure_limit;
+                if (!self.evictOne(true, now_ms)) return .skipped_failure_limit;
             }
         }
 
         while (self.entry_count >= self.config.max_entries or
             self.used_bytes > self.config.max_bytes - byte_cost)
         {
-            if (!self.evictOne(false)) return error.CacheFull;
+            if (!self.evictOne(false, now_ms)) return error.CacheFull;
         }
 
         const slot = self.findFreeSlot() orelse return error.CacheFull;
         const seq = self.bumpSeq();
+        const hash = keyHash(key);
         const entry = &self.entries[slot];
         entry.occupied = true;
+        entry.hash = hash;
         entry.key = key.*;
         entry.kind = cls.kind;
         entry.negative_scope = cls.scope;
@@ -575,34 +686,42 @@ pub const Cache = struct {
         entry.stored_seq = seq;
         entry.last_used_seq = seq;
         entry.byte_cost = byte_cost;
+        self.insertSlot(hash, slot);
 
         self.entry_count += 1;
         if (cls.kind == .failure) self.failure_count += 1;
+        if (cls.kind == .negative_nxdomain and cls.scope == .subtree) self.negative_subtree_count += 1;
         self.used_bytes += byte_cost;
         return if (replaced) .replaced else .inserted;
     }
 
-    pub fn lookup(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedReply {
+    fn findLookupIndex(self: *Cache, key: *const Key, now_ms: u64) ?usize {
         if (!key.shareable()) return null;
         if (key.policy.bypassExpiredAt(now_ms)) return null;
 
-        var found_idx: ?usize = null;
-        var i: usize = 0;
-        while (i < self.entries.len) : (i += 1) {
-            const entry = &self.entries[i];
-            if (!entry.occupied) continue;
-            if (now_ms >= entry.expires_at_ms) continue;
-            if (Key.eqlExact(&entry.key, key)) {
-                found_idx = i;
-                break;
+        const hash = keyHash(key);
+        var probe = hash & self.slot_mask;
+        while (true) {
+            const slot = self.slots[probe];
+            if (slot.index == empty_slot) break;
+            if (slot.hash == hash) {
+                const idx: usize = slot.index;
+                const entry = &self.entries[idx];
+                if (entry.occupied and Key.eqlExact(&entry.key, key)) {
+                    if (now_ms < entry.expires_at_ms) return idx;
+                    // Lazy expiry: never scan the whole table from put().
+                    self.removeEntry(idx);
+                    break;
+                }
             }
+            probe = (probe + 1) & self.slot_mask;
         }
 
-        if (found_idx == null) {
+        if (self.negative_subtree_count != 0) {
             var best_idx: ?usize = null;
             var best_name_len: usize = 0;
             var best_stored_seq: u64 = 0;
-            i = 0;
+            var i: usize = 0;
             while (i < self.entries.len) : (i += 1) {
                 const entry = &self.entries[i];
                 if (!entry.occupied) continue;
@@ -620,30 +739,54 @@ pub const Cache = struct {
                     best_stored_seq = entry.stored_seq;
                 }
             }
-            found_idx = best_idx;
+            return best_idx;
         }
+        return null;
+    }
 
-        const idx = found_idx orelse return null;
+    pub fn lookupView(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedView {
+        const idx = self.findLookupIndex(key, now_ms) orelse return null;
         const entry = &self.entries[idx];
-        var reply = try entry.reply.clone();
-        errdefer reply.deinit();
-
         const seq = self.bumpSeq();
         entry.last_used_seq = seq;
-        const remaining_sec = remainingTtlSec(entry.expires_at_ms, now_ms);
-        const elapsed_sec: u64 = if (now_ms >= entry.inserted_at_ms)
-            (now_ms - entry.inserted_at_ms) / 1000
-        else
-            0;
+        return .{
+            .payload = entry.reply.payloadSlice(),
+            .cname_chain = entry.reply.cnameChain(),
+            .ttl_offsets = entry.reply.ttl_offsets,
+            .kind = entry.kind,
+            .matched_name = entry.key.name,
+            .initial_ttl_sec = entry.initial_ttl_sec,
+            .remaining_ttl_sec = remainingTtlSec(entry.expires_at_ms, now_ms),
+            .elapsed_sec = if (now_ms >= entry.inserted_at_ms) (now_ms - entry.inserted_at_ms) / 1000 else 0,
+            .prefetch_due = self.prefetchDue(entry, now_ms),
+            .rcode = entry.reply.rcode,
+            .flags = entry.reply.flags,
+        };
+    }
 
+    pub fn lookup(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedReply {
+        const idx = self.findLookupIndex(key, now_ms) orelse return null;
+        const entry = &self.entries[idx];
+        entry.last_used_seq = self.bumpSeq();
+        var reply = try entry.reply.clone();
+        errdefer reply.deinit();
         return CachedReply{
             .reply = reply,
             .kind = entry.kind,
             .matched_name = entry.key.name,
             .initial_ttl_sec = entry.initial_ttl_sec,
-            .remaining_ttl_sec = remaining_sec,
-            .elapsed_sec = elapsed_sec,
+            .remaining_ttl_sec = remainingTtlSec(entry.expires_at_ms, now_ms),
+            .elapsed_sec = if (now_ms >= entry.inserted_at_ms) (now_ms - entry.inserted_at_ms) / 1000 else 0,
+            .prefetch_due = self.prefetchDue(entry, now_ms),
         };
+    }
+
+    fn prefetchDue(self: *const Cache, entry: *const Entry, now_ms: u64) bool {
+        if (entry.kind == .failure or self.config.prefetch_percent == 0) return false;
+        if (now_ms >= entry.expires_at_ms) return false;
+        const remaining_ms = entry.expires_at_ms - now_ms;
+        const initial_ms = @as(u64, entry.initial_ttl_sec) * 1000;
+        return remaining_ms * 100 < initial_ms * @as(u64, self.config.prefetch_percent);
     }
 
     fn classify(self: *const Cache, spec: ReplySpec) Classification {
@@ -698,26 +841,66 @@ pub const Cache = struct {
         return .skipped_uncacheable_rcode;
     }
 
+    fn insertSlot(self: *Cache, hash: u64, idx: usize) void {
+        var pos = hash & self.slot_mask;
+        while (self.slots[pos].index != empty_slot) {
+            pos = (pos + 1) & self.slot_mask;
+        }
+        self.slots[pos] = .{ .hash = hash, .index = @intCast(idx) };
+    }
+
+    fn deleteSlot(self: *Cache, hash: u64, idx: usize) void {
+        var pos = hash & self.slot_mask;
+        while (self.slots[pos].index != empty_slot) {
+            if (self.slots[pos].hash == hash and self.slots[pos].index == idx) break;
+            pos = (pos + 1) & self.slot_mask;
+        }
+        if (self.slots[pos].index == empty_slot) return;
+
+        // Backward-shift deletion keeps linear-probing clusters compact without
+        // tombstones or periodic table rebuilds.
+        var hole = pos;
+        var next = (hole + 1) & self.slot_mask;
+        while (self.slots[next].index != empty_slot) {
+            const home = self.slots[next].hash & self.slot_mask;
+            const next_distance = (next -% home) & self.slot_mask;
+            const hole_distance = (hole -% home) & self.slot_mask;
+            if (next_distance > hole_distance) {
+                self.slots[hole] = self.slots[next];
+                hole = next;
+            }
+            next = (next + 1) & self.slot_mask;
+        }
+        self.slots[hole] = .{};
+    }
+
     fn removeEntry(self: *Cache, idx: usize) void {
         const entry = &self.entries[idx];
         if (!entry.occupied) return;
+        const hash = entry.hash;
+        const is_failure = entry.kind == .failure;
+        const is_subtree = entry.kind == .negative_nxdomain and entry.negative_scope == .subtree;
         entry.reply.deinit();
-        if (entry.kind == .failure and self.failure_count > 0) self.failure_count -= 1;
+        self.deleteSlot(hash, idx);
+        if (is_failure and self.failure_count > 0) self.failure_count -= 1;
+        if (is_subtree and self.negative_subtree_count > 0) self.negative_subtree_count -= 1;
         if (self.entry_count > 0) self.entry_count -= 1;
         if (entry.byte_cost <= self.used_bytes) {
             self.used_bytes -= entry.byte_cost;
         } else {
             self.used_bytes = 0;
         }
-        entry.occupied = false;
-        entry.byte_cost = 0;
+        entry.* = .{};
     }
 
-    fn findExactOccupied(self: *const Cache, key: *const Key) ?usize {
-        var i: usize = 0;
-        while (i < self.entries.len) : (i += 1) {
-            const entry = &self.entries[i];
-            if (entry.occupied and Key.eqlExact(&entry.key, key)) return i;
+    fn findExactOccupied(self: *const Cache, key: *const Key, hash: u64) ?usize {
+        var pos = hash & self.slot_mask;
+        while (self.slots[pos].index != empty_slot) {
+            if (self.slots[pos].hash == hash) {
+                const idx: usize = self.slots[pos].index;
+                if (self.entries[idx].occupied and Key.eqlExact(&self.entries[idx].key, key)) return idx;
+            }
+            pos = (pos + 1) & self.slot_mask;
         }
         return null;
     }
@@ -730,9 +913,20 @@ pub const Cache = struct {
         return null;
     }
 
-    fn evictOne(self: *Cache, only_failure: bool) bool {
-        var best_idx: ?usize = null;
+    fn evictOne(self: *Cache, only_failure: bool, now_ms: u64) bool {
+        // Lazy expiration: reclaim an expired entry first, but only scan on
+        // cache pressure rather than on every put or periodic timer tick.
         var i: usize = 0;
+        while (i < self.entries.len) : (i += 1) {
+            const entry = &self.entries[i];
+            if (!entry.occupied or entry.expires_at_ms > now_ms) continue;
+            if (only_failure and entry.kind != .failure) continue;
+            self.removeEntry(i);
+            return true;
+        }
+
+        var best_idx: ?usize = null;
+        i = 0;
         while (i < self.entries.len) : (i += 1) {
             const entry = &self.entries[i];
             if (!entry.occupied) continue;

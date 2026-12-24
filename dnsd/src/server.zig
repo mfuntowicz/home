@@ -341,7 +341,8 @@ pub const Config = struct {
             self.cache.max_bytes == 0 or self.cache.max_bytes > cache.hard_max_bytes or
             self.cache.max_reply_bytes > cache.hard_max_reply_bytes or
             self.cache.max_reply_bytes > self.cache.max_bytes or
-            self.cache.max_cname_names > cache.hard_max_cname_names) return error.InvalidCacheConfig;
+            self.cache.max_cname_names > cache.hard_max_cname_names or
+            self.cache.prefetch_percent > 100) return error.InvalidCacheConfig;
         if (self.coalescer.max_pending == 0 or self.coalescer.max_pending > cache.hard_max_pending or
             self.coalescer.max_waiters_per_lookup == 0 or self.coalescer.max_waiters_per_lookup > cache.hard_max_waiters_per_lookup or
             self.coalescer.max_pending > cache.hard_max_total_waiters / self.coalescer.max_waiters_per_lookup) return error.InvalidCoalescerConfig;
@@ -837,6 +838,7 @@ const WaiterContext = struct {
 
 const PendingLookup = struct {
     active: bool = false,
+    refresh: bool = false,
     lookup_id: cache.LookupId = 0,
     leader_ticket: cache.TicketId = 0,
     coalesce_key: cache.Key = undefined,
@@ -1777,6 +1779,194 @@ fn deliverPayload(
     finishAndDeliver(self, stats_ticket, client, null, payload, null, elapsed_sec, terminal, explanation);
 }
 
+fn cachedQuestionMatches(payload: []const u8, canonical: []const u8) bool {
+    if (payload.len < 12 or payload[4] != 0 or payload[5] != 1) return false;
+    var pos: usize = 12;
+    var name_pos: usize = 0;
+    while (pos < payload.len) {
+        const label_len = payload[pos];
+        pos += 1;
+        if (label_len == 0) return name_pos == canonical.len;
+        if (label_len & 0xc0 != 0) return false;
+        if (label_len > payload.len - pos) return false;
+        if (name_pos + label_len > canonical.len) return false;
+        if (!std.mem.eql(u8, payload[pos .. pos + label_len], canonical[name_pos .. name_pos + label_len])) return false;
+        pos += label_len;
+        name_pos += label_len;
+        if (name_pos >= canonical.len or canonical[name_pos] != '.') return false;
+        name_pos += 1;
+    }
+    return false;
+}
+
+/// Patch a cached wire response directly into caller storage: copy once, patch
+/// ID/flags and age pre-recorded TTL fields. Returns null for cases requiring
+/// full re-encoding (EDNS clients, requester case, truncation, missing offsets
+/// or insufficient output space).
+fn writeFastCachedResponse(
+    out: []u8,
+    client: *const ClientQuestion,
+    payload: []const u8,
+    ttl_offsets: []const u16,
+    elapsed_sec: u64,
+) ?usize {
+    if (client.edns_present or payload.len < 12) return null;
+    if (!std.mem.eql(u8, client.original_name.asSlice(), client.canonical_name.asSlice())) return null;
+    if (!cachedQuestionMatches(payload, client.canonical_name.asSlice())) return null;
+    const ancount: usize = (@as(usize, payload[6]) << 8) | payload[7];
+    const nscount: usize = (@as(usize, payload[8]) << 8) | payload[9];
+    const arcount: usize = (@as(usize, payload[10]) << 8) | payload[11];
+    if (ttl_offsets.len != ancount + nscount + arcount) return null;
+    const framed = client.client_transport == .tcp;
+    if (!framed and payload.len > client.udp_budget) return null;
+    const prefix: usize = if (framed) wire.tcp_length_prefix_len else 0;
+    if (payload.len > wire.max_message_len or (framed and payload.len > std.math.maxInt(u16))) return null;
+    const total_len = prefix + payload.len;
+    if (out.len < total_len) return null;
+    for (ttl_offsets) |offset| {
+        if (@as(usize, offset) + 4 > payload.len) return null;
+    }
+    if (framed) {
+        out[0] = @truncate(payload.len >> 8);
+        out[1] = @truncate(payload.len);
+    }
+    @memcpy(out[prefix..total_len], payload);
+
+    const hdr = out[prefix..total_len];
+    hdr[0] = @truncate(client.client_id >> 8);
+    hdr[1] = @truncate(client.client_id);
+    var flags: u16 = (@as(u16, hdr[2]) << 8) | hdr[3];
+    flags &= 0x040f; // preserve AA and RCODE; clear stale flags/opcode
+    flags |= 0x8000 | 0x0080; // QR + RA
+    if (client.rd) flags |= 0x0100;
+    if (client.cd) flags |= 0x0010;
+    hdr[2] = @truncate(flags >> 8);
+    hdr[3] = @truncate(flags);
+
+    for (ttl_offsets) |offset| {
+        const pos = prefix + @as(usize, offset);
+        var ttl = readU32(out, pos);
+        if (elapsed_sec >= @as(u64, ttl)) {
+            ttl = 0;
+        } else {
+            ttl -= @intCast(elapsed_sec);
+        }
+        putU32(out, pos, ttl);
+    }
+    return total_len;
+}
+
+fn deliverEncodedReply(
+    self: *Service,
+    stats_ticket: stats.Ticket,
+    client: *const ClientQuestion,
+    bytes: []const u8,
+    terminal: stats.Terminal,
+    explanation: DecisionExplanation,
+) void {
+    const outcome = self.worker.complete(stats_ticket, terminal) catch {
+        self.output_drops +|= 1;
+        return;
+    };
+    var final_explanation = explanation;
+    final_explanation.outcome = outcome;
+    self.options.sink.deliver(&.{
+        .client_tag = client.client_tag,
+        .listener_id = client.listener_id,
+        .source = client.source,
+        .source_port = client.source_port,
+        .transport = client.client_transport,
+        .client_id = client.client_id,
+        .bytes = bytes,
+        .truncated = false,
+        .outcome = outcome,
+        .explanation = final_explanation,
+    });
+}
+
+fn deliverCachedView(
+    self: *Service,
+    stats_ticket: stats.Ticket,
+    client: *const ClientQuestion,
+    cached: *const cache.CachedView,
+    terminal: stats.Terminal,
+    explanation: DecisionExplanation,
+) void {
+    // Common UDP/no-EDNS cache hit: patching into stack storage performs no
+    // heap allocation, parsing or re-serialization.
+    if (client.client_transport == .udp and !client.edns_present and
+        cached.payload.len <= client.udp_budget and cached.payload.len <= 4096)
+    {
+        var stack_buf: [4096]u8 = undefined;
+        if (writeFastCachedResponse(&stack_buf, client, cached.payload, cached.ttl_offsets, cached.elapsed_sec)) |len| {
+            deliverEncodedReply(self, stats_ticket, client, stack_buf[0..len], terminal, explanation);
+            return;
+        }
+    }
+    if (client.client_transport == .tcp and !client.edns_present and cached.payload.len + 2 <= wire.max_message_len + 2) {
+        const total = wire.tcp_length_prefix_len + cached.payload.len;
+        if (self.allocator.alloc(u8, total)) |heap_buf| {
+            defer self.allocator.free(heap_buf);
+            if (writeFastCachedResponse(heap_buf, client, cached.payload, cached.ttl_offsets, cached.elapsed_sec)) |len| {
+                deliverEncodedReply(self, stats_ticket, client, heap_buf[0..len], terminal, explanation);
+                return;
+            }
+        } else |_| {}
+    }
+    deliverPayload(self, stats_ticket, client, cached.payload, cached.elapsed_sec, terminal, explanation);
+}
+
+fn startPrefetch(
+    self: *Service,
+    key: *const cache.Key,
+    client: *const ClientQuestion,
+    decision: routes.Decision,
+    policy_context: cache.PolicyContext,
+    explanation: DecisionExplanation,
+    config: *const Config,
+) void {
+    if (self.shutting_down) return;
+    const destination = decision.destination orelse return;
+    const now_ms = self.options.clock.now();
+    const join_result = self.coalescer.join(.{
+        .key = key,
+        .client = .{ .id = 0, .transport = client.client_transport, .udp_budget = client.udp_budget },
+        .now_ms = now_ms,
+        .origin = .client,
+    }) catch return;
+    const handle = switch (join_result) {
+        .leader => |value| value,
+        .follower => |value| {
+            _ = self.coalescer.cancel(value);
+            return;
+        },
+    };
+    const pending_index = findFreePending(self) orelse {
+        _ = self.coalescer.cancel(handle);
+        return;
+    };
+    self.pending[pending_index] = .{
+        .active = true,
+        .refresh = true,
+        .lookup_id = handle.lookup_id,
+        .leader_ticket = handle.ticket,
+        .coalesce_key = key.*,
+        .cache_key = key.*,
+        .cache_key_valid = true,
+        .question = client.*,
+        .decision = decision,
+        .route_generation = decision.generation,
+        .policy_context = policy_context,
+        .explanation = explanation,
+        .created_at_ms = now_ms,
+        .deadline_ms = clampAdd(now_ms, config.limits.max_total_lifetime_ms),
+        .current_endpoint = destination.endpoint,
+        .current_kind = destination.kind,
+        .current_transport = primaryTransport(config, destination.kind),
+    };
+    sendAttempt(self, handle.lookup_id, null);
+}
+
 // ---------------------------------------------------------------------------
 // Health, pending state and upstream transport state machine.
 
@@ -1887,10 +2077,13 @@ fn abortPendingLookup(
     const endpoint = pending.current_endpoint;
     const waiting = pending.waiting;
     const token = pending.pending_token;
+    const refresh = pending.refresh;
+    const leader_ticket = pending.leader_ticket;
     pending.active = false;
     pending.waiting = false;
     pending.pending_token = 0;
     if (waiting and token != 0) self.options.transport.cancel(endpoint, token);
+    if (refresh) _ = self.coalescer.cancel(.{ .lookup_id = lookup_id, .ticket = leader_ticket });
 
     for (self.waiters) |*waiter| {
         if (!waiter.active or waiter.lookup_id != lookup_id) continue;
@@ -2352,11 +2545,14 @@ fn prepareResponsePayload(
     payload_out: *?[]u8,
     ttl_out: *[wire.max_total_records]u32,
     ttl_count: *usize,
+    ttl_offsets_out: *[wire.max_total_records]u16,
+    ttl_offsets_count: *usize,
     soa_out: *?cache.Soa,
     has_data_answer: *bool,
     preserve_original: *bool,
 ) !void {
     ttl_count.* = 0;
+    ttl_offsets_count.* = 0;
     soa_out.* = null;
     has_data_answer.* = false;
     for (message.answers) |record| {
@@ -2397,7 +2593,10 @@ fn prepareResponsePayload(
     message.additionals = &.{};
     message.edns = null;
     message.header.setAd(false);
-    payload_out.* = try wire.encodeMessageAlloc(self.allocator, message, wire.max_message_len);
+    const encoded = try wire.encodeMessageAlloc(self.allocator, message, wire.max_message_len);
+    errdefer self.allocator.free(encoded);
+    ttl_offsets_count.* = wire.collectTtlOffsets(encoded, ttl_offsets_out) catch 0;
+    payload_out.* = encoded;
 }
 
 fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: ResponseMeta, bytes: []const u8) void {
@@ -2495,10 +2694,12 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     defer if (payload) |bytes_to_free| self.allocator.free(bytes_to_free);
     var ttl_values: [wire.max_total_records]u32 = undefined;
     var ttl_count: usize = 0;
+    var ttl_offsets: [wire.max_total_records]u16 = undefined;
+    var ttl_offsets_count: usize = 0;
     var soa: ?cache.Soa = null;
     var has_data_answer = false;
     var preserve_original = false;
-    prepareResponsePayload(self, &message, &question, bytes, &payload, &ttl_values, &ttl_count, &soa, &has_data_answer, &preserve_original) catch {
+    prepareResponsePayload(self, &message, &question, bytes, &payload, &ttl_values, &ttl_count, &ttl_offsets, &ttl_offsets_count, &soa, &has_data_answer, &preserve_original) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
         return;
     };
@@ -2514,6 +2715,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
             .checking_disabled = message.header.cd(),
         },
         .ttl_values_sec = ttl_values[0..ttl_count],
+        .ttl_offsets = ttl_offsets[0..ttl_offsets_count],
         .soa = soa,
         .nodata = rcode == 0 and !has_data_answer,
         .cname_chain = aliases[0..alias_count],
@@ -2708,13 +2910,11 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
-    const maybe_cached = self.cache_store.lookup(&key, now_ms) catch {
+    const maybe_cached = self.cache_store.lookupView(&key, now_ms) catch {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
-    if (maybe_cached) |cached_value| {
-        var cached = cached_value;
-        defer cached.deinit();
+    if (maybe_cached) |cached| {
         const recheck = config_ref.ptr.table.recheck(client.ingress, routeQuestionFromClient(&client), decision);
         if (!recheck.valid) {
             explanation.response_code = .refused;
@@ -2724,7 +2924,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         }
         var aliases: [cache.hard_max_cname_names][]const u8 = undefined;
         var alias_count: usize = 0;
-        for (cached.reply.cnameChain()) |name| {
+        for (cached.cname_chain) |name| {
             if (alias_count >= aliases.len) break;
             aliases[alias_count] = name.slice();
             alias_count += 1;
@@ -2750,8 +2950,11 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         }
         explanation.cached = true;
         explanation.coalesced = false;
-        explanation.response_code = typeResponseCode(@truncate(cached.reply.rcode));
-        deliverPayload(self, stats_ticket, &client, cached.reply.payloadSlice(), cached.elapsed_sec, .{ .lookup = .cached }, explanation);
+        explanation.response_code = typeResponseCode(@truncate(cached.rcode));
+        deliverCachedView(self, stats_ticket, &client, &cached, .{ .lookup = .cached }, explanation);
+        if (cached.prefetch_due) {
+            startPrefetch(self, &key, &client, decision, policy_context, explanation, config);
+        }
         return .replied;
     }
 
