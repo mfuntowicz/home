@@ -1,11 +1,12 @@
 # Systemd deployment (VENTUNO Q)
 
-This guide matches `deploy/systemd/` and `deploy/config/`. The board runs four
+This guide matches `deploy/systemd/` and `deploy/config/`. The board runs five
 services under separate OS identities:
 
 | Service | User | Group | Role |
 |---|---|---|---|
 | `homed` | `homed` | `home-ipc` (+`homed`, `home-http-transport`) | Device identity, state, policy, SQLite, archives, IPC. |
+| `dnsd` | `dnsd` | `dnsd` | Local caching/filtering DNS forwarder with independent lifetime. |
 | `home-http-local` | `home-http-local` | `home-http-local` (+`home-ipc`) | Local HTTPS dashboard, WebAuthn, owner API. |
 | `home-http-connect` | `home-http-connect` | `home-http-connect` (+`home-ipc`) | Outbound WSS connector to one private Space. |
 | `home-http-transport` | `home-http-transport` | `home-http-transport` | Bounded outbound HTTP/TLS transport for LAN/device drivers over a Unix socket. |
@@ -32,10 +33,13 @@ sudo install -d -o homed -g homed -m 0700 /var/lib/home
 sudo install -d -o home-http-local -g home-http-local -m 0700 /var/lib/home-http-local
 sudo install -d -o root -g home-ipc -m 0710 /etc/home
 sudo install -d -o root -g root -m 0700 /etc/home/tls /etc/home/credentials
+sudo install -d -o root -g dnsd -m 0750 /etc/dnsd
 ```
 
 The service users can traverse `/etc/home` but cannot list or modify it.
-Only the system manager needs to read the TLS and connector credential sources.
+`dnsd` is not a member of `home-ipc`; it reads only `/etc/dnsd` (mode 0750,
+owned by `root:dnsd`) and never gets IPC socket traversal. Only the system
+manager needs to read the TLS and connector credential sources.
 The connector needs no writable state. `StateDirectory=home-http-local` also
 creates or corrects the dashboard's private state directory at service start.
 The transport service uses `RuntimeDirectory=home-http-transport` (mode 0750,
@@ -51,6 +55,7 @@ ZIG=~/.zig/latest/zig
 "$ZIG" build -Doptimize=ReleaseSafe
 sudo install -d /opt/home/bin /opt/home/ui
 sudo install -m 0755 zig-out/bin/homed /opt/home/bin/homed
+sudo install -m 0755 zig-out/bin/dnsd /opt/home/bin/dnsd
 cargo build --release --locked -p home-http
 sudo install -m 0755 target/release/home-http /opt/home/bin/home-http
 cd ui && bun install --frozen-lockfile && bun run build && cd ..
@@ -88,6 +93,65 @@ sudoedit /etc/home/homed.env /etc/home/home-http-transport.env /etc/home/homed.j
   paths using `%d` in `Environment=`; **remove old `_FILE` overrides for TLS,
   the HF token and the device credential** from existing environment files.
   `EnvironmentFile=` overrides unit environment values and does not expand `%d`.
+
+### DNS forwarder (`dnsd`)
+
+`dnsd` is a separate systemd service, not a child process of `homed`.
+`homed.service` declares `Wants=dnsd.service` and `After=dnsd.service`, with no
+`Requires`, `BindsTo` or `PartOf` relationship. Starting or restarting `homed`
+therefore starts `dnsd` when it is not already running, while `dnsd` keeps its
+independent lifetime: if `homed` stops or crashes, `dnsd` continues serving.
+Conversely, homed continues to start when dnsd fails; the soft dependency does
+not tie their failure domains together. `dnsd.service` uses `Type=notify`: the
+daemon sends `READY=1` only after `validate-config` succeeds and all selected
+listeners are bound. A bind or validation failure prevents the ready signal and
+`Restart=on-failure` retries it.
+
+`/etc/dnsd/dnsd.json` is the single source for DNS listeners, views, routes and
+the encrypted public upstream. Homed does not duplicate listener or view policy,
+and the unit reads no separate environment file for it. Install the safe
+loopback example first:
+
+```sh
+sudo install -m 0640 -o root -g dnsd deploy/config/dnsd.json.example /etc/dnsd/dnsd.json
+sudo zig-out/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
+```
+
+The loopback example explicitly binds listener id `1` to `127.0.0.1:1053` and
+scopes view `home` to the `127.0.0.0/8` loopback prefix. For LAN clients, start
+from `deploy/config/dnsd-lan.json.example`, which explicitly binds listener id
+`1` on documentation address `192.0.2.10:53` and scopes view `home-lan` to
+`192.0.2.0/24`. Replace both values with the board's real LAN address and
+trusted client CIDR before installing; `dnsd` rejects unspecified listeners and
+never creates a listener implicitly:
+
+```sh
+ip -br addr show wlp3s0
+sudo install -m 0640 -o root -g dnsd <edited-lan-config> /etc/dnsd/dnsd.json
+sudo zig-out/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
+sudo systemctl restart dnsd.service
+```
+
+The LAN template selects FDN DoH (`ns0.fdn.fr`, `80.67.169.12:443`) with
+certificate verification; do not configure a cleartext fallback. `dnsd.service`
+runs as `dnsd:dnsd`, is allowed `CAP_NET_BIND_SERVICE` only so listener port
+`53` can bind after the UID drop, and allows only `AF_UNIX AF_INET AF_INET6`
+(`AF_UNIX` is for the readiness notification). It has no writable state path.
+An optional compiled blocklist may be installed as
+`/etc/dnsd/blocklist.bin` (mode 0640, `root:dnsd`) and referenced by
+`blocklist_path`; the daemon only reads it at startup and never fetches feeds.
+
+Apply OS firewall rules before enabling a LAN listener. Permit `udp` and `tcp`
+port `53` only from the trusted LAN CIDR to the board's listener address; never
+expose recursion to WAN or untrusted VLANs. Permit outbound traffic only to the
+configured router endpoints and public upstream (FDN DoH TCP port `443`).
+Keep the router's DHCP/RA ownership unchanged; `dnsd` does not modify DHCP,
+Router Advertisements, or router configuration. If a second listener is added
+(for example IPv6), keep both in the same `/etc/dnsd/dnsd.json` and override
+`ExecStart` with a drop-in that selects both ids:
+`/opt/home/bin/dnsd serve --config /etc/dnsd/dnsd.json --listen 1 --listen 2`.
+If the deployment binds only loopback port 1053, the capability can be removed
+with a drop-in, but the default unit keeps the minimal port-53 capability.
 
 ### Device credentials
 
@@ -196,11 +260,15 @@ able to update this file after verification. Never give it to the connector.
 
 ```sh
 sudo install -m 0644 deploy/systemd/home-http-transport.service /etc/systemd/system/home-http-transport.service
+sudo install -m 0644 deploy/systemd/dnsd.service /etc/systemd/system/dnsd.service
 sudo install -m 0644 deploy/systemd/homed.service /etc/systemd/system/homed.service
 sudo install -m 0644 deploy/systemd/home-http-local.service /etc/systemd/system/home-http-local.service
 sudo install -m 0644 deploy/systemd/home-http-connect.service /etc/systemd/system/home-http-connect.service
+# Keep the previous homed unit for rollback before overwriting it:
+# sudo cp -a /etc/systemd/system/homed.service /etc/systemd/system/homed.service.pre-dnsd
 sudo systemctl daemon-reload
 sudo systemctl enable --now home-http-transport.service
+sudo systemctl enable --now dnsd.service   # optional: homed Wants also pulls it in
 sudo systemctl enable --now homed.service
 sudo systemctl enable --now home-http-local.service
 sudo systemctl enable --now home-http-connect.service   # only after local approval
@@ -211,10 +279,43 @@ trusted certificate. On the board, with the local CA installed in the system
 trust store:
 
 ```sh
-sudo systemctl is-active homed.service home-http-local.service
+sudo systemctl is-active homed.service dnsd.service home-http-local.service
 sudo -u homed test -w /var/lib/home
 sudo -u home-http-local test -w /var/lib/home-http-local
+sudo -u dnsd test -r /etc/dnsd/dnsd.json
 curl --fail --resolve localhost:8787:127.0.0.1 https://localhost:8787/healthz
+```
+
+Verify the soft dependency and independent lifetime on the board without real
+equipment (only service state is touched):
+
+```sh
+# homed starts dnsd if it is inactive.
+sudo systemctl stop dnsd.service
+sudo systemctl restart homed.service
+sudo systemctl is-active dnsd.service
+
+# Restarting homed must not stop or restart dnsd.
+dnsd_pid_before=$(systemctl show -p MainPID --value dnsd.service)
+sudo systemctl restart homed.service
+dnsd_pid_after=$(systemctl show -p MainPID --value dnsd.service)
+test "$dnsd_pid_before" = "$dnsd_pid_after"
+```
+
+If `dnsd` fails, `homed` still starts and keeps running (the unit uses
+`Wants=dnsd.service` and `After=dnsd.service`, not `Requires` or `BindsTo`);
+systemd retries `dnsd` on failure because `Restart=on-failure`. Inspect
+`journalctl -u dnsd.service` and fix `/etc/dnsd/dnsd.json` or the port conflict
+before restarting. To roll back the deployment, restore the previous unit and
+remove the new service/config after preserving a backup:
+
+```sh
+sudo cp -a /etc/dnsd/dnsd.json /root/dnsd.json.rollback
+sudo systemctl disable --now dnsd.service
+sudo install -m 0644 /etc/systemd/system/homed.service.pre-dnsd /etc/systemd/system/homed.service
+sudo rm -f /etc/systemd/system/dnsd.service
+sudo systemctl daemon-reload
+sudo systemctl restart homed.service
 ```
 
 After pairing and owner enrollment, check that each service can read its own
@@ -248,17 +349,25 @@ identity and key possession but not an independent vendor CA chain — see
 
 The units use:
 
-- `NoNewPrivileges=yes`, empty `CapabilityBoundingSet`/`AmbientCapabilities`.
+- `NoNewPrivileges=yes`. All units have empty
+  `CapabilityBoundingSet`/`AmbientCapabilities` except `dnsd`, which keeps only
+  `CAP_NET_BIND_SERVICE` so it can bind port 53 after dropping to `dnsd:dnsd`.
 - `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
   `ProtectKernelTunables/Modules/ControlGroups/Logs=yes`, `RestrictSUIDSGID=yes`,
   `LockPersonality=yes`, `RestrictNamespaces=yes`.
 - `LimitCORE=0` (no core dumps). `homed` allows writes to `/var/lib/home` and
   `/run/homed` via `ReadWritePaths`; `StateDirectory` makes only the dashboard's
-  own persistent state writable to it under `ProtectSystem=strict`.
+  own persistent state writable to it under `ProtectSystem=strict`. `dnsd` has
+  no writable paths and reads only `/etc/dnsd` and the system CA bundle.
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`; `homed` also allows
   `AF_NETLINK` (no raw Bluetooth or packet sockets; BLE uses the system bus).
+  `dnsd` permits `AF_UNIX` only for the `Type=notify` readiness datagram.
 - `homed`: `PrivateDevices=yes` (disable unnecessary devices); grant a device
   node explicitly only if a driver genuinely needs one. `UMask=0027`.
+- `dnsd.service` uses `Type=notify` and `ExecStartPre=... validate-config`, so
+  invalid config fails before any socket bind and systemd waits for `READY=1`
+  instead of treating exec as ready. Its restart/failure relationship with
+  `homed` is soft (`Wants`/`After` only), as described above.
 
 Board-specific guidance (verify on the actual board):
 
@@ -270,7 +379,10 @@ Board-specific guidance (verify on the actual board):
 - **Egress/LAN restrictions:** enforce with OS firewall controls (nftables on the
   board): `home-http-connect` may initiate only WSS to the configured Space host
   on port 443; `homed` may reach only owner-approved LAN interfaces/ports for the
-  configured drivers. Verify against DNS changes and required Hub/Xet endpoints.
+  configured drivers. `dnsd` permits `udp`/`tcp` port `53` only from the trusted
+  LAN CIDR to its listener address and outbound only to configured router
+  endpoints and the encrypted public upstream; never expose recursion to WAN.
+  Verify against DNS changes and required Hub/Xet endpoints.
 - **io_uring:** the shared Zig I/O backend probes ring creation and falls back to
   standard I/O when unavailable; record kernel, backend, fallback reason and
   operation counts on the target. Do not relax system security or enable polling
@@ -281,4 +393,6 @@ Board-specific guidance (verify on the actual board):
 See [backup-restore.md](backup-restore.md) and [restore-drill.md](restore-drill.md).
 Back up `/var/lib/home/homed.db` (SQLite online backup) and the archive spool;
 keep `/var/lib/home/homed.secrets`, the dashboard credential state and offline
-recovery keys separate.
+recovery keys separate. Back up `/etc/dnsd/dnsd.json` (and any optional
+`/etc/dnsd/blocklist.bin`) before editing it; `dnsd` has no persistent state of
+its own.

@@ -423,6 +423,35 @@ fn formatEndpoint(out: []u8, endpoint: routes.Endpoint) ![]const u8 {
     return std.fmt.bufPrint(out, "{s}#{d}", .{ ip, endpoint.port });
 }
 
+/// Send a minimal sd_notify datagram when the service manager provides
+/// NOTIFY_SOCKET. Manual runs without systemd are a no-op.
+fn sendNotify(environ_map: *const std.process.Environ.Map, state: []const u8) !void {
+    const raw = environ_map.get("NOTIFY_SOCKET") orelse return;
+    if (raw.len == 0) return error.InvalidNotifySocket;
+    var addr = std.mem.zeroes(linux.sockaddr.un);
+    addr.family = linux.AF.UNIX;
+    var addr_len: linux.socklen_t = undefined;
+    if (raw[0] == '@') {
+        const name = raw[1..];
+        if (name.len == 0 or name.len > addr.path.len - 1) return error.InvalidNotifySocket;
+        @memset(&addr.path, 0);
+        @memcpy(addr.path[1..][0..name.len], name);
+        addr_len = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
+    } else {
+        if (raw.len >= addr.path.len) return error.InvalidNotifySocket;
+        @memcpy(addr.path[0..raw.len], raw);
+        addr.path[raw.len] = 0;
+        addr_len = @intCast(@offsetOf(linux.sockaddr.un, "path") + raw.len + 1);
+    }
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.NotifySocketFailed;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const sent = linux.sendto(fd, state.ptr, state.len, linux.MSG.NOSIGNAL, @ptrCast(&addr), addr_len);
+    if (linux.errno(sent) != .SUCCESS) return error.NotifySendFailed;
+    if (sent != state.len) return error.NotifyShortWrite;
+}
+
 fn writeOut(io: std.Io, text: []const u8) !void {
     try std.Io.File.stdout().writeStreamingAll(io, text);
 }
@@ -1191,7 +1220,7 @@ fn serveRuntime(self: *RuntimeState) !void {
     }
 }
 
-fn runServe(allocator: std.mem.Allocator, io: std.Io, path: []const u8, selected_ids: []const u16) !u8 {
+fn runServe(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, path: []const u8, selected_ids: []const u16) !u8 {
     if (selected_ids.len == 0) {
         try errorText(io, "dnsd: serve requires at least one explicit --listen LISTENER_ID\n", .{});
         return 2;
@@ -1219,6 +1248,10 @@ fn runServe(allocator: std.mem.Allocator, io: std.Io, path: []const u8, selected
         return 1;
     };
     installServeSignals();
+    sendNotify(environ_map, "READY=1") catch |err| {
+        try errorText(io, "dnsd: systemd readiness notification failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     serveRuntime(state) catch |err| {
         try errorText(io, "dnsd: listener stopped: {s}\n", .{@errorName(err)});
         return 1;
@@ -1318,7 +1351,7 @@ fn runExplainArgs(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }, qtype, listener_id, lease_epoch);
 }
 
-fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
+fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, args: []const []const u8) !u8 {
     const path = findConfigPath(args) catch {
         try errorText(io, "dnsd: --config FILE is required\n", .{});
         return 2;
@@ -1351,7 +1384,7 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
         try errorText(io, "dnsd: unexpected argument '{s}'\n", .{args[index]});
         return 2;
     }
-    return runServe(allocator, io, path, selected[0..selected_count]);
+    return runServe(allocator, io, environ_map, path, selected[0..selected_count]);
 }
 
 fn run(init: std.process.Init) !u8 {
@@ -1376,7 +1409,7 @@ fn run(init: std.process.Init) !u8 {
     const args = args_list.items[1..];
     if (std.mem.eql(u8, command, "validate-config")) return runValidateArgs(allocator, init.io, args);
     if (std.mem.eql(u8, command, "explain-route")) return runExplainArgs(allocator, init.io, args);
-    if (std.mem.eql(u8, command, "serve")) return runServeArgs(init.gpa, init.io, args);
+    if (std.mem.eql(u8, command, "serve")) return runServeArgs(init.gpa, init.io, init.environ_map, args);
     try errorText(init.io, "dnsd: unknown command '{s}'\n", .{command});
     try usage(init.io);
     return 2;

@@ -1,8 +1,10 @@
 [Unit]
 Description=Home controller daemon (homed)
 Documentation=file:/opt/home/docs/systemd.md
-After=network.target home-http-transport.service
-Wants=network.target home-http-transport.service
+# Soft dnsd dependency: starting homed starts dnsd if inactive; dnsd keeps
+# running if homed stops or crashes, and homed still starts if dnsd fails.
+After=network.target home-http-transport.service dnsd.service
+Wants=network.target home-http-transport.service dnsd.service
 
 [Service]
 Type=exec

@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Offline deployment checks for the homed/dnsd systemd units and configs.
+
+No root privileges, production listeners, DNS traffic or hardware are required.
+The optional --dnsd argument points at a built host binary for config validation
+and a loopback Type=notify readiness check.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = ROOT / "deploy"
+UNIT_DIR = DEPLOY / "systemd"
+CONFIG_DIR = DEPLOY / "config"
+DOCS = ROOT / "docs" / "systemd.md"
+
+
+def parse_unit(path: Path) -> dict[str, dict[str, list[str]]]:
+    sections: dict[str, dict[str, list[str]]] = {}
+    current = "Unit"
+    logical: list[str] = []
+    pending = ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if pending:
+            line = pending + line
+            pending = ""
+        if line.endswith("\\"):
+            pending = line[:-1].rstrip()
+            continue
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        logical.append(line)
+    if pending:
+        logical.append(pending)
+    for line in logical:
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections.setdefault(current, {})
+            continue
+        if "=" not in line:
+            raise AssertionError(f"{path}: malformed unit line {line!r}")
+        key, value = line.split("=", 1)
+        sections.setdefault(current, {}).setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def values(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    return unit.get(section, {}).get(key, [])
+
+
+def value(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> str:
+    found = values(unit, section, key)
+    if len(found) != 1:
+        raise AssertionError(f"expected one [{section}] {key}=, found {found!r}")
+    return found[0]
+
+
+def tokens(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> set[str]:
+    out: set[str] = set()
+    for item in values(unit, section, key):
+        out.update(item.split())
+    return out
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def load_unit(name: str) -> dict[str, dict[str, list[str]]]:
+    path = UNIT_DIR / name
+    require(path.is_file(), f"missing systemd unit {path.relative_to(ROOT)}")
+    return parse_unit(path)
+
+
+def test_dnsd_unit() -> None:
+    unit = load_unit("dnsd.service")
+    require("dnsd" in value(unit, "Unit", "Description").lower(), "dnsd.service description")
+    require("network-online.target" in tokens(unit, "Unit", "After"), "dnsd After network-online")
+    require("network-online.target" in tokens(unit, "Unit", "Wants"), "dnsd Wants network-online")
+    require(value(unit, "Service", "Type") == "notify", "dnsd must use Type=notify readiness")
+    require(value(unit, "Service", "NotifyAccess") == "main", "dnsd must notify as main")
+    require(value(unit, "Service", "User") == "dnsd", "dnsd must run as user dnsd")
+    require(value(unit, "Service", "Group") == "dnsd", "dnsd must run as group dnsd")
+    require(value(unit, "Service", "Restart") == "on-failure", "dnsd must restart on failure")
+    require(int(value(unit, "Service", "RestartSec")) >= 1, "dnsd RestartSec")
+    require(int(value(unit, "Service", "TimeoutStopSec")) >= 5, "dnsd TimeoutStopSec")
+
+    pre = values(unit, "Service", "ExecStartPre")
+    require(len(pre) == 1, "dnsd must have one config-validation ExecStartPre")
+    require(pre[0].startswith("/opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json"), "dnsd ExecStartPre")
+    start = values(unit, "Service", "ExecStart")
+    require(len(start) == 1, "dnsd must have one ExecStart")
+    require(start[0].startswith("/opt/home/bin/dnsd serve --config /etc/dnsd/dnsd.json --listen 1"), "dnsd ExecStart")
+    require(values(unit, "Service", "EnvironmentFile") == [], "dnsd should use one explicit config source, not env duplication")
+
+    require("CAP_NET_BIND_SERVICE" in tokens(unit, "Service", "CapabilityBoundingSet"), "dnsd capability bounding set")
+    require("CAP_NET_BIND_SERVICE" in tokens(unit, "Service", "AmbientCapabilities"), "dnsd ambient capability")
+    require("CAP_NET_BIND_SERVICE" in value(unit, "Service", "CapabilityBoundingSet"), "dnsd only needs bind capability")
+    require(token_or_empty(unit, "Service", "CapabilityBoundingSet") == {"CAP_NET_BIND_SERVICE"}, "dnsd capability set must be minimal")
+    require(token_or_empty(unit, "Service", "AmbientCapabilities") == {"CAP_NET_BIND_SERVICE"}, "dnsd ambient capability must be minimal")
+
+    for key, expected in {
+        "NoNewPrivileges": "yes",
+        "ProtectSystem": "strict",
+        "ProtectHome": "yes",
+        "PrivateTmp": "yes",
+        "PrivateDevices": "yes",
+        "ProtectKernelTunables": "yes",
+        "ProtectKernelModules": "yes",
+        "ProtectControlGroups": "yes",
+        "ProtectKernelLogs": "yes",
+        "RestrictSUIDSGID": "yes",
+        "LockPersonality": "yes",
+        "RestrictNamespaces": "yes",
+        "LimitCORE": "0",
+    }.items():
+        require(value(unit, "Service", key) == expected, f"dnsd hardening {key}={expected}")
+    families = tokens(unit, "Service", "RestrictAddressFamilies")
+    require({"AF_INET", "AF_INET6"} <= families, "dnsd must allow IPv4/IPv6 sockets")
+    require("AF_PACKET" not in families, "dnsd must not allow packet sockets")
+    require("multi-user.target" in tokens(unit, "Install", "WantedBy"), "dnsd install target")
+
+
+def token_or_empty(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> set[str]:
+    return tokens(unit, section, key) if values(unit, section, key) else set()
+
+
+def test_homed_starts_dnsd_without_tied_lifetime() -> None:
+    homed = load_unit("homed.service")
+    dnsd = load_unit("dnsd.service")
+    require("dnsd.service" in tokens(homed, "Unit", "Wants"), "homed must pull dnsd with Wants")
+    require("dnsd.service" in tokens(homed, "Unit", "After"), "homed must order after dnsd")
+    require("network.target" in tokens(homed, "Unit", "Wants"), "homed retains network Wants")
+    require("home-http-transport.service" in tokens(homed, "Unit", "Wants"), "homed retains transport Wants")
+    for key in ("Requires", "Requisite", "BindsTo", "PartOf"):
+        require("dnsd.service" not in tokens(homed, "Unit", key), f"homed must not {key} dnsd")
+    for key in ("Requires", "Requisite", "BindsTo", "PartOf"):
+        require("homed.service" not in tokens(dnsd, "Unit", key), f"dnsd must not {key} homed")
+    require("dnsd.service" in value(homed, "Unit", "Wants").split(), "homed starts dnsd if inactive")
+
+
+def test_sysusers_identity() -> None:
+    text = (UNIT_DIR / "home-users.conf").read_text(encoding="utf-8")
+    user_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("u ")]
+    require(any(line.split()[1] == "dnsd" for line in user_lines), "sysusers must define dnsd user")
+    require("m dnsd home-ipc" not in text, "dnsd must not join the home IPC socket group")
+    require("m dnsd home-http-transport" not in text, "dnsd must not join the transport group")
+
+
+def load_json(path: Path) -> dict:
+    require(path.is_file(), f"missing config example {path.relative_to(ROOT)}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"{path}: invalid JSON: {exc}") from exc
+
+
+def check_explicit_listener_view(config: dict, name: str, expected_port: int, view_name: str, prefix: str) -> None:
+    listeners = config.get("listeners")
+    require(isinstance(listeners, list) and listeners, f"{name}: listeners must be explicit")
+    listener_ids = {item.get("id") for item in listeners if isinstance(item, dict)}
+    require(1 in listener_ids, f"{name}: listener id 1 must be explicit")
+    listener = next(item for item in listeners if item.get("id") == 1)
+    require(listener.get("port") == expected_port, f"{name}: listener 1 port {expected_port}")
+    require(listener.get("address") not in ("0.0.0.0", "::", None, ""), f"{name}: listener 1 must be concrete")
+    views = config.get("views")
+    require(isinstance(views, list) and views, f"{name}: views must be explicit")
+    view = next((item for item in views if isinstance(item, dict) and item.get("name") == view_name), None)
+    require(view is not None, f"{name}: expected view {view_name}")
+    trusted = view.get("trusted")
+    require(isinstance(trusted, list) and trusted, f"{name}: view {view_name} must trust a prefix")
+    require(any(isinstance(item, dict) and item.get("prefix") == prefix and item.get("listener_id") == 1 for item in trusted),
+            f"{name}: view {view_name} must bind trusted prefix {prefix} to listener 1")
+    upstream = config.get("public_upstream")
+    require(isinstance(upstream, dict), f"{name}: public_upstream must be explicit")
+    require(upstream.get("transport") in ("doh", "tls", "dot"), f"{name}: encrypted public upstream required")
+    require(bool(upstream.get("tls_server_name")), f"{name}: tls_server_name required")
+    require(bool(upstream.get("address")), f"{name}: upstream address required")
+    protected = set(config.get("protected_prefixes", []))
+    protected_suffixes = set(config.get("protected_suffixes", []))
+    require("home.arpa." in protected_suffixes, f"{name}: home.arpa. protected suffix")
+    require("local." in protected_suffixes, f"{name}: local. protected suffix")
+    require(prefix in protected, f"{name}: trusted LAN prefix must be protected")
+
+
+def test_config_examples(dnsd_bin: str | None) -> None:
+    loopback = load_json(CONFIG_DIR / "dnsd.json.example")
+    check_explicit_listener_view(loopback, "dnsd.json.example", 1053, "home", "127.0.0.0/8")
+    lan = load_json(CONFIG_DIR / "dnsd-lan.json.example")
+    check_explicit_listener_view(lan, "dnsd-lan.json.example", 53, "home-lan", "192.0.2.0/24")
+    require(lan["listeners"][0]["address"] == "192.0.2.10", "LAN example must show a concrete documentation address")
+    if dnsd_bin:
+        for path in (CONFIG_DIR / "dnsd.json.example", CONFIG_DIR / "dnsd-lan.json.example"):
+            proc = subprocess.run([dnsd_bin, "validate-config", "--config", str(path)], capture_output=True, text=True)
+            require(proc.returncode == 0, f"validate-config failed for {path.name}: {proc.stderr or proc.stdout}")
+
+
+def test_docs() -> None:
+    require(DOCS.is_file(), "missing docs/systemd.md")
+    text = DOCS.read_text(encoding="utf-8")
+    for needle in (
+        "dnsd.service",
+        "/etc/dnsd/dnsd.json",
+        "CAP_NET_BIND_SERVICE",
+        "Type=notify",
+        "Wants=dnsd.service",
+        "systemctl stop dnsd.service",
+        "systemctl restart homed.service",
+        "systemctl disable --now dnsd.service",
+        "udp", "tcp", "53",
+        "independent",
+    ):
+        require(needle in text, f"docs/systemd.md missing {needle!r}")
+    require("does not duplicate listener or view" in text or "single source" in text, "docs must state single config source")
+    require("homed continues" in text or "homed still starts" in text, "docs must state failure semantics")
+
+
+def free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def run_notify_case(dnsd_bin: str, root: Path, bind_address: str, notify_env: str) -> None:
+    config = {
+        "listeners": [{"id": 1, "address": "127.0.0.1", "port": free_loopback_port()}],
+        "views": [{
+            "name": "home",
+            "id": 10,
+            "local_suffix": "home.arpa.",
+            "trusted": [{"prefix": "127.0.0.0/8", "listener_id": 1}],
+        }],
+        "protected_prefixes": ["127.0.0.0/8"],
+        "protected_suffixes": ["home.arpa.", "local."],
+    }
+    config_path = root / "dnsd.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    notify.bind(bind_address)
+    notify.settimeout(5.0)
+    env = os.environ.copy()
+    env["NOTIFY_SOCKET"] = notify_env
+    proc = subprocess.Popen(
+        [dnsd_bin, "serve", "--config", str(config_path), "--listen", "1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            try:
+                data, _ = notify.recvfrom(4096)
+            except socket.timeout:
+                break
+            if b"READY=1" in data:
+                ready = True
+                break
+        require(ready, f"dnsd did not send sd_notify READY=1 (stderr={proc.stderr.read() if proc.poll() is not None else 'running'})")
+        require(proc.poll() is None, "dnsd exited after readiness")
+        proc.terminate()
+        proc.wait(timeout=5)
+        require(proc.returncode == 0, f"dnsd did not exit cleanly on SIGTERM: {proc.returncode}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        notify.close()
+
+
+def test_notify_readiness(dnsd_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="dnsd-deploy-") as tmp:
+        root = Path(tmp)
+        run_notify_case(dnsd_bin, root, str(root / "notify.sock"), str(root / "notify.sock"))
+        abstract_name = f"dnsd-deploy-{os.getpid()}-{time.monotonic_ns()}"
+        run_notify_case(dnsd_bin, root, "\0" + abstract_name, "@" + abstract_name)
+
+
+def run(arguments: list[str]) -> int:
+    failures = 0
+    tests = [
+        ("dnsd unit", test_dnsd_unit),
+        ("homed/dnsd lifetime", test_homed_starts_dnsd_without_tied_lifetime),
+        ("sysusers identity", test_sysusers_identity),
+        ("config examples", lambda: test_config_examples(ARGS.dnsd)),
+        ("deployment docs", test_docs),
+    ]
+    if ARGS.dnsd:
+        tests.append(("sd_notify readiness", lambda: test_notify_readiness(ARGS.dnsd)))
+    else:
+        print("skip: sd_notify readiness (pass --dnsd PATH)")
+    for name, test in tests:
+        try:
+            test()
+            print(f"ok: {name}")
+        except Exception as exc:  # noqa: BLE001 - report every deployment failure
+            failures += 1
+            print(f"FAIL: {name}: {exc}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dnsd", help="built dnsd executable for config validation and readiness test")
+    ARGS = parser.parse_args()
+    sys.exit(run(sys.argv[1:]))

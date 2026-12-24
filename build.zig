@@ -1260,6 +1260,15 @@ pub fn build(b: *std.Build) void {
     const release_step = b.step("release-check", "Validate dnsd G0-G7 reports and release evidence without live changes");
     release_step.dependOn(&release_run.step);
 
+    const deploy_test_run = b.addSystemCommand(&.{ "python3", "-B" });
+    deploy_test_run.setName("systemd deployment checks");
+    deploy_test_run.addFileArg(b.path("tests/deploy_systemd_test.py"));
+    deploy_test_run.addArg("--dnsd");
+    deploy_test_run.addArtifactArg2(dnsd_exe, .{ .make_absolute = true });
+    deploy_test_run.stdio = .inherit;
+    const deploy_test_step = b.step("test-deploy", "Verify systemd units, dnsd config examples and notify readiness");
+    deploy_test_step.dependOn(&deploy_test_run.step);
+
     const run_step = b.step("run", "Run homed");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
