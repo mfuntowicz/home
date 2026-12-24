@@ -18,12 +18,15 @@ if [ -n "$context" ] && { [ "${context#/}" = "$context" ] || [ ! -f "$context" ]
     exit 2
 fi
 mkdir -p -- "$out"
-obj=$(mktemp -- "$out/home_hmx_probe.XXXXXX.o")
-trap 'rm -f -- "$obj"' EXIT
-"$clang" --target=hexagon -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhmx \
-    -std=c11 -ffreestanding -O3 -fPIC -G0 -fno-fast-math -ffp-contract=off \
-    -fno-vectorize -fno-slp-vectorize -fvisibility=hidden ${context:+-DHOME_HMX_CONTEXT} \
-    -c "$root/dsp/hexagon/hmx/hmx_probe.c" -o "$obj"
+tmp=$(mktemp -d -- "$out/home_hmx_probe.XXXXXX")
+trap 'rm -f -- "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o"; rmdir -- "$tmp"' EXIT
+for src in hmx_probe hmx_gemm; do
+    "$clang" --target=hexagon -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhmx \
+        -std=c11 -ffreestanding -O3 -fPIC -G0 -fno-fast-math -ffp-contract=off \
+        -fno-vectorize -fno-slp-vectorize -fvisibility=hidden ${context:+-DHOME_HMX_CONTEXT} \
+        -c "$root/dsp/hexagon/hmx/$src.c" -o "$tmp/$src.o"
+done
 "$zig" ld.lld -shared -Bsymbolic --hash-style=sysv -z max-page-size=4096 \
     -z norelro --no-rosegment -z separate-loadable-segments \
-    -soname libhome_hmx_probe.so -o "$out/libhome_hmx_probe.so" "$obj" ${context:+"$context"}
+    -soname libhome_hmx_probe.so -o "$out/libhome_hmx_probe.so" \
+    "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o" ${context:+"$context"}

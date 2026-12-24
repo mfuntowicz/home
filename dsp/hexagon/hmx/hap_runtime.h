@@ -53,6 +53,9 @@ typedef struct {
 /* Weak: a missing DSP image entry point must fail closed, not prevent loading. */
 #define HOME_HAP_WEAK __attribute__((weak))
 
+/* Optional HAP timer: missing telemetry never substitutes a host timestamp. */
+uint64_t HAP_perf_get_time_us(void) HOME_HAP_WEAK;
+
 int compute_resource_attr_init_v2(compute_res_attr_t *attr, unsigned int size,
                                   unsigned int version) HOME_HAP_WEAK;
 int compute_resource_attr_init(compute_res_attr_t *attr) HOME_HAP_WEAK;

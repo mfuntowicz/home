@@ -4,11 +4,11 @@ const builtin = @import("builtin");
 const print = std.debug.print;
 
 const domain = 3;
-const uri = "file:///libhome_hmx_probe.so?home_hmx_probe_handle_invoke&_modver=1.0&_dom=cdsp";
+pub const uri = "file:///libhome_hmx_probe.so?home_hmx_probe_handle_invoke&_modver=1.0&_dom=cdsp";
 const init_sc: u32 = 0x02010100;
 const hvx_init_sc: u32 = 0x03010100;
 const hap_init_sc: u32 = 0x04010100;
-const version = 1;
+pub const version = 1;
 const Mode = enum { caps, int, hf, @"hvx-int", @"hvx-hf", @"hap-int", @"hap-hf", @"hap-gemm" };
 
 // Qualcomm FastRPC inc/remote.h: enum remote_dsp_attributes. These are
@@ -24,14 +24,14 @@ const Attribute = enum(u32) {
 };
 
 // Native host remote_arg; FastRPC translates it to an 8-byte DSP argument.
-const RemoteArg = extern union {
+pub const RemoteArg = extern union {
     buf: extern struct { pv: *anyopaque, nLen: usize },
     h64: u64,
 };
 const Request = extern struct { version: u32, sequence: u32, layout: u32, fill: f32 };
 const Reply = extern struct { version: u32, sequence: u32, status: u32, arch: u32, context_rc: i32 };
 const HvxReply = extern struct { clear: Reply, hvx_rc: i32 };
-const HapReply = extern struct {
+pub const HapReply = extern struct {
     version: u32,
     sequence: u32,
     status: u32,
@@ -65,14 +65,33 @@ comptime {
 }
 
 const Control = *const fn (u32, *anyopaque, u32) callconv(.c) c_int;
-const Api = struct {
+pub const Api = struct {
     remote_session_control: Control,
     remote_handle_control: Control,
     remote_handle64_open: *const fn ([*:0]const u8, *u64) callconv(.c) c_int,
     remote_handle64_invoke: *const fn (u64, u32, [*]RemoteArg) callconv(.c) c_int,
     remote_handle64_close: *const fn (u64) callconv(.c) c_int,
 
-    fn query(self: *const Api, attr: Attribute) ?u32 {
+    pub fn bind(lib: *std.DynLib) ?Api {
+        var api: Api = undefined;
+        inline for (@typeInfo(Api).@"struct".field_names) |name| {
+            @field(api, name) = lib.lookup(@TypeOf(@field(api, name)), name) orelse {
+                print("libcdsprpc.so.1: missing {s}\n", .{name});
+                return null;
+            };
+        }
+        return api;
+    }
+
+    // Must be the first FastRPC call, before even the capability query.
+    pub fn enableUnsigned(self: *const Api) bool {
+        var unsigned: Unsigned = .{ .domain = domain, .enable = 1 };
+        const rc = self.remote_session_control(2, &unsigned, @sizeOf(Unsigned));
+        if (rc != 0) print("unsigned cDSP session rc={d}\n", .{rc});
+        return rc == 0;
+    }
+
+    pub fn query(self: *const Api, attr: Attribute) ?u32 {
         const id = @backingInt(attr);
         var q = Capability{ .domain = domain, .attribute_id = id, .capability = 0 };
         const rc = self.remote_handle_control(2, &q, @sizeOf(Capability)); // DSPRPC_GET_DSP_INFO
@@ -106,6 +125,18 @@ fn timedOut(_: std.posix.SIG) callconv(.c) void {
     std.c._exit(124);
 }
 
+pub fn installWatchdog() void {
+    const action = std.posix.Sigaction{
+        .handler = .{ .handler = timedOut },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.ALRM, &action, null);
+    var mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&mask, .ALRM);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &mask, null);
+}
+
 pub fn main(init: std.process.Init) u8 {
     var args = init.minimal.args.iterate();
     _ = args.skip();
@@ -117,15 +148,7 @@ pub fn main(init: std.process.Init) u8 {
     if (mode != .caps and (!std.mem.startsWith(u8, path, "/") or std.mem.findAny(u8, path, ";:") != null))
         return usage(2);
 
-    const action = std.posix.Sigaction{
-        .handler = .{ .handler = timedOut },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(.ALRM, &action, null);
-    var mask = std.posix.sigemptyset();
-    std.posix.sigaddset(&mask, .ALRM);
-    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &mask, null);
+    installWatchdog();
     _ = std.c.alarm(8);
     defer _ = std.c.alarm(0);
 
@@ -134,21 +157,8 @@ pub fn main(init: std.process.Init) u8 {
         return 1;
     };
     defer lib.close();
-    var api: Api = undefined;
-    inline for (@typeInfo(Api).@"struct".field_names) |name| {
-        @field(api, name) = lib.lookup(@TypeOf(@field(api, name)), name) orelse {
-            print("libcdsprpc.so.1: missing {s}\n", .{name});
-            return 1;
-        };
-    }
-
-    // Must be the first FastRPC call, before even the capability query.
-    var unsigned: Unsigned = .{ .domain = domain, .enable = 1 };
-    const session_rc = api.remote_session_control(2, &unsigned, @sizeOf(Unsigned));
-    if (session_rc != 0) {
-        print("unsigned cDSP session rc={d}\n", .{session_rc});
-        return 1;
-    }
+    const api = Api.bind(&lib) orelse return 1;
+    if (!api.enableUnsigned()) return 1;
     const unsigned_pd = api.query(.UNSIGNED_PD_SUPPORT);
     var complete = true;
     for ([_]Attribute{ .HVX_SUPPORT_128B, .VTCM_PAGE, .VTCM_COUNT, .ARCH_VER, .HMX_SUPPORT_DEPTH, .HMX_SUPPORT_SPATIAL }) |attr| {
