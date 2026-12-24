@@ -98,8 +98,9 @@ def test_dnsd_unit() -> None:
     require(int(value(unit, "Service", "TimeoutStopSec")) >= 5, "dnsd TimeoutStopSec")
 
     pre = values(unit, "Service", "ExecStartPre")
-    require(len(pre) == 1, "dnsd must have one config-validation ExecStartPre")
-    require(pre[0].startswith("/opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json"), "dnsd ExecStartPre")
+    require(len(pre) == 2, "dnsd must have little-core pin and config-validation ExecStartPre entries")
+    require(pre[0] == "+/opt/home/bin/detect-little-cores.sh dnsd.service", "dnsd little-core pin ExecStartPre")
+    require(pre[1].startswith("/opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json"), "dnsd ExecStartPre")
     start = values(unit, "Service", "ExecStart")
     require(len(start) == 1, "dnsd must have one ExecStart")
     require(start[0].startswith("/opt/home/bin/dnsd serve --config /etc/dnsd/dnsd.json --listen 1"), "dnsd ExecStart")
@@ -135,6 +136,50 @@ def test_dnsd_unit() -> None:
 
 def token_or_empty(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> set[str]:
     return tokens(unit, section, key) if values(unit, section, key) else set()
+
+
+def test_little_core_script() -> None:
+    script = UNIT_DIR / "detect-little-cores.sh"
+    require(script.is_file(), "missing detect-little-cores.sh")
+    require(os.access(script, os.X_OK), "detect-little-cores.sh must be executable")
+    text = script.read_text(encoding="utf-8")
+    require(text.startswith("#!/bin/bash\n"), "detect-little-cores.sh must use #!/bin/bash")
+    require("AllowedCPUs=" in text, "detect-little-cores.sh must set AllowedCPUs")
+    require("set -euo pipefail" in text, "detect-little-cores.sh must fail closed")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cpu_root = root / "cpu"
+        for cpu, capacity in ((0, 1024), (1, 1024), (2, 446), (3, 446)):
+            cpu_dir = cpu_root / f"cpu{cpu}"
+            cpu_dir.mkdir(parents=True)
+            (cpu_dir / "cpu_capacity").write_text(f"{capacity}\n", encoding="utf-8")
+        fake = root / "fake-systemctl"
+        captured = root / "captured"
+        fake.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        env = os.environ.copy()
+        env.update({
+            "DNSD_CPU_SYSFS": str(cpu_root),
+            "DNSD_SYSTEMCTL": str(fake),
+            "CAPTURE": str(captured),
+        })
+        proc = subprocess.run([str(script), "dnsd.service"], capture_output=True, text=True, env=env)
+        require(proc.returncode == 0, f"little-core script failed: {proc.stderr or proc.stdout}")
+        args = captured.read_text(encoding="utf-8").splitlines()
+        require(args == ["set-property", "--runtime", "dnsd.service", "AllowedCPUs=2,3"],
+                f"unexpected set-property args: {args!r}")
+        bad = subprocess.run([str(script), "bad;unit"], capture_output=True, text=True, env=env)
+        require(bad.returncode != 0, "little-core script must reject invalid unit names")
+
+    makefile = ROOT / "Makefile"
+    require(makefile.is_file(), "missing Makefile")
+    make_text = makefile.read_text(encoding="utf-8")
+    require("dnsd-cortex-a55:" in make_text and "-Dcpu=cortex_a55" in make_text,
+            "Makefile must provide dnsd-cortex-a55 target")
 
 
 def test_homed_starts_dnsd_without_tied_lifetime() -> None:
@@ -215,6 +260,8 @@ def test_docs() -> None:
         "/etc/dnsd/dnsd.json",
         "CAP_NET_BIND_SERVICE",
         "Type=notify",
+        "detect-little-cores.sh",
+        "AllowedCPUs",
         "Wants=dnsd.service",
         "systemctl stop dnsd.service",
         "systemctl restart homed.service",
@@ -294,6 +341,7 @@ def run(arguments: list[str]) -> int:
     failures = 0
     tests = [
         ("dnsd unit", test_dnsd_unit),
+        ("little-core pinning script", test_little_core_script),
         ("homed/dnsd lifetime", test_homed_starts_dnsd_without_tied_lifetime),
         ("sysusers identity", test_sysusers_identity),
         ("config examples", lambda: test_config_examples(ARGS.dnsd)),

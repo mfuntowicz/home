@@ -56,6 +56,7 @@ ZIG=~/.zig/latest/zig
 sudo install -d /opt/home/bin /opt/home/ui
 sudo install -m 0755 zig-out/bin/homed /opt/home/bin/homed
 sudo install -m 0755 zig-out/bin/dnsd /opt/home/bin/dnsd
+sudo install -m 0755 deploy/systemd/detect-little-cores.sh /opt/home/bin/detect-little-cores.sh
 cargo build --release --locked -p home-http
 sudo install -m 0755 target/release/home-http /opt/home/bin/home-http
 cd ui && bun install --frozen-lockfile && bun run build && cd ..
@@ -152,6 +153,32 @@ Router Advertisements, or router configuration. If a second listener is added
 `/opt/home/bin/dnsd serve --config /etc/dnsd/dnsd.json --listen 1 --listen 2`.
 If the deployment binds only loopback port 1053, the capability can be removed
 with a drop-in, but the default unit keeps the minimal port-53 capability.
+
+On heterogeneous Ventuno hardware the unit pins `dnsd` to the efficiency
+cluster before starting it. The root-only (`ExecStartPre=+`) helper
+`/opt/home/bin/detect-little-cores.sh dnsd.service` reads
+`/sys/devices/system/cpu/cpu*/cpu_capacity`, selects all CPUs at the minimum
+capacity (the four Cortex-A55 cores, IDs `4-7`, on Ventuno), and applies
+`systemctl set-property --runtime dnsd.service AllowedCPUs=...`. The helper
+fails closed if capacity data or the systemd property update is unavailable;
+it must remain a root-owned `0755` file. This requires cgroup v2 with the
+`cpuset` controller and systemd 243 or newer (Ventuno runs systemd 255).
+
+Build and deploy the matching efficiency-core binary with the Makefile:
+
+```sh
+# From the repository checkout; cross-builds aarch64 ReleaseSafe for Cortex-A55
+make dnsd-cortex-a55 ZIG=~/.zig/latest/zig
+sudo install -m 0755 zig-out/bin/dnsd-cortex-a55 /opt/home/bin/dnsd
+# Or build a generic binary instead: make dnsd [OPTIMIZE=ReleaseFast] [TARGET=... CPU=...]
+```
+
+The `dnsd-cortex-a55` target runs `zig build dnsd -Doptimize=ReleaseSafe
+-Dtarget=aarch64-linux-gnu -Dcpu=cortex_a55` and writes
+`zig-out/bin/dnsd-cortex-a55`; the pinned unit will only schedule it on A55
+cores. If the pinning helper is removed, install a generic or
+`baseline+dotprod+fullfp16` build instead so the service remains safe if it
+migrates to A78C cores.
 
 ### Device credentials
 

@@ -9,6 +9,9 @@ Type=notify
 NotifyAccess=main
 User=dnsd
 Group=dnsd
+# Pin the unit to the efficiency-core cluster before starting; + grants root
+# only to this script so it can update the runtime cgroup property.
+ExecStartPre=+/opt/home/bin/detect-little-cores.sh dnsd.service
 ExecStartPre=/opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
 ExecStart=/opt/home/bin/dnsd serve --config /etc/dnsd/dnsd.json --listen 1
 Restart=on-failure
