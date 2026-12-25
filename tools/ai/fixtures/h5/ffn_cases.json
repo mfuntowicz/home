@@ -1,0 +1,212 @@
+{
+  "description":"H5.2F base synchronous FP32, not D, D.FP16, E, attention, ShortConv or the whole backbone. Synthetic offline challenges only. Model identity, names, widths, layout and method-6 ABI are pins, NOT captured model values, measured accelerator data or promotion. Actual layer/model capture, scalar and pinned CPU comparisons, repeated optimized artifact runs, board traffic and performance review remain BLOCKED without external proof.",
+  "source":{
+    "description":"Rows are [default, [[channel, override], ...]]. operator_update is already post-operator normalized, not an instruction to run that branch. Materialize r = binary32(layer_input + operator_update) before F. Weights are sparse logical views of reblocked signed W8 bytes, NOT original Q8_0 blocks. Each [channel, group, dw, [[group-relative k, q], ...]] has implicit zero codes elsewhere; absent groups have +0 dw. K2048, final down group K1536. Expand floats to exact eight-hex-digit binary32 words before replay. The 24 synthetic sets vary one code in each projection; these are the layer-8 values.",
+    "tokens":[
+      {"layer_input":[31,[[1,-33],[2047,-33]]], "operator_update":[1,[]]},
+      {"layer_input":[0.25,[[0,0.375],[1,-1.5],[3,1.125],[2047,-100.125]]], "operator_update":[0.125,[]]},
+      {"layer_input":[-1,[]], "operator_update":[1,[]]}
+    ],
+    "norms":{
+      "ffn_norm":{"name":"ffn_norm.weight", "weight":[1,[[0,127],[2,0.5],[3,1.5],[4,2.5],[5,-0.5],[6,-1.5],[2047,4]]]},
+      "post_ffn_norm":{"name":"post_ffw_norm.weight", "weight":[1,[[0,1.25],[1,-0.75],[31,0.5],[32,1.125],[1023,0.125],[2047,-1.5]]]}
+    },
+    "weights":{
+      "W1":{"name":"ffn_gate.weight", "rows":[
+        [0,0,1,[[1,-1]]], [1,0,1,[[1,1]]], [31,0,0.125,[[1,-25]]], [32,0,0.5,[[3,-3]]],
+        [2047,0,1,[[3,8]]], [2048,0,0.5,[[1,1],[3,2]]], [4095,0,1,[[3,-1],[2047,-1]]],
+        [4096,0,0.5,[[3,3]]], [6143,0,1,[[2047,-2]]], [6144,0,1,[[1,-1]]],
+        [6175,0,1,[[3,-1]]], [7679,0,1,[[3,16]]]
+      ]},
+      "W3":{"name":"ffn_up.weight", "rows":[
+        [0,0,1,[[3,1]]], [1,0,0.5,[[2047,1]]], [31,0,0.125,[[1,9]]], [32,0,1,[[1,2]]],
+        [2047,0,1,[[3,1]]], [2048,0,0.5,[[1,3]]], [4095,0,2,[[2047,-1]]],
+        [4096,0,0.5,[[1,2]]], [6143,0,1,[[3,2]]], [6144,0,1,[[1,-1]]],
+        [6175,0,1,[[1,-1]]], [7679,0,1,[[2047,2]]]
+      ]},
+      "W2":{"name":"ffn_down.weight", "rows":[
+        [0,0,0.5,[[0,1],[1,-2],[31,2],[2047,1]]], [0,1,0.25,[[0,-1],[2047,2]]],
+        [0,2,0.125,[[0,1],[2047,-2]]], [0,3,0.0625,[[0,3],[1535,-1]]],
+        [1,3,1,[[0,1]]], [31,0,1,[[32,-3],[2047,1]]], [32,2,0.5,[[2047,2]]],
+        [1023,1,0.25,[[0,2],[2047,-5]]], [2047,3,0.5,[[1535,1]]]
+      ]}
+    }
+  },
+  "boundary":{
+    "description":"Independent CPU replay. Check shape/route/ownership, finiteness and plain method-6 bindings before numerical comparison. Within each stage compare its inputs, exact partials, then output before downstream consumers. Reference coverage is every dense token/channel, not just channels with explicit weights. Partial taps use [token][source weight row] order. g=W1(u), v=W3(u) are siblings; only g receives SiLU. Norms use serial full-width 2048 RMS, epsilon binary32(1e-5), multiply by reciprocal root then affine weight. No early residual add. First mismatch indices are absolute within the tensor. Output SHA-256 covers dense little-endian FP32 bytes; compared_words counts final output only. Exact FP32, including signed zero; auxiliary same-representation FP64 bounds 1e-5 + 1e-4*abs(ref), absolute 1e-5 for norm <= 1e-5, otherwise also cosine >= 0.999 and relative L2 <= 0.02.",
+    "record":{"schema":"h5.2f.case.v1", "kind":"synthetic", "promoted":false, "dropped_events":0, "packing":{"dtype":"Q8_0","revision":1,"transform":0,"scale_group":2048}, "comparison":"fp32-bitwise"},
+    "contract":{"transform":0, "scale_group":2048, "scaling":"absmax/127", "rounding":"nearest_even", "zero_point":128},
+    "candidate":{
+      "device":"cdsp", "route":"ffn-sync-fp32", "intermediate":"fp32", "accumulation":"fp32", "epilogue":"fp32", "explicit_dma":false,
+      "order":["ffn_norm","W1","W3","swiglu","W2","post_ffn_norm","residual_add"],
+      "tap":{"version":1,"timed":false}, "status":0, "finite":true, "fenced":true, "guard_changed_bytes":0, "weight_changed_bytes":0
+    },
+    "valid":[
+      {"case":"layer8_signed_ties_full_groups_late_tail_peak_and_zero_row", "expect":{"kind":"synthetic","promoted":false,"status":"ok","layer":8,"group_widths":[2048,2048,2048,1536],"shared_input":true,"projection_words":52224,"compared_words":6144,"published_bytes":24576,"first_divergence":null,"max_abs_error":0}},
+      {"case":"distinct_last_layer_weight_set", "layer":23, "expect":{"status":"ok","layer":23,"shared_input":true,"projection_words":52224,"compared_words":6144,"first_divergence":null,"max_abs_error":0}},
+      {"case":"one_zero_residual_token_nonzero_layer_input_no_divide_by_zero", "zero":true, "expect":{"status":"ok","projection_words":17408,"compared_words":2048,"published_bytes":8192,"first_divergence":null,"max_abs_error":0}}
+    ],
+    "invalid":[
+      {"case":"missing_layer_input", "drop":["source.layer_input"], "error":"MissingCapture"},
+      {"case":"hidden_instead_of_post_operator_residual", "set":{"source.residual.0.0":"41f80000"}, "error":"ResidualMismatch token=0 channel=0"},
+      {"case":"missing_post_affine", "drop":["source.norms.post_ffn_norm"], "error":"MissingCapture"},
+      {"case":"wrong_ffn_norm_epsilon", "set":{"source.norms.ffn_norm.epsilon":"358637bd"}, "error":"NormContract"},
+      {"case":"post_norm_weight_from_another_layer", "set":{"source.norms.post_ffn_norm.tensor":"blk.7.post_ffw_norm.weight"}, "error":"NormBinding"},
+      {"case":"noncontiguous_residual_row", "set":{"views.residual.strides.0":8320}, "error":"InvalidStride"},
+      {"case":"interleaved_gate_channels", "set":{"views.g.strides.1":8}, "error":"InvalidStride"},
+      {"case":"noncontiguous_affine", "set":{"source.norms.ffn_norm.stride":8}, "error":"InvalidStride"},
+      {"case":"packed_w2_stride_omits_tail_metadata", "set":{"source.weights.W2.strides.0":246528}, "error":"InvalidStride"},
+      {"case":"short_output_view", "set":{"views.out.extent":24572}, "error":"InvalidExtent"},
+
+      {"case":"missing_plain_down_reference", "drop":["method6.W2"], "error":"MissingCapture"},
+      {"case":"method14_as_plain_reference", "set":{"method6.W1.method":"0x0e030200","method6.W1.reply_bytes":272,"method6.W1.profile_version":1}, "error":"ReferenceRoute"},
+      {"case":"diagnostic_extension_inside_method6", "set":{"method6.W2.reply_bytes":272}, "error":"ReferenceRoute"},
+      {"case":"absent_integer_kernel_tag", "set":{"method6.W3.tag":null}, "error":"ReferenceRoute"},
+      {"case":"up_bound_to_gate_reference", "set":{"method6.W3.tensor":"blk.8.ffn_gate.weight"}, "error":"ReferenceBinding"},
+      {"case":"wrong_reference_input", "set":{"method6.W2.input_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ReferenceBinding"},
+      {"case":"transposed_down_reference", "set":{"method6.W2.m":7680,"method6.W2.k":2048}, "error":"ReferenceBinding"},
+      {"case":"partial_reference_check", "set":{"method6.W1.checked":23039}, "error":"ReferenceCoverage"},
+      {"case":"missing_reference_last_word", "drop":["method6.W3.output.2.7679"], "error":"ReferenceCoverage"},
+      {"case":"candidate_and_reference_collude_on_last_down_channel", "set":{"method6.W2.output.0.2047":"c3000001","candidate.tap.d.0.2047":"c3000001"}, "error":"ReferenceMismatch W2 token=0 channel=2047"},
+
+      {"case":"intact_gate_and_up_exchanged_before_silu", "fault":"swap", "error":"GateMismatch token=0 channel=0"},
+      {"case":"ffn_norm_applied_twice", "fault":"double_norm", "error":"NormalizedInputMismatch token=0 channel=0"},
+      {"case":"quantize_u_again_for_w3_with_new_codes_and_scale", "fault":"requantize_up", "error":"IncompatibleInputQuantization"},
+      {"case":"store_swiglu_as_half_before_repacking", "fault":"half_z", "error":"SwiGLUMismatch token=0 channel=0"},
+      {"case":"slab_max_first_complete_group", "fault":"slab_first", "error":"ActivationCodeMismatch W2 token=0 channel=0"},
+      {"case":"slab_max_tail_group_largest_value_in_last_slab", "fault":"slab_tail", "error":"ActivationCodeMismatch W2 token=0 channel=6144"},
+      {"case":"skip_post_ffn_norm", "fault":"omit_post", "error":"PostNormMismatch token=0 channel=0"},
+      {"case":"post_norm_reduced_per_32_lanes", "fault":"local_post", "error":"PostNormMismatch token=0 channel=0"},
+      {"case":"normalize_after_residual_add", "fault":"add_before_post", "error":"PostNormMismatch token=0 channel=0"},
+      {"case":"add_normalized_u_instead_of_residual", "fault":"lost_residual", "error":"OutputMismatch token=0 channel=0"},
+
+      {"case":"shared_u_different_transform", "set":{"candidate.projections.W3.contract.transform":1}, "error":"UnsafePackReuse"},
+      {"case":"shared_u_different_grouping", "set":{"candidate.projections.W3.contract.scale_group":1024}, "error":"UnsafePackReuse"},
+      {"case":"shared_u_different_scaling", "set":{"candidate.projections.W3.contract.scaling":"absmax/63"}, "error":"UnsafePackReuse"},
+      {"case":"shared_u_different_zero_point", "set":{"candidate.projections.W1.contract.zero_point":127}, "error":"UnsafePackReuse"},
+      {"case":"shared_u_different_tie_rule", "set":{"candidate.projections.W3.contract.rounding":"away_from_zero"}, "error":"UnsafePackReuse"},
+      {"case":"shared_bytes_different_source", "set":{"candidate.projections.W1.contract.input":"residual"}, "error":"UnsafePackReuse"},
+      {"case":"both_consumers_agree_on_wrong_transform", "set":{"candidate.projections.W1.contract.transform":1,"candidate.projections.W3.contract.transform":1}, "error":"IncompatibleInputQuantization"},
+      {"case":"reuse_gate_pack_as_down_input", "set":{"candidate.projections.W2.pack":"shared"}, "error":"UnsafePackReuse"},
+      {"case":"mutated_shared_dx", "set":{"candidate.packs.shared.0.0.dx":"3f800001"}, "error":"ActivationScaleMismatch W1 token=0 group=0"},
+      {"case":"biased_activation_tie_rounded_away", "set":{"candidate.packs.shared.0.0.codes.2":129}, "error":"ActivationCodeMismatch W1 token=0 channel=2"},
+
+      {"case":"padded_tail_used_in_scale", "set":{"candidate.packs.down.0.3.width":2048}, "error":"GroupCoverage"},
+      {"case":"last_live_activation_missing", "drop":["candidate.packs.down.0.3.codes.1535"], "error":"GroupCoverage"},
+      {"case":"group_two_replayed_as_tail", "set":{"candidate.packs.down.1.3.k0":4096}, "error":"GroupCoverage"},
+      {"case":"per_token_down_scale_reused_across_groups", "set":{"candidate.packs.down.0.0.dx":"40010204"}, "error":"ActivationScaleMismatch W2 token=0 group=0"},
+      {"case":"zero_row_contains_nonzero_signed_code", "set":{"candidate.packs.down.2.3.codes.1535":127}, "error":"ActivationCodeMismatch W2 token=2 channel=7679"},
+      {"case":"packed_weight_points_past_tail", "set":{"source.weights.W2.rows.8.codes.0.0":1536}, "error":"WeightRange"},
+      {"case":"zero_dw_with_live_codes", "set":{"source.weights.W2.rows.8.dw":"00000000"}, "error":"InvalidScale"},
+      {"case":"weight_correction_sum_corrupt", "set":{"source.weights.W1.rows.0.sum_w":1}, "error":"WeightSumMismatch"},
+      {"case":"skip_128_sum_w_correction", "set":{"candidate.projections.W1.partials.0.0.corrected":-127}, "error":"IntegerPartialMismatch"},
+      {"case":"last_term_rounded_one_ulp_early", "set":{"candidate.projections.W2.partials.0.8.term":"c3000001"}, "error":"GroupPartialMismatch"},
+
+      {"case":"finite_inputs_overflow_rms_square", "set":{"source.layer_input.0.0":"7f7fffff","source.residual.0.0":"7f7fffff"}, "error":"NonFiniteNormalization"},
+      {"case":"nan_pre_affine", "set":{"source.norms.ffn_norm.weight.2047":"7fc00000"}, "error":"NonFiniteSource"},
+      {"case":"infinite_dw", "set":{"source.weights.W3.rows.0.dw":"7f800000"}, "error":"NonFiniteSource"},
+      {"case":"nonfinite_gate_with_finite_output", "set":{"candidate.tap.g.0.0":"7f800000"}, "error":"NonFiniteIntermediate g token=0 channel=0"},
+      {"case":"nonfinite_up_hidden_by_zero_gate", "set":{"candidate.tap.v.2.7679":"ff800000"}, "error":"NonFiniteIntermediate v token=2 channel=7679"},
+      {"case":"invalid_swiglu_not_in_down_weight_support", "set":{"candidate.tap.z.1.5000":"7fc00001"}, "error":"NonFiniteIntermediate z token=1 channel=5000"},
+      {"case":"nonfinite_down_group_then_finite_accumulator", "set":{"candidate.projections.W2.partials.0.1.term":"7f800000"}, "error":"NonFinitePartial"},
+      {"case":"nonfinite_post_norm", "set":{"candidate.tap.post.1.32":"7fc00000"}, "error":"NonFiniteIntermediate post token=1 channel=32"},
+      {"case":"nonfinite_published_output", "set":{"candidate.output.2.2047":"ff800000"}, "error":"NonFiniteOutput token=2 channel=2047"},
+      {"case":"invalid_finite_status_with_published_result", "set":{"candidate.finite":false}, "error":"InvalidPublication"},
+
+      {"case":"wrong_up_in_interior_zero_lane", "set":{"candidate.tap.v.1.5123":"3f800000"}, "error":"UpMismatch token=1 channel=5123"},
+      {"case":"down_last_live_lane_wrong_sign", "set":{"candidate.tap.d.0.2047":"43000000"}, "error":"DownMismatch token=0 channel=2047"},
+      {"case":"hidden_changed_after_final_read", "set":{"candidate.residual_after.1.2047":"00000000"}, "error":"ResidualMutation token=1 channel=2047"},
+      {"case":"one_ulp_inside_dense_output", "set":{"candidate.output.1.7":"3ec00001"}, "error":"OutputMismatch token=1 channel=7"},
+      {"case":"last_word_one_subnormal", "set":{"candidate.output.2.2047":"00000001"}, "error":"OutputMismatch token=2 channel=2047"},
+      {"case":"signed_zero_is_not_bitwise_equal", "set":{"candidate.output.2.1023":"80000000"}, "error":"OutputMismatch token=2 channel=1023"},
+      {"case":"earliest_not_largest_or_lowest_channel", "set":{"candidate.output.1.0":"47800000","candidate.output.0.2046":"42000001","candidate.output.2.1":"3f800000"}, "error":"OutputMismatch token=0 channel=2046"},
+      {"case":"only_first_and_last_output_rows", "drop":["candidate.output.1"], "error":"OutputCoverage"},
+      {"case":"unverified_last_output", "set":{"candidate.checked":6143}, "error":"OutputCoverage"},
+      {"case":"unverified_up_last_token", "set":{"candidate.projections.W3.checked":15360}, "error":"ProjectionCoverage"},
+
+      {"case":"missing_swiglu_debug_tensor", "drop":["candidate.tap.z"], "error":"MissingCapture"},
+      {"case":"timed_intermediate_capture", "set":{"candidate.tap.timed":true}, "error":"TimedCapture"},
+      {"case":"omit_post_operation_despite_matching_bytes", "drop":["candidate.order.5"], "error":"BoundaryOrder"},
+      {"case":"gate_and_up_weights_from_different_layers", "set":{"candidate.projections.W3.tensor":"blk.9.ffn_up.weight"}, "error":"WeightBinding"},
+      {"case":"wrong_packed_scale_offset", "set":{"source.weights.W2.scale_offset":245632}, "error":"InvalidScale"},
+      {"case":"published_before_fence", "set":{"candidate.fenced":false}, "error":"InvalidPublication"},
+      {"case":"guard_overwrite", "set":{"candidate.guard_changed_bytes":1}, "error":"GuardCorruption"},
+      {"case":"weight_written_in_place", "set":{"candidate.weight_changed_bytes":1}, "error":"WeightMutation"},
+      {"case":"fp16_in_base_f", "set":{"candidate.intermediate":"fp16"}, "error":"RouteMismatch"},
+      {"case":"synthetic_numerics_do_not_promote", "set":{"promoted":true}, "error":"PromotionForbidden"}
+    ]
+  },
+  "evidence":{
+    "description":"Synthetic structural replay, not measured performance. Each stage binds the same 256-token cyclic expansion and independently computed full output digest to three separate forced runs. Start with layer 8, then layers 0 through 23 using distinct parameter sets. A binding digest identifies the compact synthetic matrices and affine parameters, not a hash of GGUF or physical pack bytes. Fused runs expose only r and out and match all M32 gate/up/z slab starts. Per-projection and batched controls retain CPU norm/SwiGLU/residual work. Count physical data submissions, not setup or ack. Windows are half-open synthetic CLOCK_MONOTONIC ns; debug observations outside all timed windows. No speedup claims, dispatch defaults, device proof or approval.",
+    "record":{
+      "schema":"h5.2f.executor.v1", "kind":"synthetic", "source":"offline_fixture", "board_traffic":null, "disposition":"BLOCKED", "promoted":false, "measured_speedup":null, "dropped_events":0,
+      "host_clock":{"source":"CLOCK_MONOTONIC","unit":"ns"},
+      "variant":{"requested":"ffn-sync-fp32","selected":"ffn-sync-fp32","reported":"ffn-sync-fp32","transport":"bounded_rpc","fallback":null,"explicit_dma":false,"epilogue":"fp32","intermediate":"fp32","accumulation":"fp32"}
+    },
+    "controls":{
+      "per_projection":{"dispatches":[["W1"],["W3"],["W2"]], "transfers":[["publish","u"],["acquire","g"],["publish","u"],["acquire","v"],["publish","z"],["acquire","d"]], "host_views":["r","u","g","v","z","d","post","out"]},
+      "batched":{"dispatches":[["W1","W3"],["W2"]], "transfers":[["publish","u"],["acquire","g"],["acquire","v"],["publish","z"],["acquire","d"]], "host_views":["r","u","g","v","z","d","post","out"]},
+      "fused":{"dispatches":[["ffn_norm","W1","W3","swiglu","W2","post_ffn_norm","residual_add"]], "transfers":[["publish","r"],["acquire","out"]], "host_views":["r","out"]}
+    },
+    "valid":[
+      {"case":"pilot_then_twenty_four_sets_three_separate_controls", "expect":{"kind":"synthetic","board_traffic":null,"promoted":false,"disposition":"BLOCKED","measured_speedup":null,"captured_layer":8,"weight_sets":24,"captured_submissions":{"per_projection":3,"batched":2,"fused":1},"sweep_submissions":{"per_projection":72,"batched":48,"fused":24},"fused_compared_words":13107200,"fused_host_intermediate_bytes":0,"warm_packed_w_copy_bytes":0}},
+      {"case":"debug_pass_ends_at_first_fenced_window_start", "set":{"captured.debug.window_ns.1":1050000000}, "expect":{"disposition":"BLOCKED","promoted":false,"weight_sets":24,"fused_compared_words":13107200}}
+    ],
+    "invalid":[
+      {"case":"offline_payload_relabelled_measured", "set":{"kind":"measured"}, "error":"SyntheticBoardClaim"},
+      {"case":"invented_board_traffic", "set":{"board_traffic":25}, "error":"SyntheticBoardClaim"},
+      {"case":"offline_replay_not_green", "set":{"disposition":"PASS"}, "error":"SyntheticBoardClaim"},
+      {"case":"synthetic_speedup", "set":{"measured_speedup":2.0}, "error":"PerformanceClaim"},
+      {"case":"synthetic_promotion", "set":{"promoted":true}, "error":"PromotionForbidden"},
+      {"case":"missing_data_dispatch_event", "set":{"dropped_events":1}, "error":"DroppedEvents"},
+      {"case":"fallback_to_pair_not_fused", "set":{"variant.selected":"graph-sync-fp32"}, "error":"ForcedFallback"},
+      {"case":"unapproved_hvx_epilogue", "set":{"variant.epilogue":"hvx-fp32-v2"}, "error":"RouteMismatch"},
+      {"case":"unapproved_explicit_dma", "set":{"variant.explicit_dma":true}, "error":"RouteMismatch"},
+      {"case":"unapproved_fp16_accumulator", "set":{"variant.accumulation":"fp16"}, "error":"RouteMismatch"},
+
+      {"case":"skip_pilot", "drop":["captured"], "error":"MissingCapturedFFN"},
+      {"case":"pilot_only", "drop":["sweep"], "error":"WeightCoverage"},
+      {"case":"omit_last_weight_set", "drop":["sweep.23"], "error":"WeightCoverage"},
+      {"case":"duplicate_layer_in_24_entries", "set":{"sweep.23.layer":22}, "error":"WeightCoverage"},
+      {"case":"pilot_after_start_of_sweep", "set":{"captured.runs.fused.window_ns":[1200000000,1245000000]}, "error":"StageOrder"},
+      {"case":"missing_per_projection_comparison", "drop":["captured.runs.per_projection"], "error":"ControlCoverage"},
+      {"case":"missing_batched_sweep_comparison", "drop":["sweep.19.runs.batched"], "error":"ControlCoverage"},
+      {"case":"batched_reported_as_fused", "set":{"captured.runs.batched.reported":"fused"}, "error":"ForcedFallback"},
+      {"case":"controls_timed_together", "set":{"captured.runs.fused.window_ns":[1100000000,1145000000]}, "error":"OverlappingControls"},
+      {"case":"partial_workload_disguised_as_control", "set":{"sweep.8.runs.per_projection.binding.tokens":255}, "error":"ControlBinding"},
+
+      {"case":"second_fused_submission", "set":{"captured.runs.fused.calls.2.kind":"data","captured.runs.fused.calls.2.ops":["W2"]}, "error":"SubmissionMismatch"},
+      {"case":"projection_hidden_as_ack", "set":{"sweep.13.runs.fused.calls.2.ops":["W3"]}, "error":"SubmissionMismatch"},
+      {"case":"one_rpc_but_missing_swiglu", "drop":["captured.runs.fused.calls.1.ops.3"], "error":"SubmissionMismatch"},
+      {"case":"fused_down_not_in_same_dispatch", "set":{"sweep.23.runs.fused.operations.4.dispatch":2}, "error":"DispatchBinding"},
+      {"case":"hidden_cpu_swiglu", "set":{"captured.runs.fused.operations.3.device":"cpu"}, "error":"RouteMismatch"},
+      {"case":"hidden_cpu_post_ffn_norm", "set":{"sweep.17.runs.fused.operations.5.device":"cpu"}, "error":"RouteMismatch"},
+      {"case":"wrong_gate_weight_in_one_set", "set":{"sweep.22.runs.fused.operations.1.tensor":"blk.21.ffn_gate.weight"}, "error":"WeightBinding"},
+      {"case":"wrong_sweep_parameter_digest", "set":{"sweep.22.runs.fused.binding.parameters_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ControlBinding"},
+      {"case":"up_slab_paired_with_next_gate", "set":{"captured.runs.fused.matched_slabs.127.1":4096}, "error":"SlabBinding"},
+      {"case":"missing_last_swiglu_slab", "drop":["sweep.23.runs.fused.matched_slabs.239"], "error":"SlabCoverage"},
+
+      {"case":"gate_host_visible_without_readback", "set":{"captured.runs.fused.host_views":["r","g","out"]}, "error":"HostIntermediate"},
+      {"case":"up_host_visible_without_readback", "set":{"sweep.11.runs.fused.host_views":["r","v","out"]}, "error":"HostIntermediate"},
+      {"case":"swiglu_host_read_despite_private_views", "set":{"sweep.2.runs.fused.transfers":[{"direction":"publish","tensor":"r","bytes":2097152},{"direction":"acquire","tensor":"z","bytes":7864320},{"direction":"acquire","tensor":"out","bytes":2097152}]}, "error":"HostIntermediate"},
+      {"case":"warm_weight_copy_one_byte", "set":{"sweep.23.runs.fused.calls.1.packed_w_copy_bytes":1}, "error":"WarmWeightCopy"},
+      {"case":"hidden_gate_weight_resubmission_in_stub", "set":{"captured.runs.fused.calls.1.tensor_arg_bytes":15790080}, "error":"TensorResubmission"},
+      {"case":"debug_taps_enabled_on_timed_fused_call", "set":{"captured.runs.fused.debug_taps":true}, "error":"TimedCapture"},
+      {"case":"separate_debug_pass_counted_as_timing", "set":{"sweep.7.debug.timed":true}, "error":"TimedCapture"},
+      {"case":"untimed_tap_overlaps_control_by_one_ns", "set":{"captured.debug.window_ns.1":1050000001}, "error":"TimedCapture"},
+      {"case":"no_gate_debug_tap", "drop":["sweep.1.debug.taps.g"], "error":"MissingCapture"},
+      {"case":"swiglu_debug_digest_corrupt", "set":{"captured.debug.taps.z":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"TapMismatch"},
+
+      {"case":"unfenced_fused_result", "set":{"captured.runs.fused.fenced":false}, "error":"InvalidPublication"},
+      {"case":"failure_masquerading_as_fused_success", "set":{"sweep.4.runs.fused.calls.1.rc":4}, "error":"DispatchFailed"},
+      {"case":"invalid_result_finite_flag", "set":{"sweep.8.runs.fused.finite":false}, "error":"InvalidPublication"},
+      {"case":"last_word_not_checked", "set":{"sweep.23.runs.fused.checked":524287}, "error":"OutputCoverage"},
+      {"case":"output_view_one_word_short", "set":{"captured.runs.fused.transfers.1.bytes":2097148}, "error":"OutputCoverage"},
+      {"case":"residual_corrupted_in_sweep", "set":{"sweep.12.runs.fused.residual_after":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ResidualMutation"},
+      {"case":"full_fused_digest_disagrees_on_last_layer", "set":{"sweep.23.runs.fused.output_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"OutputMismatch"},
+      {"case":"batched_digest_disagrees", "set":{"captured.runs.batched.output_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"OutputMismatch"},
+      {"case":"per_projection_digest_disagrees", "set":{"sweep.0.runs.per_projection.output_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"OutputMismatch"},
+      {"case":"batched_data_submission_counted_as_setup", "set":{"sweep.6.runs.batched.calls.1.kind":"setup"}, "error":"SubmissionMismatch"}
+    ]
+  }
+}
