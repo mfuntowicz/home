@@ -1156,6 +1156,17 @@ pub fn build(b: *std.Build) void {
     engine_test_step.dependOn(&engine_test_run.step);
     test_step.dependOn(engine_test_step);
 
+    const plan_tests = b.addTest(.{
+        .name = "h5_plan_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/plan_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const plan_test_step = b.step("h5-plan-tests", "Run portable H5.2C0 plan and scheduler tests");
+    plan_test_step.dependOn(&b.addRunArtifact(plan_tests).step);
+
     // Runtime tests compile a separate runtime module against the fixture
     // registry so driver lifecycle, adapters and transports are exercised.
     const runtime_fixture_module = b.createModule(.{
