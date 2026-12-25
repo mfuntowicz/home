@@ -708,7 +708,14 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     _ = args.skip();
     const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.Usage) orelse return error.Usage;
-    if (args.next() != null) return error.Usage;
+    const requested_tokens: ?u32 = if (args.next()) |value|
+        try std.fmt.parseInt(u32, value, 10)
+    else
+        null;
+    if (args.next() != null or (requested_tokens != null and mode != .primary)) return error.Usage;
+    if (requested_tokens) |n| {
+        if (n < 128 or n > 32768) return error.InvalidTokenCount;
+    }
     const dir = init.environ_map.get("DSP_LIBRARY_PATH") orelse return error.MissingPath;
     if (!std.mem.startsWith(u8, dir, "/") or std.mem.findAny(u8, dir, ";:") != null) return error.UntrustedPath;
     rpc.installWatchdog();
@@ -735,7 +742,7 @@ pub fn main(init: std.process.Init) !void {
         .at_ns = now(link.io()), .domain = 3, .map_flags = 3, .budget = model.budget_limit });
     switch (mode) {
         .primary, .tail, .minimum => try pairTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel,
-            if (mode == .primary) 256 else if (mode == .tail) 513 else 640),
+            requested_tokens orelse if (mode == .primary) 256 else if (mode == .tail) 513 else 640),
         .traffic => try traffic(&link),
         .controls => try controls(&link),
     }
