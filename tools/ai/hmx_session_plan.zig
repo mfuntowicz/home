@@ -93,7 +93,68 @@ fn verify(image: *const Image, maps: *const Mappings, epoch: u64) callconv(.c) u
     return @intFromBool(!std.mem.eql(u8, std.mem.asBytes(image), std.mem.asBytes(&expected)));
 }
 
+// H5.2F is a separate fixed plan family, not a new C0 opcode. The first
+// 72 Inventory bindings are dense in class order. Append the two named
+// FP32 norm vectors per layer to the last immutable segment; give private
+// DSP scratch its own FD so host ownership handoffs only cover r and out.
+pub const Ffn = struct {
+    pub const layers = 24;
+    pub const tokens = 256;
+    pub const base_id = 0x4600;
+    pub const scratch = activation - 1;
+    pub const io_bytes = tokens * k * 4;
+    pub const out_offset = x_offset + io_bytes + 256;
+    pub const down_bytes = (k / 32) * (m * 32 + 4 * 256);
+    const Binding = extern struct { mapping: u32, offset: u32 };
+    pub const Inventory = extern struct {
+        packing_revision: u32 = 1,
+        transform: u32 = 0,
+        scale_group: u32 = k,
+        tokens: u32 = Ffn.tokens,
+        model_sha256: [32]u8 = model_sha,
+        digest: [32]u8 = @splat(0),
+        weights: [3 * layers]Binding,
+    };
+
+    const layout = blk: {
+        var lengths: [7]u32 = @splat(0);
+        var weights: [3 * layers]Binding = undefined;
+        var segment = 0;
+        for (&weights, 0..) |*w, index| {
+            const len = if (index < 2 * layers) w_bytes else down_bytes;
+            if (lengths[segment] + len > 256 << 20) segment += 1;
+            w.* = .{ .mapping = segment, .offset = lengths[segment] };
+            lengths[segment] += len;
+        }
+        if (segment + 1 != scratch) @compileError("wrong FFN segment cuts");
+        lengths[segment] += 2 * layers * k * 4;
+        lengths[scratch] = io_bytes + 2 * tokens * m * 4;
+        lengths[activation] = std.mem.alignForward(u32, out_offset + io_bytes + 128, 4096);
+        break :blk .{ .sizes = lengths, .weights = weights };
+    };
+    pub const sizes = layout.sizes;
+
+    pub fn image() Inventory {
+        var result = Inventory{ .weights = layout.weights };
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&result), &hash, .{});
+        result.digest = hash;
+        return result;
+    }
+
+    fn verifyFfn(actual: *const Inventory, maps: *const Mappings, epoch: u64) callconv(.c) u32 {
+        for (sizes, maps, 0..) |size, *live, i| {
+            const expected = mapping(@intCast(i), epoch, size, i >= scratch);
+            if (!std.mem.eql(u8, std.mem.asBytes(live), std.mem.asBytes(&expected))) return 1;
+        }
+        const expected = image();
+        return @intFromBool(!std.mem.eql(u8, std.mem.asBytes(actual), std.mem.asBytes(&expected)));
+    }
+};
+
 comptime {
-    if (@import("builtin").cpu.arch == .hexagon)
+    if (@import("builtin").cpu.arch == .hexagon) {
         @export(&verify, .{ .name = "home_session_verify", .visibility = .hidden });
+        @export(&Ffn.verifyFfn, .{ .name = "home_ffn_verify", .visibility = .hidden });
+    }
 }

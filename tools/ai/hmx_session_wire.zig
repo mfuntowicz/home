@@ -15,6 +15,7 @@ pub const close = 6;
 pub const echo = 7;
 pub const graph_mode = 1;
 pub const traffic_mode = 2;
+pub const ffn_mode = 3;
 pub const Header = extern struct {
     version: u32 = 1,
     op: u32,
@@ -30,6 +31,13 @@ pub const Registration = extern struct {
     fds: [7]u32 = @splat(0),
     reserved: u32 = 0,
     image: pair.Image = std.mem.zeroes(pair.Image),
+};
+pub const FfnRegistration = extern struct {
+    h: Header,
+    mappings: pair.Mappings = std.mem.zeroes(pair.Mappings),
+    fds: [7]u32 = @splat(0),
+    reserved: u32 = 0,
+    image: pair.Ffn.Inventory,
 };
 pub const Result = extern struct {
     h: Header,
@@ -85,6 +93,22 @@ const Resources = extern struct {
     execution_thread: u32,
     release_requested_us: u64,
     idle_us: u64,
+
+    fn validate(r: *const Resources, sequence: u64, reservation: u32, operations: u32) !void {
+        var last: u64 = 0;
+        inline for (@typeInfo(Steps).@"struct".field_names) |key| {
+            const step = @field(r.steps, key);
+            if (step.rc != 0 or step.thread != r.execution_thread or step.at_us < last) return error.ResourceFailure;
+            last = step.at_us;
+        }
+        if (r.execution_thread == 0 or r.callback_rc != 0 or r.context == 0 or r.grant_id != sequence or
+            r.idle_us < last or r.requested_bytes != 8 << 20 or r.granted_bytes > r.requested_bytes or r.bias_skip >= 2048 or
+            r.reservation_bytes != r.bias_skip + reservation or r.reservation_bytes > r.granted_bytes or
+            !std.meta.eql(r.issued, Counts{ .reads = operations * 2, .writes = operations, .dma = 0 }) or !std.meta.eql(r.issued, r.completed) or
+            r.safe_points != operations + 1 or r.release_bound_us != 100000 or (r.release_requested_us != 0 and
+            (r.release_requested_us > r.steps.crm_release.at_us or r.steps.crm_release.at_us - r.release_requested_us > r.release_bound_us)))
+            return error.ResourceFailure;
+    }
 };
 const Product = extern struct {
     op_id: u32,
@@ -136,20 +160,47 @@ pub const Execution = extern struct {
                 op.x_packs != packs or op.weight_samples != samples[i] or op.input_word != x_word or op.dma_calls != 0)
                 return error.WrongKernel;
         }
-        const r = &p.resources;
-        var last: u64 = 0;
-        inline for (@typeInfo(Steps).@"struct".field_names) |key| {
-            const step = @field(r.steps, key);
-            if (step.rc != 0 or step.thread != r.execution_thread or step.at_us < last) return error.ResourceFailure;
-            last = step.at_us;
+        try p.resources.validate(req.sequence_no, 135168 + 133120 * packs, 2);
+    }
+};
+
+pub const FfnExecution = extern struct {
+    base: Result,
+    completion: plan.Completion,
+    digest: [32]u8,
+    products: [2]Product,
+    resources: Resources,
+    down: Product,
+    stages: [7]extern struct { code: u32, elapsed_us: u32 },
+
+    pub fn validate(p: *const FfnExecution, image: *const pair.Ffn.Inventory, req: plan.Request, samples: [3]u32) !void {
+        const f = pair.Ffn;
+        const c = try plan.decode(plan.Completion, std.mem.asBytes(&p.completion));
+        if (!std.meta.eql(p.digest, image.digest) or c.plan_id != req.plan_id or c.epoch != req.epoch or
+            c.session_id != req.session_id or c.sequence_no != req.sequence_no or c.sequence_id != req.sequence_id or
+            c.request_id != req.request_id or c.generation != req.generation) return error.StaleCompletion;
+        if (c.status != 0 or c.finite != 1 or c.end_position != req.start_position + f.tokens or
+            c.mapping != pair.activation or c.macs != 3 * f.tokens * pair.m * pair.k or c.elapsed_ticks == 0 or
+            c.output_offset != f.out_offset or c.output_bytes != f.io_bytes) return error.CompletionMismatch;
+        const layer = req.plan_id - f.base_id;
+        const indices = [_]u64{ 2 * layer, 2 * layer + 1, 2 * f.layers + layer };
+        const offsets = [_]u32{ f.io_bytes, f.io_bytes + f.tokens * pair.m * 4, 0 };
+        const slots = [_]u32{ 2, 3, 5 };
+        for (indices, offsets, slots, 0..) |index, offset, slot, i| {
+            const op = if (i == 2) p.down else p.products[i];
+            const w = image.weights[index];
+            const m: u32 = if (i == 2) pair.k else pair.m;
+            const k: u32 = if (i == 2) pair.m else pair.k;
+            const extent: u32 = if (i == 2) f.down_bytes else pair.w_bytes;
+            if (op.op_id != index + 1 or op.mode != 7 or op.tag != 0x31494d48 or op.status != 0 or
+                op.checked != f.tokens * m or op.weight_handle != w.mapping + 1 or op.weight_offset != w.offset or
+                op.staged_w_bytes != extent or op.panels != 1 or op.input_slot != (if (i == 2) @as(u32, 4) else 1) or
+                op.output_slot != slot or op.offset != offset or op.written_bytes != op.checked * 4 or
+                op.m != m or op.k != k or op.n != f.tokens or op.x_packs != (if (i == 1) @as(u32, 0) else f.tokens / 64) or
+                op.weight_samples != samples[i] or op.input_word != 0 or op.dma_calls != 0) return error.WrongKernel;
         }
-        if (r.execution_thread == 0 or r.callback_rc != 0 or r.context == 0 or r.grant_id != req.sequence_no or
-            r.idle_us < last or r.requested_bytes != 8 << 20 or r.granted_bytes > r.requested_bytes or r.bias_skip >= 2048 or
-            r.reservation_bytes != r.bias_skip + 135168 + 133120 * packs or r.reservation_bytes > r.granted_bytes or
-            !std.meta.eql(r.issued, Counts{ .reads = 4, .writes = 2, .dma = 0 }) or !std.meta.eql(r.issued, r.completed) or
-            r.safe_points != 3 or r.release_bound_us != 100000 or (r.release_requested_us != 0 and
-            (r.release_requested_us > r.steps.crm_release.at_us or r.steps.crm_release.at_us - r.release_requested_us > r.release_bound_us)))
-            return error.ResourceFailure;
+        for (p.stages, 1..) |stage, code| if (stage.code != code) return error.WrongFfnOrder;
+        try p.resources.validate(req.sequence_no, 413696 + 493568 * (f.tokens / 64), 7);
     }
 };
 
@@ -174,6 +225,8 @@ comptime {
         @sizeOf(Result) != 64 or @sizeOf(Caps) != 128 or @sizeOf(Seal) != 104 or
         @sizeOf(Product) != 80 or @sizeOf(Resources) != 432 or @offsetOf(Resources, "issued") != 376 or
         @sizeOf(Execution) != 800 or @offsetOf(Execution, "resources") != 368 or
+        @sizeOf(FfnRegistration) != 1000 or @offsetOf(FfnRegistration, "image") != 344 or
+        @offsetOf(pair.Ffn.Inventory, "weights") != 80 or @sizeOf(FfnExecution) != 936 or @offsetOf(FfnExecution, "stages") != 880 or
         @sizeOf(Control) != 24 or @sizeOf(ControlReply) != 116)
         @compileError("wrong method-17 / plain method-6 wire layout");
 }

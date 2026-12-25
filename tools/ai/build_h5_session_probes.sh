@@ -1,5 +1,5 @@
 #!/bin/sh
-# H5.2C: cross-compile only. Never reuse an earlier host or skeleton.
+# H5.2C / H5.2F: cross-compile only. Never reuse an earlier host or skeleton.
 set -eu
 if [ "$#" -ne 1 ]; then
     printf 'usage: %s NEW-OUTPUT-DIRECTORY\n' "$0" >&2
@@ -15,9 +15,10 @@ clang=${CLANG:-"$HOME/.local/llvm-hexagon/bin/clang"}
 unset HMX_CONTEXT_OBJ H5_MAPPING
 cd "$root"
 "$zig" build-exe -target aarch64-linux-gnu -mcpu cortex_a78c -O fast -lc -dynamic -fllvm -flld \
-    --dep mapped_model --dep plan -Mroot=tools/ai/hmx_session.zig \
+    --dep mapped_model --dep plan --dep ops -Mroot=tools/ai/hmx_session.zig \
     -target aarch64-linux-gnu -mcpu cortex_a78c -O fast -Mmapped_model=src/engine/hmx_mapping.zig \
     -target aarch64-linux-gnu -mcpu cortex_a78c -O fast -Mplan=src/engine/plan.zig \
+    -target aarch64-linux-gnu -mcpu cortex_a78c -O fast -Mops=src/engine/ops.zig \
     -femit-bin="$out/hmx_session"
 H5_SESSION=1 tools/ai/build_hexagon_hmx_probe.sh "$out"
 set -- tools/ai/h5_session_runner.py tools/ai/h5_session.py tools/ai/h5_mapping.py \
@@ -29,6 +30,7 @@ cp -- "$@" "$out/"
     echo 'aarch64-linux-gnu cortex_a78c ReleaseFast / hexagonv75 +hvx128 +hmx HOME_HMX_MAPPING HOME_HMX_SESSION'
     sha256sum "$zig" "$clang" tools/ai/build_h5_session_probes.sh tools/ai/build_hexagon_hmx_probe.sh \
         tools/ai/hmx_session.zig tools/ai/hmx_session_wire.zig tools/ai/hmx_session_plan.zig tools/ai/hmx_probe.zig "$@" \
+        tools/ai/hmx_ffn.zig tools/ai/test_h5_ffn_device.py src/engine/ops.zig \
         src/engine/plan.zig src/engine/hmx_mapping.zig src/engine/hmx_prefill.zig src/engine/gguf.zig \
         src/engine/lfm3_omni_config.zig dsp/hexagon/hmx/hmx_probe.c dsp/hexagon/hmx/hmx_gemm.c dsp/hexagon/hmx/*.h
     cd "$out"

@@ -108,6 +108,11 @@ typedef struct {
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 73
 uint32_t home_hmx_gemm_locked(home_hmx_gemm_job *job, void *vtcm, uint32_t size);
 uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *job, void *vtcm, uint32_t size);
+#ifdef HOME_HMX_SESSION
+/* Only immediately after a successful single-panel gate, with identical
+ * geometry, X, VTCM and grant, no intervening scratch writes or unlock. */
+uint32_t home_hmx_ffn_up_locked(home_hmx_gemm_job *job, void *vtcm, uint32_t size);
+#endif
 
 /* Shared by the original hap-gemm probe and the multi-tile kernel. */
 static inline uint32_t hmx_crouton_idx(uint32_t row, uint32_t col) {

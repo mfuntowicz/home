@@ -721,7 +721,7 @@ _Static_assert((uint64_t)HOME_HMX_MAX_DIM * HOME_HMX_PREFILL_MAX_N * 4 *
  * precedes all HVX reads, scratch reuse and exits with outstanding work. */
 static inline __attribute__((always_inline))
 uint32_t prefill_panels(home_hmx_gemm_job *j, void *vtcm, uint32_t size,
-                        uint32_t start, home_hmx_profile_stats *stats) {
+                        uint32_t start, home_hmx_profile_stats *stats, int reuse_w8_x) {
     const uintptr_t raw = (uintptr_t)vtcm;
     if (!raw || size > HOME_HMX_VTCM_BYTES || size < 2048 || raw > UINTPTR_MAX - size)
         return HOME_HMX_HAP_VTCM_FAILED;
@@ -741,9 +741,10 @@ uint32_t prefill_panels(home_hmx_gemm_job *j, void *vtcm, uint32_t size,
     const unsigned panel = (capacity - fixed - batch * slot) / sx;
     /* With tiny grants never let the cumulative staging counter wrap. */
     const unsigned panels = (j->n + panel * step - 1) / (panel * step);
+    if (reuse_w8_x && (!w8 || panels != 1)) return HOME_HMX_HAP_VTCM_FAILED;
     const unsigned slabs = (j->m + 31) >> 5;
     const unsigned wbytes = slabs * sw;
-    const unsigned xbytes = ((j->n + step - 1) / step) * (kt * 2048 + (w8 ? ng * 256 : 0));
+    const unsigned xbytes = reuse_w8_x ? 0 : ((j->n + step - 1) / step) * (kt * 2048 + (w8 ? ng * 256 : 0));
     const unsigned descriptors = w8 ? 512 : 256;
     if (panels > (UINT32_MAX - xbytes - descriptors) / wbytes) return HOME_HMX_HAP_VTCM_FAILED;
     if (stats) {
@@ -760,7 +761,7 @@ uint32_t prefill_panels(home_hmx_gemm_job *j, void *vtcm, uint32_t size,
     for (unsigned n0 = 0; n0 < j->n; n0 += panel * step) {
         unsigned count = (j->n - n0 + step - 1) / step;
         if (count > panel) count = panel;
-        for (unsigned t = 0; t < count; ++t) {
+        for (unsigned t = 0; !reuse_w8_x && t < count; ++t) {
             const unsigned n = n0 + t * step;
             const unsigned nr = j->n - n < step ? j->n - n : step;
             hmx_vec *dst = (hmx_vec *)(x + t * sx);
@@ -861,14 +862,22 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
     home_hmx_profile_stats *stats = j->profile;
     /* Specialize the shared loop with a constant NULL for production:
      * no per-tile profile checks, timer reads or counter updates. */
-    if (!stats) return prefill_panels(j, vtcm, size, start, NULL);
-    const uint32_t status = prefill_panels(j, vtcm, size, start, stats);
+    if (!stats) return prefill_panels(j, vtcm, size, start, NULL, 0);
+    const uint32_t status = prefill_panels(j, vtcm, size, start, stats, 0);
     stats->locked_total_us = clock_us() - start;
     /* Locked wall outside issue-to-drain spans, not hardware idle time. */
     stats->hmx_idle_us = stats->locked_total_us > stats->hmx_active_us
         ? stats->locked_total_us - stats->hmx_active_us : 0;
     return status;
 }
+
+#ifdef HOME_HMX_SESSION
+uint32_t home_hmx_ffn_up_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
+    /* Gate and up share the exact CM tiles and their per-token dx records.
+     * Only the slab, accumulator and bias regions preceding X are rewritten. */
+    return prefill_panels(j, vtcm, size, clock_us(), j->profile, 1);
+}
+#endif
 
 #if defined(__hexagon__) && __HMX_ARCH__ >= 75
 /* Method 9. Dense A8 rows, not HMX activation tiles. Both group lengths

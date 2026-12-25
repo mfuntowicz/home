@@ -1,14 +1,16 @@
-//! Opt-in H5.2C capture probe. Only the sleeping host invoker may block in
-//! FastRPC. The owner arbitrates deadlines, visibility, ACK and publication.
+//! Opt-in H5.2C session and H5.2F FFN probes. Only the sleeping host invoker
+//! may block in FastRPC. The owner arbitrates deadlines, visibility and ACK.
 const std = @import("std");
 const rpc = @import("hmx_probe.zig");
 const model = @import("mapped_model");
 const plan = @import("plan");
 const pair = @import("hmx_session_plan.zig");
 const wire = @import("hmx_session_wire.zig");
+const ffn = pair.Ffn;
+const FfnOracle = @import("hmx_ffn.zig").Oracle;
 const Io = std.Io;
 const allocator = std.heap.smp_allocator;
-const Mode = enum { primary, tail, minimum, traffic, controls };
+const Mode = enum { primary, tail, minimum, traffic, controls, ffn };
 const Memory = struct {
     rpcmem_alloc2: *const fn (c_int, u32, usize) callconv(.c) ?*anyopaque,
     rpcmem_to_fd: *const fn (*anyopaque) callconv(.c) c_int,
@@ -150,12 +152,12 @@ const Session = struct {
         return now(s.link.io());
     }
 
-    fn accept(s: *Session, id: u64, n: u32, timeout_ns: u64) !plan.Request {
+    fn accept(s: *Session, id: u64, n: u32, timeout_ns: u64, plan_id: u64) !plan.Request {
         if (s.invalid or s.close_claimed.load(.acquire) or s.registered == 0 or s.pending != null) return error.NotAvailable;
         const stamp = s.clock();
-        const graph = s.mode == wire.graph_mode;
+        const graph = s.mode == wire.graph_mode or s.mode == wire.ffn_mode;
         const request = plan.Request{
-            .plan_id = if (graph) 42 else 0, .session_id = s.id, .epoch = s.epoch, .sequence_id = 51,
+            .plan_id = plan_id, .session_id = s.id, .epoch = s.epoch, .sequence_id = 51,
             .sequence_no = s.last.sequence_no + 1, .generation = if (graph) s.epoch + s.last.sequence_no + 1 else id,
             .request_id = id, .start_position = s.committed, .valid_tokens = n,
             .cancel_token = if (graph) id - 12 else id, .deadline_ns = stamp + timeout_ns,
@@ -185,7 +187,7 @@ const Session = struct {
         }
         if (ok) {
             s.last = q;
-            if (s.mode == wire.graph_mode) s.committed += q.valid_tokens;
+            if (s.mode != wire.traffic_mode) s.committed += q.valid_tokens;
         } else {
             // Cancelled identities cannot be accepted again; the committed
             // sequence and prefix are unchanged until an acknowledged success.
@@ -286,7 +288,7 @@ const Session = struct {
         return caps;
     }
 
-    fn map(s: *Session, reg: *wire.Registration, size: u32, writable: bool) !void {
+    fn map(s: *Session, reg: anytype, size: u32, writable: bool) !void {
         if (s.allocated >= 7 or size == 0 or size % model.page != 0 or size > model.segment_limit) return error.InvalidCapacity;
         const i = s.allocated;
         const r = &s.regions[i];
@@ -337,6 +339,8 @@ const Session = struct {
             const i = s.allocated - 1;
             const r = &s.regions[i];
             if (r.mapped) {
+                if (s.mode == wire.ffn_mode and i == ffn.scratch and mprotect(r.bytes.ptr, r.bytes.len, 3) != 0)
+                    quarantine("could not restore detached scratch");
                 if (s.mode == wire.traffic_mode) {
                     s.sync(i, 3);
                     @memset(r.bytes, 0);
@@ -512,7 +516,7 @@ fn graphTurn(s: *Session, graph: *const plan.Validated, inv: *const model.Invent
     const word = std.mem.readInt(u32, x[0..4], .little);
     s.sync(pair.activation, 7);
     s.link.trace.event("input", .{ .bytes = xb, .sha256 = @as([]const u8, &before) });
-    const ticket = try s.accept(100 + s.last.sequence_no, n, 5_000_000_000);
+    const ticket = try s.accept(100 + s.last.sequence_no, n, 5_000_000_000, 42);
     const reply = try s.call(wire.Execution, wire.Call{ .h = s.header(wire.execute), .request = ticket }, 0);
     reply.validate(graph, ticket, samples, word) catch |err| s.fail(@errorName(err));
     s.sync(pair.activation, 1);
@@ -568,6 +572,112 @@ fn pairTrial(link: *Link, path: []const u8, total: u32) !void {
     link.trace.event("witness", .{ .source = witness, .committed = s.committed });
 }
 
+fn registerFfn(s: *Session, reg: *wire.FfnRegistration, inv: *model.Inventory, ref: *FfnOracle) !void {
+    _ = std.c.alarm(120);
+    const tmp = try allocator.create(FfnOracle.Workspace);
+    defer allocator.destroy(tmp);
+    const oracle = try allocator.alloc(f32, inv.weights[reg.image.weights.len].oracle_offset);
+    defer allocator.free(oracle);
+    try ref.init(inv);
+    var at: usize = 0;
+    for (0..ffn.scratch) |index| {
+        const segment: u32 = @intCast(index);
+        s.sync(segment, 3);
+        const arena = s.regions[index].bytes;
+        var used: usize = 0;
+        while (at < reg.image.weights.len and reg.image.weights[at].mapping == index) : (at += 1) {
+            const w = &inv.weights[at];
+            const extent: u32 = if (at < 2 * ffn.layers) pair.w_bytes else ffn.down_bytes;
+            if (w.mapping != index or w.offset != reg.image.weights[at].offset or w.offset != used or w.extent != extent or
+                w.key.name_id != at + 1 or w.key.generation != s.epoch or w.key.scale_group != reg.image.scale_group or
+                w.key.transform != reg.image.transform or w.key.packing_revision != reg.image.packing_revision or
+                !std.meta.eql(w.key.model_sha256, reg.image.model_sha256)) return error.WrongWeight;
+            try w.pack(arena, oracle);
+            try ref.observe(tmp, at, arena[w.offset..][0..w.extent]);
+            used += w.extent;
+            s.link.trace.event("pack", .{ .tensor = w.source.name, .name_id = w.key.name_id, .mapping = w.mapping,
+                .offset = w.offset, .extent = w.extent, .samples = w.samples });
+        }
+        if (index + 1 == ffn.scratch) {
+            for (ref.norms) |norms| {
+                for (norms) |gamma| {
+                    const bytes = std.mem.sliceAsBytes(gamma);
+                    @memcpy(arena[used..][0..bytes.len], bytes);
+                    used += bytes.len;
+                }
+            }
+        }
+        if (used != arena.len) return error.WrongInventory;
+        s.sync(segment, 7);
+        if (mprotect(arena.ptr, arena.len, 1) != 0) return error.ProtectionFailed;
+    }
+    if (at != reg.image.weights.len) return error.IncompleteInventory;
+    const private = s.regions[ffn.scratch].bytes;
+    // Keep host access disabled until confirmed DSP detach, including
+    // throughout all timed RPCs, guard checks and CPU comparisons.
+    if (mprotect(private.ptr, private.len, 0) != 0) return error.ProtectionFailed;
+    s.link.trace.event("private", .{ .index = ffn.scratch, .bytes = private.len, .prot = 0 });
+    const seal = try s.call(wire.Seal, reg.*, 0);
+    if (seal.samples[0] != inv.weights[0].samples or seal.samples[1] != inv.weights[at - 1].samples or
+        !std.meta.eql(seal.digest, reg.image.digest)) s.fail("BadRegistration");
+    for (inv.weights[0..at]) |*w| w.sealed = true;
+}
+
+fn ffnTurn(s: *Session, inv: *const model.Inventory, image: *const ffn.Inventory, ref: *const FfnOracle, layer: u32) !void {
+    const io = s.link.io();
+    s.owner.lockUncancelable(io);
+    defer s.owner.unlock(io);
+    const ids = [_]u32{ 2 * layer + 1, 2 * layer + 2, 2 * ffn.layers + layer + 1 };
+    var samples: [3]u32 = undefined;
+    for (ids, &samples) |id, *sample| sample.* = (try inv.lookup(id, s.epoch)).samples;
+    const arena = s.regions[pair.activation].bytes;
+    const x = arena[pair.x_offset..][0..ffn.io_bytes];
+    const y = arena[ffn.out_offset..][0..ffn.io_bytes];
+    const guards = [_][]u8{ arena[0..pair.x_offset], arena[pair.x_offset + x.len .. ffn.out_offset],
+        arena[ffn.out_offset + y.len ..] };
+    s.sync(pair.activation, 3);
+    for (guards) |g| @memset(g, 0xa5);
+    ref.fill(x);
+    const before = hash(x);
+    @memset(y, 0xff);
+    s.sync(pair.activation, 7);
+    const ticket = try s.accept(100 + s.last.sequence_no, ffn.tokens, 5_000_000_000, ffn.base_id + layer);
+    const reply = try s.call(wire.FfnExecution, wire.Call{ .h = s.header(wire.execute), .request = ticket }, 0);
+    reply.validate(image, ticket, samples) catch |err| s.fail(@errorName(err));
+    s.sync(pair.activation, 1);
+    if (!std.meta.eql(before, hash(x))) s.fail("InputMutation");
+    for (guards) |g| if (!std.mem.allEqual(u8, g, 0xa5)) s.fail("GuardChanged");
+    const expected = ref.compare(layer, y) catch |err| s.fail(@errorName(err));
+    const actual = hash(y);
+    s.sync(pair.activation, 5);
+    s.link.trace.event("ffn", .{ .layer = layer, .compared_words = y.len / 4, .input_sha256 = @as([]const u8, &before),
+        .cpu_sha256 = @as([]const u8, &expected), .output_sha256 = @as([]const u8, &actual) });
+    _ = try s.call(wire.Reply, wire.Call{ .h = s.header(wire.ack), .request = ticket }, 0);
+    s.resolve("ok");
+}
+
+fn ffnTrial(link: *Link, path: []const u8) !void {
+    const epoch = now(link.io());
+    var file = try model.load(link.io(), path);
+    defer file.deinit();
+    var inv = try model.Inventory.init(&file, epoch, false);
+    const source = try inv.sourceWitness();
+    link.trace.event("model", .{ .epoch = epoch, .sha256 = model.sha256, .bytes = file.fileSize(),
+        .source = source, .count = 3 * ffn.layers, .tokens = ffn.tokens, .transform = 0 });
+    var s = try Session.open(link, wire.ffn_mode, epoch, epoch + 1);
+    defer s.close();
+    const caps = try s.negotiate();
+    if (caps.max_ops < 7 or caps.max_tokens != ffn.tokens or caps.max_tensors < 5 * ffn.layers + 8) return error.CapabilityMismatch;
+    var reg = wire.FfnRegistration{ .h = s.header(wire.register), .image = ffn.image() };
+    for (ffn.sizes, 0..) |size, i| try s.map(&reg, size, i >= ffn.scratch);
+    const ref = try allocator.create(FfnOracle);
+    defer allocator.destroy(ref);
+    try registerFfn(&s, &reg, &inv, ref);
+    try ffnTurn(&s, &inv, &reg.image, ref, 8);
+    for (0..ffn.layers) |layer| try ffnTurn(&s, &inv, &reg.image, ref, @intCast(layer));
+    if (try inv.sourceWitness() != source) return error.SourceMutation;
+}
+
 fn registerEcho(s: *Session) !void {
     _ = try s.negotiate();
     var reg = wire.Registration{ .h = s.header(wire.register) };
@@ -602,7 +712,7 @@ fn echoTurn(s: *Session, id: u32, cancel: bool, late_control: bool) !void {
     const input = std.fmt.bytesToHex(arena[128..192].*, .lower);
     s.sync(0, 7);
     s.link.trace.event("challenge", .{ .input = @as([]const u8, input[0 .. bytes * 2]) });
-    const ticket = try s.accept(id, words, if (late_control) 25_000_000 else 1_000_000_000);
+    const ticket = try s.accept(id, words, if (late_control) 25_000_000 else 1_000_000_000, 0);
     var generation = ticket.generation;
     if (cancel) {
         s.cancelBeforeDispatch(id, id);
@@ -738,11 +848,13 @@ pub fn main(init: std.process.Init) !void {
         link.worker.ready.set(link.io());
         thread.join();
     }
-    link.trace.event("start", .{ .schema = "h5.2c.raw.v1", .mode = @tagName(mode), .owner = std.Thread.getCurrentId(),
+    const schema: []const u8 = if (mode == .ffn) "h5.2f.raw.v1" else "h5.2c.raw.v1";
+    link.trace.event("start", .{ .schema = schema, .mode = @tagName(mode), .owner = std.Thread.getCurrentId(),
         .at_ns = now(link.io()), .domain = 3, .map_flags = 3, .budget = model.budget_limit });
     switch (mode) {
         .primary, .tail, .minimum => try pairTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel,
             requested_tokens orelse if (mode == .primary) 256 else if (mode == .tail) 513 else 640),
+        .ffn => try ffnTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel),
         .traffic => try traffic(&link),
         .controls => try controls(&link),
     }

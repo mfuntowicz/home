@@ -16,6 +16,11 @@
 #define HS_ECHO 7u
 #define HS_GRAPH 1u
 #define HS_TRAFFIC 2u
+#define HS_FFN 3u
+#define HS_FFN_PLAN 0x4600u /* + zero-based layer */
+#define HS_FFN_LAYERS 24u
+#define HS_FFN_TOKENS 256u
+#define HS_FFN_SCRATCH 5u
 #define HS_INVALID 1u
 #define HS_UNSUPPORTED 2u
 #define HS_STALE 3u
@@ -54,6 +59,14 @@ typedef struct {
     hs_op ops[2];
     hs_view tensors[5];
 } hs_image;
+/* Mode 3 only: one immutable, fixed-geometry W1/W3/W2 inventory.
+ * The existing graph and traffic wire layouts are unchanged. */
+typedef struct { uint32_t mapping, offset; } hs_ffn_binding;
+typedef struct {
+    uint32_t packing_revision, transform, scale_group, tokens;
+    uint8_t model_sha256[32], digest[32];
+    hs_ffn_binding weights[3 * HS_FFN_LAYERS];
+} hs_ffn_image;
 typedef struct {
     uint64_t plan_id, session_id, epoch, sequence_id, sequence_no, generation, request_id;
     uint32_t start_position, valid_tokens;
@@ -75,7 +88,7 @@ typedef struct {
     hs_header h;
     hs_mapping mappings[HS_MAPS];
     uint32_t fds[HS_MAPS], reserved;
-    hs_image image;
+    union { hs_image image; hs_ffn_image ffn; };
 } hs_registration;
 typedef struct {
     hs_header h;
@@ -116,6 +129,12 @@ typedef struct {
     hs_product products[2];
     hs_resources resources;
 } hs_execution;
+typedef struct { uint32_t code, elapsed_us; } hs_ffn_stage;
+typedef struct {
+    hs_execution run;
+    hs_product down;
+    hs_ffn_stage stages[7];
+} hs_ffn_execution;
 
 _Static_assert(sizeof(hs_session) == 64 && sizeof(hs_mapping) == 40 && offsetof(hs_mapping, rights) == 24, "session ABI");
 _Static_assert(sizeof(hs_view) == 88 && sizeof(hs_op) == 48 && offsetof(hs_view, offset) == 24, "tensor ABI");
@@ -126,5 +145,7 @@ _Static_assert(sizeof(hs_registration) == 1000 && offsetof(hs_registration, imag
 _Static_assert(sizeof(hs_result) == 64 && sizeof(hs_caps) == 128 && sizeof(hs_seal) == 104, "reply ABI");
 _Static_assert(sizeof(hs_product) == 80 && sizeof(hs_resources) == 432 && offsetof(hs_resources, issued) == 376, "telemetry ABI");
 _Static_assert(sizeof(hs_execution) == 800 && offsetof(hs_execution, resources) == 368, "execution ABI");
+_Static_assert(sizeof(hs_ffn_image) == 656 && offsetof(hs_ffn_image, weights) == 80, "FFN plan ABI");
+_Static_assert(sizeof(hs_ffn_execution) == 936 && offsetof(hs_ffn_execution, stages) == 880, "FFN execution ABI");
 
 #endif
