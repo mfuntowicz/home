@@ -7,6 +7,7 @@
 //! Set HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and/or HOME_LFM3_TOKENIZER
 //! to local model files. Unset paths skip only the dependent stages.
 //! Use --json for a single record consumable by tools/ai/bench_compare.py.
+//! --profile-out PATH writes a separate profile of the last timed long prefill.
 const std = @import("std");
 const engine = @import("engine");
 const hexagon = engine.kernels.hexagon;
@@ -68,6 +69,7 @@ const Bench = struct {
     decode_tokens: usize = 32,
     long_prefill: usize = 32,
     long_decode: usize = 0,
+    profile_out: ?[]const u8 = null,
     hmx_dtype: ?engine.tensor.DataType = null,
     hmx_prepack_ns: ?u64 = null,
     long_prefill_top_token: ?u32 = null,
@@ -117,6 +119,12 @@ const Bench = struct {
             }
             if (std.mem.eql(u8, arg, "--json")) {
                 self.json = &json;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--profile-out")) {
+                const path = args.next() orelse return error.MissingValue;
+                if (path.len == 0 or std.mem.startsWith(u8, path, "--")) return error.MissingValue;
+                self.profile_out = path;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--no-placement")) {
@@ -231,6 +239,8 @@ const Bench = struct {
                 \\         --decode-tokens N (32, 1..{d}) after 9 tokens: lfm3_text_decode_loop (fixed IDs)
                 \\           and lfm3_text_decode_loop_greedy (finite check and argmax)
                 \\         --long-prefill P (32, 1..{d}) tokens for lfm3_text_prefill_long
+                \\         --profile-out PATH writes the last timed long prefill to separate JSON
+                \\           (requires HOME_LFM3_BACKBONE; HMX requires profiling method 14)
                 \\         --long-decode N (0, 0..{d}, P + N <= {d}) adds lfm3_text_decode_after_prefill
                 \\           (fixed IDs after P tokens; prefill excluded from timing)
                 \\         --audio-seconds-list D1,D2,.. (optional, each 1..7; default none) adds
@@ -254,6 +264,13 @@ const Bench = struct {
         if (q8_threads != null and !q8_npu) return error.Q8ThreadsRequiresQ8Npu;
         if (gpu_options and !gpu) return error.GpuOptionRequiresGpu;
         if ((gpu and q8_npu) or (self.hmx_dtype != null and (gpu or q8_npu))) return error.ConflictingAccelerators;
+        const backbone_path = modelPath(init, "HOME_LFM3_BACKBONE");
+        var profiler: engine.kernels.profile.Profiler = .{ .allocator = allocator, .io = self.io };
+        if (self.profile_out != null) {
+            if (backbone_path == null) return error.ProfileRequiresBackbone;
+            self.exec.profile = &profiler;
+        }
+        defer if (self.profile_out != null) profiler.deinit();
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
         self.exec.pool = &self.pool;
@@ -274,7 +291,7 @@ const Bench = struct {
         var hmx_backend: hmx.Backend = .{};
         if (self.hmx_dtype != null) {
             self.current = "HMX open cDSP (check libcdsprpc.so.1 and DSP_LIBRARY_PATH for libhome_hmx_probe.so)";
-            hmx_backend = try hmx.Backend.open(.{});
+            hmx_backend = try hmx.Backend.open(.{ .profiler = self.exec.profile });
             self.exec.hmx_backend = &hmx_backend;
         }
         errdefer if (self.exec.hmx_backend) |accelerator| accelerator.close() catch {};
@@ -346,7 +363,6 @@ const Bench = struct {
             try benchTokenizer(self, path);
         } else try self.skip("HOME_LFM3_TOKENIZER", &.{"tokenizer"});
 
-        const backbone_path = modelPath(init, "HOME_LFM3_BACKBONE");
         const mmproj_path = modelPath(init, "HOME_LFM3_MMPROJ");
         if (backbone_path) |path| {
             var model = try self.load(text.Model, .lfm3_text, path);
@@ -506,9 +522,11 @@ const Bench = struct {
         self.current = "hmx_prepack";
         if (model.layers[0].up.dtype != dtype) return error.HmxWeightTypeMismatch;
         if (tokens < engine.kernels.hmx_min_tokens) return;
+        const repeated = model.hmx != null;
         const begin = self.start("hmx_prepack");
         try model.enableHmxW8(allocator);
         const ns = try self.elapsed(begin);
+        if (self.exec.profile) |p| try p.recordConversion(model.hmxPackedBytes(), ns, repeated);
         self.hmx_prepack_ns = (self.hmx_prepack_ns orelse 0) + ns;
         if (self.json == null) try self.line("hmx_prepack_ns={d}", .{ns});
     }
@@ -690,13 +708,19 @@ fn benchText(b: *Bench, model: *text.Model) !void {
     }
 
     const long_tokens = tokens[0..b.long_prefill];
+    if (b.exec.profile) |p| try p.reserveProjections(session.prefillProjectionCount(long_tokens.len));
     // Pair each long prefill with its optional decode, just like the short
     // prompt above. Reuse the two sample buffers and keep setup off the decode clock.
-    for (b.times, decode_times) |*prefill_ns, *decode_ns| {
+    for (b.times, decode_times, 0..) |*prefill_ns, *decode_ns, iteration| {
         session.reset();
-        const begin = b.start("lfm3_text_prefill_long");
-        try session.prefill(long_tokens, logits);
-        prefill_ns.* = try b.elapsed(begin);
+        {
+            const capture = if (iteration >= b.warmup) b.exec.profile else null;
+            if (capture) |p| p.beginCapture();
+            defer if (capture) |p| p.endCapture();
+            const begin = b.start("lfm3_text_prefill_long");
+            try session.prefill(long_tokens, logits);
+            prefill_ns.* = try b.elapsed(begin);
+        }
         b.long_prefill_top_token = try greedyToken(logits);
         if (b.long_decode != 0) {
             const decode_start = b.start(long_decode_stage);
@@ -714,6 +738,11 @@ fn benchText(b: *Bench, model: *text.Model) !void {
         .context_tokens = long_tokens.len,
         .prefill_tokens = long_tokens.len,
     });
+    if (b.profile_out) |path| {
+        b.current = "profile_out";
+        try b.exec.profile.?.writeJson(path);
+        b.exec.profile = null;
+    }
 }
 
 const AudioShape = struct {

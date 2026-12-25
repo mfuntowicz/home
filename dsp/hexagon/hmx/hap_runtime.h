@@ -234,7 +234,28 @@ typedef struct {
     };
 } HAP_power_request_t;
 
+/* HAP_power_get system queries. Value 5 is not used by this probe. */
+typedef enum {
+    HAP_power_get_max_mips = 1,
+    HAP_power_get_max_bus_bw = 2,
+    HAP_power_get_client_class = 3,
+    HAP_power_get_clk_Freq = 4,
+    HAP_power_get_dcvsEnabled = 6,
+} HAP_Power_response_type;
+
+typedef struct {
+    HAP_Power_response_type type;
+    union {
+        uint32_t max_mips;
+        uint64_t max_bus_bw;
+        uint32_t client_class;
+        uint32_t clkFreqHz;
+        home_hap_boolean dcvsEnabled;
+    };
+} HAP_power_response_t;
+
 int HAP_power_set(void *context, HAP_power_request_t *request) HOME_HAP_WEAK;
+int HAP_power_get(void *context, HAP_power_response_t *response) HOME_HAP_WEAK;
 int HAP_power_destroy_client(void *context) HOME_HAP_WEAK;
 
 static inline int home_hap_attr_init(compute_res_attr_t *attr) {
@@ -258,6 +279,9 @@ _Static_assert(offsetof(HAP_power_request_t, apptype) == 8,
                "HAP_power_request_t union offset");
 _Static_assert(offsetof(HAP_power_request_t, hmx_v2) == 8,
                "HAP_power_request_t HMX v2 offset");
+_Static_assert(sizeof(HAP_power_response_t) == 16, "HAP_power_response_t ABI");
+_Static_assert(offsetof(HAP_power_response_t, max_bus_bw) == 8,
+               "HAP_power_response_t union offset");
 
 #ifdef __cplusplus
 }

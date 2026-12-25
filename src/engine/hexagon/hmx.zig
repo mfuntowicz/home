@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const quant = @import("../quant.zig");
 const prefill = @import("../hmx_prefill.zig");
 const ops = @import("../ops.zig");
+const profile = @import("../profile.zig");
 const DataType = @import("../tensor.zig").DataType;
 const Atomic = std.atomic.Value;
 const Io = std.Io;
@@ -19,13 +20,20 @@ pub const Error = quant.Error || error{
     InvalidReply,
     Cancelled,
 };
-pub const Config = struct { timeout_ms: u32 = 5000 };
+pub const Config = struct {
+    timeout_ms: u32 = 5000,
+    /// Select method 14 for the lifetime of the handle. Only the calling
+    /// thread borrows the collector; a quarantined worker can outlive it.
+    profiler: ?*profile.Profiler = null,
+};
 
 const supported = builtin.os.tag == .linux and !builtin.single_threaded and
     builtin.link_libc and builtin.link_mode == .dynamic and @sizeOf(usize) == 8 and
     builtin.cpu.arch.endian() == .little;
 const uri = "file:///libhome_hmx_probe.so?home_hmx_probe_handle_invoke&_modver=1.0&_dom=cdsp";
 const method = 0x06030200;
+const profile_method = 0x0e030200;
+const profile_version = 1;
 const version = 1;
 const prepacked: u32 = 0x80000000;
 const max_dim = 8192;
@@ -96,9 +104,19 @@ const Reply = extern struct {
             return error.InvalidReply;
     }
 };
+const ProfileReply = extern struct {
+    base: Reply,
+    stats: profile.HmxStats,
+
+    fn validate(self: *const ProfileReply, request: Request, retained: bool, profiled: bool) Error!void {
+        try self.base.validate(request, retained);
+        if (profiled and self.stats.profile_version != profile_version) return error.InvalidReply;
+    }
+};
 comptime {
     if (@sizeOf(Request) != 24 or @sizeOf(Reply) != 116 or (supported and @sizeOf(Arg) != 16))
         @compileError("invalid HMX prefill ABI");
+    if (@sizeOf(ProfileReply) != 272) @compileError("invalid HMX profile reply ABI");
 }
 
 const Control = *const fn (u32, *anyopaque, u32) callconv(.c) c_int;
@@ -151,7 +169,9 @@ const Command = enum {
 // caller slices; after a timeout it drains and closes before another open.
 var claimed: Atomic(bool) = .init(false);
 const Worker = struct {
-    config: Config,
+    timeout_ms: u32,
+    profiled: bool,
+    last_stats: profile.HmxStats = undefined,
     refs: Atomic(u32) = .init(2),
     stopping: Atomic(bool) = .init(false),
     sync: Io.Threaded = .init_single_threaded,
@@ -176,7 +196,7 @@ const Worker = struct {
         errdefer claimed.store(false, .release);
         const w = std.heap.page_allocator.create(Worker) catch return error.Unavailable;
         errdefer std.heap.page_allocator.destroy(w);
-        w.* = .{ .config = config };
+        w.* = .{ .timeout_ms = config.timeout_ms, .profiled = config.profiler != null };
         const thread = std.Thread.spawn(.{ .stack_size = 2 << 20 }, run, .{w}) catch return error.Unavailable;
         thread.detach();
         return w;
@@ -212,19 +232,23 @@ const Worker = struct {
     }
 
     fn invoke(self: *Worker) Error!void {
-        var reply = std.mem.zeroes(Reply);
+        var reply: ProfileReply = undefined;
+        const reply_bytes: []u8 = if (self.profiled) std.mem.asBytes(&reply) else std.mem.asBytes(&reply.base);
+        @memset(reply_bytes, 0);
         var args = [_]Arg{
             .buffer(std.mem.asBytes(&self.request)),
             .buffer(self.weights.bytes[0..self.weight_len]),
             .buffer(self.input.bytes[0 .. self.request.n * self.request.k * 4]),
-            .buffer(std.mem.asBytes(&reply)),
+            .buffer(reply_bytes),
             .buffer(self.output.bytes[0 .. self.request.n * self.request.m * 4]),
         };
-        if (self.api.remote_handle64_invoke(self.handle, method, &args) != 0) return error.RpcFailure;
-        reply.validate(self.request, self.retained) catch |err| {
+        const rpc_method: u32 = if (self.profiled) profile_method else method;
+        if (self.api.remote_handle64_invoke(self.handle, rpc_method, &args) != 0) return error.RpcFailure;
+        reply.validate(self.request, self.retained, self.profiled) catch |err| {
             self.retained = false;
             return err;
         };
+        if (self.profiled) self.last_stats = reply.stats;
         self.retained = true;
     }
 
@@ -259,7 +283,7 @@ const Worker = struct {
     }
 
     fn wait(self: *Worker, event: *Io.Event) Error!void {
-        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(self.config.timeout_ms) } };
+        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(self.timeout_ms) } };
         event.waitTimeout(self.sync.io(), timeout) catch |err| return switch (err) {
             error.Timeout => error.RpcTimeout,
             error.Canceled => error.Cancelled,
@@ -279,11 +303,13 @@ const Worker = struct {
 pub const Backend = struct {
     worker: ?*Worker = null,
     busy: Atomic(bool) = .init(false),
+    profiler: ?*profile.Profiler = null,
+    last_detail: ?profile.HmxDetail = null,
 
     pub fn open(config: Config) Error!Backend {
         if (config.timeout_ms == 0 or config.timeout_ms > 120_000) return error.InvalidShape;
         if (!supported) return error.Unavailable;
-        var self: Backend = .{ .worker = try Worker.start(config) };
+        var self: Backend = .{ .worker = try Worker.start(config), .profiler = config.profiler };
         // A failed load never enters the command loop, even for Unavailable.
         errdefer self.abandon();
         try self.worker.?.waitDone();
@@ -322,6 +348,12 @@ pub const Backend = struct {
         };
     }
 
+    /// Consume on the profiling caller immediately after a successful product.
+    pub fn takeLastDetail(self: *Backend) ?profile.HmxDetail {
+        defer self.last_detail = null;
+        return self.last_detail;
+    }
+
     /// W[M,K] is method-6 packed. X[N,K] and Y[N,M] are token-major f32.
     /// Only validated chunks reach Y. An error leaves Y untouched if no
     /// chunk completed, or zeros all of Y if a later chunk failed.
@@ -353,10 +385,22 @@ pub const Backend = struct {
             .k = @intCast(k),
             .n = @intCast(count),
         };
+        var timer = profile.Scope.begin(self.profiler);
+        self.last_detail = if (timer.profiler != null) .{} else null;
+        errdefer self.last_detail = null;
         if (w.weights.bytes.len < weights.len or w.input.bytes.len < count * k * 4 or w.output.bytes.len < count * m * 4) {
             try self.submit(.prepare);
+            if (self.last_detail) |*d| {
+                d.prepare_ns = timer.lap();
+                d.prepare_calls = 1;
+            }
         }
         @memcpy(w.weights.bytes[0..weights.len], weights);
+        if (self.last_detail) |*d| {
+            d.weight_copy_ns = timer.lap();
+            d.host_copy_ops = 1;
+            d.host_copy_bytes = weights.len;
+        }
         var pos: usize = 0;
         errdefer if (pos != 0) @memset(output, 0);
         while (pos < n) {
@@ -364,7 +408,9 @@ pub const Backend = struct {
             w.request.n = @intCast(chunk);
             w.request.sequence +%= 1;
             @memcpy(w.input.bytes[0 .. chunk * k * 4], std.mem.sliceAsBytes(input[pos * k ..][0 .. chunk * k]));
+            if (self.last_detail) |*d| d.input_copy_ns += timer.lap();
             try self.submit(.invoke);
+            if (self.last_detail) |*d| d.rpc_wait_ns += timer.lap();
             const result = std.mem.bytesAsSlice(f32, w.output.bytes[0 .. chunk * m * 4]);
             // Validate on the copying thread, while the result is hot.
             // A nonfinite value contradicts status 0's checked count.
@@ -372,9 +418,17 @@ pub const Backend = struct {
                 self.abandon();
                 return error.InvalidReply;
             };
+            if (self.last_detail) |*d| d.finite_check_ns += timer.lap();
             @memcpy(output[pos * m ..][0 .. chunk * m], result);
+            if (self.last_detail) |*d| {
+                d.output_copy_ns += timer.lap();
+                d.rpc_calls += 1;
+                d.host_copy_ops += 2;
+                d.host_copy_bytes += chunk * (k + m) * @sizeOf(f32);
+            }
             pos += chunk;
         }
+        if (self.last_detail) |*d| d.dsp = w.last_stats;
     }
 };
 
@@ -394,6 +448,12 @@ test "HMX rejects stale, partial or inconsistent persistent replies" {
     r.reused = 1;
     r.checked = 4096;
     try r.validate(request, true);
+    var extended: ProfileReply = .{ .base = r, .stats = std.mem.zeroes(profile.HmxStats) };
+    try std.testing.expectError(error.InvalidReply, extended.validate(request, true, true));
+    extended.stats.profile_version = profile_version;
+    try extended.validate(request, true, true);
+    extended.base.sequence -= 1;
+    try std.testing.expectError(error.InvalidReply, extended.validate(request, true, true));
     try std.testing.expectError(error.InvalidReply, r.validate(request, false));
     r.sequence = 1;
     try std.testing.expectError(error.InvalidReply, r.validate(request, true));

@@ -18,6 +18,7 @@ const Q8 = quant.Layout(.Q8_0);
 
 pub const hexagon = @import("hexagon/fastrpc.zig");
 pub const hmx = @import("hexagon/hmx.zig");
+pub const profile = @import("profile.zig");
 const hmx_prefill = @import("hmx_prefill.zig");
 pub const vulkan = @import("vulkan/backend.zig");
 pub const Error = workers.RunError || hexagon.Error || hmx.Error || vulkan.Error;
@@ -46,6 +47,8 @@ pub const Execution = struct {
     hmx_backend: ?*hmx.Backend = null,
     gpu_backend: ?*vulkan.Backend = null,
     gpu_fallback: GpuFallback = .fail,
+    /// Borrowed by the synchronous graph caller, never by pool workers.
+    profile: ?*profile.Profiler = null,
     /// Only graph projections may quantize the activations. Public matvec,
     /// matmul and dot always use f32 activations on CPU.
     model_precision: enum { native, strict } = .native,
@@ -81,7 +84,7 @@ pub fn matmulF32(exec: Execution, lhs: []const f32, rhs: []const f32, output: []
 
 /// Broadcast bias[m] across the n columns, after the strict f32 reduction.
 pub fn matmulF32WithBias(exec: Execution, lhs: []const f32, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!void {
-    return Product(.F32).run(exec, lhs, rhs, output, shape, bias);
+    _ = try Product(.F32).run(exec, lhs, rhs, output, shape, bias);
 }
 
 pub fn matvecQ4_0(exec: Execution, weights: []const u8, input: []const f32, output: []f32) Error!void {
@@ -99,15 +102,15 @@ pub fn matvecQ8_0(exec: Execution, weights: []const u8, input: []const f32, outp
 }
 
 pub fn matmulQ4_0(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
-    return Product(.Q4_0).run(exec, weights, rhs, output, shape, null);
+    _ = try Product(.Q4_0).run(exec, weights, rhs, output, shape, null);
 }
 
 pub fn matmulQ6_K(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
-    return Product(.Q6_K).run(exec, weights, rhs, output, shape, null);
+    _ = try Product(.Q6_K).run(exec, weights, rhs, output, shape, null);
 }
 
 pub fn matmulQ8_0(exec: Execution, weights: []const u8, rhs: []const f32, output: []f32, shape: Shape) Error!void {
-    return Product(.Q8_0).run(exec, weights, rhs, output, shape, null);
+    _ = try Product(.Q8_0).run(exec, weights, rhs, output, shape, null);
 }
 
 pub fn dotQ4_0(row: []const u8, input: []const f32) Error!f32 {
@@ -201,7 +204,7 @@ fn Product(comptime dtype: DataType) type {
         n: usize,
         invalid: std.atomic.Value(bool) = .init(false),
 
-        fn run(exec: Execution, lhs: []const Weight, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!void {
+        fn run(exec: Execution, lhs: []const Weight, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!profile.Path {
             if (exec.gpu_backend != null and exec.gpu_fallback == .cpu) exec.gpu_fallback.cpu.* = null;
             if (dtype == .Q8_0 and exec.q8_backend != null and exec.q8_fallback == .cpu) exec.q8_fallback.cpu.* = null;
             if (shape.m == 0 or shape.k == 0 or shape.n == 0) return error.InvalidShape;
@@ -230,7 +233,7 @@ fn Product(comptime dtype: DataType) type {
                         }
                     };
                     if (exec.cancel) |cancel| try cancel.check();
-                    return;
+                    return .gpu;
                 } else |err| switch (err) {
                     error.Unavailable, error.UnsupportedShape, error.DeviceLost, error.RpcFailure, error.RpcTimeout, error.InvalidReply, error.OutOfMemory => switch (exec.gpu_fallback) {
                         .fail => return err,
@@ -242,7 +245,7 @@ fn Product(comptime dtype: DataType) type {
             if (dtype == .Q8_0) {
                 if (exec.q8_backend) |backend| {
                     if (backend.matmulCancelable(lhs, rhs, output, shape, exec.cancel)) |_| {
-                        return;
+                        return .hvx;
                     } else |err| switch (err) {
                         error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (exec.q8_fallback) {
                             .fail => return err,
@@ -267,6 +270,7 @@ fn Product(comptime dtype: DataType) type {
             const grain = if (macs < parallel_min_macs) count else @max(1, target_tile_macs / shape.k / group) * group;
             try schedule(exec, count, grain, &job, if (shape.n == 1) &vectorTile else &matrixTile);
             if (job.invalid.load(.monotonic)) return error.NonFinite;
+            return .cpu;
         }
 
         fn cellAt(self: *const Self, row: usize, col: usize) f32 {
@@ -408,16 +412,20 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
         },
 
         pub fn runLayer(self: *Self, exec: Execution, hidden: []f32, layer: anytype, state: anytype, rope: ops.Rope, table: ops.Rope.Table, window: ?usize) GraphError!void {
+            var timer = profile.Scope.begin(exec.profile);
             const n = hidden.len / width;
             const branch = self.branch[0..hidden.len];
             try ops.rmsNorm(hidden, branch, width, layer.ln1);
+            timer.stage(.layer_norm);
             switch (layer.op) {
                 .conv => |*conv| {
                     self.work = .{ .conv = undefined };
                     const bcx = self.work.conv.bcx[0 .. 3 * hidden.len];
                     const y = self.work.conv.y[0..hidden.len];
                     try self.batch.project(exec, n, conv.input, branch, bcx);
+                    timer.restart();
                     try state.conv.glu(bcx, y);
+                    timer.stage(.short_conv);
                     try self.batch.project(exec, n, conv.output, y, branch);
                 },
                 .attention => |*a| {
@@ -433,8 +441,10 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
                     try x.project(a.v, v);
                     const gated = @hasField(@TypeOf(a.*), "gate");
                     if (gated) try x.project(a.gate, w.gates[0 .. n * spec.heads]);
+                    timer.restart();
                     try ops.rmsNorm(q, q, dim, a.q_norm);
                     try ops.rmsNorm(k, k, dim, a.k_norm);
+                    timer.stage(.layer_norm);
                     const cache = &state.attention;
                     const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
                     for (0..n) |t| {
@@ -454,22 +464,36 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
                             }
                         }
                     }
+                    timer.stage(.attention_core);
                     try self.batch.project(exec, n, a.output, attended, branch);
                 },
             }
-            if (spec.sandwich_norm) try ops.rmsNorm(branch, branch, width, layer.post_attention);
+            timer.restart();
+            if (spec.sandwich_norm) {
+                try ops.rmsNorm(branch, branch, width, layer.post_attention);
+                timer.stage(.layer_norm);
+            }
             try ops.add(hidden, branch);
+            timer.stage(.add);
             try ops.rmsNorm(hidden, branch, width, layer.ln2);
+            timer.stage(.layer_norm);
             self.work = .{ .ffn = undefined };
             const up = self.work.ffn.up[0 .. n * spec.ffn_width];
             const gate = self.work.ffn.gate[0..up.len];
             const x = try self.batch.bind(exec, n, layer.up.dtype, branch);
             try x.project(layer.up, up);
             try x.project(layer.gate, gate);
+            timer.restart();
             try ops.swiGlu(up, gate);
+            timer.stage(.swiglu);
             try self.batch.project(exec, n, layer.down, up, branch);
-            if (spec.sandwich_norm) try ops.rmsNorm(branch, branch, width, layer.post_ffn);
+            timer.restart();
+            if (spec.sandwich_norm) {
+                try ops.rmsNorm(branch, branch, width, layer.post_ffn);
+                timer.stage(.layer_norm);
+            }
             try ops.add(hidden, branch);
+            timer.stage(.add);
         }
     };
 }
@@ -498,6 +522,8 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
         }
 
         pub fn bind(self: *Self, exec: Execution, n: usize, dtype: DataType, input: []const f32) Error!Bound {
+            var timer = profile.Scope.begin(exec.profile);
+            defer timer.stage(.batch_bind);
             if (n == 0 or n > max_tokens or input.len == 0 or input.len % n != 0) return error.InvalidShape;
             const k = input.len / n;
             if (k > max_width) return error.InvalidShape;
@@ -579,8 +605,25 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             native_input: ?[]const u8,
 
             pub fn project(self: *const Bound, matrix: anytype, output: []f32) Error!void {
+                const timer = profile.Scope.begin(self.exec.profile);
                 if (matrix.dtype != self.dtype or output.len == 0 or output.len % self.n != 0) return error.InvalidShape;
                 const m = output.len / self.n;
+                const path = try self.dispatch(matrix, output, m);
+                if (timer.profiler) |p| {
+                    const wall_ns = p.since(timer.start);
+                    try p.recordProjection(.{
+                        .m = m,
+                        .k = self.k,
+                        .n = self.n,
+                        .dtype = self.dtype,
+                        .path = path,
+                        .wall_ns = wall_ns,
+                        .hmx = if (path == .hmx) self.exec.hmx_backend.?.takeLastDetail() else null,
+                    });
+                }
+            }
+
+            fn dispatch(self: *const Bound, matrix: anytype, output: []f32, m: usize) Error!profile.Path {
                 if (self.n > 1 and m > max_width) return error.InvalidShape;
                 const weights: []const u8 = matrix.data;
                 try quant.disjoint(output, std.mem.sliceAsBytes(self.input));
@@ -606,7 +649,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                         if (self.exec.cancel) |cancel| try cancel.check();
                         try self.exec.hmx_backend.?.matmulW8(self.dtype, bytes, self.input, output, shape);
                         if (self.exec.cancel) |cancel| try cancel.check();
-                        return;
+                        return .hmx;
                     }
                     // A binding can fan out to unpacked matrices too. Delay the
                     // dense transpose until such a projection actually needs it.
@@ -620,7 +663,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                     const native_out = if (self.n == 1) output else self.batch.work.sdot.native_out[0..output.len];
                     if (backend.matmulNativeCancelable(weights, native, native_out, shape, self.exec.cancel)) |_| {
                         if (self.n > 1) transpose(native_out, output, m, self.n);
-                        return;
+                        return .hvx;
                     } else |err| switch (err) {
                         error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (self.exec.q8_fallback) {
                             .fail => return err,
@@ -653,24 +696,55 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                     }
                     try schedule(self.exec, m, job.grainSize(), &job, kernel);
                     if (job.invalid.load(.monotonic)) return error.NonFinite;
-                    return;
+                    return .cpu;
                 }
                 const rhs = if (self.n == 1) self.input else self.batch.work.dense.rhs[0..self.input.len];
                 const out = if (self.n == 1) output else self.batch.work.dense.out[0..output.len];
-                switch (self.dtype) {
-                    .F32 => {
+                const path = switch (self.dtype) {
+                    .F32 => blk: {
                         if (weights.len % @sizeOf(f32) != 0 or @intFromPtr(weights.ptr) % @alignOf(f32) != 0) return error.InvalidShape;
-                        try matmulF32(self.exec, @alignCast(std.mem.bytesAsSlice(f32, weights)), rhs, out, shape);
+                        break :blk try Product(.F32).run(self.exec, @alignCast(std.mem.bytesAsSlice(f32, weights)), rhs, out, shape, null);
                     },
-                    .Q4_0 => try matmulQ4_0(self.exec, weights, rhs, out, shape),
-                    .Q6_K => try matmulQ6_K(self.exec, weights, rhs, out, shape),
-                    .Q8_0 => try matmulQ8_0(self.exec, weights, rhs, out, shape),
+                    inline .Q4_0, .Q6_K, .Q8_0 => |kind| try Product(kind).run(self.exec, weights, rhs, out, shape, null),
                     else => return error.UnsupportedShape,
-                }
+                };
                 if (self.n > 1) transpose(out, output, m, self.n);
+                return path;
             }
         };
     };
+}
+
+test "profile keeps only completed fan-out projections from the last capture and reports actual fallback" {
+    var profiler: profile.Profiler = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer profiler.deinit();
+    var gpu: vulkan.Backend = .{};
+    var reason: ?vulkan.Error = null;
+    const exec: Execution = .{ .profile = &profiler, .gpu_backend = &gpu, .gpu_fallback = .{ .cpu = &reason } };
+    var batch: Batch(2, 32) = undefined;
+    const weights = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const matrix: Matrix = .{ .dtype = .F32, .data = std.mem.sliceAsBytes(&weights) };
+    const input = [_]f32{ 1, 2, 3, 3, 2, 1 };
+    var output: [4]f32 = undefined;
+    profiler.beginCapture();
+    try batch.project(exec, 1, matrix, input[0..3], output[0..2]);
+    profiler.endCapture();
+    profiler.beginCapture();
+    const x = try batch.bind(exec, 2, .F32, &input);
+    try std.testing.expectError(error.InvalidShape, x.project(matrix, output[0..2]));
+    try x.project(matrix, &output);
+    try x.project(Matrix{ .dtype = .F32, .data = matrix.data[0 .. 3 * @sizeOf(f32)] }, output[0..2]);
+    profiler.endCapture();
+    try batch.project(exec, 1, matrix, input[0..3], output[0..2]);
+    try std.testing.expectEqual(error.Unavailable, reason.?);
+    try std.testing.expectEqual(2, profiler.events.items.len);
+    for (profiler.events.items, 0..) |event, i| {
+        try std.testing.expectEqual(i, event.seq);
+        try std.testing.expectEqual(2 - i, event.m);
+        try std.testing.expectEqual(3, event.k);
+        try std.testing.expectEqual(2, event.n);
+        try std.testing.expect(event.dtype == .F32 and event.path == .cpu and event.hmx == null);
+    }
 }
 
 test "HMX long bindings validate packed and original shapes, preserve CPU-only fanout and fail closed" {

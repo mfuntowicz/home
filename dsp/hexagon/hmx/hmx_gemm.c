@@ -1,4 +1,5 @@
 #include "hmx_gemm.h"
+#include "hmx_profile.h"
 #include "vtcm_probe.h"
 #include "hvx_projection.h"
 #include "hvx_attention.h"
@@ -607,6 +608,38 @@ static inline void issue_w8(const uint8_t *a, const uint8_t *w, unsigned kt,
     }
 }
 
+static inline uint32_t profile_mark(const home_hmx_profile_stats *stats) {
+    return stats ? clock_us() : 0;
+}
+
+/* A staging sync is counted but is not part of an active HMX batch. */
+static inline uint32_t prefill_sync(home_hmx_profile_stats *stats) {
+    const uint32_t start = profile_mark(stats);
+    hmx_syncht();
+    if (!stats) return 0;
+    const uint32_t end = clock_us();
+    stats->hmx_sync_us += end - start;
+    ++stats->sync_calls;
+    return end;
+}
+
+static inline void prefill_drain(home_hmx_profile_stats *stats, uint32_t batch_start) {
+    const uint32_t end = prefill_sync(stats);
+    if (stats) stats->hmx_active_us += end - batch_start;
+}
+
+static inline __attribute__((always_inline))
+void prefill_issue(home_hmx_profile_stats *stats, int w8, const uint8_t *a, const uint8_t *w,
+                   unsigned kt, const uint8_t *bias, uint8_t *out) {
+    const uint32_t start = profile_mark(stats);
+    if (w8) issue_w8(a, w, kt, bias, out);
+    else issue_fp16(a, w, kt, bias, out);
+    if (stats) {
+        stats->hmx_issue_us += clock_us() - start;
+        ++stats->hmx_kernel_calls;
+    }
+}
+
 /* Compare signed words after moving the larger magnitude of each adjacent
  * pair to the high half. All sign bits have already been masked out. */
 static inline unsigned max_half(HVX_Vector peak) {
@@ -620,12 +653,14 @@ static inline unsigned max_half(HVX_Vector peak) {
  * The overflow midpoint 65520 maps to 32760, rounding to 32768 (0x7800);
  * values just below it round to 32752. Even saturation is now detectable. */
 static __attribute__((noinline)) int fp16_in_range(
-        const uint8_t *a, const uint8_t *w, unsigned kt, hmx_vec *scale, hmx_vec *p) {
+        const uint8_t *a, const uint8_t *w, unsigned kt, hmx_vec *scale, hmx_vec *p,
+        home_hmx_profile_stats *stats) {
     scale[0] = Q6_V_vsplat_R(0x3800);
     scale[1] = Q6_V_vzero();
-    hmx_syncht();
-    issue_fp16(a, w, kt, (const uint8_t *)scale, (uint8_t *)p);
-    hmx_syncht();
+    prefill_sync(stats);
+    const uint32_t start = profile_mark(stats);
+    prefill_issue(stats, 0, a, w, kt, (const uint8_t *)scale, (uint8_t *)p);
+    prefill_drain(stats, start);
     HVX_Vector peak = Q6_V_vzero();
     for (unsigned i = 0; i < 16; ++i)
         peak = Q6_Vh_vmax_VhVh(peak, p[i] & Q6_V_vsplat_R(0x7fff7fff));
@@ -677,8 +712,9 @@ int finish_w8(const hmx_vec *p, const hmx_vec *meta, const hmx_bits *dx, unsigne
 /* Panel one pass over X; reuse each staged W slab across the entire
  * resident panel. Distinct slots for every pending tile/group. A drain
  * precedes all HVX reads, scratch reuse and exits with outstanding work. */
-uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
-    const uint32_t start = clock_us();
+static inline __attribute__((always_inline))
+uint32_t prefill_panels(home_hmx_gemm_job *j, void *vtcm, uint32_t size,
+                        uint32_t start, home_hmx_profile_stats *stats) {
     const uintptr_t raw = (uintptr_t)vtcm;
     if (!raw || size > HOME_HMX_VTCM_BYTES || size < 2048 || raw > UINTPTR_MAX - size)
         return HOME_HMX_HAP_VTCM_FAILED;
@@ -698,10 +734,16 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
     const unsigned panel = (capacity - fixed - batch * slot) / sx;
     /* With tiny grants never let the cumulative staging counter wrap. */
     const unsigned panels = (j->n + panel * step - 1) / (panel * step);
-    const unsigned wbytes = ((j->m + 31) >> 5) * sw;
+    const unsigned slabs = (j->m + 31) >> 5;
+    const unsigned wbytes = slabs * sw;
     const unsigned xbytes = ((j->n + step - 1) / step) * (kt * 2048 + (w8 ? ng * 256 : 0));
     const unsigned descriptors = w8 ? 512 : 256;
     if (panels > (UINT32_MAX - xbytes - descriptors) / wbytes) return HOME_HMX_HAP_VTCM_FAILED;
+    if (stats) {
+        stats->panels = panels;
+        stats->slabs = slabs;
+        stats->tiles = slabs * ((j->n + 31) >> 5) * kt;
+    }
     uint8_t *w = bias + 2048 + tmp_size, *c = bias + fixed, *x = c + batch * slot;
     if (w8) {
         for (unsigned i = 0; i < 4; ++i)
@@ -716,54 +758,74 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
             const unsigned nr = j->n - n < step ? j->n - n : step;
             hmx_vec *dst = (hmx_vec *)(x + t * sx);
             const float *src = (const float *)j->input + n * j->k;
-            if (w8 ? !pack_w8_x(dst, (hmx_vec *)(bias + 2048), src, nr, j->k)
-                   : !pack_fp16_x(dst, src, nr, j->k)) {
-                hmx_syncht();
+            const uint32_t pack_start = profile_mark(stats);
+            const int ok = w8 ? pack_w8_x(dst, (hmx_vec *)(bias + 2048), src, nr, j->k)
+                              : pack_fp16_x(dst, src, nr, j->k);
+            if (stats) {
+                stats->x_pack_us += clock_us() - pack_start;
+                ++stats->x_pack_calls;
+                stats->x_ddr_bytes += nr * j->k * 4;
+            }
+            if (!ok) {
+                prefill_sync(stats);
                 return HOME_HMX_NONFINITE;
             }
         }
         for (unsigned m = 0; m < j->m; m += 32) {
             const unsigned mr = rows_left(j->m, m);
             uint32_t rc = HOME_HMX_ISSUED;
-            if (j->packed_stride) {
-                const uint8_t *src = (const uint8_t *)j->weights + (m >> 5) * sw;
-                if (w8) {
-                    if (m + 32 < j->m) prefetch_weights(src + sw, sw);
-                    rc = stage_w8((hmx_vec *)w, (const hmx_vec *)src, mr, j->k, kt,
-                                  j->mode == HOME_HMX_W8A8_Q4);
-                } else rc = stage_fp16(w, src, mr, j->k, kt, m + 32 < j->m);
-            } else if (!pack_half((uint16_t *)w, (const uint16_t *)j->weights + m * j->k,
-                                  mr, j->k, 1)) rc = HOME_HMX_NONFINITE;
-            hmx_syncht();
+            const uint8_t *src = (const uint8_t *)j->weights +
+                (j->packed_stride ? (m >> 5) * sw : m * j->k * 2);
+            if (w8 && m + 32 < j->m) prefetch_weights(src + sw, sw);
+            const uint32_t stage_start = profile_mark(stats);
+            if (w8)
+                rc = stage_w8((hmx_vec *)w, (const hmx_vec *)src, mr, j->k, kt,
+                              j->mode == HOME_HMX_W8A8_Q4);
+            else if (j->packed_stride)
+                rc = stage_fp16(w, src, mr, j->k, kt, m + 32 < j->m);
+            else if (!pack_half((uint16_t *)w, (const uint16_t *)src, mr, j->k, 1))
+                rc = HOME_HMX_NONFINITE;
+            if (stats) {
+                stats->w_stage_us += clock_us() - stage_start;
+                ++stats->w_stage_calls;
+            }
+            prefill_sync(stats);
             if (rc != HOME_HMX_ISSUED) return rc;
             staging += clock_us() - mark;
             for (unsigned first = 0; first < count; first += batch) {
                 const unsigned len = count - first < batch ? count - first : batch;
+                const uint32_t batch_start = profile_mark(stats);
                 for (unsigned i = 0; i < len; ++i) {
                     const uint8_t *a = x + (first + i) * sx;
                     uint8_t *p = c + i * slot;
                     if (w8) {
                         for (unsigned b = 0; b < kt; b += 64, p += 8192)
-                            issue_w8(a + b * 2048, w + b * 1024, kt - b < 64 ? kt - b : 64, bias, p);
-                    } else issue_fp16(a, w, kt, bias, p);
+                            prefill_issue(stats, 1, a + b * 2048, w + b * 1024,
+                                          kt - b < 64 ? kt - b : 64, bias, p);
+                    } else prefill_issue(stats, 0, a, w, kt, bias, p);
                 }
-                hmx_syncht();
+                prefill_drain(stats, batch_start);
                 for (unsigned i = 0; i < len; ++i) {
                     const unsigned n = n0 + (first + i) * step;
                     const unsigned nr = j->n - n < step ? j->n - n : step;
                     hmx_vec *p = (hmx_vec *)(c + i * slot);
                     uint8_t *y = (uint8_t *)j->output + (n * j->m + m) * (w8 ? 4 : 2);
                     const uint8_t *a = x + (first + i) * sx;
+                    int finite = 1;
+                    unsigned peak = 0;
+                    const uint32_t finish_start = profile_mark(stats);
                     if (w8) {
                         const hmx_bits *dx = (const hmx_bits *)(a + kt * 2048);
-                        if (!finish_w8(p, (hmx_vec *)(w + kt * 1024), dx, ng, y, j->m, mr, nr))
-                            return HOME_HMX_NONFINITE;
-                    } else {
-                        const unsigned peak = finish_fp16(p, y, j->m, mr, nr);
-                        if (peak > 0x7bff || (peak == 0x7bff &&
-                            !fp16_in_range(a, w, kt, (hmx_vec *)(bias + 256), p)))
-                            return HOME_HMX_NONFINITE;
+                        finite = finish_w8(p, (hmx_vec *)(w + kt * 1024), dx, ng, y, j->m, mr, nr);
+                    } else peak = finish_fp16(p, y, j->m, mr, nr);
+                    if (stats) {
+                        stats->epilogue_us += clock_us() - finish_start;
+                        ++stats->epilogue_calls;
+                        stats->y_ddr_bytes += nr * mr * (w8 ? 4 : 2);
                     }
+                    if (!finite || peak > 0x7bff || (peak == 0x7bff &&
+                        !fp16_in_range(a, w, kt, (hmx_vec *)(bias + 256), p, stats)))
+                        return HOME_HMX_NONFINITE;
                 }
             }
             mark = clock_us();
@@ -771,6 +833,12 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
     }
     j->reply.checked = j->n * j->m;
     j->reply.staged_bytes = descriptors + xbytes + panels * wbytes;
+    if (stats) {
+        stats->x_vtcm_bytes = xbytes;
+        stats->w_vtcm_bytes = panels * wbytes;
+        stats->w_ddr_bytes = j->packed_stride ? panels * wbytes : panels * j->m * j->k * 2;
+        stats->y_vtcm_bytes = stats->y_ddr_bytes;
+    }
     if (j->mode == HOME_HMX_W8A8_Q8 || j->mode == HOME_HMX_W8A8_Q4)
         j->reply.hap.sample_bits = HOME_HMX_W8A8_KERNEL;
     if (j->mode == HOME_HMX_FP16_FAST) j->reply.hap.sample_bits = HOME_HMX_FP16_KERNEL;
@@ -779,6 +847,19 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
         j->reply.locked_us = mark - start;
     }
     return HOME_HMX_ISSUED;
+}
+
+uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size) {
+    const uint32_t start = clock_us();
+    home_hmx_profile_stats *stats = j->profile;
+    /* Specialize the shared loop with a constant NULL for production:
+     * no per-tile profile checks, timer reads or counter updates. */
+    if (!stats) return prefill_panels(j, vtcm, size, start, NULL);
+    const uint32_t status = prefill_panels(j, vtcm, size, start, stats);
+    stats->locked_total_us = clock_us() - start;
+    stats->hmx_idle_us = stats->locked_total_us > stats->hmx_active_us
+        ? stats->locked_total_us - stats->hmx_active_us : 0;
+    return status;
 }
 
 #if defined(__hexagon__) && __HMX_ARCH__ >= 75

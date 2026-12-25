@@ -107,7 +107,18 @@ test "LFM3 pinned backbone reset reproduces serial logits bit-for-bit with 1/2/4
 
     // Two tokens exercise both KV and convolution history. Replay on the
     // same session to catch stale history or positions after reset.
+    var profiler: kernels.profile.Profiler = .{ .allocator = testing.allocator, .io = testing.io };
+    defer profiler.deinit();
+    session.exec.profile = &profiler;
+    profiler.beginCapture();
     try session.prefill(&prompt, serial);
+    profiler.endCapture();
+    session.exec.profile = null;
+    const events = profiler.events.items;
+    try testing.expectEqual(session.prefillProjectionCount(prompt.len), events.len);
+    for (events[0 .. events.len - 1]) |event| try testing.expect(event.m != vocab_size);
+    const head = events[events.len - 1];
+    try testing.expect(head.m == vocab_size and head.k == width and head.n == 1);
     session.reset();
     try session.forwardToken(prompt[0], 0, parallel);
     try session.forwardToken(prompt[1], 1, parallel);
@@ -689,6 +700,7 @@ const Loader = struct {
 // projections participate: never expand the tied vocabulary or fixed tensors.
 const PrefillCache = ProjectionCache(quant.Prefill, "prefill_blocks", 64);
 const HmxCache = ProjectionCache(hmx_prefill, "hmx_w8", 128);
+const projections_per_tile = 5 * spec.conv_count + 8 * spec.attention_count;
 
 fn ProjectionCache(comptime Layout: type, comptime field: []const u8, comptime alignment: usize) type {
     return struct {
@@ -696,7 +708,7 @@ fn ProjectionCache(comptime Layout: type, comptime field: []const u8, comptime a
         storage: []align(alignment) const u8,
 
         fn init(allocator: Allocator, layers: *[block_count]Layer) Error!@This() {
-            var buffer: [5 * spec.conv_count + 8 * spec.attention_count]*Matrix = undefined;
+            var buffer: [projections_per_tile]*Matrix = undefined;
             var matrices: std.ArrayList(*Matrix) = .initBuffer(&buffer);
             for (layers) |*layer| {
                 matrices.appendSliceAssumeCapacity(&.{ &layer.gate, &layer.up, &layer.down });
@@ -781,6 +793,10 @@ pub const Model = struct {
     /// remain available for short prompts, decode and the tied vocabulary.
     pub fn enableHmxW8(self: *Model, allocator: Allocator) Error!void {
         if (self.hmx == null) self.hmx = try HmxCache.init(allocator, &self.layers);
+    }
+
+    pub fn hmxPackedBytes(self: *const Model) usize {
+        return if (self.hmx) |cache| cache.storage.len else 0;
     }
 
     pub fn deinit(self: *Model) void {
@@ -920,7 +936,22 @@ pub const Session = struct {
         try self.checkExternal(logits_out);
     }
 
+    fn prefillPanel(self: *const Session, count: usize) ?*Scratch(panel_size) {
+        if (self.exec.model_precision == .native and self.exec.hmx_backend != null and count >= kernels.hmx_min_tokens)
+            return self.panel;
+        return null;
+    }
+
+    /// For a valid prefill, panelLength redistributes a short tail without
+    /// changing the tile count. Only the final tile projects the vocabulary.
+    pub fn prefillProjectionCount(self: *const Session, count: usize) usize {
+        const capacity: usize = if (self.prefillPanel(count) != null) panel_size else tile_size;
+        return ((count + capacity - 1) / capacity) * projections_per_tile + 1;
+    }
+
     fn prefillParts(self: *Session, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
+        const total = kernels.profile.Scope.begin(self.exec.profile);
+        defer if (total.profiler) |p| p.setTotal(p.since(total.start));
         if (embeddings.len % width != 0) return error.InvalidShape;
         const rows = embeddings.len / width;
         const count = prefix.len +| rows +| suffix.len;
@@ -938,9 +969,8 @@ pub const Session = struct {
         }
 
         errdefer self.abortPrefill(logits_out);
-        if (self.exec.model_precision == .native and self.exec.hmx_backend != null and count >= kernels.hmx_min_tokens) {
-            if (self.panel) |panel| return self.prefillTiles(panel, count, prefix, embeddings, suffix, logits_out);
-        }
+        if (total.profiler) |p| p.recordStage(.other, p.since(total.start));
+        if (self.prefillPanel(count)) |panel| return self.prefillTiles(panel, count, prefix, embeddings, suffix, logits_out);
         return self.prefillTiles(self.scratch, count, prefix, embeddings, suffix, logits_out);
     }
 
@@ -951,6 +981,7 @@ pub const Session = struct {
         var after = suffix;
         var remaining = count;
         while (remaining != 0) {
+            var timer = kernels.profile.Scope.begin(self.exec.profile);
             if (self.exec.cancel) |cancel| try cancel.check();
             const n = panelLength(capacity, remaining);
             const hidden = scratch.hidden[0 .. n * width];
@@ -964,6 +995,7 @@ pub const Session = struct {
             before = before[p..];
             media = media[m..];
             after = after[s..];
+            timer.stage(.embedding);
             try self.runTile(scratch, hidden);
             remaining -= n;
             if (remaining == 0) try self.projectLast(hidden, logits_out);
@@ -971,10 +1003,12 @@ pub const Session = struct {
     }
 
     fn projectLast(self: *Session, hidden: []f32, logits_out: []f32) Error!void {
+        var timer = kernels.profile.Scope.begin(self.exec.profile);
         // The last hidden row is dead after the vocabulary projection.
         // Normalize it in place instead of touching another scratch row.
         const last = hidden[hidden.len - width ..][0..width];
         try ops.rmsNorm(last, last, width, self.model.output_norm);
+        timer.stage(.output_norm);
         try self.scratch.graph.batch.project(self.exec, 1, self.model.token_embd, last, logits_out);
     }
 
@@ -997,9 +1031,11 @@ pub const Session = struct {
     }
 
     fn runTile(self: *Session, s: anytype, hidden: []f32) Error!void {
+        var timer = kernels.profile.Scope.begin(self.exec.profile);
         const n = hidden.len / width;
         const full = try self.model.full_schedule.precompute(self.next_position, s.full[0 .. n * pairs]);
         const sliding = try self.model.sliding_schedule.precompute(self.next_position, s.sliding[0 .. n * pairs]);
+        timer.stage(.schedule);
         for (&self.model.layers, &self.states) |*layer, *state| {
             const window = switch (layer.op) {
                 .attention => |*a| a.window,

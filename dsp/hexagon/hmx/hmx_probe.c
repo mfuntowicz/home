@@ -1,4 +1,5 @@
 #include "hmx_gemm.h"
+#include "hmx_profile.h"
 #include "vtcm_probe.h"
 #include "dma_probe.h"
 #include "hvx_projection.h"
@@ -198,6 +199,7 @@ typedef struct {
     uint64_t client;
     void *vtcm;
     home_hmx_hap_reply grant;
+    uint32_t method; /* A change of RPC method ends the retained grant. */
 } hap_session;
 
 static int power_down(void *ctx, HAP_Power_request_type hmx_up, int hvx_up,
@@ -229,6 +231,34 @@ static int end_session(hap_session *s) {
     *s = (hap_session){0};
     return failed;
 }
+
+#if HOME_HMX_ARCH
+static int profile_query(void *ctx, home_hmx_profile_stats *stats,
+                         HAP_power_response_t *response, HAP_Power_response_type type) {
+    response->type = type;
+    const int rc = HAP_power_get(ctx, response);
+    if (rc && !stats->power_get_rc) stats->power_get_rc = (uint32_t)rc;
+    return rc;
+}
+
+/* Query the live client after the locked kernel. A missing symbol or a
+ * failed query never changes the computation or suppresses later queries. */
+static void profile_power(void *ctx, home_hmx_profile_stats *stats) {
+    if (!HAP_power_get) return;
+    stats->power_get_rc = 0;
+    HAP_power_response_t response;
+    if (!profile_query(ctx, stats, &response, HAP_power_get_clk_Freq))
+        stats->clk_freq_hz = response.clkFreqHz;
+    if (!profile_query(ctx, stats, &response, HAP_power_get_dcvsEnabled))
+        stats->dcvs_enabled = response.dcvsEnabled != 0;
+    if (!profile_query(ctx, stats, &response, HAP_power_get_max_mips))
+        stats->max_mips = response.max_mips;
+    if (!profile_query(ctx, stats, &response, HAP_power_get_max_bus_bw)) {
+        stats->max_bus_bw_lo = (uint32_t)response.max_bus_bw;
+        stats->max_bus_bw_hi = (uint32_t)(response.max_bus_bw >> 32);
+    }
+}
+#endif
 
 static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
                                      home_hmx_gemm_job *job, hap_session *session,
@@ -459,6 +489,7 @@ lock_hmx:;
         status = HOME_HMX_HAP_RELEASE_FAILED;
 
 cleanup:
+    if (power_client && job && job->profile) profile_power(power_ctx, job->profile);
     if (session && status == HOME_HMX_ISSUED) {
         if (qurt_hvx_unlock() == 0) return status;
         hvx_locked = 0;
@@ -551,7 +582,8 @@ static int probe_hap(remote_arg *a) {
     return 0;
 }
 
-static int probe_gemm(remote_arg *a, hap_session *session) {
+static int probe_gemm(remote_arg *a, hap_session *session, uint32_t method) {
+    const int profile = method == HOME_HMX_PROFILE;
     const int fast = session != NULL;
     if (!valid_buffer(a[0], sizeof(home_hmx_gemm_request), 4)) return 1;
     const volatile home_hmx_gemm_request *r = a[0].buf.pv;
@@ -580,10 +612,12 @@ static int probe_gemm(remote_arg *a, hap_session *session) {
     const uint32_t row = mode == HOME_HMX_Q8 ? kt * 34 : k * 2;
     const uint32_t width = grouped || mode == HOME_HMX_Q8 ? 4 : 2;
     const uint32_t report = fast ? 3 : 4;
+    const size_t report_size = profile ? sizeof(home_hmx_profile_reply) :
+                               fast ? sizeof(home_hmx_prefill_reply) : sizeof(home_hmx_gemm_reply);
     if (!valid_buffer(a[1], packed_stride ? mt * packed_stride : m * row, packed_stride ? 128 : 2) ||
         !valid_buffer(a[2], n * (fast ? k * 4 : row), fast ? 4 : 2) ||
         (!fast && !valid_buffer(a[3], n * m * 4, 4)) ||
-        !valid_buffer(a[report], fast ? sizeof(home_hmx_prefill_reply) : sizeof(home_hmx_gemm_reply), 4) ||
+        !valid_buffer(a[report], report_size, 4) ||
         !valid_buffer(a[report + 1], n * m * width, width)) return 1;
     if (!disjoint_buffers(a, report + 2)) return 1;
     home_hmx_gemm_job job = {
@@ -599,13 +633,30 @@ static int probe_gemm(remote_arg *a, hap_session *session) {
     /* No lock retries. Always acquire, issue, drain and unlock here. */
     if (fast) {
         const int fresh = (wire_mode & HOME_HMX_FRESH) != 0;
-        if (fresh && end_session(session)) return 1;
-        home_hmx_prefill_reply result = {.setup_us = UINT32_MAX,
-                                         .reused = session->grant.rctx != 0};
+        if ((fresh || session->method != method) && end_session(session)) return 1;
+        home_hmx_profile_reply result;
+        result.base.setup_us = UINT32_MAX;
+        result.base.reused = session->grant.rctx != 0;
+        if (profile) {
+            result.stats = (home_hmx_profile_stats){
+                .profile_version = HOME_HMX_PROFILE_VERSION,
+                .power_get_rc = UINT32_MAX,
+                .requested_hmx_corner = HAP_DCVS_EXP_VCORNER_MAX,
+                .requested_perf_mode = HAP_CLK_PERF_HIGH,
+                .requested_freq_mhz = 0,
+            };
+            job.profile = &result.stats;
+        }
         job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job,
-                                                   fresh ? NULL : session, &result.setup_us);
-        result.gemm = job.reply;
-        publish_reply(a[report].buf.pv, &result, sizeof(result));
+                                                   fresh ? NULL : session, &result.base.setup_us);
+        if (session->grant.rctx) session->method = method;
+        result.base.gemm = job.reply;
+        if (profile) {
+            result.stats.hmx_v2_rc = (uint32_t)job.reply.hap.hmx_v2_rc;
+            result.stats.hmx_v1_rc = (uint32_t)job.reply.hap.hmx_v1_rc;
+            result.stats.dcvs_rc = (uint32_t)job.reply.hap.dcvs_rc;
+        }
+        publish_reply(a[report].buf.pv, &result, report_size);
     } else {
         job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job, NULL, NULL);
         publish_reply(a[report].buf.pv, &job.reply, sizeof(job.reply));
@@ -2088,15 +2139,15 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
         if (sc == HOME_HMX_CLOSE) {
             rc = end_session(s);
             slots[i].open = 0;
-        } else if (sc == HOME_HMX_PREFILL) {
-            rc = probe_gemm(a, s);
+        } else if (sc == HOME_HMX_PREFILL || sc == HOME_HMX_PROFILE) {
+            rc = probe_gemm(a, s, sc);
             if (rc) end_session(s);
         } else if (!end_session(s)) {
             switch (sc) {
             case HOME_HMX_INIT:
             case HOME_HMX_HVX_INIT: rc = probe(a, sc == HOME_HMX_HVX_INIT); break;
             case HOME_HMX_HAP_INIT: rc = probe_hap(a); break;
-            case HOME_HMX_GEMM: rc = probe_gemm(a, NULL); break;
+            case HOME_HMX_GEMM: rc = probe_gemm(a, NULL, sc); break;
             case HOME_HMX_VTCM: rc = probe_vtcm(a); break;
             case HOME_HMX_DMA: rc = probe_dma(a); break;
             case HOME_HVX_PROJECTION: rc = probe_projection(a); break;

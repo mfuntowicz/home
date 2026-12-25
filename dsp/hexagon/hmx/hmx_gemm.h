@@ -93,6 +93,8 @@ _Static_assert(sizeof(home_hmx_prefill_reply) == 116, "prefill reply ABI");
 
 /* DSP-private snapshot. Neither CRM ownership nor a VTCM address is on the
  * request wire. Keep every stage result here until the client is destroyed. */
+struct home_hmx_profile_stats;
+
 typedef struct {
     uint32_t mode, m, k, n;
     uint32_t packed_stride; /* bytes per W slab, zero for dense */
@@ -100,6 +102,7 @@ typedef struct {
     const float *oracle;
     void *output;
     home_hmx_gemm_reply reply;
+    struct home_hmx_profile_stats *profile; /* Private, per call; NULL outside method 14. */
 } home_hmx_gemm_job;
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 73
