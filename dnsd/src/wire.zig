@@ -36,12 +36,25 @@ pub const tcp_length_prefix_len: usize = 2;
 pub const default_tcp_stall_timeout_ms: u64 = 5_000;
 
 pub const type_a: u16 = 1;
+pub const type_ns: u16 = 2;
+pub const type_md: u16 = 3;
+pub const type_mf: u16 = 4;
 pub const type_cname: u16 = 5;
+pub const type_soa: u16 = 6;
+pub const type_mb: u16 = 7;
+pub const type_mg: u16 = 8;
+pub const type_mr: u16 = 9;
 pub const type_ptr: u16 = 12;
+pub const type_minfo: u16 = 14;
+pub const type_mx: u16 = 15;
 pub const type_txt: u16 = 16;
 pub const type_aaaa: u16 = 28;
 pub const type_srv: u16 = 33;
+pub const type_dname: u16 = 39;
 pub const type_opt: u16 = 41;
+pub const type_rrsig: u16 = 46;
+pub const type_nsec: u16 = 47;
+pub const type_svcb: u16 = 64;
 pub const type_https: u16 = 65;
 
 pub const class_in: u16 = 1;
@@ -79,6 +92,8 @@ pub const DecodeError = NameError || error{
     TruncatedName,
     InvalidLabelType,
     InvalidCompressionPointer,
+    CompressionNotAllowed,
+    /// A self, forward, or overlapping reference rather than a prior name.
     CompressionCycle,
     TooManyCompressionPointers,
     MultipleQuestions,
@@ -99,6 +114,7 @@ pub const DecodeError = NameError || error{
 
 pub const EncodeError = NameError || error{
     RecordTypeMismatch,
+    InvalidRdataLength,
     InvalidTxt,
     InvalidSrv,
     InvalidHttps,
@@ -139,6 +155,22 @@ fn readU32(bytes: []const u8, offset: usize) u32 {
         (@as(u32, bytes[offset + 1]) << 16) |
         (@as(u32, bytes[offset + 2]) << 8) |
         @as(u32, bytes[offset + 3]);
+}
+
+/// RFC 2181 §8: this applies only to ordinary RR TTLs, not the OPT control
+/// word, RRSIG fields, or any of the five integers in SOA RDATA.
+pub fn effectiveTtl(ttl: u32) u32 {
+    return if (ttl & 0x80000000 == 0) ttl else 0;
+}
+
+/// RFC 2308 §5: select the negative lifetime before subtracting age.
+pub fn negativeTtl(soa_ttl: u32, minimum: u32) u32 {
+    return @min(effectiveTtl(soa_ttl), minimum);
+}
+
+/// Age may include an upstream HTTP Age as well as residence in the cache.
+pub fn remainingTtl(ttl: u32, age_sec: u64) u32 {
+    return @intCast(@as(u64, effectiveTtl(ttl)) -| age_sec);
 }
 
 fn txtRdataValid(raw: []const u8) bool {
@@ -284,6 +316,40 @@ fn validateName(name: *const Name) NameError!void {
 // Message model
 // ---------------------------------------------------------------------------
 
+/// The header carries only the low four bits. Capture this value before
+/// replacing or discarding an upstream OPT record.
+pub const FullRcode = enum(u12) {
+    noerror = 0,
+    formerr = 1,
+    servfail = 2,
+    nxdomain = 3,
+    notimp = 4,
+    refused = 5,
+    badvers = 16,
+    badmode = 19,
+    badcookie = 23,
+    _,
+
+    pub fn fromParts(low: u4, extended: u8) FullRcode {
+        return @fromBackingInt((@as(u12, extended) << 4) | low);
+    }
+
+    pub fn toU12(self: FullRcode) u12 {
+        return @backingInt(self);
+    }
+
+    /// Status only; TC, provenance and TTL still need separate checks.
+    pub fn isAnswerStatus(self: FullRcode) bool {
+        return self == .noerror or self == .nxdomain;
+    }
+
+    /// dnsd does not forward upstream cookie context to its clients.
+    pub fn forClient(self: FullRcode, has_edns: bool) FullRcode {
+        if (self == .badcookie or (!has_edns and self.toU12() > 15)) return .servfail;
+        return self;
+    }
+};
+
 pub const Header = struct {
     id: u16 = 0,
     flags: u16 = 0,
@@ -388,6 +454,31 @@ pub const Question = struct {
     original_name: Name = Name{},
     qtype: u16 = 0,
     qclass: u16 = class_in,
+
+    /// Canonical DNS question identity, independent of the echoed spelling.
+    pub fn eql(self: *const Question, other: *const Question) bool {
+        return self.qtype == other.qtype and self.qclass == other.qclass and self.name.eql(&other.name);
+    }
+};
+
+pub const Mx = struct {
+    preference: u16,
+    exchange: Name,
+};
+
+pub const Minfo = struct {
+    rmailbx: Name,
+    emailbx: Name,
+};
+
+pub const Soa = struct {
+    mname: Name,
+    rname: Name,
+    serial: u32,
+    refresh: u32,
+    retry: u32,
+    expire: u32,
+    minimum: u32,
 };
 
 pub const Srv = struct {
@@ -407,13 +498,21 @@ pub const Https = struct {
 pub const RData = union(enum) {
     a: [4]u8,
     aaaa: [16]u8,
+    ns: Name,
+    mx: Mx,
+    /// MD, MF, MB, MG and MR each contain a single domain name.
+    mail: Name,
+    /// Two-name payloads are message-owned rather than inflating every RR.
+    minfo: *const Minfo,
+    soa: *const Soa,
     cname: Name,
     ptr: Name,
     /// Validated raw TXT RDATA including character-string length octets.
     txt: []const u8,
     srv: Srv,
     https: Https,
-    /// Opaque RDATA for types not modeled here; copied verbatim.
+    /// Opaque RDATA, plus validated uncompressed SOA for raw SOA consumers.
+    /// Use Record.soa() for either representation of an SOA.
     unknown: []const u8,
 };
 
@@ -423,6 +522,27 @@ pub const Record = struct {
     class: u16 = class_in,
     ttl: u32 = 0,
     data: RData,
+
+    /// Both decoded and caller-constructed SOAs must have two complete names
+    /// followed by exactly five integers. Standalone bytes cannot use pointers.
+    pub fn soa(self: *const Record) (DecodeError || error{RecordTypeMismatch})!Soa {
+        if (self.rtype != type_soa) return error.RecordTypeMismatch;
+        return switch (self.data) {
+            .soa => |value| value.*,
+            .unknown => |raw| (try parseSoa(raw, 0, false)).value,
+            else => error.RecordTypeMismatch,
+        };
+    }
+
+    /// Test a decoded authority SOA against the canonical terminal name,
+    /// not necessarily the original question if aliases were followed.
+    pub fn isSoaFor(self: *const Record, terminal: *const Name, qclass: u16) bool {
+        if (self.rtype != type_soa or self.class != qclass) return false;
+        if (self.name.isRoot()) return true;
+        if (!std.mem.endsWith(u8, terminal.asSlice(), self.name.asSlice())) return false;
+        const prefix_len = terminal.len - self.name.len;
+        return prefix_len == 0 or terminal.bytes[prefix_len - 1] == '.';
+    }
 };
 
 pub const Edns = struct {
@@ -434,6 +554,11 @@ pub const Edns = struct {
     flags: u16 = 0,
     /// Validated raw EDNS option TLVs (code:u16, length:u16, value...).
     options: []const u8 = &.{},
+
+    /// Validate caller-supplied TLVs before stripping hop-by-hop options.
+    pub fn optionsValid(self: *const Edns) bool {
+        return self.options.len <= 0xFFFF and tlvsValid(self.options);
+    }
 
     pub fn doBit(self: *const Edns) bool {
         return (self.flags & edns_flag_do) != 0;
@@ -461,11 +586,53 @@ pub const Message = struct {
     _owned_answers: []Record = &.{},
     _owned_authorities: []Record = &.{},
     _owned_additionals: []Record = &.{},
+    _owned_name_data: std.heap.ArenaAllocator = undefined,
+
+    pub fn fullRcode(self: *const Message) FullRcode {
+        return FullRcode.fromParts(self.header.rcode(), if (self.edns) |opt| opt.ext_rcode else 0);
+    }
+
+    /// Never truncate an extended error into a base-header success or NXDOMAIN.
+    pub fn setFullRcode(self: *Message, code: FullRcode) error{InvalidEdns}!void {
+        const extended: u8 = @intCast(code.toU12() >> 4);
+        if (self.edns) |*opt| {
+            opt.ext_rcode = extended;
+        } else if (extended != 0) {
+            return error.InvalidEdns;
+        }
+        self.header.setRcode(@truncate(code.toU12()));
+    }
+
+    pub fn supportsEdnsVersion(self: *const Message) bool {
+        return if (self.edns) |opt| opt.version == 0 else true;
+    }
+
+    /// For an admitted, decoded query only. Negotiate version 0 locally, echo
+    /// the question, RD, CD and DO, never AD, options or upstream metadata.
+    pub fn badversResponse(self: *const Message, udp_limit: u16) ?Message {
+        const opt = self.edns orelse return null;
+        if (opt.version == 0 or self.header.qr() or self.header.opcode() != 0) return null;
+        return .{
+            .header = .{
+                .id = self.header.id,
+                .flags = flag_qr | flag_ra | (self.header.flags & (flag_rd | flag_cd)),
+                .qdcount = 1,
+                .arcount = 1,
+            },
+            .question = self.question orelse return null,
+            .edns = .{
+                .udp_payload_size = @max(min_udp_payload_size, @min(udp_limit, opt.udp_payload_size)),
+                .ext_rcode = 1,
+                .flags = opt.flags & edns_flag_do,
+            },
+        };
+    }
 
     /// Release storage owned by a successfully decoded message. Safe no-op for
     /// caller-constructed messages (which own no decoder allocations).
     pub fn deinit(self: *Message, allocator: Allocator) void {
         if (self._owned) {
+            self._owned_name_data.deinit();
             if (self._owned_backing.len != 0) allocator.free(self._owned_backing);
             if (self._owned_answers.len != 0) allocator.free(self._owned_answers);
             if (self._owned_authorities.len != 0) allocator.free(self._owned_authorities);
@@ -482,6 +649,7 @@ pub const Message = struct {
 const DecodedName = struct {
     name: Name,
     consumed: usize,
+    compressed: bool,
 };
 
 const RecordSection = enum {
@@ -495,26 +663,30 @@ const ParsedRecord = union(enum) {
     opt: Edns,
 };
 
-/// Decode one wire name starting at `start`.
-///
-/// A compression pointer must point backwards to a previously occurring name
-/// (offset >= header_len and strictly less than the pointer's own position).
-/// This makes cycles and forward loops impossible while still enforcing the
-/// traversal cap and expanded wire length limit.
-fn decodeNameAt(message: []const u8, start: usize, preserve_case: bool) DecodeError!DecodedName {
+const NameDecodeOptions = struct {
+    preserve_case: bool = false,
+    allow_compression: bool = true,
+};
+
+/// Each jump must reference an entire name preceding the current segment.
+/// A pointer back into its own literal labels is a cycle, even if its offset
+/// is below that of the pointer itself. Only source bytes count as consumed.
+fn decodeNameAt(message: []const u8, start: usize, options: NameDecodeOptions) DecodeError!DecodedName {
     if (start >= message.len) return error.TruncatedName;
 
     var out = Name{};
     var out_len: usize = 0;
     var labels: usize = 0;
     var pos = start;
+    var segment_start = start;
+    var limit = message.len;
     var consumed: usize = 0;
     var jumped = false;
     var jumps: usize = 0;
     var expanded_wire: usize = 0;
 
     while (true) {
-        if (pos >= message.len) return error.TruncatedName;
+        if (pos >= limit) return if (jumped) error.CompressionCycle else error.TruncatedName;
         const length_byte = message[pos];
 
         if (length_byte == 0) {
@@ -530,17 +702,20 @@ fn decodeNameAt(message: []const u8, start: usize, preserve_case: bool) DecodeEr
 
         const top_bits = length_byte & 0xC0;
         if (top_bits == 0xC0) {
-            if (pos + 1 >= message.len) return error.TruncatedName;
+            if (!options.allow_compression) return error.CompressionNotAllowed;
+            if (pos + 1 >= limit) return error.TruncatedName;
             const pointer: usize = (@as(usize, length_byte & 0x3F) << 8) |
                 @as(usize, message[pos + 1]);
             if (pointer < header_len or pointer >= message.len) return error.InvalidCompressionPointer;
-            if (pointer >= pos) return error.CompressionCycle;
+            if (pointer >= segment_start) return error.CompressionCycle;
             if (jumps >= max_compression_jumps) return error.TooManyCompressionPointers;
             jumps += 1;
             if (!jumped) {
                 consumed += 2;
                 jumped = true;
             }
+            limit = segment_start;
+            segment_start = pointer;
             pos = pointer;
             continue;
         }
@@ -548,7 +723,7 @@ fn decodeNameAt(message: []const u8, start: usize, preserve_case: bool) DecodeEr
         if (top_bits != 0) return error.InvalidLabelType;
 
         const label_len: usize = length_byte; // 1..63
-        if (pos + 1 + label_len > message.len) return error.TruncatedName;
+        if (pos + 1 + label_len > limit) return error.TruncatedName;
         labels += 1;
         if (labels > max_labels) return error.TooManyLabels;
 
@@ -560,7 +735,7 @@ fn decodeNameAt(message: []const u8, start: usize, preserve_case: bool) DecodeEr
         while (i < label_len) : (i += 1) {
             const ch = message[pos + 1 + i];
             if (ch == 0 or ch == '.') return error.InvalidNameByte;
-            out.bytes[out_len] = if (preserve_case) ch else asciiLower(ch);
+            out.bytes[out_len] = if (options.preserve_case) ch else asciiLower(ch);
             out_len += 1;
         }
         out.bytes[out_len] = '.';
@@ -572,18 +747,64 @@ fn decodeNameAt(message: []const u8, start: usize, preserve_case: bool) DecodeEr
 
     if (out_len == 0 or out_len > max_name_text_len) return error.NameTooLong;
     out.len = out_len;
-    return .{ .name = out, .consumed = consumed };
+    return .{ .name = out, .consumed = consumed, .compressed = jumped };
 }
 
-fn parseRdataName(message: []const u8, rdata_start: usize, rdata_end: usize) DecodeError!Name {
-    if (rdata_end <= rdata_start) return error.InvalidRdataLength;
-    const decoded = try decodeNameAt(message, rdata_start, false);
-    if (decoded.consumed != rdata_end - rdata_start) return error.InvalidRdataLength;
+/// `message` ends at RDLENGTH, but begins at the DNS header so backward
+/// references still resolve against the original packet.
+fn parseRdataName(message: []const u8, start: usize) DecodeError!Name {
+    if (start >= message.len) return error.InvalidRdataLength;
+    const decoded = try decodeNameAt(message, start, .{});
+    if (decoded.consumed != message.len - start) return error.InvalidRdataLength;
     return decoded.name;
 }
 
-fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) DecodeError!ParsedRecord {
-    const owner = try decodeNameAt(message, cursor.*, false);
+const ParsedSoa = struct {
+    value: Soa,
+    compressed: bool,
+};
+
+fn parseSoa(message: []const u8, start: usize, allow_compression: bool) DecodeError!ParsedSoa {
+    const options = NameDecodeOptions{ .allow_compression = allow_compression };
+    const mname = try decodeNameAt(message, start, options);
+    const rname = try decodeNameAt(message, start + mname.consumed, options);
+    const timers = start + mname.consumed + rname.consumed;
+    if (message.len - timers != 20) return error.InvalidRdataLength;
+    return .{
+        .compressed = mname.compressed or rname.compressed,
+        .value = .{
+            .mname = mname.name,
+            .rname = rname.name,
+            .serial = readU32(message, timers),
+            .refresh = readU32(message, timers + 4),
+            .retry = readU32(message, timers + 8),
+            .expire = readU32(message, timers + 12),
+            .minimum = readU32(message, timers + 16),
+        },
+    };
+}
+
+/// These known RDATA layouts prohibit compressed names. Leave signature,
+/// bitmap and unknown-type octets opaque, even when they look like pointers.
+fn validateOpaqueRdata(rtype: u16, raw: []const u8) DecodeError!void {
+    const start: usize = switch (rtype) {
+        type_dname, type_nsec => 0,
+        type_rrsig => 18,
+        type_svcb => 2,
+        type_soa => {
+            _ = try parseSoa(raw, 0, false);
+            return;
+        },
+        else => return,
+    };
+    const name = try decodeNameAt(raw, start, .{ .allow_compression = false });
+    const end = start + name.consumed;
+    if (rtype == type_dname and end != raw.len) return error.InvalidRdataLength;
+    if (rtype == type_svcb and !tlvsValid(raw[end..])) return error.InvalidHttps;
+}
+
+fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection, names: Allocator) DecodeError!ParsedRecord {
+    const owner = try decodeNameAt(message, cursor.*, .{});
     var pos = cursor.* + owner.consumed;
     if (pos < cursor.* or message.len - pos < 10) return error.TruncatedMessage;
 
@@ -609,6 +830,7 @@ fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) Deco
         } };
     }
 
+    const bounded = message[0..rd_end];
     var data: RData = undefined;
     switch (rtype) {
         type_a => {
@@ -623,12 +845,41 @@ fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) Deco
             @memcpy(value[0..], message[pos..rd_end]);
             data = .{ .aaaa = value };
         },
+        type_ns => data = .{ .ns = try parseRdataName(bounded, pos) },
+        type_md, type_mf, type_mb, type_mg, type_mr => data = .{ .mail = try parseRdataName(bounded, pos) },
+        type_minfo => {
+            const first = try decodeNameAt(bounded, pos, .{});
+            const second = try decodeNameAt(bounded, pos + first.consumed, .{});
+            if (first.consumed + second.consumed != rdlen) return error.InvalidRdataLength;
+            const value = try names.create(Minfo);
+            value.* = .{ .rmailbx = first.name, .emailbx = second.name };
+            data = .{ .minfo = value };
+        },
+        type_mx => {
+            if (rdlen < 3) return error.InvalidRdataLength;
+            data = .{ .mx = .{
+                .preference = readU16(message, pos),
+                .exchange = try parseRdataName(bounded, pos + 2),
+            } };
+        },
+        type_soa => {
+            const parsed = try parseSoa(bounded, pos, true);
+            if (parsed.compressed) {
+                const value = try names.create(Soa);
+                value.* = parsed.value;
+                data = .{ .soa = value };
+            } else {
+                // Existing raw SOA users can retain a validated, relocatable
+                // slice. Never expose a packet-relative pointer in this form.
+                data = .{ .unknown = message[pos..rd_end] };
+            }
+        },
         type_cname => {
-            const target = try parseRdataName(message, pos, rd_end);
+            const target = try parseRdataName(bounded, pos);
             data = .{ .cname = target };
         },
         type_ptr => {
-            const target = try parseRdataName(message, pos, rd_end);
+            const target = try parseRdataName(bounded, pos);
             data = .{ .ptr = target };
         },
         type_txt => {
@@ -641,7 +892,7 @@ fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) Deco
             const weight = readU16(message, pos + 2);
             const port = readU16(message, pos + 4);
             const target_start = pos + 6;
-            const decoded = try decodeNameAt(message, target_start, false);
+            const decoded = try decodeNameAt(bounded, target_start, .{ .allow_compression = false });
             if (decoded.consumed != rd_end - target_start) return error.InvalidSrv;
             data = .{ .srv = .{
                 .priority = priority,
@@ -654,8 +905,7 @@ fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) Deco
             if (rd_end - pos < 3) return error.InvalidHttps;
             const priority = readU16(message, pos);
             const target_start = pos + 2;
-            const decoded = try decodeNameAt(message, target_start, false);
-            if (decoded.consumed > rd_end - target_start) return error.InvalidHttps;
+            const decoded = try decodeNameAt(bounded, target_start, .{ .allow_compression = false });
             const params_start = target_start + decoded.consumed;
             if (!tlvsValid(message[params_start..rd_end])) return error.InvalidHttps;
             data = .{ .https = .{
@@ -665,6 +915,7 @@ fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) Deco
             } };
         },
         else => {
+            try validateOpaqueRdata(rtype, message[pos..rd_end]);
             data = .{ .unknown = message[pos..rd_end] };
         },
     }
@@ -674,9 +925,44 @@ fn parseRecord(message: []const u8, cursor: *usize, section: RecordSection) Deco
         .name = owner.name,
         .rtype = rtype,
         .class = rclass,
-        .ttl = ttl,
+        .ttl = effectiveTtl(ttl),
         .data = data,
     } };
+}
+
+fn parseQuestion(message: []const u8, cursor: *usize) DecodeError!Question {
+    const decoded = try decodeNameAt(message, cursor.*, .{ .preserve_case = true });
+    const pos = cursor.* + decoded.consumed;
+    if (message.len - pos < 4) return error.TruncatedMessage;
+    cursor.* = pos + 4;
+    return .{
+        .name = decoded.name.canonicalized(),
+        .original_name = decoded.name,
+        .qtype = readU16(message, pos),
+        .qclass = readU16(message, pos + 2),
+    };
+}
+
+/// Capture the question of an encoded outgoing query without allocating or
+/// retaining the send buffer. This is not a substitute for decodeQuery on ingress.
+pub fn queryQuestion(message: []const u8) DecodeError!Question {
+    if (message.len > max_message_len) return error.MessageTooLarge;
+    if (message.len < header_len) return error.TruncatedHeader;
+    if (readU16(message, 2) & flag_qr != 0) return error.NotAQuery;
+    if (readU16(message, 4) != 1) return error.InvalidQuestionCount;
+    var pos: usize = header_len;
+    return parseQuestion(message, &pos);
+}
+
+/// Allocation-free dispatch preflight after peer and ID matching. This does
+/// not validate the rest of the response; decode it before using any records.
+pub fn matchesResponseQuestion(message: []const u8, expected: *const Question) bool {
+    if (message.len < header_len or message.len > max_message_len or readU16(message, 4) != 1) return false;
+    const header = Header{ .flags = readU16(message, 2) };
+    if (!header.qr() or header.opcode() != 0) return false;
+    var pos: usize = header_len;
+    const question = parseQuestion(message, &pos) catch return false;
+    return question.eql(expected);
 }
 
 /// Decode a complete DNS message of at most 65_535 octets.
@@ -711,22 +997,7 @@ pub fn decodeMessage(allocator: Allocator, wire: []const u8) DecodeError!Message
     if (total_declared > max_total_records + max_questions) return error.TooManyRecords;
 
     var cursor: usize = header_len;
-    if (msg.header.qdcount == 1) {
-        const decoded_name = try decodeNameAt(wire, cursor, true);
-        cursor += decoded_name.consumed;
-        if (cursor > wire.len or wire.len - cursor < 4) return error.TruncatedMessage;
-        const qtype = readU16(wire, cursor);
-        const qclass = readU16(wire, cursor + 2);
-        cursor += 4;
-
-        const original = decoded_name.name;
-        msg.question = Question{
-            .name = original.canonicalized(),
-            .original_name = original,
-            .qtype = qtype,
-            .qclass = qclass,
-        };
-    }
+    if (msg.header.qdcount == 1) msg.question = try parseQuestion(wire, &cursor);
 
     const record_count: usize = @as(usize, msg.header.ancount) +
         @as(usize, msg.header.nscount) +
@@ -735,6 +1006,8 @@ pub fn decodeMessage(allocator: Allocator, wire: []const u8) DecodeError!Message
     if (record_count > (wire.len - cursor) / min_record_wire_len) return error.InvalidCounts;
 
     msg._owned = true;
+    msg._owned_name_data = std.heap.ArenaAllocator.init(allocator);
+    const names = msg._owned_name_data.allocator();
     errdefer msg.deinit(allocator);
 
     const backing = try allocator.dupe(u8, wire);
@@ -745,7 +1018,7 @@ pub fn decodeMessage(allocator: Allocator, wire: []const u8) DecodeError!Message
         msg._owned_answers = storage;
         var i: usize = 0;
         while (i < storage.len) : (i += 1) {
-            const parsed = try parseRecord(backing, &cursor, .answer);
+            const parsed = try parseRecord(backing, &cursor, .answer, names);
             switch (parsed) {
                 .record => |record| storage[i] = record,
                 .opt => return error.MisplacedOpt,
@@ -759,7 +1032,7 @@ pub fn decodeMessage(allocator: Allocator, wire: []const u8) DecodeError!Message
         msg._owned_authorities = storage;
         var i: usize = 0;
         while (i < storage.len) : (i += 1) {
-            const parsed = try parseRecord(backing, &cursor, .authority);
+            const parsed = try parseRecord(backing, &cursor, .authority, names);
             switch (parsed) {
                 .record => |record| storage[i] = record,
                 .opt => return error.MisplacedOpt,
@@ -774,7 +1047,7 @@ pub fn decodeMessage(allocator: Allocator, wire: []const u8) DecodeError!Message
         var record_count_actual: usize = 0;
         var i: usize = 0;
         while (i < storage.len) : (i += 1) {
-            const parsed = try parseRecord(backing, &cursor, .additional);
+            const parsed = try parseRecord(backing, &cursor, .additional, names);
             switch (parsed) {
                 .record => |record| {
                     storage[record_count_actual] = record;
@@ -1066,6 +1339,37 @@ fn Encoder(comptime WriterType: type) type {
                     if (record.rtype != type_aaaa) return error.RecordTypeMismatch;
                     try self.writeBytes(value[0..]);
                 },
+                .ns => |*target| {
+                    if (record.rtype != type_ns) return error.RecordTypeMismatch;
+                    try self.writeName(target, true);
+                },
+                .mail => |*target| {
+                    switch (record.rtype) {
+                        type_md, type_mf, type_mb, type_mg, type_mr => {},
+                        else => return error.RecordTypeMismatch,
+                    }
+                    try self.writeName(target, true);
+                },
+                .minfo => |value| {
+                    if (record.rtype != type_minfo) return error.RecordTypeMismatch;
+                    try self.writeName(&value.rmailbx, true);
+                    try self.writeName(&value.emailbx, true);
+                },
+                .mx => |*value| {
+                    if (record.rtype != type_mx) return error.RecordTypeMismatch;
+                    try self.writeU16(value.preference);
+                    try self.writeName(&value.exchange, true);
+                },
+                .soa => |value| {
+                    if (record.rtype != type_soa) return error.RecordTypeMismatch;
+                    try self.writeName(&value.mname, true);
+                    try self.writeName(&value.rname, true);
+                    try self.writeU32(value.serial);
+                    try self.writeU32(value.refresh);
+                    try self.writeU32(value.retry);
+                    try self.writeU32(value.expire);
+                    try self.writeU32(value.minimum);
+                },
                 .cname => |value| {
                     if (record.rtype != type_cname) return error.RecordTypeMismatch;
                     const target = value;
@@ -1098,15 +1402,15 @@ fn Encoder(comptime WriterType: type) type {
                     try self.writeBytes(value.params);
                 },
                 .unknown => |raw| {
-                    if (record.rtype == type_a or record.rtype == type_cname or
-                        record.rtype == type_ptr or record.rtype == type_txt or
-                        record.rtype == type_aaaa or record.rtype == type_srv or
-                        record.rtype == type_https)
-                    {
-                        return error.RecordTypeMismatch;
+                    switch (record.rtype) {
+                        type_opt => return error.MisplacedOpt,
+                        type_a, type_ns, type_md, type_mf, type_cname, type_mb, type_mg, type_mr,
+                        type_ptr, type_minfo, type_mx, type_txt, type_aaaa, type_srv, type_https,
+                        => return error.RecordTypeMismatch,
+                        else => {},
                     }
-                    if (record.rtype == type_opt) return error.MisplacedOpt;
                     if (raw.len > 0xFFFF) return error.MessageTooLarge;
+                    validateOpaqueRdata(record.rtype, raw) catch return error.InvalidRdataLength;
                     try self.writeBytes(raw);
                 },
             }
@@ -1116,7 +1420,7 @@ fn Encoder(comptime WriterType: type) type {
             try self.writeName(&record.name, true);
             try self.writeU16(record.rtype);
             try self.writeU16(record.class);
-            try self.writeU32(record.ttl);
+            try self.writeU32(effectiveTtl(record.ttl));
 
             const rdlen_offset = self.written;
             try self.writeU16(0);
@@ -1128,8 +1432,10 @@ fn Encoder(comptime WriterType: type) type {
         }
 
         fn writeEdns(self: *Self, edns: *const Edns) EncodeError!void {
-            if (!tlvsValid(edns.options)) return error.InvalidEdns;
-            if (edns.options.len > 0xFFFF) return error.MessageTooLarge;
+            if (!edns.optionsValid()) {
+                if (edns.options.len > 0xFFFF) return error.MessageTooLarge;
+                return error.InvalidEdns;
+            }
             try self.writeU8(0); // OPT owner name is root
             try self.writeU16(type_opt);
             try self.writeU16(edns.udp_payload_size);

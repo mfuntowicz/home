@@ -57,6 +57,7 @@ pub const Error = error{
     TooManyViews,
     UnknownDestination,
     DuplicateDestination,
+    ConflictingDestinationAlias,
     TooManyDestinations,
     UnknownListener,
     DuplicateListener,
@@ -803,11 +804,24 @@ pub const DestinationRef = struct {
     kind: DestinationKind = .local_router,
 };
 
+/// A rule slot is stable only together with the immutable table generation.
+/// Public queries share one namespace, regardless of the question or peer.
+pub const Namespace = packed struct(u16) {
+    kind: enum(u8) { none, public, suffix, prefix } = .none,
+    slot: u8 = 0,
+
+    pub fn tag(self: Namespace) u16 {
+        return @bitCast(self);
+    }
+};
+
 pub const Decision = struct {
     result: ResultCode = .refused,
     reason: Reason = .refused_unknown_view,
     destination: ?DestinationRef = null,
     failover: ?Endpoint = null,
+    failover_name: ?ShortName = null,
+    namespace: Namespace = .{},
     view: ?ShortName = null,
     generation: u64 = 0,
 
@@ -859,6 +873,9 @@ const DestinationSlot = struct {
     name: ShortName = .{},
     endpoint: Endpoint = .{},
     enforce_views: bool = false,
+    // Keep each name's claims even when an equivalent route is merged into
+    // another name's slot. Grants alone cannot disambiguate conflicting owners.
+    declared_owners: u32 = 0,
 };
 
 const TrustedPrefixSlot = struct {
@@ -1134,22 +1151,40 @@ pub const Config = struct {
     /// Carry every local namespace from a previous table into this config as
     /// protected, even when an active route has been withdrawn.
     pub fn copyProtectedFrom(self: *Config, table: *const RouteTable) Error!void {
-        for (table.config.prefix_routes) |slot| {
+        // A merge only fills free slots. Journal occupancy, not whole names,
+        // so a late suffix overflow also rolls back the prefix additions.
+        var prefixes: [max_protected_prefixes]bool = undefined;
+        var suffixes: [max_protected_suffixes]bool = undefined;
+        for (&self.protected_prefixes, &prefixes) |*slot, *used| used.* = slot.used;
+        for (&self.protected_suffixes, &suffixes) |*slot, *used| used.* = slot.used;
+        errdefer {
+            for (&self.protected_prefixes, prefixes) |*slot, used| {
+                if (!used) slot.* = .{};
+            }
+            for (&self.protected_suffixes, suffixes) |*slot, used| {
+                if (!used) slot.* = .{};
+            }
+        }
+        try self.inheritProtections(table);
+    }
+
+    fn inheritProtections(self: *Config, table: *const RouteTable) Error!void {
+        for (&table.config.prefix_routes) |*slot| {
             if (slot.used) try self.addProtectedPrefix(slot.prefix);
         }
-        for (table.config.suffix_routes) |slot| {
+        for (&table.config.suffix_routes) |*slot| {
             if (slot.used) try self.addProtectedSuffix(slot.suffix);
         }
-        for (table.config.protected_prefixes) |slot| {
+        for (&table.config.protected_prefixes) |*slot| {
             if (slot.used) try self.addProtectedPrefix(slot.prefix);
         }
-        for (table.config.protected_suffixes) |slot| {
+        for (&table.config.protected_suffixes) |*slot| {
             if (slot.used) try self.addProtectedSuffix(slot.suffix);
         }
-        for (table.config.views) |slot| {
+        for (&table.config.views) |*slot| {
             if (slot.used and slot.local_suffix_set) try self.addProtectedSuffix(slot.local_suffix);
         }
-        for (table.config.trusted_prefixes) |slot| {
+        for (&table.config.trusted_prefixes) |*slot| {
             if (slot.used) try self.addProtectedPrefix(slot.prefix);
         }
     }
@@ -1240,12 +1275,7 @@ pub const Config = struct {
         enabled: bool,
         failover_index: u8,
     ) Error!void {
-        if (failover_index != no_destination) {
-            if (failover_index == dest_index) return error.InvalidFailover;
-            if (self.destinations[@as(usize, dest_index)].endpoint.eql(
-                self.destinations[@as(usize, failover_index)].endpoint,
-            )) return error.InvalidFailover;
-        }
+        try validateRouteFailover(self, dest_index, failover_index);
         if (suffix) |suf| {
             if (isForbiddenRouteSuffix(suf.slice())) return error.InvalidRouteSuffix;
         }
@@ -1263,7 +1293,7 @@ pub const Config = struct {
             }
             if (slot.prefix.eql(prefix)) {
                 const slot_endpoint = self.destinations[@as(usize, slot.destination)].endpoint;
-                if (!slot_endpoint.eql(new_endpoint)) return error.ConflictingPrefixRoute;
+                if (slot.enabled != enabled or !slot_endpoint.eql(new_endpoint)) return error.ConflictingPrefixRoute;
                 if (slot.failover != no_destination and failover_index != no_destination and
                     slot.failover != failover_index) return error.InvalidFailover;
                 if (prefix_existing == null) prefix_existing = i;
@@ -1282,7 +1312,7 @@ pub const Config = struct {
                 }
                 if (slot.suffix.eql(&suf)) {
                     const slot_endpoint = self.destinations[@as(usize, slot.destination)].endpoint;
-                    if (!slot_endpoint.eql(new_endpoint)) return error.ConflictingSuffixRoute;
+                    if (slot.enabled != enabled or !slot_endpoint.eql(new_endpoint)) return error.ConflictingSuffixRoute;
                     if (slot.failover != no_destination and failover_index != no_destination and
                         slot.failover != failover_index) return error.InvalidFailover;
                     if (suffix_existing == null) suffix_existing = i;
@@ -1293,10 +1323,11 @@ pub const Config = struct {
         if (prefix_existing == null and prefix_free == null) return error.TooManyPrefixRoutes;
 
         const owner_bit = maskBit(view_index);
+        self.destinations[dest_index].declared_owners |= owner_bit;
+        if (failover_index != no_destination) self.destinations[failover_index].declared_owners |= owner_bit;
         if (prefix_existing) |index| {
             const slot = &self.prefix_routes[index];
             slot.owner_mask |= owner_bit;
-            slot.enabled = slot.enabled or enabled;
             if (slot.failover == no_destination and failover_index != no_destination) slot.failover = failover_index;
         } else {
             const index = prefix_free.?;
@@ -1314,7 +1345,6 @@ pub const Config = struct {
             if (suffix_existing) |index| {
                 const slot = &self.suffix_routes[index];
                 slot.owner_mask |= owner_bit;
-                slot.enabled = slot.enabled or enabled;
                 if (slot.failover == no_destination and failover_index != no_destination) slot.failover = failover_index;
             } else {
                 const index = suffix_free.?;
@@ -1333,6 +1363,15 @@ pub const Config = struct {
     pub fn compile(self: *const Config, generation: u64) Error!RouteTable {
         try validateConfig(self);
         return .{ .config = self.*, .generation = generation };
+    }
+
+    /// Stage a replacement without mutating either input. Publish only the
+    /// returned table, retaining its inherited protections for the next swap.
+    pub fn compileWithPrevious(self: *const Config, generation: u64, previous: *const RouteTable) Error!RouteTable {
+        var staged = RouteTable{ .config = self.*, .generation = generation };
+        try staged.config.inheritProtections(previous);
+        try validateConfig(&staged.config);
+        return staged;
     }
 };
 
@@ -1383,19 +1422,28 @@ fn explicitUnicastConfig(address: IpAddress) bool {
     };
 }
 
-fn viewAllowsDestinationIndexConfig(config: *const Config, view_index: u8, dest_index: u8) bool {
-    const view = &config.views[@as(usize, view_index)];
-    if (maskHas(view.visible_mask, dest_index)) return true;
-    const target_endpoint = config.destinations[@as(usize, dest_index)].endpoint;
-    var i: usize = 0;
-    while (i < max_destinations) : (i += 1) {
-        const dest = &config.destinations[i];
-        if (!dest.used) continue;
-        const idx: u8 = @intCast(i);
-        if (!maskHas(view.visible_mask, idx)) continue;
-        if (dest.endpoint.eql(target_endpoint)) return true;
+fn routerAddress(address: IpAddress) IpAddress {
+    if (address == .v6) {
+        if (v4MappedBytes(address.v6)) |mapped| return .{ .v4 = mapped };
     }
-    return false;
+    return address;
+}
+
+fn sameRouterEndpoint(a: Endpoint, b: Endpoint) bool {
+    return a.port == b.port and routerAddress(a.address).eql(routerAddress(b.address));
+}
+
+fn validateAlias(config: *const Config, a: u8, b: u8) Error!void {
+    const left = &config.destinations[a];
+    const right = &config.destinations[b];
+    if (left.enforce_views != right.enforce_views) return error.ConflictingDestinationAlias;
+    if (left.declared_owners != 0 and right.declared_owners != 0 and
+        left.declared_owners != right.declared_owners) return error.ConflictingDestinationAlias;
+    for (&config.views) |*view| {
+        if (view.used and maskHas(view.visible_mask, a) != maskHas(view.visible_mask, b)) {
+            return error.ConflictingDestinationAlias;
+        }
+    }
 }
 
 fn validateOwnerMask(config: *const Config, mask: u32) Error!void {
@@ -1417,9 +1465,9 @@ fn validateRouteFailover(config: *const Config, destination: u8, failover: u8) E
     if (failover >= max_destinations) return error.UnknownDestination;
     if (!config.destinations[@as(usize, failover)].used) return error.UnknownDestination;
     if (failover == destination) return error.InvalidFailover;
-    if (config.destinations[@as(usize, destination)].endpoint.eql(
-        config.destinations[@as(usize, failover)].endpoint,
-    )) return error.InvalidFailover;
+    if (sameRouterEndpoint(config.destinations[destination].endpoint, config.destinations[failover].endpoint)) {
+        return error.InvalidFailover;
+    }
 }
 
 fn trustedScopesCanOverlap(a: *const TrustedPrefixSlot, b: *const TrustedPrefixSlot) bool {
@@ -1450,7 +1498,9 @@ fn validateConfig(config: *const Config) Error!void {
         var j: usize = 0;
         while (j < i) : (j += 1) {
             const other = &config.destinations[j];
-            if (other.used and other.name.eql(&slot.name)) return error.DuplicateDestination;
+            if (!other.used) continue;
+            if (other.name.eql(&slot.name)) return error.DuplicateDestination;
+            if (sameRouterEndpoint(slot.endpoint, other.endpoint)) try validateAlias(config, @intCast(i), @intCast(j));
         }
     }
 
@@ -1505,6 +1555,7 @@ fn validateConfig(config: *const Config) Error!void {
             const other = &config.prefix_routes[j];
             if (!other.used) continue;
             if (!slot.prefix.eql(other.prefix)) continue;
+            if (slot.enabled != other.enabled) return error.ConflictingPrefixRoute;
             if (!config.destinations[@as(usize, slot.destination)].endpoint.eql(
                 config.destinations[@as(usize, other.destination)].endpoint,
             )) return error.ConflictingPrefixRoute;
@@ -1524,6 +1575,7 @@ fn validateConfig(config: *const Config) Error!void {
             const other = &config.suffix_routes[j];
             if (!other.used) continue;
             if (!slot.suffix.eql(&other.suffix)) continue;
+            if (slot.enabled != other.enabled) return error.ConflictingSuffixRoute;
             if (!config.destinations[@as(usize, slot.destination)].endpoint.eql(
                 config.destinations[@as(usize, other.destination)].endpoint,
             )) return error.ConflictingSuffixRoute;
@@ -1710,7 +1762,7 @@ pub const RouteTable = struct {
         var best_index: ?usize = null;
         var best_len: usize = 0;
         for (&self.config.suffix_routes, 0..) |*slot, index| {
-            if (!slot.used or !slot.enabled) continue;
+            if (!slot.used) continue;
             const suffix = slot.suffix.slice();
             if (!endsWithSuffix(canonical, suffix)) continue;
             if (best_index == null or suffix.len > best_len) {
@@ -1719,14 +1771,9 @@ pub const RouteTable = struct {
             }
         }
         if (best_index) |index| {
-            const slot = &self.config.suffix_routes[index];
-            if (!viewAllowsDestinationIndexConfig(&self.config, view_index, slot.destination)) {
-                return self.rejected(view_name, .refused, .refused_visibility);
-            }
-            if (sharedRouterRestricted(&self.config, slot.owner_mask, slot.destination, view_index)) {
-                return self.rejected(view_name, .refused, .refused_shared_router_restricted);
-            }
-            return self.allowLocalDestination(view_index, view_name, slot.destination, slot.failover);
+            var decision = self.decideLocal(view_index, view_name, &self.config.suffix_routes[index], .local_nxdomain_protected_name);
+            decision.namespace = .{ .kind = .suffix, .slot = @intCast(index) };
+            return decision;
         }
 
         if (self.isProtectedForwardConfigured(canonical)) {
@@ -1750,7 +1797,7 @@ pub const RouteTable = struct {
         var best_index: ?usize = null;
         var best_len: u8 = 0;
         for (&self.config.prefix_routes, 0..) |*slot, index| {
-            if (!slot.used or !slot.enabled) continue;
+            if (!slot.used) continue;
             if (!slot.prefix.contains(address)) continue;
             if (best_index == null or slot.prefix.prefix_len > best_len) {
                 best_index = index;
@@ -1758,11 +1805,9 @@ pub const RouteTable = struct {
             }
         }
         if (best_index) |index| {
-            const slot = &self.config.prefix_routes[index];
-            if (!viewAllowsDestinationIndexConfig(&self.config, view_index, slot.destination)) {
-                return self.rejected(view_name, .refused, .refused_visibility);
-            }
-            return self.allowLocalDestination(view_index, view_name, slot.destination, slot.failover);
+            var decision = self.decideLocal(view_index, view_name, &self.config.prefix_routes[index], .local_nxdomain_protected_reverse);
+            decision.namespace = .{ .kind = .prefix, .slot = @intCast(index) };
+            return decision;
         }
         if (self.isProtectedReverseAddress(address)) {
             return self.rejected(view_name, .nxdomain, .local_nxdomain_protected_reverse);
@@ -1781,19 +1826,27 @@ pub const RouteTable = struct {
         };
     }
 
-    fn allowLocalDestination(
+    fn decideLocal(
         self: *const RouteTable,
         view_index: u8,
         view_name: ShortName,
-        dest_index: u8,
-        failover_index: u8,
+        slot: anytype,
+        disabled_reason: Reason,
     ) Decision {
-        const dest = self.config.destinations[@as(usize, dest_index)];
-        var failover_endpoint: ?Endpoint = null;
-        if (failover_index != no_destination) {
-            if (viewAllowsDestinationIndexConfig(&self.config, view_index, failover_index)) {
-                failover_endpoint = self.config.destinations[@as(usize, failover_index)].endpoint;
-            }
+        // Specificity wins before enablement or authorization. A disabled or
+        // forbidden child must never be retried against its parent.
+        if (!slot.enabled) return self.rejected(view_name, .nxdomain, disabled_reason);
+        const visible = self.config.views[view_index].visible_mask;
+        if (!maskHas(visible, slot.destination)) return self.rejected(view_name, .refused, .refused_visibility);
+        const dest = &self.config.destinations[slot.destination];
+        if (sharedRouterRestricted(slot.owner_mask, dest, view_index)) {
+            return self.rejected(view_name, .refused, .refused_shared_router_restricted);
+        }
+
+        var failover: ?*const DestinationSlot = null;
+        if (slot.failover != no_destination and maskHas(visible, slot.failover)) {
+            const backup = &self.config.destinations[slot.failover];
+            if (!sharedRouterRestricted(slot.owner_mask, backup, view_index)) failover = backup;
         }
         return .{
             .result = .noerror,
@@ -1803,7 +1856,8 @@ pub const RouteTable = struct {
                 .endpoint = dest.endpoint,
                 .kind = .local_router,
             },
-            .failover = failover_endpoint,
+            .failover = if (failover) |backup| backup.endpoint else null,
+            .failover_name = if (failover) |backup| backup.name else null,
             .view = view_name,
             .generation = self.generation,
         };
@@ -1816,6 +1870,7 @@ pub const RouteTable = struct {
         return .{
             .result = .noerror,
             .reason = .public_route,
+            .namespace = .{ .kind = .public },
             .destination = DestinationRef{
                 .name = self.config.public_name,
                 .endpoint = self.config.public_upstream,
@@ -1827,6 +1882,8 @@ pub const RouteTable = struct {
         };
     }
 
+    /// Reauthorize the planned primary. Use recheckAttempt for in-flight work
+    /// which may have selected a backup.
     pub fn recheck(
         self: *const RouteTable,
         ingress: Ingress,
@@ -1853,6 +1910,25 @@ pub const RouteTable = struct {
             valid = planned_view.eql(&current_view) and planned_dest.name.eql(&current_dest.name);
         }
         return .{ .valid = valid, .decision = current };
+    }
+
+    /// Bind the actual peer to the same named grant in both plans. Primary
+    /// and backup endpoints cannot coincide, and slots may change on reload.
+    pub fn recheckAttempt(
+        self: *const RouteTable,
+        ingress: Ingress,
+        question: Question,
+        planned: Decision,
+        peer: Endpoint,
+    ) RecheckResult {
+        var checked = self.recheck(ingress, question, planned);
+        if (!checked.valid or planned.destination.?.endpoint.eql(peer)) return checked;
+        const current = &checked.decision;
+        checked.valid = planned.failover != null and planned.failover.?.eql(peer) and
+            current.failover != null and current.failover.?.eql(peer) and
+            planned.failover_name != null and current.failover_name != null and
+            planned.failover_name.?.eql(&current.failover_name.?);
+        return checked;
     }
 
     pub fn admit(self: *const RouteTable, ingress: Ingress, question: Question, guard: *LoopGuard) LoopAdmission {
@@ -1882,23 +1958,8 @@ pub const RouteTable = struct {
     }
 };
 
-fn sharedRouterRestricted(
-    config: *const Config,
-    owner_mask: u32,
-    dest_index: u8,
-    view_index: u8,
-) bool {
-    if (maskCount(owner_mask) <= 1) return false;
-    if (endpointEnforcesViews(config, config.destinations[@as(usize, dest_index)].endpoint)) return false;
-    return !maskHas(owner_mask, view_index);
-}
-
-fn endpointEnforcesViews(config: *const Config, endpoint: Endpoint) bool {
-    for (config.destinations) |slot| {
-        if (!slot.used) continue;
-        if (slot.endpoint.eql(endpoint) and slot.enforce_views) return true;
-    }
-    return false;
+fn sharedRouterRestricted(owner_mask: u32, destination: *const DestinationSlot, view_index: u8) bool {
+    return !destination.enforce_views and !maskHas(owner_mask, view_index) and maskCount(owner_mask) > 1;
 }
 
 pub const RecheckResult = struct {

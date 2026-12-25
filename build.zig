@@ -832,6 +832,7 @@ pub fn build(b: *std.Build) void {
 
     const dnsd_wire_test_module = createDnsdModule(b, "dnsd/tests/wire_test.zig", target, optimize, &.{
         .{ .name = "wire", .module = dnsd_wire },
+        .{ .name = "types", .module = dnsd_types },
     });
     const dnsd_test_wire = DnsdTest{
         .name = "wire",
@@ -924,13 +925,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "blocklist", .module = dnsd_blocklist },
         }),
     };
+    const dnsd_test_upstream_artifact = createDnsdTest(b, "dnsd_upstream_tests", "dnsd/tests/upstream_test.zig", target, optimize, &.{
+        .{ .name = "upstream", .module = dnsd_upstream },
+        .{ .name = "wire", .module = dnsd_wire },
+        .{ .name = "types", .module = dnsd_types },
+        .{ .name = "httpx", .module = httpx_mod },
+    });
+    // Offline DoT/DoH fixtures read vendor test credentials and exercise httpx fs paths.
+    dnsd_test_upstream_artifact.root_module.link_libc = true;
     const dnsd_test_upstream = DnsdTest{
         .name = "upstream",
-        .artifact = createDnsdTest(b, "dnsd_upstream_tests", "dnsd/tests/upstream_test.zig", target, optimize, &.{
-            .{ .name = "upstream", .module = dnsd_upstream },
-            .{ .name = "wire", .module = dnsd_wire },
-            .{ .name = "types", .module = dnsd_types },
-        }),
+        .artifact = dnsd_test_upstream_artifact,
     };
     const dnsd_test_home = DnsdTest{
         .name = "home",
@@ -950,6 +955,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "server", .module = dnsd_server },
         }),
     };
+    const dnsd_test_receiver = DnsdTest{
+        .name = "receiver",
+        .artifact = b.addTest(.{ .name = "dnsd_receiver_tests", .root_module = dnsd_exe.root_module }),
+    };
 
     const dnsd_g1_binaries = [_]DnsdTest{
         dnsd_test_wire,
@@ -964,9 +973,9 @@ pub fn build(b: *std.Build) void {
         dnsd_test_home,
     };
     const dnsd_g0_binaries = [_]DnsdTest{dnsd_test_harness};
-    const dnsd_g2_binaries = [_]DnsdTest{ dnsd_test_integration, dnsd_test_upstream, dnsd_test_wire, dnsd_test_routes };
-    const dnsd_g3_binaries = [_]DnsdTest{ dnsd_test_control, dnsd_test_upstream, dnsd_test_wire };
-    const dnsd_g4_binaries = [_]DnsdTest{ dnsd_test_policy, dnsd_test_stats, dnsd_test_upstream, dnsd_test_integration, dnsd_test_routes };
+    const dnsd_g2_binaries = [_]DnsdTest{ dnsd_test_integration, dnsd_test_upstream, dnsd_test_wire, dnsd_test_routes, dnsd_test_receiver };
+    const dnsd_g3_binaries = [_]DnsdTest{ dnsd_test_control, dnsd_test_upstream, dnsd_test_wire, dnsd_test_receiver };
+    const dnsd_g4_binaries = [_]DnsdTest{ dnsd_test_policy, dnsd_test_stats, dnsd_test_upstream, dnsd_test_integration, dnsd_test_routes, dnsd_test_receiver };
     const dnsd_g5_binaries = [_]DnsdTest{ dnsd_test_home, dnsd_test_routes, dnsd_test_integration };
     const dnsd_fuzz_binaries = [_]DnsdTest{dnsd_test_fuzz_smoke};
 
@@ -1001,8 +1010,7 @@ pub fn build(b: *std.Build) void {
 
     const home_io_tests = b.addTest(.{ .name = "home_io_tests", .root_module = home_io });
     test_step.dependOn(&b.addRunArtifact(home_io_tests).step);
-    const dnsd_receiver_tests = b.addTest(.{ .name = "dnsd_receiver_tests", .root_module = dnsd_exe.root_module });
-    test_step.dependOn(&b.addRunArtifact(dnsd_receiver_tests).step);
+    test_step.dependOn(&b.addRunArtifact(dnsd_test_receiver.artifact).step);
 
     // Execute the tests embedded in every compiled driver module (release and
     // fixture registries) rather than only compiling them transitively.
@@ -1216,11 +1224,11 @@ pub fn build(b: *std.Build) void {
     gate_check_step.dependOn(&dnsd_g0_run.step);
 
     const dnsd_g2_run = addDnsdGateRun(b, dnsd_paths, "G2", null, "g2.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g2_binaries[0..]);
-    const integration_step = b.step("test-integration", "Run dnsd G2 in-process network and upstream scenarios");
+    const integration_step = b.step("test-integration", "Run dnsd G2 network, upstream and receiver scenarios");
     integration_step.dependOn(&dnsd_g2_run.step);
 
     const dnsd_g3_run = addDnsdGateRun(b, dnsd_paths, "G3", null, "g3.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_g3_binaries[0..]);
-    const security_step = b.step("test-security", "Run dnsd G3 defensive control, upstream and wire tests");
+    const security_step = b.step("test-security", "Run dnsd G3 defensive control, upstream, wire and receiver tests");
     security_step.dependOn(&dnsd_g3_run.step);
 
     const dnsd_fuzz_run = addDnsdGateRun(b, dnsd_paths, null, "fuzz-smoke", "fuzz-smoke.json", dnsd_mode, dnsd_target_triple, zig_version, zig_revision, dnsd_fuzz_binaries[0..]);

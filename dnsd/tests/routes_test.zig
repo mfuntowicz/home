@@ -241,6 +241,58 @@ test "R01 Pi-hole import merges equivalent suffix routes and protects disabled n
     try testing.expectEqualStrings("home.home.arpa.", with_domain.domain.?.slice());
 }
 
+test "R01 F04 mixed enabled owners reject the entire route pair in either order" {
+    for ([_]bool{ true, false }) |enabled| {
+        var config = try fixtureConfig();
+        const network = prefix("8.8.4.0/24");
+        const suffix = dnsName("lab.example.net.");
+        const peer = endpoint("192.168.20.1#5354");
+        try config.addNativeRoute("iot", "iot", network, suffix, enabled);
+        try testing.expectError(error.ConflictingPrefixRoute, config.addNativeRoute(
+            "guest",
+            "iot",
+            network,
+            dnsName("unused.example.net."),
+            !enabled,
+        ));
+        try testing.expectError(error.ConflictingSuffixRoute, config.installRevServerEntry("guest", "unused", .{
+            .network = prefix("8.8.5.0/24"),
+            .domain = suffix,
+            .server = peer,
+            .enabled = !enabled,
+        }));
+        try testing.expectError(error.UnknownDestination, config.allowDestination("guest", "unused"));
+
+        // The rejected owner must not turn a single-owner cross-grant into a
+        // shared route, and an equivalent second address family still merges.
+        try config.addNativeRoute("iot", "iot", prefix("fd42:77::/64"), suffix, enabled);
+        const table = try config.compile(1);
+        const result: routes.ResultCode = if (enabled) .noerror else .nxdomain;
+        const target: ?routes.Endpoint = if (enabled) peer else null;
+        try expectDecision(&table, ingressForView("home"), .a, "host.lab.example.net.", result, "iot", target);
+        try expectReverse(&table, "home", "8.8.4.1", result, "iot", target);
+        try expectReverse(&table, "home", "fd42:77::1", result, "iot", target);
+        try expectDecision(&table, ingressForView("home"), .a, "unused.example.net.", .noerror, "P", endpoint("198.51.100.10"));
+        try expectReverse(&table, "home", "8.8.5.1", .noerror, "P", endpoint("198.51.100.10"));
+    }
+}
+
+test "R01 F04 disabled children block parent routes but allow more specific enabled rules" {
+    var config = try fixtureConfig();
+    try config.addNativeRoute("home", "home", prefix("8.8.0.0/16"), dnsName("example.net."), true);
+    try config.addNativeRoute("iot", "iot", prefix("8.8.4.0/24"), dnsName("lab.example.net."), false);
+    try config.addNativeRoute("iot", "iot", prefix("8.8.4.128/25"), dnsName("open.lab.example.net."), true);
+    const table = try config.compile(1);
+    const home = ingressForView("home");
+    try expectDecision(&table, home, .aaaa, "lab.example.net.", .nxdomain, null, null);
+    try expectDecision(&table, home, .a, "host.Lab.example.net.", .nxdomain, null, null);
+    try expectReverse(&table, "home", "8.8.4.1", .nxdomain, null, null);
+    try expectDecision(&table, home, .a, "host.open.lab.example.net.", .noerror, "iot", endpoint("192.168.20.1#5354"));
+    try expectReverse(&table, "home", "8.8.4.129", .noerror, "iot", endpoint("192.168.20.1#5354"));
+    try expectDecision(&table, home, .a, "notlab.example.net.", .noerror, "home", endpoint("192.168.10.1"));
+    try expectReverse(&table, "home", "8.8.5.1", .noerror, "home", endpoint("192.168.10.1"));
+}
+
 test "R01 native CIDR is explicit and endpoint ports are typed" {
     try testing.expectError(error.MissingCidr, routes.IpPrefix.parse("192.168.10.1"));
     try testing.expectError(error.NonCanonicalPrefix, routes.IpPrefix.parse("192.168.10.1/24"));
@@ -358,6 +410,96 @@ fn sharedRouterTable(enforce_views: bool) !routes.RouteTable {
     try config.addNativeRoute("a", "shared", prefix("192.168.99.0/24"), dnsName("shared.home.arpa"), true);
     try config.addNativeRoute("b", "shared", prefix("192.168.99.0/24"), dnsName("shared.home.arpa"), true);
     return config.compile(1);
+}
+
+test "R01 F04 endpoint aliases cannot contradict named grants, owners or enforcement" {
+    var config = try fixtureConfig();
+    const peer = endpoint("192.168.10.1#53");
+    try config.addDestination("alias", peer, false);
+    for ([_][]const u8{ "home", "iot", "guest" }) |view| {
+        try config.allowDestination(view, "home");
+        try config.allowDestination(view, "alias");
+    }
+    try config.addNativeRoute("home", "alias", prefix("8.8.4.0/24"), dnsName("lab.example.net."), true);
+    const original = try config.compile(1);
+    try expectDecision(&original, ingressForView("guest"), .a, "lab.example.net.", .noerror, "alias", peer);
+    try expectReverse(&original, "guest", "8.8.4.1", .noerror, "alias", peer);
+
+    try config.revokeDestination("guest", "alias");
+    try testing.expectError(error.ConflictingDestinationAlias, config.compile(2));
+    try config.revokeDestination("guest", "home");
+    const revoked = try config.compile(2);
+    try expectDecision(&revoked, ingressForView("guest"), .a, "lab.example.net.", .refused, null, null);
+    try expectReverse(&revoked, "guest", "8.8.4.1", .refused, null, null);
+    try expectReverse(&revoked, "iot", "8.8.4.1", .noerror, "alias", peer);
+
+    // Even an exact duplicate must retain its named ownership for validation.
+    try config.addNativeRoute("iot", "alias", prefix("192.168.10.0/24"), dnsName("home.home.arpa."), true);
+    try testing.expectError(error.ConflictingDestinationAlias, config.compile(3));
+
+    var enforcement = try fixtureConfig();
+    try enforcement.addDestination("alias", peer, true);
+    try enforcement.allowDestination("home", "alias");
+    try enforcement.addNativeRoute("home", "alias", prefix("8.8.4.0/24"), null, true);
+    try testing.expectError(error.ConflictingDestinationAlias, enforcement.compile(1));
+}
+
+test "N04 F04 shared PTR and backup choices respect the selected router's view enforcement" {
+    const restricted = try sharedRouterTable(false);
+    try expectReverse(&restricted, "guest", "192.168.99.42", .refused, null, null);
+    try expectReverse(&restricted, "home", "192.168.99.42", .noerror, "shared", endpoint("192.168.99.1#5354"));
+
+    for ([_]bool{ false, true }) |enforced| {
+        var config = (try sharedRouterTable(true)).config;
+        const backup = endpoint("192.168.99.2");
+        try config.addDestination("backup", backup, enforced);
+        try config.allowDestination("a", "backup");
+        try config.allowDestination("c", "backup");
+        try config.addNativeRouteWithFailover("a", "shared", prefix("192.168.99.0/24"), dnsName("shared.home.arpa."), true, "backup");
+        const table = try config.compile(2);
+        for ([_]routes.Question{
+            .{ .name = "host.shared.home.arpa." },
+            .{ .name = "42.99.168.192.in-addr.arpa.", .qtype = .ptr },
+        }) |question| {
+            const owner = table.decide(ingressForView("home"), question);
+            try testing.expect(owner.failover.?.eql(backup));
+            const third = table.decide(ingressForView("guest"), question);
+            try testing.expect(third.destination.?.endpoint.eql(endpoint("192.168.99.1#5354")));
+            try testing.expectEqual(enforced, third.failover != null);
+        }
+    }
+}
+
+test "R02 F11 negative cut identity follows the matched rule, not the peer or query type" {
+    var config = routes.Config.init();
+    try config.addView("home");
+    try config.addTrustedPrefix("home", prefix("192.168.10.0/24"), null);
+    const peer = endpoint("192.168.10.1");
+    try config.setPublicUpstream("P", peer);
+    try config.addDestination("router", peer, false);
+    try config.allowDestination("home", "router");
+    try config.addNativeRoute("home", "router", prefix("8.8.4.0/24"), dnsName("lab.example.net."), true);
+    try config.addNativeRoute("home", "router", prefix("8.8.4.128/25"), dnsName("sub.lab.example.net."), true);
+    const table = try config.compile(1);
+    const home = ingressForView("home");
+    const public = table.decide(home, .{ .name = "example.net." });
+    const parent = table.decide(home, .{ .name = "lab.example.net." });
+    const child = table.decide(home, .{ .name = "x.sub.lab.example.net." });
+    const reverse = table.decide(home, .{ .name = "1.4.8.8.in-addr.arpa.", .qtype = .ptr });
+    const subprefix = table.decide(home, .{ .name = "129.4.8.8.in-addr.arpa.", .qtype = .ptr });
+    try testing.expect(public.namespace.kind == .public);
+    try testing.expect(parent.namespace.kind == .suffix);
+    try testing.expect(reverse.namespace.kind == .prefix);
+    try testing.expect(public.namespace.tag() != parent.namespace.tag());
+    try testing.expect(parent.namespace.tag() != child.namespace.tag());
+    try testing.expect(parent.namespace.tag() != reverse.namespace.tag());
+    try testing.expect(reverse.namespace.tag() != subprefix.namespace.tag());
+    for ([_]routes.QueryType{ .a, .aaaa, .txt }) |qtype| {
+        const same = table.decide(home, .{ .name = "x.LAB.example.net", .qtype = qtype });
+        const near = table.decide(home, .{ .name = "x.notlab.example.net.", .qtype = qtype });
+        try testing.expectEqual(parent.namespace.tag(), same.namespace.tag());
+        try testing.expectEqual(public.namespace.tag(), near.namespace.tag());
+    }
 }
 
 test "R02 canonical names, complete reverse decoding and malformed rejection" {
@@ -513,6 +655,51 @@ test "N02 configured globally routable internal prefixes stay protected when wit
     try expectDecision(&withdrawn_table, ingressForView("home"), .a, "www.example.com.", .noerror, "P", endpoint("198.51.100.10"));
 }
 
+test "N05 F05 route compilation inherits withdrawals through two swaps and allows reinstatement" {
+    var config = try fixtureConfig();
+    try config.addNativeRoute("home", "home", prefix("8.8.4.0/24"), dnsName("lab.example.net."), true);
+    try config.addProtectedSuffix(dnsName("retired.example.net."));
+    try config.addProtectedPrefix(prefix("8.8.5.0/24"));
+    const first = try config.compile(1);
+    const candidate = try fixtureConfig();
+    const second = try candidate.compileWithPrevious(2, &first);
+    const third = try candidate.compileWithPrevious(3, &second);
+    for ([_]*const routes.RouteTable{ &second, &third }) |table| {
+        for ([_][]const u8{ "home", "iot", "guest" }) |view| {
+            try expectDecision(table, ingressForView(view), .a, "x.lab.example.net.", .nxdomain, null, null);
+            try expectDecision(table, ingressForView(view), .a, "x.retired.example.net.", .nxdomain, null, null);
+            try expectReverse(table, view, "8.8.4.1", .nxdomain, null, null);
+            try expectReverse(table, view, "8.8.5.1", .nxdomain, null, null);
+            try expectDecision(table, ingressForView(view), .a, "other.example.net.", .noerror, "P", endpoint("198.51.100.10"));
+        }
+    }
+    const restored = try config.compileWithPrevious(4, &third);
+    try expectDecision(&restored, ingressForView("home"), .a, "x.lab.example.net.", .noerror, "home", endpoint("192.168.10.1"));
+    try expectReverse(&restored, "home", "8.8.4.1", .noerror, "home", endpoint("192.168.10.1"));
+}
+
+test "N05 F05 failed protection union and invalid replacement preserve the live table and candidate" {
+    var config = try fixtureConfig();
+    try config.addNativeRoute("home", "home", prefix("8.8.4.0/24"), dnsName("lab.example.net."), true);
+    const live = try config.compile(7);
+    var full = try fixtureConfig();
+    for (0..routes.max_protected_suffixes) |i| {
+        var buf: [64]u8 = undefined;
+        try full.addProtectedSuffix(dnsName(try std.fmt.bufPrint(&buf, "s{d}.example.net.", .{i})));
+    }
+    try testing.expectError(error.TooManyProtectedNamespaces, full.compileWithPrevious(8, &live));
+    try testing.expectError(error.TooManyProtectedNamespaces, full.copyProtectedFrom(&live));
+    const untouched = try full.compile(8);
+    try expectReverse(&untouched, "home", "8.8.4.1", .noerror, "P", endpoint("198.51.100.10"));
+
+    var invalid = try fixtureConfig();
+    try invalid.addTrustedPrefix("iot", prefix("192.168.10.0/24"), null);
+    try testing.expectError(error.AmbiguousTrustedPrefix, invalid.compileWithPrevious(8, &live));
+    try testing.expectEqual(@as(u64, 7), live.generation);
+    try expectDecision(&live, ingressForView("home"), .a, "x.lab.example.net.", .noerror, "home", endpoint("192.168.10.1"));
+    try expectReverse(&live, "home", "8.8.4.1", .noerror, "home", endpoint("192.168.10.1"));
+}
+
 fn loopTargetConfig(
     listener_text: []const u8,
     listener_port: u16,
@@ -666,6 +853,50 @@ test "N04 failover requires explicit same-view route authorization" {
     const no_failover = routes.handleUpstreamOutcome(denied_failover, .timeout);
     try testing.expect(no_failover.failover_endpoint == null);
     try testing.expect(!no_failover.public_fallback_allowed);
+}
+
+fn attemptConfig(backup_name: []const u8, backup: routes.Endpoint, backup_first: bool) !routes.Config {
+    var config = routes.Config.init();
+    try config.addView("home");
+    try config.addTrustedPrefix("home", prefix("192.168.10.0/24"), null);
+    if (backup_first) try config.addDestination(backup_name, backup, false);
+    try config.addDestination("primary", endpoint("192.168.10.1"), false);
+    if (!backup_first) try config.addDestination(backup_name, backup, false);
+    try config.allowDestination("home", "primary");
+    try config.allowDestination("home", backup_name);
+    try config.addNativeRouteWithFailover("home", "primary", prefix("8.8.4.0/24"), dnsName("lab.example.net."), true, backup_name);
+    return config;
+}
+
+test "N04 F05 recheck binds the attempted primary or backup by name and endpoint across swaps" {
+    const backup = endpoint("192.168.10.2#5354");
+    const config = try attemptConfig("backup", backup, false);
+    const original = try config.compile(1);
+    var reordered = try attemptConfig("backup", backup, true);
+    const unchanged = try reordered.compileWithPrevious(2, &original);
+    try reordered.revokeDestination("home", "backup");
+    const revoked = try reordered.compileWithPrevious(3, &unchanged);
+    const renamed_config = try attemptConfig("replacement", backup, false);
+    const renamed = try renamed_config.compileWithPrevious(4, &original);
+    const moved_config = try attemptConfig("backup", endpoint("192.168.10.2#5355"), false);
+    const moved = try moved_config.compileWithPrevious(5, &original);
+    const home = ingressForView("home");
+    for ([_]routes.Question{
+        .{ .name = "host.lab.example.net." },
+        .{ .name = "1.4.8.8.in-addr.arpa.", .qtype = .ptr },
+    }) |question| {
+        const planned = original.decide(home, question);
+        try testing.expectEqualStrings("backup", planned.failover_name.?.slice());
+        try testing.expect(unchanged.recheckAttempt(home, question, planned, backup).valid);
+        try testing.expect(!original.recheckAttempt(home, question, planned, endpoint("192.168.10.99")).valid);
+        for ([_]*const routes.RouteTable{ &revoked, &renamed, &moved }) |table| {
+            try testing.expect(!table.recheckAttempt(home, question, planned, backup).valid);
+            try testing.expect(table.recheckAttempt(home, question, planned, planned.destination.?.endpoint).valid);
+        }
+        const without_backup = revoked.decide(home, question);
+        try testing.expect(without_backup.failover_name == null);
+        try testing.expect(!unchanged.recheckAttempt(home, question, without_backup, backup).valid);
+    }
 }
 
 test "N05 route replacement and visibility revocation invalidate pending decisions" {

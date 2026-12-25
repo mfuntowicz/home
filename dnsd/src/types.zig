@@ -3,6 +3,7 @@ const std = @import("std");
 /// Wire-format limits from the DNS contract. These are shared so the wire,
 /// routing, cache and snapshot modules all enforce the same bounds.
 pub const max_wire_name: usize = 255;
+pub const max_text_name: usize = max_wire_name - 1; // includes the trailing dot
 pub const max_label: usize = 63;
 pub const max_labels: usize = 127;
 pub const max_compression_pointers: usize = 128;
@@ -162,20 +163,18 @@ pub const BoundedDomain = struct {
         if (body[body.len - 1] == '.') body = body[0 .. body.len - 1];
         if (body.len == 0) return error.EmptyName;
         if (body[0] == '.') return error.LeadingDot;
+        if (body.len >= max_text_name) return error.NameTooLong;
 
+        var result = BoundedDomain{};
         var label_len: usize = 0;
         var label_count: usize = 1;
-        var out_len: usize = 0;
-        var i: usize = 0;
-        while (i < body.len) : (i += 1) {
-            const raw = body[i];
+        for (body, 0..) |raw, i| {
             if (raw == '.') {
                 if (label_len == 0) return error.EmptyLabel;
                 label_len = 0;
                 label_count += 1;
                 if (label_count > max_labels) return error.TooManyLabels;
-                if (out_len >= max_wire_name - 1) return error.NameTooLong;
-                out_len += 1;
+                result.buf[i] = '.';
                 continue;
             }
             const c = std.ascii.toLower(raw);
@@ -185,26 +184,11 @@ pub const BoundedDomain = struct {
             if (!valid) return error.InvalidCharacter;
             label_len += 1;
             if (label_len > max_label) return error.LabelTooLong;
-            if (out_len >= max_wire_name - 1) return error.NameTooLong;
-            out_len += 1;
+            result.buf[i] = c;
         }
         if (label_len == 0) return error.EmptyLabel;
-        if (out_len + 1 > max_wire_name) return error.NameTooLong;
-
-        var result = BoundedDomain{};
-        // Re-scan to emit lowercase bytes and separators deterministically.
-        var out: usize = 0;
-        for (body) |raw| {
-            if (raw == '.') {
-                result.buf[out] = '.';
-            } else {
-                result.buf[out] = std.ascii.toLower(raw);
-            }
-            out += 1;
-        }
-        result.buf[out] = '.';
-        out += 1;
-        result.len = @intCast(out);
+        result.buf[body.len] = '.';
+        result.len = @intCast(body.len + 1);
         return result;
     }
 

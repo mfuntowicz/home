@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const types = @import("types");
 const wire = @import("wire");
 
 fn expectDecodeError(expected: anyerror, bytes: []const u8) !void {
@@ -294,6 +295,7 @@ test "W01 EDNS payload limits flags version ext-rcode and options round-trip" {
     try testing.expect(edns.doBit());
     try testing.expectEqual(@as(usize, 16), edns.options.len);
     try testing.expectEqualSlices(u8, oracle[oracle.len - 16 ..], edns.options);
+    try testing.expect(edns.optionsValid());
     try testing.expectEqual(@as(u16, 1232), wire.udpPayloadBudget(edns));
     try testing.expectEqual(@as(u16, 512), wire.udpPayloadBudget(null));
     try testing.expectEqual(@as(u16, 512), wire.udpPayloadBudget(wire.Edns{ .udp_payload_size = 128 }));
@@ -310,6 +312,203 @@ test "W01 compressed CNAME emits independently specified pointers" {
     defer msg.deinit(testing.allocator);
     try testing.expectEqualStrings("example.com.", msg.answers[0].name.asSlice());
     try testing.expectEqualStrings("www.example.com.", msg.answers[0].data.cname.asSlice());
+}
+
+// Keep serial and timers distinct, including a high-bit serial which is not a TTL.
+const soa_timers = "\x80\x00\x00\x01\x00\x00\x0e\x10\x00\x00\x02\x58\x00\x01\x51\x80\x00\x00\x00\x3c";
+
+test "W01 relocates NS MX and both SOA names across sections without rewriting opaque data" {
+    // Independent wire layouts: repeated owners and the first NS target are
+    // initially literal. Compressing them moves ns.x. from 32 to 31 and
+    // a.b.ns.x. from 83 to 78. Every subsequent name must use the new offsets.
+    const header = "\x12\x34\x81\x80\x00\x01\x00\x03\x00\x01\x00\x02" ++
+        "\x01x\x00\x00\x0f\x00\x01";
+    const original = header ++
+        "\x01x\x00\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x06\x02ns\x01x\x00" ++
+        "\x01x\x00\x00\x02\x00\x01\x00\x00\x00\x3d\x00\x02\xc0\x20" ++
+        "\x01x\x00\x00\x0f\x00\x01\x00\x00\x00\x3e\x00\x04\x12\x34\xc0\x20" ++
+        "\x01x\x00\x00\x06\x00\x01\x00\x00\x00\x78\x00\x1e\x01a\x01b\xc0\x20\x01r\xc0\x53" ++ soa_timers ++
+        "\x01x\x00\xff\x00\x00\x01\x00\x00\x00\x01\x00\x02\xc0\x0c" ++
+        "\x01x\x00\x00\x0f\x00\x01\x00\x00\x00\x02\x00\x04\x00\x02\xc0\x20";
+    const expected = header ++
+        "\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x05\x02ns\xc0\x0c" ++
+        "\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3d\x00\x02\xc0\x1f" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3e\x00\x04\x12\x34\xc0\x1f" ++
+        "\xc0\x0c\x00\x06\x00\x01\x00\x00\x00\x78\x00\x1e\x01a\x01b\xc0\x1f\x01r\xc0\x4e" ++ soa_timers ++
+        "\xc0\x0c\xff\x00\x00\x01\x00\x00\x00\x01\x00\x02\xc0\x0c" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x02\x00\x04\x00\x02\xc0\x1f";
+
+    var msg = try wire.decodeMessage(testing.allocator, original);
+    defer msg.deinit(testing.allocator);
+    try testing.expectEqualStrings("ns.x.", msg.answers[1].data.ns.asSlice());
+    try testing.expectEqual(@as(u16, 0x1234), msg.answers[2].data.mx.preference);
+    try testing.expectEqualStrings("ns.x.", msg.answers[2].data.mx.exchange.asSlice());
+    const soa = try msg.authorities[0].soa();
+    try testing.expectEqualStrings("a.b.ns.x.", soa.mname.asSlice());
+    try testing.expectEqualStrings("r.a.b.ns.x.", soa.rname.asSlice());
+    try testing.expectEqual(@as(u32, 0x80000001), soa.serial);
+    try testing.expectEqual(@as(u32, 3600), soa.refresh);
+    try testing.expectEqual(@as(u32, 600), soa.retry);
+    try testing.expectEqual(@as(u32, 86400), soa.expire);
+    try testing.expectEqual(@as(u32, 60), soa.minimum);
+    try testing.expectEqualSlices(u8, "\xc0\x0c", msg.additionals[0].data.unknown);
+
+    var out: [512]u8 = undefined;
+    const len = try wire.encodeMessageInto(&msg, &out);
+    try testing.expectEqualSlices(u8, expected, out[0..len]);
+    var frame: [514]u8 = undefined;
+    const framed = try wire.writeTcpFrame(out[0..len], &frame);
+    try testing.expectEqualSlices(u8, "\x00\x8a" ++ expected, frame[0..framed]);
+
+    // A parseable mutation of the shared target must change the oracle.
+    var changed = original.*;
+    changed[33] = 'm';
+    var other = try wire.decodeMessage(testing.allocator, &changed);
+    defer other.deinit(testing.allocator);
+    const mutated_len = try wire.encodeMessageInto(&other, &out);
+    try testing.expect(!std.mem.eql(u8, expected, out[0..mutated_len]));
+    try testing.expectEqualStrings("r.a.b.ms.x.", (try other.authorities[0].soa()).rname.asSlice());
+    try expectDecodeError(error.TrailingBytes, original ++ "\x00");
+}
+
+test "W01 SOA accepts a compressed RNAME after a literal multi-label MNAME and checks terminal zone" {
+    var buf: [128]u8 = undefined;
+    const len = makeOneAnswerMessage(&buf, wire.type_soa, "\x02ns\x01z\x00\x04host\xc0\x1f" ++ soa_timers, null);
+    var msg = try wire.decodeMessage(testing.allocator, buf[0..len]);
+    defer msg.deinit(testing.allocator);
+    var rr = msg.answers[0];
+    const soa = try rr.soa();
+    try testing.expectEqualStrings("ns.z.", soa.mname.asSlice());
+    try testing.expectEqualStrings("host.z.", soa.rname.asSlice());
+    const child = try wire.Name.parse("a.zone.test.");
+    const neighbor = try wire.Name.parse("evilzone.test.");
+    try testing.expect(rr.isSoaFor(&child, wire.class_in)); // root
+    rr.name = try wire.Name.parse("zone.test.");
+    try testing.expect(rr.isSoaFor(&child, wire.class_in));
+    try testing.expect(rr.isSoaFor(&rr.name, wire.class_in));
+    try testing.expect(!rr.isSoaFor(&neighbor, wire.class_in));
+    try testing.expect(!rr.isSoaFor(&child, wire.class_ch));
+
+    // The encoder must not copy a pointer even when compression is disabled.
+    const expanded = try wire.encodeMessageIntoOptions(&msg, &buf, .{ .compress = false });
+    try testing.expectEqualSlices(u8, "\x00\x22\x02ns\x01z\x00\x04host\x01z\x00" ++ soa_timers, buf[26..expanded]);
+}
+
+test "W01 legacy mail names expand while DNAME and DNSSEC stay literal" {
+    var buf: [128]u8 = undefined;
+    var out: [128]u8 = undefined;
+    for ([_]u16{ 3, 4, 7, 8, 9, 14 }) |rtype| {
+        const pair = rtype == 14;
+        const len = makeOneAnswerMessage(&buf, rtype, if (pair) "\xc0\x0c\xc0\x0c" else "\xc0\x0c", null);
+        var msg = try wire.decodeMessage(testing.allocator, buf[0..len]);
+        defer msg.deinit(testing.allocator);
+        const written = try wire.encodeMessageIntoOptions(&msg, &out, .{ .compress = false });
+        const expected = makeOneAnswerMessage(&buf, rtype, if (pair) "\x00\x00" else "\x00", null);
+        try testing.expectEqualSlices(u8, buf[0..expected], out[0..written]);
+    }
+
+    const signed = "\x00\x01\x08\x01\x00\x00\x00\x3c\x00\x00\x00\x04\x00\x00\x00\x02\x00\x01";
+    for ([_]struct { rtype: u16, raw: []const u8 }{
+        .{ .rtype = 39, .raw = "\x01x\x00" },
+        .{ .rtype = 46, .raw = signed ++ "\x01x\x00\xc0\x0c" },
+        .{ .rtype = 47, .raw = "\x01x\x00\x00\x01\x40" },
+    }) |case| {
+        const len = makeOneAnswerMessage(&buf, case.rtype, case.raw, null);
+        var msg = try roundTripOracle(buf[0..len], true);
+        defer msg.deinit(testing.allocator);
+    }
+}
+
+test "W01 EDNS version negotiation produces local BADVERS with the original question and no options" {
+    const question = "\x01X\x00\x00\x01\x00\x01";
+    var request = ("\x12\x34\x01\x30\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++
+        "\x00\x00\x29\x04\xd0\x00\x00\x80\x01\x00\x0c\x00\x0a\x00\x08abcdefgh").*;
+    const expected = "\x12\x34\x81\x90\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++
+        "\x00\x00\x29\x04\xd0\x01\x00\x80\x00\x00\x00";
+    for ([_]u8{ 0, 1, 255 }) |version| {
+        request[25] = version;
+        var query = try wire.decodeQuery(testing.allocator, &request);
+        defer query.deinit(testing.allocator);
+        try testing.expectEqual(version == 0, query.supportsEdnsVersion());
+        if (version == 0) {
+            try testing.expect(query.badversResponse(1232) == null);
+            continue;
+        }
+        const response = query.badversResponse(1232).?;
+        try testing.expectEqual(wire.FullRcode.badvers, response.fullRcode());
+        const udp = try wire.encodeUdpResponse(testing.allocator, &response, 512);
+        defer testing.allocator.free(udp.bytes);
+        try testing.expectEqualSlices(u8, expected, udp.bytes);
+        query.header.setQr(true);
+        try testing.expect(query.badversResponse(1232) == null);
+    }
+}
+
+test "W01 full RCODE survives OPT stripping and truncation without classifying extended errors as answers" {
+    const negative = "\x00\x00\x06\x00\x01\x00\x00\x00\x78\x00\x16\x00\x00" ++ soa_timers;
+    var bytes = ("\x00\x11\x81\x80\x00\x01\x00\x00\x00\x01\x00\x01" ++
+        "\x01x\x00\x00\x01\x00\x01" ++ negative ++ "\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00").*;
+    for ([_]u12{ 0, 3, 16, 19, 23, 4095 }) |code| {
+        bytes[3] = 0x80 | @as(u8, @intCast(code & 15));
+        bytes[bytes.len - 6] = @intCast(code >> 4);
+        var msg = try wire.decodeMessage(testing.allocator, &bytes);
+        defer msg.deinit(testing.allocator);
+        const status = msg.fullRcode();
+        try testing.expectEqual(code, status.toU12());
+        try testing.expectEqual(code == 0 or code == 3, status.isAnswerStatus());
+        try testing.expectEqual(if (code < 16) status else .servfail, status.forClient(false));
+        try testing.expectEqual(if (code == 23) wire.FullRcode.servfail else status, status.forClient(true));
+
+        const tc = try wire.encodeUdpResponse(testing.allocator, &msg, 30);
+        defer testing.allocator.free(tc.bytes);
+        try testing.expect(tc.truncated);
+        try testing.expectEqual(bytes[3], tc.bytes[3]);
+        try testing.expectEqual(bytes[bytes.len - 6], tc.bytes[24]);
+        try msg.setFullRcode(.nxdomain);
+        try testing.expectEqual(@as(u8, 0), msg.edns.?.ext_rcode);
+        try msg.setFullRcode(status);
+        try testing.expectEqual(code, msg.fullRcode().toU12());
+        msg.edns = null;
+        if (code > 15) try testing.expectError(error.InvalidEdns, msg.setFullRcode(status));
+        try msg.setFullRcode(status.forClient(false));
+        try testing.expectEqual(status.forClient(false), msg.fullRcode());
+    }
+}
+
+test "W01 ordinary high-bit TTL is zero without altering OPT; age applies after negative TTL selection" {
+    var buf: [128]u8 = undefined;
+    const len = makeOneAnswerMessage(&buf, wire.type_a, "\xc0\x00\x02\x01", null);
+    writeU32At(&buf, 22, 0x80000001);
+    writeU16At(&buf, 10, 1);
+    const opt = "\x00\x00\x29\x04\xd0\x80\xff\x80\x01\x00\x00";
+    @memcpy(buf[len..][0..opt.len], opt);
+    var msg = try wire.decodeMessage(testing.allocator, buf[0 .. len + opt.len]);
+    defer msg.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), msg.answers[0].ttl);
+    var out: [128]u8 = undefined;
+    const n = try wire.encodeMessageInto(&msg, &out);
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x00", out[22..26]);
+    try testing.expectEqualSlices(u8, opt, out[len..n]);
+    try testing.expectEqual(@as(u32, 0x7fffffff), wire.effectiveTtl(0x7fffffff));
+    try testing.expectEqual(@as(u32, 0), wire.negativeTtl(0x80000001, 60));
+    for ([_]u32{ 60, 120 }) |ttl| {
+        const minimum = 180 - ttl;
+        const effective = wire.negativeTtl(ttl, minimum);
+        try testing.expectEqual(@as(u32, 60), effective);
+        try testing.expectEqual(@as(u32, 5), wire.remainingTtl(effective, 55));
+        try testing.expectEqual(@as(u32, 1), wire.remainingTtl(effective, 59));
+        try testing.expectEqual(@as(u32, 0), wire.remainingTtl(effective, 60));
+        try testing.expectEqual(@as(u32, 0), wire.remainingTtl(effective, std.math.maxInt(u64)));
+    }
+    // Uncompressed SOA still supports existing raw producers and consumers.
+    const raw = "\x00\x00" ++ soa_timers;
+    const soa_len = makeOneAnswerMessage(&buf, wire.type_soa, raw, null);
+    writeU32At(&buf, 22, 120);
+    var cold = try roundTripOracle(buf[0..soa_len], true);
+    defer cold.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 120), cold.answers[0].ttl);
+    try testing.expectEqualSlices(u8, raw, cold.answers[0].data.unknown);
+    try testing.expectEqual(@as(u32, 60), (try cold.answers[0].soa()).minimum);
 }
 
 test "W01 root 63-octet label 127 labels and 255-octet wire boundaries" {
@@ -334,6 +533,13 @@ test "W01 root 63-octet label 127 labels and 255-octet wire boundaries" {
     const max_name = try wire.Name.parse(max_text[0..]);
     try testing.expectEqual(@as(usize, 255), try max_name.wireLen());
     try testing.expectError(error.NameTooLong, wire.Name.parse(too_long_text[0..]));
+    for ([_]usize{ 0, 1 }) |trim| {
+        const canonical = try types.BoundedDomain.initCanonical(max_text[0 .. max_text.len - trim]);
+        try testing.expectEqualStrings(max_name.asSlice(), canonical.slice());
+        try testing.expectError(error.NameTooLong, types.BoundedDomain.initCanonical(too_long_text[0 .. too_long_text.len - trim]));
+    }
+    try testing.expectError(error.LabelTooLong, types.BoundedDomain.initCanonical(a64 ++ ".example."));
+    try testing.expectError(error.EmptyName, types.BoundedDomain.initCanonical("."));
 
     const allocator = testing.allocator;
     const question = wire.Question{
@@ -432,6 +638,63 @@ test "W02 rejects truncated and trailing bytes in CNAME and PTR names" {
 
     len = makeOneAnswerMessage(&buf, wire.type_ptr, &[_]u8{ 3, 'a', 'b' }, null);
     try expectDecodeError(error.TruncatedName, buf[0..len]);
+}
+
+test "W02 rejects malformed NS MX SOA and names crossing RDLENGTH" {
+    var buf: [128]u8 = undefined;
+    // makeOneAnswerMessage places the first RDATA byte at offset 28.
+    for ([_]struct { rtype: u16, raw: []const u8, expected: anyerror, length: ?u16 = null }{
+        .{ .rtype = 2, .raw = "", .expected = error.InvalidRdataLength },
+        .{ .rtype = 2, .raw = "\xc0", .expected = error.TruncatedName },
+        .{ .rtype = 2, .raw = "\xc0\xff", .expected = error.InvalidCompressionPointer },
+        .{ .rtype = 2, .raw = "\xc0\x1e\x00", .expected = error.CompressionCycle },
+        .{ .rtype = 2, .raw = "\x01x\xc0\x1c", .expected = error.CompressionCycle },
+        .{ .rtype = 2, .raw = "\x00\x00", .expected = error.InvalidRdataLength },
+        .{ .rtype = 15, .raw = "\x01", .expected = error.InvalidRdataLength },
+        .{ .rtype = 15, .raw = "\x00\x01", .expected = error.InvalidRdataLength },
+        .{ .rtype = 15, .raw = "\x00\x01\xc0\x0c", .length = 3, .expected = error.TruncatedName },
+        .{ .rtype = 15, .raw = "\x00\x01\x00\x00", .expected = error.InvalidRdataLength },
+        .{ .rtype = 6, .raw = "\x02xy\x00\x00" ++ soa_timers, .length = 2, .expected = error.TruncatedName },
+        .{ .rtype = 6, .raw = "\x00\xc0\x0c" ++ soa_timers, .length = 2, .expected = error.TruncatedName },
+        .{ .rtype = 6, .raw = "\x00\xc0\x1d" ++ soa_timers, .expected = error.CompressionCycle },
+        .{ .rtype = 6, .raw = "\x00\xc0\x1f" ++ soa_timers, .expected = error.CompressionCycle },
+        .{ .rtype = 6, .raw = "\x00\x00" ++ soa_timers[0..19], .expected = error.InvalidRdataLength },
+        .{ .rtype = 6, .raw = "\x00\x00" ++ soa_timers ++ "\x00", .expected = error.InvalidRdataLength },
+        .{ .rtype = 6, .raw = "\x00\x00" ++ soa_timers, .length = 23, .expected = error.TruncatedMessage },
+        .{ .rtype = 14, .raw = "\x00", .expected = error.TruncatedName },
+        .{ .rtype = 33, .raw = "\x00\x00\x00\x00\x00\x35\xc0\x0c", .expected = error.CompressionNotAllowed },
+        .{ .rtype = 39, .raw = "\x01x\xc0\x0c", .expected = error.CompressionNotAllowed },
+        .{ .rtype = 46, .raw = soa_timers[0..18] ++ "\xc0\x0c\xff", .expected = error.CompressionNotAllowed },
+        .{ .rtype = 47, .raw = "\xc0\x0c\x00\x01\x40", .expected = error.CompressionNotAllowed },
+        .{ .rtype = 65, .raw = "\x00\x01\xc0\x0c", .expected = error.CompressionNotAllowed },
+    }) |case| {
+        const len = makeOneAnswerMessage(&buf, case.rtype, case.raw, case.length);
+        try expectDecodeError(case.expected, buf[0..len]);
+    }
+
+    // Standalone opaque SOA data has no packet to resolve pointers against.
+    const answers = [_]wire.Record{.{
+        .name = wire.Name.initRoot(),
+        .rtype = wire.type_soa,
+        .data = .{ .unknown = "\x00\xc0\x0c" ++ soa_timers },
+    }};
+    try testing.expectError(error.InvalidRdataLength, wire.encodeMessageInto(&.{ .answers = &answers }, &buf));
+}
+
+test "W02 response question matching checks QR opcode canonical name type and class before dispatch" {
+    var response = "\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x01X\x00\x00\x01\x00\x01".*;
+    try testing.expectError(error.NotAQuery, wire.queryQuestion(&response));
+    const query = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01";
+    const expected = try wire.queryQuestion(query);
+    try testing.expectEqualStrings("x.", expected.name.asSlice());
+    try testing.expectError(error.TruncatedMessage, wire.queryQuestion(query[0..18]));
+    try testing.expect(wire.matchesResponseQuestion(&response, &expected));
+    try testing.expect(!wire.matchesResponseQuestion(response[0..18], &expected));
+    for ([_]usize{ 2, 2, 5, 13, 16, 18 }, [_]u8{ 0x80, 8, 1, 1, 1, 2 }) |index, mask| {
+        response[index] ^= mask;
+        try testing.expect(!wire.matchesResponseQuestion(&response, &expected));
+        response[index] ^= mask;
+    }
 }
 
 test "W02 rejects out-of-bounds header self forward and RDATA compression pointers" {
@@ -617,6 +880,14 @@ test "W02 rejects misplaced non-root duplicate and malformed OPT records" {
     }
     try expectDecodeError(error.DuplicateOpt, buf[0..pos]);
 
+    // Caller-constructed options must also be rejected before sanitization,
+    // including an otherwise valid TLV sequence longer than RDLENGTH allows.
+    const oversized: [65536]u8 = @splat(0);
+    for ([_][]const u8{ "\x00\x0a\x00", "\x00\x0a\x00\x02x", &oversized }) |raw| {
+        const opt = wire.Edns{ .options = raw };
+        try testing.expect(!opt.optionsValid());
+    }
+
     // Option value length overruns its RDATA.
     makeHeader(&buf, 1, 0x8000, 0, 0, 0, 1);
     pos = 12;
@@ -636,6 +907,10 @@ test "W02 rejects misplaced non-root duplicate and malformed OPT records" {
     buf[pos + 3] = 1;
     pos += 4;
     try expectDecodeError(error.InvalidEdns, buf[0..pos]);
+    writeU16At(&buf, pos - 6, 3);
+    try expectDecodeError(error.InvalidEdns, buf[0 .. pos - 1]);
+    writeU16At(&buf, pos - 6, 5);
+    try expectDecodeError(error.TruncatedMessage, buf[0..pos]);
 }
 
 test "W02 deterministic truncation mutation and random fuzz regression corpus has no leaks" {

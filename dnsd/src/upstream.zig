@@ -84,6 +84,10 @@ pub const Error = error{
     UpstreamTimeout,
     UpstreamUnreachable,
     TransportFailure,
+    ConnectionReset,
+    AmbiguousWrite,
+    EntropyUnavailable,
+    UncacheableResponse,
     TlsTrustFailed,
     TlsHostnameMismatch,
     TlsHandshakeFailed,
@@ -114,17 +118,12 @@ pub const TransportError = error{
     TransportFailure,
 };
 
-const stream_exchange_attempts: usize = 2;
-
-/// A fresh connection may still be needed after an upstream closes an idle
-/// TLS/HTTP connection. Retry only errors that can represent a closed or
-/// stale stream; trust, hostname, deadline, cancellation and malformed
-/// responses remain terminal.
+/// Only the owner of the retry budget may open a new stream. Never retry
+/// an ambiguous submission, a TLS verification failure or a protocol error.
 pub fn isRetryableStreamFailure(err: TransportError) bool {
     return switch (err) {
         error.ConnectionReset,
         error.TransportFailure,
-        error.TlsHandshakeFailed,
         error.Unreachable,
         => true,
         else => false,
@@ -137,6 +136,35 @@ pub fn isCancelled(flag: ?*const CancelFlag) bool {
     if (flag) |value| return value.load(.acquire);
     return false;
 }
+
+/// One per live job. The worker alone closes the stream, after removing it
+/// under the same lock used by cancel. Shutdown wakes a blocked TLS read or
+/// write without allowing a late cancellation to touch a recycled descriptor.
+pub const StreamInterrupt = struct {
+    mutex: std.Io.Mutex = .init,
+    stream: ?std.Io.net.Stream = null,
+
+    pub fn cancel(self: *StreamInterrupt, io: std.Io, flag: *CancelFlag) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        flag.store(true, .release);
+        if (self.stream) |stream| stream.shutdown(io, .both) catch {};
+    }
+
+    fn attach(self: *StreamInterrupt, io: std.Io, stream: std.Io.net.Stream, flag: ?*const CancelFlag) TransportError!void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (isCancelled(flag)) return error.Cancelled;
+        std.debug.assert(self.stream == null);
+        self.stream = stream;
+    }
+
+    fn detach(self: *StreamInterrupt, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.stream = null;
+    }
+};
 
 pub const FailureClass = enum {
     temporary,
@@ -158,6 +186,9 @@ pub fn classifyFailure(err: Error) FailureClass {
         error.UpstreamTimeout,
         error.UpstreamUnreachable,
         error.TransportFailure,
+        error.ConnectionReset,
+        error.AmbiguousWrite,
+        error.EntropyUnavailable,
         => .temporary,
         error.TlsTrustFailed,
         error.TlsHostnameMismatch,
@@ -173,6 +204,7 @@ pub fn classifyFailure(err: Error) FailureClass {
         error.TruncatedTcpResponse,
         error.UdpTruncated,
         error.ResponseTooLarge,
+        error.UncacheableResponse,
         => .response_integrity,
         error.InvalidQuery,
         error.InvalidEndpoint,
@@ -202,16 +234,8 @@ pub fn isRetryableFailure(err: Error) bool {
         error.UpstreamTimeout,
         error.UpstreamUnreachable,
         error.TransportFailure,
-        error.TlsHandshakeFailed,
-        error.MalformedResponse,
-        error.NotAResponse,
+        error.ConnectionReset,
         error.WrongTransactionId,
-        error.WrongQuestion,
-        error.WrongPeer,
-        error.WrongFamily,
-        error.StaleResponse,
-        error.TruncatedTcpResponse,
-        error.ResponseTooLarge,
         => true,
         else => false,
     };
@@ -332,6 +356,7 @@ pub const Query = struct {
     qtype: u16 = wire.type_a,
     qclass: u16 = wire.class_in,
     rd: bool = true,
+    cd: bool = false,
     edns: ?wire.Edns = null,
 };
 
@@ -358,6 +383,17 @@ pub const Entropy = struct {
     ctx: ?*anyopaque = null,
     next_txid: *const fn (ctx: ?*anyopaque) u16,
     next_source_port: *const fn (ctx: ?*anyopaque) u16,
+    /// Deterministic callbacks need no error channel. OS-backed callbacks
+    /// publish failures here; Resolver checks after each draw, before egress.
+    failure: ?*const ?std.Io.RandomSecureError = null,
+
+    fn check(self: *const Entropy) Error!void {
+        const failure = self.failure orelse return;
+        if (failure.*) |err| return switch (err) {
+            error.Canceled => error.Cancelled,
+            error.EntropyUnavailable => error.EntropyUnavailable,
+        };
+    }
 
     pub fn txid(self: *const Entropy) u16 {
         return self.next_txid(self.ctx);
@@ -368,12 +404,18 @@ pub const Entropy = struct {
     }
 };
 
+/// Available on success AND failure. A partial write or one whose completion
+/// is unknown consumes a physical attempt and must never be blindly replayed.
+pub const Submission = enum { unsent, ambiguous, submitted };
+
 pub const ResponseInfo = struct {
     from: types.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
     port: u16 = 0,
-    /// Optional monotonic timestamp supplied by a deterministic transport.
-    /// Production transports leave this null; the exchange engine then uses
-    /// the configured Clock for freshness checks.
+    source_port: u16 = 0,
+    submission: Submission = .unsent,
+    /// DNS bytes are unaged. Subtract once when deriving response/cache TTLs.
+    http_age_sec: u32 = 0,
+    /// Absolute boot-clock time, or null for a transport using Resolver's clock.
     received_at_ms: ?u64 = null,
     truncated_by_buffer: bool = false,
 };
@@ -387,10 +429,17 @@ pub const ExchangeRequest = struct {
     payload: []const u8,
     txid: u16,
     source_port: u16,
+    /// Absolute boot-clock timestamps. Queueing, connect, handshake and body
+    /// transfer share the same deadline; timeout_ms cannot renew the budget.
     started_at_ms: u64,
     deadline_ms: u64,
     timeout_ms: u64,
     cancel: ?*const CancelFlag = null,
+    interrupt: ?*StreamInterrupt = null,
+
+    pub fn attemptDeadlineMs(self: *const ExchangeRequest) u64 {
+        return @min(self.deadline_ms, self.started_at_ms +| self.timeout_ms);
+    }
 };
 
 pub const Transport = struct {
@@ -416,6 +465,7 @@ pub const ResolveRequest = struct {
     protected_local: bool = false,
     timeout_ms: u64 = default_timeout_ms,
     cancel: ?*const CancelFlag = null,
+    interrupt: ?*StreamInterrupt = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -434,20 +484,34 @@ pub const ResponseClass = enum {
 pub const ValidatedResponse = struct {
     /// Points into the caller-provided output buffer. For TCP/TLS/DoQ this is the
     /// DNS payload with the 2-byte length prefix removed.
+    /// TTLs have not yet been reduced by http_age_sec.
     wire: []const u8,
     view: types.ViewId = types.view_unknown,
     endpoint_id: types.EndpointId = types.endpoint_none,
     scope: EndpointScope = .lan_router,
     transport: types.Transport = .udp,
     from: types.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
+    port: u16 = 0,
+    source_port: u16 = 0,
+    submission: Submission = .unsent,
+    http_age_sec: u32 = 0,
+    received_at_ms: ?u64 = null,
+    /// Safe base-header projection for callers without EDNS support.
     rcode: types.ResponseCode = .noerror,
-    rcode_raw: u4 = 0,
+    rcode_raw: u12 = 0,
     answer_count: u16 = 0,
     authority_count: u16 = 0,
     additional_count: u16 = 0,
     edns_present: bool = false,
+    /// Scalar OPT metadata only; options are hop-specific and never borrowed
+    /// from the temporary decoded message.
+    edns: ?wire.Edns = null,
     attempts: u8 = 0,
     elapsed_ms: u64 = 0,
+
+    pub fn fullRcode(self: *const ValidatedResponse) wire.FullRcode {
+        return @fromBackingInt(self.rcode_raw);
+    }
 
     pub fn responseClass(self: *const ValidatedResponse) ResponseClass {
         return switch (self.rcode_raw) {
@@ -459,9 +523,9 @@ pub const ValidatedResponse = struct {
         };
     }
 
-    /// Re-encodes only the answer and authority sections. Additional records
-    /// and OPT/EDNS are dropped so callers can cache validated answers without
-    /// caching unrelated additional records.
+    /// Re-encode standalone cache material, dropping AD, additional records
+    /// and OPT. An extended error cannot be represented without that OPT.
+    /// Apply HTTP Age only here, after selecting the negative SOA lifetime.
     pub fn encodeCacheable(self: *const ValidatedResponse, allocator: std.mem.Allocator, out: []u8) Error!usize {
         if (out.len == 0) return error.OutputTooSmall;
         var decoded = wire.decodeMessage(allocator, self.wire) catch |err| switch (err) {
@@ -469,6 +533,23 @@ pub const ValidatedResponse = struct {
             else => return error.MalformedResponse,
         };
         defer decoded.deinit(allocator);
+        const code = decoded.fullRcode();
+        if (code.toU12() > 15 or !decoded.supportsEdnsVersion()) return error.UncacheableResponse;
+        decoded.header.setAd(false);
+        // decodeMessage owns these mutable records; the original wire is untouched.
+        var negative = code.isAnswerStatus();
+        for (@constCast(decoded.answers)) |*record| {
+            if (code == .noerror and decoded.question != null and
+                (record.rtype == decoded.question.?.qtype or decoded.question.?.qtype == 255)) negative = false;
+            record.ttl = wire.remainingTtl(record.ttl, self.http_age_sec);
+        }
+        for (@constCast(decoded.authorities)) |*record| {
+            if (negative and record.rtype == wire.type_soa) {
+                const soa = record.soa() catch return error.MalformedResponse;
+                record.ttl = wire.negativeTtl(record.ttl, soa.minimum);
+            }
+            record.ttl = wire.remainingTtl(record.ttl, self.http_age_sec);
+        }
 
         const cache_msg = wire.Message{
             .header = decoded.header,
@@ -486,11 +567,19 @@ pub const ValidatedResponse = struct {
     }
 };
 
-const ExpectedQuestion = struct {
-    name: wire.Name,
-    qtype: u16,
-    qclass: u16,
-};
+/// Keep family as well as address and port in the transaction identity.
+/// IPv4-mapped aliases are normalized for policy, not for reply matching.
+pub fn validatePeer(expected: types.IpAddress, expected_port: u16, actual: types.IpAddress, actual_port: u16) Error!void {
+    if (expected.isV4() != actual.isV4()) return error.WrongFamily;
+    if (expected_port != actual_port or !expected.eql(actual)) return error.WrongPeer;
+}
+
+/// After selecting the correct socket and remote peer, discard non-matches
+/// without retiring the transaction. Full decoding is still required.
+pub fn matchesUdpResponse(message: []const u8, txid: u16, question: *const wire.Question) bool {
+    return message.len >= wire.header_len and std.mem.readInt(u16, message[0..2], .big) == txid and
+        wire.matchesResponseQuestion(message, question);
+}
 
 // ---------------------------------------------------------------------------
 // Configuration security validation
@@ -499,7 +588,7 @@ const ExpectedQuestion = struct {
 pub fn validateEndpoint(endpoint: *const EndpointConfig, exclusions: SelfExclusions) Error!void {
     if (endpoint.id == types.endpoint_none) return error.InvalidEndpoint;
     if (endpoint.bootstrap.port == 0) return error.InvalidEndpoint;
-    const address = endpoint.bootstrap.address orelse return error.MissingBootstrap;
+    const address = unmapped(endpoint.bootstrap.address orelse return error.MissingBootstrap);
     if (addressIsUnspecified(address) or addressIsMulticastOrBroadcast(address)) {
         return error.InvalidEndpoint;
     }
@@ -590,13 +679,6 @@ fn addressIsMulticastOrBroadcast(address: types.IpAddress) bool {
     };
 }
 
-fn addressIsV4(address: types.IpAddress) bool {
-    return switch (address) {
-        .v4 => true,
-        .v6 => false,
-    };
-}
-
 fn mappedV4(bytes: [16]u8) ?[4]u8 {
     var i: usize = 0;
     while (i < 10) : (i += 1) {
@@ -606,7 +688,17 @@ fn mappedV4(bytes: [16]u8) ?[4]u8 {
     return [4]u8{ bytes[12], bytes[13], bytes[14], bytes[15] };
 }
 
+fn unmapped(address: types.IpAddress) types.IpAddress {
+    if (address == .v6) {
+        if (mappedV4(address.v6)) |v4| return .{ .v4 = v4 };
+    }
+    return address;
+}
+
 fn isLanV4(bytes: [4]u8) bool {
+    // We have no interface prefix at this boundary. Do not send to possible
+    // directed broadcasts on ordinary LAN /24s or their covering prefixes.
+    if (bytes[3] == 255) return false;
     if (bytes[0] == 10) return true;
     if (bytes[0] == 172 and bytes[1] >= 16 and bytes[1] <= 31) return true;
     if (bytes[0] == 192 and bytes[1] == 168) return true;
@@ -616,11 +708,12 @@ fn isLanV4(bytes: [4]u8) bool {
     return false;
 }
 
-fn isLanAddress(address: types.IpAddress) bool {
-    return switch (address) {
+/// Shared plaintext-router policy, including loopback, link-local, private
+/// and shared address space. Mapped literals have their IPv4 address's scope.
+pub fn isLanAddress(address: types.IpAddress) bool {
+    return switch (unmapped(address)) {
         .v4 => |bytes| isLanV4(bytes),
         .v6 => |bytes| blk: {
-            if (mappedV4(bytes)) |v4| break :blk isLanV4(v4);
             if (bytes[0] == 0xfc or bytes[0] == 0xfd) break :blk true;
             if (bytes[0] == 0xfe and (bytes[1] & 0xc0) == 0x80) break :blk true;
             var i: usize = 0;
@@ -636,7 +729,6 @@ fn isLoopbackAddress(address: types.IpAddress) bool {
     return switch (address) {
         .v4 => |bytes| bytes[0] == 127,
         .v6 => |bytes| blk: {
-            if (mappedV4(bytes)) |v4| break :blk v4[0] == 127;
             var i: usize = 0;
             while (i < 15) : (i += 1) {
                 if (bytes[i] != 0) break :blk false;
@@ -649,15 +741,16 @@ fn isLoopbackAddress(address: types.IpAddress) bool {
 fn isSelfBootstrap(address: types.IpAddress, port: u16, exclusions: SelfExclusions) bool {
     for (exclusions.listeners) |listener| {
         if (listener.port != port) continue;
-        if (listener.address.eql(address)) return true;
-        if (addressIsUnspecified(listener.address) and isLoopbackAddress(address)) {
+        const bound = unmapped(listener.address);
+        if (bound.eql(address)) return true;
+        if (addressIsUnspecified(bound) and isLoopbackAddress(address)) {
             // An IPv6 wildcard may be dual-stack; an IPv4 wildcard only
             // aliases IPv4 loopback/local addresses.
-            if (!addressIsV4(listener.address) or addressIsV4(address)) return true;
+            if (!bound.isV4() or address.isV4()) return true;
         }
     }
     for (exclusions.local_addresses) |local| {
-        if (local.eql(address)) return true;
+        if (unmapped(local).eql(address)) return true;
     }
     return false;
 }
@@ -716,16 +809,23 @@ fn validTlsIdentity(identity: TlsIdentity) bool {
 
 fn buildQueryTemplate(query: *const Query, out: []u8, limits: *const Limits) Error!usize {
     if (out.len < wire.header_len) return error.OutputTooSmall;
+    if (query.qclass != wire.class_in) return error.InvalidQuery;
+    switch (query.qtype) {
+        0, wire.type_opt, 249...254, 65535 => return error.InvalidQuery,
+        else => {},
+    }
     const canonical = wire.Name.parse(query.name) catch return error.InvalidQuery;
     const original = wire.Name.parsePreserveCase(query.name) catch return error.InvalidQuery;
 
     if (query.edns) |edns| {
         if (edns.udp_payload_size > limits.max_udp_response_len) return error.QueryExceedsLimits;
         if (edns.options.len > limits.max_udp_query_len) return error.QueryTooLarge;
+        if (edns.version != 0 or edns.ext_rcode != 0 or !edns.optionsValid()) return error.InvalidQuery;
     }
 
     var flags: u16 = 0;
     if (query.rd) flags |= wire.flag_rd;
+    if (query.cd) flags |= wire.flag_cd;
     const msg = wire.Message{
         .header = .{
             .id = 0,
@@ -738,7 +838,11 @@ fn buildQueryTemplate(query: *const Query, out: []u8, limits: *const Limits) Err
             .qtype = query.qtype,
             .qclass = query.qclass,
         },
-        .edns = query.edns,
+        // Options, extended status and reserved flags are local to a hop.
+        .edns = if (query.edns) |opt| .{
+            .udp_payload_size = opt.udp_payload_size,
+            .flags = opt.flags & wire.edns_flag_do,
+        } else null,
     };
     const len = wire.encodeMessageInto(&msg, out) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -792,6 +896,10 @@ pub const Resolver = struct {
             return error.InvalidLimits;
         }
         if (out.len < wire.header_len) return error.OutputTooSmall;
+        const cancel = request.cancel;
+        if (isCancelled(cancel)) return error.Cancelled;
+        const start_ms = self.clock.now();
+        const deadline_ms = start_ms +| request.timeout_ms;
 
         if (request.failover.len > @as(usize, self.limits.max_failover_servers) or
             request.failover.len + 1 > @as(usize, self.limits.max_candidate_servers))
@@ -825,11 +933,6 @@ pub const Resolver = struct {
         frame[0..wire.tcp_length_prefix_len].* = wire.tcpLengthPrefix(@intCast(template_len));
         const expected_name = wire.Name.parse(request.query.name) catch return error.InvalidQuery;
 
-        const cancel = request.cancel;
-        if (isCancelled(cancel)) return error.Cancelled;
-        const start_ms = self.clock.now();
-        const deadline_ms = start_ms +| request.timeout_ms;
-
         var attempts: u8 = 0;
         var last_error: Error = error.DeadlineExceeded;
         var candidate_index: usize = 0;
@@ -843,7 +946,7 @@ pub const Resolver = struct {
             server_loop: while (true) {
                 const fallback_now = force_tcp;
                 force_tcp = false;
-                if (!fallback_now and attempts_on_server >= self.limits.max_attempts_per_server) {
+                if (attempts_on_server >= self.limits.max_attempts_per_server) {
                     break :server_loop;
                 }
                 if (attempts >= self.limits.max_total_attempts) {
@@ -852,7 +955,7 @@ pub const Resolver = struct {
                 if (isCancelled(cancel)) return error.Cancelled;
 
                 const now_ms = self.clock.now();
-                if (now_ms >= deadline_ms) return error.DeadlineExceeded;
+                if (now_ms < start_ms or now_ms >= deadline_ms) return error.DeadlineExceeded;
                 const remaining_ms = deadline_ms - now_ms;
                 const attempt_timeout_ms = @min(self.limits.attempt_timeout_ms, remaining_ms);
                 if (attempt_timeout_ms == 0) return error.DeadlineExceeded;
@@ -861,7 +964,9 @@ pub const Resolver = struct {
                 if (fallback_now and endpoint.transport != .udp) return error.InvalidTransport;
 
                 const txid = self.entropy.txid();
+                try self.entropy.check();
                 const source_port = self.entropy.sourcePort();
+                try self.entropy.check();
 
                 const payload = if (attempt_transport.isFramed()) framed: {
                     if (frame.len > self.limits.max_tcp_frame_len) return error.QueryTooLarge;
@@ -870,11 +975,7 @@ pub const Resolver = struct {
                 } else frame[wire.tcp_length_prefix_len..];
                 patchTransactionId(payload, attempt_transport, txid);
 
-                if (!fallback_now) {
-                    attempts_on_server += 1;
-                } else {
-                    tcp_fallback_used = true;
-                }
+                attempts_on_server += 1;
                 attempts += 1;
 
                 if (self.attemptOnce(
@@ -891,6 +992,7 @@ pub const Resolver = struct {
                     request.query.qtype,
                     request.query.qclass,
                     cancel,
+                    request.interrupt,
                     out,
                 )) |value| {
                     var response = value;
@@ -900,17 +1002,23 @@ pub const Resolver = struct {
                     response.transport = attempt_transport;
                     response.attempts = attempts;
                     const finished_ms = self.clock.now();
-                    response.elapsed_ms = if (finished_ms >= start_ms) finished_ms - start_ms else 0;
+                    if (isCancelled(cancel)) return error.Cancelled;
+                    if (finished_ms < now_ms or finished_ms >= deadline_ms) return error.DeadlineExceeded;
+                    if (finished_ms - now_ms >= attempt_timeout_ms) return error.UpstreamTimeout;
+                    response.elapsed_ms = finished_ms - start_ms;
                     return response;
                 } else |err| {
                     last_error = err;
                     if (err == error.Cancelled) return error.Cancelled;
-                    if (err == error.UnsupportedTransport) return err;
+                    if (err == error.UnsupportedTransport or err == error.AmbiguousWrite or
+                        err == error.DeadlineExceeded) return err;
                     if (err == error.UdpTruncated) {
                         if (endpoint.transport != .udp or attempt_transport != .udp or tcp_fallback_used) {
                             return error.MalformedResponse;
                         }
-                        if (attempts >= self.limits.max_total_attempts) {
+                        if (attempts >= self.limits.max_total_attempts or
+                            attempts_on_server >= self.limits.max_attempts_per_server)
+                        {
                             return error.AttemptBudgetExhausted;
                         }
                         tcp_fallback_used = true;
@@ -920,7 +1028,7 @@ pub const Resolver = struct {
                     if (err == error.TlsTrustFailed or err == error.TlsHostnameMismatch) {
                         break :server_loop;
                     }
-                    if (!isRetryableFailure(err)) break :server_loop;
+                    if (!isRetryableFailure(err)) return err;
                     if (attempts_on_server >= self.limits.max_attempts_per_server or
                         attempts >= self.limits.max_total_attempts)
                     {
@@ -933,7 +1041,14 @@ pub const Resolver = struct {
                     if (before_sleep >= deadline_ms) return error.DeadlineExceeded;
                     const time_left = deadline_ms - before_sleep;
                     if (delay_ms >= time_left) return error.DeadlineExceeded;
-                    if (delay_ms != 0) self.clock.sleep(delay_ms);
+                    var left = delay_ms;
+                    while (left != 0) {
+                        const slice = @min(left, internal_io_slice_ms);
+                        self.clock.sleep(slice);
+                        if (isCancelled(cancel)) return error.Cancelled;
+                        if (self.clock.now() >= deadline_ms) return error.DeadlineExceeded;
+                        left -= slice;
+                    }
                     if (isCancelled(cancel)) return error.Cancelled;
                     const after_sleep = self.clock.now();
                     if (after_sleep >= deadline_ms) return error.DeadlineExceeded;
@@ -973,6 +1088,7 @@ pub const Resolver = struct {
         expected_qtype: u16,
         expected_qclass: u16,
         cancel: ?*const CancelFlag,
+        interrupt: ?*StreamInterrupt,
         out: []u8,
     ) Error!ValidatedResponse {
         const endpoint_address = endpoint.bootstrap.address orelse return error.MissingBootstrap;
@@ -987,11 +1103,17 @@ pub const Resolver = struct {
             .deadline_ms = deadline_ms,
             .timeout_ms = timeout_ms,
             .cancel = cancel,
+            .interrupt = interrupt,
         };
 
+        if (isCancelled(cancel)) return error.Cancelled;
+        const before_send = self.clock.now();
+        if (before_send < started_at_ms or before_send >= deadline_ms) return error.DeadlineExceeded;
+        if (before_send >= exchange_request.attemptDeadlineMs()) return error.UpstreamTimeout;
         const received_len = self.transport.exchange(self.transport.ctx, &exchange_request, out, &info) catch |transport_err| {
-            if (isCancelled(cancel)) return error.Cancelled;
+            if (transport_err == error.Cancelled or isCancelled(cancel)) return error.Cancelled;
             if (self.clock.now() >= deadline_ms) return error.DeadlineExceeded;
+            if (info.submission == .ambiguous) return error.AmbiguousWrite;
             return mapTransportError(transport_err);
         };
         if (isCancelled(cancel)) return error.Cancelled;
@@ -1001,16 +1123,18 @@ pub const Resolver = struct {
         const now_after = self.clock.now();
         if (now_after < started_at_ms) return error.StaleResponse;
         if (info.received_at_ms) |received_at| {
-            if (received_at < started_at_ms or received_at >= deadline_ms) return error.StaleResponse;
+            if (received_at < started_at_ms or received_at > now_after or received_at >= deadline_ms)
+                return error.StaleResponse;
         }
         if (now_after >= deadline_ms) return error.DeadlineExceeded;
+        if (now_after >= exchange_request.attemptDeadlineMs()) return error.UpstreamTimeout;
 
         if (received_len > out.len) return error.MalformedResponse;
 
         // Expected peer and family are checked before accepting any payload.
-        if (addressIsV4(endpoint_address) != addressIsV4(info.from)) return error.WrongFamily;
-        if (!endpoint_address.eql(info.from)) return error.WrongPeer;
-        if (info.port != endpoint.bootstrap.port) return error.WrongPeer;
+        try validatePeer(endpoint_address, endpoint.bootstrap.port, info.from, info.port);
+        if (attempt_transport == .udp and source_port != 0 and info.source_port != 0 and
+            info.source_port != source_port) return error.WrongPeer;
 
         var dns_wire: []const u8 = undefined;
         if (!attempt_transport.isFramed()) {
@@ -1047,22 +1171,31 @@ pub const Resolver = struct {
         if (question.qtype != expected_qtype or question.qclass != expected_qclass) {
             return error.WrongQuestion;
         }
+        if (!msg.supportsEdnsVersion()) return error.MalformedResponse;
         if (msg.header.tc()) {
             if (attempt_transport == .udp) return error.UdpTruncated;
             return error.TruncatedTcpResponse;
         }
 
-        const rcode_raw = msg.header.rcode();
+        const status = msg.fullRcode();
+        var edns = msg.edns;
+        if (edns) |*opt| opt.options = &.{};
         return ValidatedResponse{
             .wire = dns_wire,
             .transport = attempt_transport,
             .from = info.from,
-            .rcode = types.ResponseCode.fromU4(rcode_raw),
-            .rcode_raw = rcode_raw,
+            .port = info.port,
+            .source_port = info.source_port,
+            .received_at_ms = info.received_at_ms orelse now_after,
+            .submission = info.submission,
+            .http_age_sec = if (attempt_transport == .doh) info.http_age_sec else 0,
+            .rcode = types.ResponseCode.fromU4(@intCast(status.forClient(false).toU12())),
+            .rcode_raw = status.toU12(),
             .answer_count = @intCast(msg.answers.len),
             .authority_count = @intCast(msg.authorities.len),
             .additional_count = @intCast(msg.additionals.len),
             .edns_present = msg.edns != null,
+            .edns = edns,
         };
     }
 };
@@ -1078,7 +1211,7 @@ fn mapTransportError(err: TransportError) Error {
         error.TlsHandshakeFailed => error.TlsHandshakeFailed,
         error.MalformedFrame => error.MalformedResponse,
         error.ResponseTooLarge => error.ResponseTooLarge,
-        error.ConnectionReset => error.TransportFailure,
+        error.ConnectionReset => error.ConnectionReset,
         error.TransportFailure => error.TransportFailure,
     };
 }
@@ -1106,7 +1239,7 @@ pub const SystemClock = struct {
         const self: *SystemClock = @ptrCast(@alignCast(ctx.?));
         const timestamp = std.Io.Timestamp.now(self.io, .boot);
         const ms = timestamp.toMilliseconds();
-        return if (ms <= 0) 0 else @intCast(ms);
+        return if (ms <= 0) std.math.maxInt(u64) else @intCast(ms);
     }
 
     fn sleepFn(ctx: ?*anyopaque, ms: u64) void {
@@ -1122,6 +1255,7 @@ pub const SystemClock = struct {
 
 pub const SystemEntropy = struct {
     io: std.Io,
+    failure: ?std.Io.RandomSecureError = null,
 
     pub fn init(io: std.Io) SystemEntropy {
         return .{ .io = io };
@@ -1132,23 +1266,24 @@ pub const SystemEntropy = struct {
             .ctx = self,
             .next_txid = txidFn,
             .next_source_port = sourcePortFn,
+            .failure = &self.failure,
         };
     }
 
     fn txidFn(ctx: ?*anyopaque) u16 {
         const self: *SystemEntropy = @ptrCast(@alignCast(ctx.?));
         var bytes: [2]u8 = undefined;
-        std.Io.random(self.io, bytes[0..]);
-        return (@as(u16, bytes[0]) << 8) | @as(u16, bytes[1]);
+        self.failure = null;
+        self.io.randomSecure(&bytes) catch |err| {
+            self.failure = err;
+            return 0;
+        };
+        return std.mem.readInt(u16, &bytes, .big);
     }
 
     fn sourcePortFn(ctx: ?*anyopaque) u16 {
-        const self: *SystemEntropy = @ptrCast(@alignCast(ctx.?));
-        var bytes: [2]u8 = undefined;
-        std.Io.random(self.io, bytes[0..]);
-        const raw: u32 = (@as(u32, bytes[0]) << 8) | @as(u32, bytes[1]);
-        const span: u32 = 65536 - 1024;
-        return @intCast(1024 + (raw % span));
+        const raw = txidFn(ctx);
+        return 1024 + raw % (65536 - 1024);
     }
 };
 
@@ -1237,64 +1372,46 @@ pub const SystemTransport = struct {
         out: []u8,
         info: *ResponseInfo,
     ) TransportError!usize {
+        info.* = .{};
         if (isCancelled(request.cancel)) return error.Cancelled;
-        const address = request.endpoint.bootstrap.address orelse return error.TransportFailure;
-        if (request.endpoint.bootstrap.port == 0 or addressIsUnspecified(address) or
-            addressIsMulticastOrBroadcast(address)) return error.TransportFailure;
-        // Resolver validates these invariants before every exchange. Keep the
-        // same fail-closed guard at the socket boundary so a direct transport
-        // caller cannot bypass plaintext scope rules.
-        if (request.endpoint.scope == .lan_router and !isLanAddress(address)) {
-            return error.TransportFailure;
-        }
-        if (!request.transport.isEncrypted()) {
-            if (request.endpoint.transport.isEncrypted() or request.endpoint.tls != null) return error.TransportFailure;
-            if (request.endpoint.scope == .public_recursive and !request.endpoint.allow_public_plaintext) {
-                return error.TransportFailure;
-            }
-        }
-        return switch (request.transport) {
-            .udp => self.exchangeUdp(request, address, out, info),
-            .tcp, .tls, .doh => self.exchangeStreamWithRetry(request, address, out, info),
-            // There is no QUIC stack here. Never substitute UDP, TCP or DoT.
-            .doq => error.UnsupportedTransport,
+        if (request.interrupt != null and request.cancel == null) return error.Cancelled;
+        if (request.transport == .doq) return error.UnsupportedTransport;
+        // Recheck the same scope policy at the socket boundary, including
+        // direct callers and the sole permitted transport switch (UDP TC).
+        if (request.transport != request.endpoint.transport and
+            !(request.transport == .tcp and request.endpoint.transport == .udp)) return error.TransportFailure;
+        validateEndpoint(&request.endpoint, .{}) catch |err| return switch (err) {
+            error.InvalidTlsIdentity => if (!request.transport.isEncrypted())
+                error.TransportFailure
+            else if (request.endpoint.tls == null)
+                error.TlsHandshakeFailed
+            else
+                error.TlsTrustFailed,
+            else => error.TransportFailure,
         };
-    }
+        const address = request.endpoint.bootstrap.address.?;
+        const deadline = std.Io.Timestamp.fromNanoseconds(@as(i96, request.attemptDeadlineMs()) * std.time.ns_per_ms);
+        const now = std.Io.Timestamp.now(self.io, .boot);
+        if (now.nanoseconds <= 0 or @as(u64, @intCast(now.toMilliseconds())) < request.started_at_ms or
+            now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
 
-    /// Keep the whole exchange inside the original deadline. A closed idle
-    /// TLS/HTTP connection gets one fresh connect/request attempt before the
-    /// failure is returned to serveRuntime.
-    fn exchangeStreamWithRetry(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        address: types.IpAddress,
-        out: []u8,
-        info: *ResponseInfo,
-    ) TransportError!usize {
-        const deadline = deadlineFromNow(self.io, request.timeout_ms);
-        var attempt: usize = 0;
-        while (attempt < stream_exchange_attempts) : (attempt += 1) {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            const remaining_ms = remainingTimeoutMs(self.io, deadline) catch |err| return err;
-            var attempt_request = request.*;
-            attempt_request.timeout_ms = remaining_ms;
-            var attempt_info: ResponseInfo = .{};
-            const result = switch (request.transport) {
-                .tcp => self.exchangeTcp(&attempt_request, address, out, &attempt_info),
-                .tls => self.exchangeTls(&attempt_request, address, out, &attempt_info),
-                .doh => self.exchangeDoh(&attempt_request, address, out, &attempt_info),
-                else => unreachable,
-            };
-            if (result) |received| {
-                info.* = attempt_info;
-                return received;
-            } else |err| {
-                if (!isRetryableStreamFailure(err) or attempt + 1 >= stream_exchange_attempts) {
-                    return err;
-                }
-            }
-        }
-        unreachable;
+        // Exactly one DNS request per call. Resolver (or the runtime) owns
+        // every retry, including stale connections and TC fallback.
+        const result = switch (request.transport) {
+            .udp => self.exchangeUdp(request, address, out, info, deadline),
+            .tcp => self.exchangeTcp(request, address, out, info, deadline),
+            .tls => self.exchangeTlsUntil(request, address, out, info, deadline),
+            .doh => self.exchangeDoh(request, address, out, info, deadline),
+            .doq => unreachable,
+        };
+        if (isCancelled(request.cancel)) return error.Cancelled;
+        const finished = std.Io.Timestamp.now(self.io, .boot);
+        if (finished.nanoseconds < now.nanoseconds or finished.nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        const n = try result;
+        info.from = address;
+        info.port = request.endpoint.bootstrap.port;
+        info.received_at_ms = @intCast(finished.toMilliseconds());
+        return n;
     }
 
     fn exchangeUdp(
@@ -1303,9 +1420,12 @@ pub const SystemTransport = struct {
         address: types.IpAddress,
         out: []u8,
         info: *ResponseInfo,
+        deadline: std.Io.Timestamp,
     ) TransportError!usize {
         if (out.len == 0) return error.ResponseTooLarge;
-        const deadline_ms = (home_io.Clock{}).nowMs() +| request.timeout_ms;
+        const question = wire.queryQuestion(request.payload) catch return error.MalformedFrame;
+        if (std.mem.readInt(u16, request.payload[0..2], .big) != request.txid) return error.MalformedFrame;
+        const budget = RawDeadline{ .io = self.io, .at = deadline };
         const service = try self.ensureRawIo();
         const local_address: std.Io.net.IpAddress = switch (address) {
             .v4 => .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = request.source_port } },
@@ -1316,6 +1436,7 @@ pub const SystemTransport = struct {
             return mapNetError(err);
         };
         defer socket.close(self.io);
+        info.source_port = socket.address.getPort();
 
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
         var destination_storage: std.Io.Threaded.PosixAddress = undefined;
@@ -1327,41 +1448,35 @@ pub const SystemTransport = struct {
             socket.handle,
             empty[0..],
             destination_bytes,
-            deadline_ms,
+            budget,
             request.cancel,
+            null,
         );
+        try verifyConnectedPeer(socket.handle, &destination);
         const written = try submitRawAndWait(
             service,
             .write,
             socket.handle,
             @constCast(request.payload),
             &.{},
-            deadline_ms,
+            budget,
             request.cancel,
+            &info.submission,
         );
         if (written != request.payload.len) return error.TransportFailure;
+        info.submission = .submitted;
 
         var response_buf: [wire.max_message_len + 1]u8 = undefined;
-        const received = try submitRawAndWait(
-            service,
-            .read,
-            socket.handle,
-            response_buf[0..],
-            &.{},
-            deadline_ms,
-            request.cancel,
-        );
-        if (received == response_buf.len or received > wire.max_message_len or received > out.len) {
-            return error.ResponseTooLarge;
+        // The connected socket filters sources. Do not retire a pending
+        // transaction for a stale ID, a query, or a different question.
+        while (true) {
+            const received = try submitRawAndWait(service, .read, socket.handle, &response_buf, &.{}, budget, request.cancel, null);
+            const message = response_buf[0..received];
+            if (!matchesUdpResponse(message, request.txid, &question)) continue;
+            if (received > out.len) return error.ResponseTooLarge;
+            @memcpy(out[0..received], message);
+            return received;
         }
-        @memcpy(out[0..received], response_buf[0..received]);
-        info.* = .{
-            .from = address,
-            .port = request.endpoint.bootstrap.port,
-            .received_at_ms = null,
-            .truncated_by_buffer = false,
-        };
-        return received;
     }
 
     fn exchangeTcp(
@@ -1370,6 +1485,7 @@ pub const SystemTransport = struct {
         address: types.IpAddress,
         out: []u8,
         info: *ResponseInfo,
+        deadline: std.Io.Timestamp,
     ) TransportError!usize {
         if (out.len < wire.tcp_length_prefix_len + wire.header_len) return error.ResponseTooLarge;
         if (request.payload.len < wire.tcp_length_prefix_len + wire.header_len or
@@ -1377,11 +1493,14 @@ pub const SystemTransport = struct {
         if (wire.tcpLengthFromPrefix(request.payload[0..wire.tcp_length_prefix_len].*) !=
             request.payload.len - wire.tcp_length_prefix_len) return error.MalformedFrame;
 
-        const deadline_ms = (home_io.Clock{}).nowMs() +| request.timeout_ms;
+        const budget = RawDeadline{ .io = self.io, .at = deadline };
         const service = try self.ensureRawIo();
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        var stream = try connectRawStream(self.io, service, &destination, deadline_ms, request.cancel);
+        const stream = try connectRawStream(service, &destination, budget, request.cancel);
         defer stream.close(self.io);
+        if (request.interrupt) |interrupt| try interrupt.attach(self.io, stream, request.cancel);
+        defer if (request.interrupt) |interrupt| interrupt.detach(self.io);
+        info.source_port = stream.socket.address.getPort();
 
         var sent: usize = 0;
         while (sent < request.payload.len) {
@@ -1391,12 +1510,15 @@ pub const SystemTransport = struct {
                 stream.socket.handle,
                 @constCast(request.payload[sent..]),
                 &.{},
-                deadline_ms,
+                budget,
                 request.cancel,
+                &info.submission,
             );
-            if (written == 0 or written > request.payload.len - sent) return error.TransportFailure;
+            if (written == 0) return error.ConnectionReset;
+            if (written > request.payload.len - sent) return error.TransportFailure;
             sent += written;
         }
+        info.submission = .submitted;
 
         var prefix: [2]u8 = undefined;
         var prefix_got: usize = 0;
@@ -1407,15 +1529,16 @@ pub const SystemTransport = struct {
                 stream.socket.handle,
                 prefix[prefix_got..],
                 &.{},
-                deadline_ms,
+                budget,
                 request.cancel,
+                null,
             );
-            if (read == 0) return error.Unreachable;
+            if (read == 0) return error.ConnectionReset;
             if (read > prefix.len - prefix_got) return error.TransportFailure;
             prefix_got += read;
         }
         const frame_len = wire.tcpLengthFromPrefix(prefix);
-        if (frame_len == 0) return error.MalformedFrame;
+        if (frame_len < wire.header_len) return error.MalformedFrame;
         const total = wire.tcp_length_prefix_len + @as(usize, frame_len);
         if (total > out.len or total > max_tcp_frame_cap) return error.ResponseTooLarge;
         out[0] = prefix[0];
@@ -1430,20 +1553,15 @@ pub const SystemTransport = struct {
                 stream.socket.handle,
                 body[body_got..],
                 &.{},
-                deadline_ms,
+                budget,
                 request.cancel,
+                null,
             );
-            if (read == 0) return error.Unreachable;
+            if (read == 0) return error.ConnectionReset;
             if (read > body.len - body_got) return error.TransportFailure;
             body_got += read;
         }
 
-        info.* = .{
-            .from = address,
-            .port = request.endpoint.bootstrap.port,
-            .received_at_ms = null,
-            .truncated_by_buffer = false,
-        };
         return total;
     }
 
@@ -1453,6 +1571,7 @@ pub const SystemTransport = struct {
         address: types.IpAddress,
         out: []u8,
         info: *ResponseInfo,
+        deadline: std.Io.Timestamp,
     ) TransportError!usize {
         const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
         if (!validTlsIdentity(identity)) return error.TlsTrustFailed;
@@ -1470,47 +1589,55 @@ pub const SystemTransport = struct {
         if (!validDohPath(request.endpoint.http_path)) return error.MalformedFrame;
         if (isCancelled(request.cancel)) return error.Cancelled;
 
-        const deadline = deadlineFromNow(self.io, request.timeout_ms);
+        if (try self.exchangeDohH2(request, address, out, info, deadline, identity)) |n| return n;
+        // An authenticated peer selected HTTP/1.x before we sent any DNS.
+        // The replacement handshake does not renew the original deadline.
+        return self.exchangeTlsUntil(request, address, out, info, deadline);
+    }
+
+    fn exchangeDohH2(
+        self: *SystemTransport,
+        request: *const ExchangeRequest,
+        address: types.IpAddress,
+        out: []u8,
+        info: *ResponseInfo,
+        deadline: std.Io.Timestamp,
+        identity: TlsIdentity,
+    ) TransportError!?usize {
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
         const stream = try connectStream(self, &destination, deadline, request.cancel);
         var sock = httpx.tcp.Connection.init(stream, self.io);
         sock.setCancelFlag(request.cancel);
-        var sock_open = true;
+        if (request.interrupt) |interrupt| interrupt.attach(self.io, stream, request.cancel) catch |err| {
+            sock.close();
+            return err;
+        };
+        info.source_port = stream.socket.address.getPort();
+        var conn: ?httpx.tls.Client.Connection = null;
+        var session: ?*httpx.http2.Client = null;
         defer {
-            if (sock_open) sock.close();
+            if (request.interrupt) |interrupt| interrupt.detach(self.io);
+            // Ownership moves from TCP to TLS and then to the H2 client.
+            if (session) |h2| h2.deinit() else if (conn) |*tls| tls.deinit() else sock.close();
         }
-
-        const timeout_ms = try remainingTimeoutMs(self.io, deadline);
-        sock.setReadTimeoutMs(timeout_ms);
-        sock.setWriteTimeoutMs(timeout_ms);
+        sock.readDeadline = deadline.withClock(.boot);
+        sock.writeDeadline = deadline.withClock(.boot);
 
         const tls_client = try self.ensureTlsClient();
-        var conn = tls_client.connect(&sock, identity.server_name, .{
+        if (isCancelled(request.cancel)) return error.Cancelled;
+        if (deadlineExpired(self.io, deadline)) return error.Timeout;
+        conn = tls_client.connect(&sock, identity.server_name, .{
             .alpn = &.{ .h2, .@"http/1.1" },
             .transport = .native,
         }) catch |err| return self.mapDohFailure(request, deadline, err);
-        sock_open = false;
-        var conn_open = true;
-        defer {
-            if (conn_open) conn.deinit();
-        }
-
-        const negotiated = conn.alpn();
-        if (negotiated == null or negotiated.? == .@"http/1.1") {
-            conn.deinit();
-            conn_open = false;
-            return self.exchangeTlsUntil(request, address, out, info, deadline);
-        }
+        const negotiated = conn.?.alpn();
+        if (negotiated == null or negotiated.? == .@"http/1.1") return null;
         if (negotiated.? != .h2) return error.TlsHandshakeFailed;
-
-        const h2 = httpx.http2.Client.connectTls(self.gpa, &conn) catch |err| {
-            const mapped = self.mapDohFailure(request, deadline, err);
-            conn.deinit();
-            conn_open = false;
-            return mapped;
-        };
-        conn_open = false;
-        defer h2.deinit();
+        if (isCancelled(request.cancel)) return error.Cancelled;
+        if (deadlineExpired(self.io, deadline)) return error.Timeout;
+        const h2 = httpx.http2.Client.connectTls(self.gpa, &conn.?) catch |err|
+            return self.mapDohFailure(request, deadline, err);
+        session = h2;
 
         var authority_buf: [320]u8 = undefined;
         const authority = if (request.endpoint.bootstrap.port == 443)
@@ -1528,7 +1655,7 @@ pub const SystemTransport = struct {
         const max_bytes = @min(out.len, wire.max_message_len);
         if (isCancelled(request.cancel)) return error.Cancelled;
         if (deadlineExpired(self.io, deadline)) return error.Timeout;
-        const response = h2.request(
+        const sid = h2.beginRequest(
             "POST",
             request.endpoint.http_path,
             &headers,
@@ -1537,33 +1664,26 @@ pub const SystemTransport = struct {
             request.payload,
             max_bytes,
         ) catch |err| return self.mapDohFailure(request, deadline, err);
+        var sent: usize = 0;
+        while (sent < request.payload.len) {
+            if (isCancelled(request.cancel)) return error.Cancelled;
+            if (deadlineExpired(self.io, deadline)) return error.Timeout;
+            const complete = h2.sendRequestBody(sid, request.payload, &sent) catch |err| {
+                if (sent != 0) info.submission = .ambiguous;
+                return self.mapDohFailure(request, deadline, err);
+            };
+            if (sent != 0) info.submission = .ambiguous;
+            if (complete) break;
+            h2.pump() catch |err| return self.mapDohFailure(request, deadline, err);
+        }
+        if (sent != request.payload.len) return error.MalformedFrame;
+        info.submission = .submitted;
+        const response = h2.awaitResponse(sid) catch |err| return self.mapDohFailure(request, deadline, err);
         defer response.deinit();
 
-        const total = validateDohResponse(response.status, response.headers, response.body, out) catch |err| return err;
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
-        info.* = .{
-            .from = address,
-            .port = request.endpoint.bootstrap.port,
-            .truncated_by_buffer = false,
-        };
-        return total;
-    }
-
-    fn exchangeTls(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        address: types.IpAddress,
-        out: []u8,
-        info: *ResponseInfo,
-    ) TransportError!usize {
-        return self.exchangeTlsUntil(
-            request,
-            address,
-            out,
-            info,
-            deadlineFromNow(self.io, request.timeout_ms),
-        );
+        const result = try validateDohResponseWithMetadata(response.status, response.headers, response.body, out);
+        info.http_age_sec = result.http_age_sec;
+        return result.len;
     }
 
     fn exchangeTlsUntil(
@@ -1592,6 +1712,9 @@ pub const SystemTransport = struct {
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
         const stream = try connectStream(self, &destination, deadline, request.cancel);
         defer stream.close(self.io);
+        if (request.interrupt) |interrupt| try interrupt.attach(self.io, stream, request.cancel);
+        defer if (request.interrupt) |interrupt| interrupt.detach(self.io);
+        info.source_port = stream.socket.address.getPort();
 
         const Scratch = struct {
             input_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
@@ -1653,6 +1776,7 @@ pub const SystemTransport = struct {
             if (output.err) |mapped| return mapped;
             return switch (err) {
                 error.Canceled => error.Cancelled,
+                error.TlsConnectionTruncated => error.ConnectionReset,
                 error.CertificateHostMismatch => error.TlsHostnameMismatch,
                 error.CertificateExpired,
                 error.CertificateNotYetValid,
@@ -1676,26 +1800,32 @@ pub const SystemTransport = struct {
             };
         };
 
+        if (isCancelled(request.cancel)) return error.Cancelled;
+        if (deadlineExpired(self.io, deadline)) return error.Timeout;
+        output.submission = &info.submission;
         writeTlsRequest(&client, request, identity) catch {
             if (isCancelled(request.cancel)) return error.Cancelled;
             if (output.err) |mapped| return mapped;
             return error.TlsHandshakeFailed;
         };
+        info.submission = .submitted;
 
         const result = if (request.transport == .doh)
-            readDohResponse(&client.reader, out)
+            readDohResponseWithMetadata(&client.reader, out)
         else
             readDotResponse(&client.reader, out);
-        const total = result catch |err| {
+        const response = result catch |err| {
             if (isCancelled(request.cancel)) return error.Cancelled;
             if (input.err) |mapped| return mapped;
             if (output.err) |mapped| return mapped;
+            if (client.read_err) |read_err| return switch (read_err) {
+                error.TlsConnectionTruncated => error.ConnectionReset,
+                else => error.TlsHandshakeFailed,
+            };
             return err;
         };
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
-        info.* = .{ .from = address, .port = request.endpoint.bootstrap.port };
-        return total;
+        info.http_age_sec = response.http_age_sec;
+        return response.len;
     }
 
     fn mapDohFailure(
@@ -1707,6 +1837,8 @@ pub const SystemTransport = struct {
         if (isCancelled(request.cancel)) return error.Cancelled;
         if (deadlineExpired(self.io, deadline)) return error.Timeout;
         return switch (err) {
+            error.Timeout, error.TimedOut, error.ConnectionTimedOut => error.Timeout,
+            error.Canceled, error.Cancelled => error.Cancelled,
             error.CertificateHostMismatch, error.HostnameMismatch => error.TlsHostnameMismatch,
             error.CertificateExpired,
             error.CertificateNotYetValid,
@@ -1738,8 +1870,10 @@ pub const SystemTransport = struct {
             error.InvalidIvLength,
             error.ClientCertificateRequired,
             => error.TlsHandshakeFailed,
+            error.ConnectionReset,
             error.ConnectionResetByPeer,
-            error.ConnectionTimedOut,
+            error.ConnectionClosed,
+            error.BrokenPipe,
             error.ConnectionAborted,
             error.SocketUnconnected,
             error.Closed,
@@ -1750,7 +1884,8 @@ pub const SystemTransport = struct {
             error.IoError,
             => error.ConnectionReset,
             error.ResponseTooLarge => error.ResponseTooLarge,
-            else => error.TransportFailure,
+            error.OutOfMemory => error.TransportFailure,
+            else => error.MalformedFrame,
         };
     }
 };
@@ -1762,6 +1897,27 @@ fn toPosixAddressBytes(
     const len = std.Io.Threaded.addressToPosix(address, storage);
     return std.mem.asBytes(storage)[0..len];
 }
+
+fn verifyConnectedPeer(fd: std.posix.fd_t, destination: *const std.Io.net.IpAddress) TransportError!void {
+    var peer: std.Io.Threaded.PosixAddress = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.Io.Threaded.PosixAddress);
+    std.posix.getpeername(fd, &peer.any, &len) catch |err| return mapNetError(err);
+    const actual = std.Io.Threaded.addressFromPosix(&peer);
+    if (!actual.eql(destination)) return error.TransportFailure;
+}
+
+const RawDeadline = struct {
+    io: std.Io,
+    at: std.Io.Timestamp,
+
+    fn remaining(self: RawDeadline) TransportError!u32 {
+        return remainingTimeoutMs(self.io, self.at);
+    }
+
+    fn expired(self: RawDeadline) bool {
+        return deadlineExpired(self.io, self.at);
+    }
+};
 
 fn mapIoError(err: home_io.IoError) TransportError {
     return switch (err) {
@@ -1778,39 +1934,57 @@ fn submitRawAndWait(
     fd: std.posix.fd_t,
     buffer: []u8,
     addr: []const u8,
-    deadline_ms: u64,
+    deadline: RawDeadline,
     cancel: ?*const CancelFlag,
+    submission: ?*Submission,
 ) TransportError!usize {
     if (isCancelled(cancel)) return error.Cancelled;
-    if (service.clock.nowMs() >= deadline_ms) return error.Timeout;
+    // IoService uses CLOCK_MONOTONIC. Translate only the remaining boot-time
+    // budget at submission, and resample boot time on each completion/wakeup.
+    const mono_now = service.clock.nowMs();
+    if (mono_now == 0) return error.Timeout;
+    const deadline_ms = mono_now +| try deadline.remaining();
     const slot = service.submit(.{
         .op = op,
         .fd = fd,
         .buffer = buffer,
+        .borrow_buffer = true,
         .addr = addr,
         .deadline_mono_ms = deadline_ms,
     }) catch {
-        if (service.clock.nowMs() >= deadline_ms) return error.Timeout;
+        if (deadline.expired()) return error.Timeout;
         return error.TransportFailure;
     };
+    if (submission) |state| state.* = .ambiguous;
     var completions: [1]home_io.Completion = undefined;
     var cancel_sent = false;
     while (true) {
-        const count = service.poll(&completions, @intCast(internal_io_slice_ms)) catch {
+        const remaining = deadline.remaining() catch 0;
+        if (!cancel_sent and (isCancelled(cancel) or remaining == 0)) {
+            // Even after cancellation the service owns the borrowed buffers
+            // until it has published this slot's final completion.
+            service.cancel(slot) catch {};
+            cancel_sent = true;
+        }
+        const wait_ms = if (cancel_sent) internal_io_slice_ms else @min(internal_io_slice_ms, remaining);
+        const count = service.poll(&completions, @intCast(wait_ms)) catch {
             // shutdown drains/completes every active slot before returning;
             // the caller still owns fd and closes it only after completion.
             service.shutdown();
             if (isCancelled(cancel)) return error.Cancelled;
-            if (service.clock.nowMs() >= deadline_ms) return error.Timeout;
+            if (deadline.expired()) return error.Timeout;
             return error.TransportFailure;
         };
         for (completions[0..count]) |completion| {
             if (!completion.slot.eql(slot)) continue;
+            if (submission) |state| {
+                if (completion.result == .ok and completion.result.ok == buffer.len) state.* = .submitted;
+            }
             // IoService frees the slot before publishing its completion.
             // Sample cancel/deadline first so a late completion never turns
             // a cancelled or expired operation into success.
             if (isCancelled(cancel)) return error.Cancelled;
-            if (service.clock.nowMs() >= deadline_ms) return error.Timeout;
+            if (deadline.expired()) return error.Timeout;
             return switch (completion.result) {
                 .ok => |n| n,
                 .timeout => error.Timeout,
@@ -1818,10 +1992,6 @@ fn submitRawAndWait(
                 .err => |err| mapIoError(err),
                 .fd => error.TransportFailure,
             };
-        }
-        if (!cancel_sent and isCancelled(cancel)) {
-            service.cancel(slot) catch {};
-            cancel_sent = true;
         }
     }
 }
@@ -1834,22 +2004,20 @@ fn connectStream(
 ) TransportError!std.Io.net.Stream {
     if (deadlineExpired(self.io, deadline)) return error.Timeout;
     const service = try self.ensureRawIo();
-    const remaining_ms = try remainingTimeoutMs(self.io, deadline);
-    const deadline_ms = service.clock.nowMs() +| @as(u64, remaining_ms);
-    return connectRawStream(self.io, service, destination, deadline_ms, cancel);
+    return connectRawStream(service, destination, .{ .io = self.io, .at = deadline }, cancel);
 }
 
 fn connectRawStream(
-    io: std.Io,
     service: *home_io.IoService,
     destination: *const std.Io.net.IpAddress,
-    deadline_ms: u64,
+    deadline: RawDeadline,
     cancel: ?*const CancelFlag,
 ) TransportError!std.Io.net.Stream {
     const os = @import("builtin").os.tag;
     if (os == .windows or os == .wasi) return error.UnsupportedTransport;
     if (isCancelled(cancel)) return error.Cancelled;
-    if (service.clock.nowMs() >= deadline_ms) return error.Timeout;
+    if (deadline.expired()) return error.Timeout;
+    const io = deadline.io;
     const local: std.Io.net.IpAddress = switch (destination.*) {
         .ip4 => .{ .ip4 = .unspecified(0) },
         .ip6 => .{ .ip6 = .unspecified(0) },
@@ -1861,43 +2029,43 @@ fn connectRawStream(
     const connect_backend = service.probe().ops[@backingInt(home_io.OpKind.connect)].backend;
     if (connect_backend == .linux_io_uring) {
         var empty: [0]u8 = .{};
-        _ = try submitRawAndWait(service, .connect, socket.handle, empty[0..], addr_bytes, deadline_ms, cancel);
+        _ = try submitRawAndWait(service, .connect, socket.handle, empty[0..], addr_bytes, deadline, cancel, null);
     } else {
-        try boundedPosixConnect(socket.handle, addr_bytes, deadline_ms, cancel, service.clock);
+        try boundedPosixConnect(socket.handle, addr_bytes, deadline, cancel);
     }
     if (isCancelled(cancel)) return error.Cancelled;
-    if (service.clock.nowMs() >= deadline_ms) return error.Timeout;
+    if (deadline.expired()) return error.Timeout;
+    try verifyConnectedPeer(socket.handle, destination);
     return .{ .socket = socket };
 }
 
 fn boundedPosixConnect(
     fd: std.posix.fd_t,
     addr_bytes: []const u8,
-    deadline_ms: u64,
+    deadline: RawDeadline,
     cancel: ?*const CancelFlag,
-    clock: home_io.Clock,
 ) TransportError!void {
     // IoService's fallback connect cannot bound an in-progress TCP connect.
     // Issue exactly one nonblocking connect, then wait with poll/SO_ERROR so
     // a cancelled or expired connect can never linger past the deadline.
-    const flags_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, 0);
+    const flags_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
     if (std.posix.errno(flags_rc) != .SUCCESS) return error.TransportFailure;
-    const flags: u32 = @truncate(flags_rc);
+    const flags: u32 = @intCast(flags_rc);
     const nonblock_bits: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
     var restore_flags: ?u32 = null;
     if ((flags & nonblock_bits) == 0) {
-        const set_rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, flags | nonblock_bits);
+        const set_rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(c_uint, flags | nonblock_bits));
         if (std.posix.errno(set_rc) != .SUCCESS) return error.TransportFailure;
         restore_flags = flags;
     }
     defer if (restore_flags) |original| {
-        _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, original);
+        _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(c_uint, original));
     };
 
     if (isCancelled(cancel)) return error.Cancelled;
-    if (clock.nowMs() >= deadline_ms) return error.Timeout;
+    if (deadline.expired()) return error.Timeout;
 
-    const connect_rc = std.posix.system.connect(fd, @ptrCast(addr_bytes.ptr), @intCast(addr_bytes.len));
+    const connect_rc = std.posix.system.connect(fd, @ptrCast(@alignCast(addr_bytes.ptr)), @intCast(addr_bytes.len));
     switch (std.posix.errno(connect_rc)) {
         .SUCCESS => return,
         .INPROGRESS, .AGAIN, .INTR => {},
@@ -1907,9 +2075,7 @@ fn boundedPosixConnect(
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
     while (true) {
         if (isCancelled(cancel)) return error.Cancelled;
-        const now = clock.nowMs();
-        if (now >= deadline_ms) return error.Timeout;
-        const remaining_ms = deadline_ms - now;
+        const remaining_ms = try deadline.remaining();
         const wait_ms: i32 = @intCast(@min(remaining_ms, internal_io_slice_ms));
         fds[0].revents = 0;
         const poll_rc = std.posix.system.poll(&fds, 1, wait_ms);
@@ -1939,7 +2105,7 @@ fn boundedPosixConnect(
             .INTR => continue,
             else => {
                 if (isCancelled(cancel)) return error.Cancelled;
-                if (clock.nowMs() >= deadline_ms) return error.Timeout;
+                if (deadline.expired()) return error.Timeout;
                 return error.TransportFailure;
             },
         }
@@ -1988,27 +2154,50 @@ fn writeTlsRequest(
     try client.output.flush();
 }
 
-fn readDotResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
-    try readExactTls(reader, out[0..wire.tcp_length_prefix_len]);
+pub const DohResponse = struct {
+    len: usize,
+    http_age_sec: u32 = 0,
+};
+
+fn readDotResponse(reader: *std.Io.Reader, out: []u8) TransportError!DohResponse {
+    try readExactTls(reader, out[0..wire.tcp_length_prefix_len], error.ConnectionReset);
     const frame_len = wire.tcpLengthFromPrefix(out[0..2].*);
     if (frame_len < wire.header_len) return error.MalformedFrame;
     const total = wire.tcp_length_prefix_len + @as(usize, frame_len);
     if (total > out.len) return error.ResponseTooLarge;
-    try readExactTls(reader, out[wire.tcp_length_prefix_len..total]);
-    return total;
+    try readExactTls(reader, out[wire.tcp_length_prefix_len..total], error.ConnectionReset);
+    return .{ .len = total };
 }
 
-fn readExactTls(reader: *std.Io.Reader, out: []u8) TransportError!void {
+fn readExactTls(reader: *std.Io.Reader, out: []u8, eof: TransportError) TransportError!void {
     reader.readSliceAll(out) catch |err| switch (err) {
-        error.EndOfStream => return error.MalformedFrame,
+        error.EndOfStream => return eof,
         error.ReadFailed => return error.TransportFailure,
     };
+}
+
+/// RFC 9111 Age is a single nonnegative decimal field. Saturate rather
+/// than wrap, but still validate every digit after reaching the TTL ceiling.
+fn parseAge(previous: ?u32, raw: []const u8) TransportError!u32 {
+    if (previous != null) return error.MalformedFrame;
+    const digits = std.mem.trim(u8, raw, " \t");
+    if (digits.len == 0) return error.MalformedFrame;
+    var value: u32 = 0;
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) return error.MalformedFrame;
+        value = value *| 10 +| (digit - '0');
+    }
+    return value;
 }
 
 /// Read one HTTP/1.x response from an authenticated, single-use stream.
 /// The returned range is the raw DNS body. A close-delimited response needs
 /// authenticated EOF (the TLS client requires close_notify by default).
 pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
+    return (try readDohResponseWithMetadata(reader, out)).len;
+}
+
+pub fn readDohResponseWithMetadata(reader: *std.Io.Reader, out: []u8) TransportError!DohResponse {
     var http = DohReader{ .reader = reader };
     const status = try http.line();
     const http11 = std.mem.startsWith(u8, status, "HTTP/1.1 200 ");
@@ -2017,6 +2206,7 @@ pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
     var has_type = false;
     var has_encoding = false;
     var content_length: ?usize = null;
+    var age: ?u32 = null;
     var chunked = false;
     while (try http.header()) |field| {
         if (field.is("Content-Type")) {
@@ -2025,6 +2215,8 @@ pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
             if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, field.value[0..end], " \t"), doh_media_type) or
                 !validHttpParameters(field.value[end..], false)) return error.MalformedFrame;
             has_type = true;
+        } else if (field.is("Age")) {
+            age = try parseAge(age, field.value);
         } else if (field.is("Content-Length")) {
             if (content_length != null or chunked) return error.MalformedFrame;
             content_length = try httpLength(field.value, 10);
@@ -2044,7 +2236,7 @@ pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
     const body = out[0..@min(out.len, wire.max_message_len)];
     const len = if (content_length) |n| fixed: {
         if (n > body.len) return error.ResponseTooLarge;
-        try readExactTls(reader, body[0..n]);
+        try readExactTls(reader, body[0..n], error.MalformedFrame);
         break :fixed n;
     } else if (chunked) try http.readChunks(body) else closed: {
         const n = reader.readSliceShort(body) catch return error.TransportFailure;
@@ -2056,7 +2248,7 @@ pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
         break :closed n;
     };
     if (len < wire.header_len or reader.bufferedLen() != 0) return error.MalformedFrame;
-    return len;
+    return .{ .len = len, .http_age_sec = age orelse 0 };
 }
 
 /// Validate an HTTP/2 DoH response without any network access. The body is
@@ -2068,11 +2260,21 @@ pub fn validateDohResponse(
     body: []const u8,
     out: []u8,
 ) TransportError!usize {
+    return (try validateDohResponseWithMetadata(status, headers, body, out)).len;
+}
+
+pub fn validateDohResponseWithMetadata(
+    status: u16,
+    headers: []const DohHeader,
+    body: []const u8,
+    out: []u8,
+) TransportError!DohResponse {
     if (status != 200) return error.MalformedFrame;
 
     var has_type = false;
     var has_encoding = false;
     var content_length: ?usize = null;
+    var age: ?u32 = null;
     for (headers) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "Content-Type")) {
             if (has_type) return error.MalformedFrame;
@@ -2081,6 +2283,8 @@ pub fn validateDohResponse(
             if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, value[0..end], " \t"), doh_media_type) or
                 !validHttpParameters(value[end..], false)) return error.MalformedFrame;
             has_type = true;
+        } else if (std.ascii.eqlIgnoreCase(header.name, "Age")) {
+            age = try parseAge(age, header.value);
         } else if (std.ascii.eqlIgnoreCase(header.name, "Content-Length")) {
             if (content_length != null) return error.MalformedFrame;
             content_length = try httpLength(std.mem.trim(u8, header.value, " \t"), 10);
@@ -2102,7 +2306,7 @@ pub fn validateDohResponse(
         if (declared != body.len) return error.MalformedFrame;
     }
     @memcpy(out[0..body.len], body);
-    return body.len;
+    return .{ .len = body.len, .http_age_sec = age orelse 0 };
 }
 
 const DohReader = struct {
@@ -2170,14 +2374,14 @@ const DohReader = struct {
             const size = try httpLength(digits, 16);
             if (size == 0) break;
             if (size > body.len - used) return error.ResponseTooLarge;
-            try readExactTls(self.reader, body[used..][0..size]);
+            try readExactTls(self.reader, body[used..][0..size], error.MalformedFrame);
             used += size;
             if ((try self.line()).len != 0) return error.MalformedFrame;
         }
         while (try self.header()) |trailer| {
             if (trailer.is("Content-Length") or trailer.is("Transfer-Encoding") or
                 trailer.is("Content-Type") or trailer.is("Content-Encoding") or
-                trailer.is("Content-Range") or trailer.is("Connection") or trailer.is("Host"))
+                trailer.is("Age") or trailer.is("Content-Range") or trailer.is("Connection") or trailer.is("Host"))
                 return error.MalformedFrame;
         }
         return used;
@@ -2268,6 +2472,7 @@ const TlsOutput = struct {
     deadline: std.Io.Timestamp,
     cancel: ?*const CancelFlag,
     err: ?TransportError = null,
+    submission: ?*Submission = null,
 };
 
 fn tlsReaderStream(
@@ -2306,43 +2511,31 @@ fn tlsWriterDrain(
 ) std.Io.Writer.Error!usize {
     const self: *TlsOutput = @alignCast(@fieldParentPtr("interface", io_w));
     const buffered = io_w.buffered();
-    while (true) {
-        if (isCancelled(self.cancel)) {
-            self.err = error.Cancelled;
-            return error.WriteFailed;
-        }
-        const operation_timeout = timeoutUntil(self.io, self.deadline, internal_io_slice_ms) orelse {
-            self.err = error.Timeout;
-            return error.WriteFailed;
-        };
-        const result = self.io.operateTimeout(.{ .net_write = .{
-            .socket_handle = self.stream.socket.handle,
-            .header = buffered,
-            .data = data,
-            .splat = splat,
-        } }, operation_timeout) catch |err| switch (err) {
-            error.Timeout => {
-                if (deadlineExpired(self.io, self.deadline)) {
-                    self.err = error.Timeout;
-                    return error.WriteFailed;
-                }
-                continue;
-            },
-            error.Canceled => {
-                self.err = error.Cancelled;
-                return error.WriteFailed;
-            },
-            else => {
-                self.err = error.TransportFailure;
-                return error.WriteFailed;
-            },
-        };
-        const written = result.net_write catch |err| {
-            self.err = mapNetError(err);
-            return error.WriteFailed;
-        };
-        return io_w.consume(written);
+    if (isCancelled(self.cancel) or deadlineExpired(self.io, self.deadline)) {
+        self.err = if (isCancelled(self.cancel)) error.Cancelled else error.Timeout;
+        return error.WriteFailed;
     }
+    // Never replay a write on a slice timeout: the kernel may already have
+    // accepted bytes. Job cancellation interrupts this socket via shutdown.
+    if (self.submission) |state| state.* = .ambiguous;
+    const result = self.io.operateTimeout(.{ .net_write = .{
+        .socket_handle = self.stream.socket.handle,
+        .header = buffered,
+        .data = data,
+        .splat = splat,
+    } }, .{ .deadline = self.deadline.withClock(.boot) }) catch |err| {
+        self.err = mapNetError(err);
+        return error.WriteFailed;
+    };
+    const written = result.net_write catch |err| {
+        self.err = mapNetError(err);
+        return error.WriteFailed;
+    };
+    if (written == 0) {
+        self.err = error.ConnectionReset;
+        return error.WriteFailed;
+    }
+    return io_w.consume(written);
 }
 
 fn toNetAddress(address: types.IpAddress, port: u16) std.Io.net.IpAddress {
@@ -2352,14 +2545,9 @@ fn toNetAddress(address: types.IpAddress, port: u16) std.Io.net.IpAddress {
     };
 }
 
-fn deadlineFromNow(io: std.Io, timeout_ms: u64) std.Io.Timestamp {
-    return std.Io.Timestamp.now(io, .boot).addDuration(.{
-        .nanoseconds = @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms,
-    });
-}
-
 fn remainingTimeoutMs(io: std.Io, deadline: std.Io.Timestamp) TransportError!u32 {
     const now = std.Io.Timestamp.now(io, .boot);
+    if (now.nanoseconds <= 0) return error.Timeout;
     const left_ns = now.durationTo(deadline).nanoseconds;
     if (left_ns <= 0) return error.Timeout;
     const rounded_ms = @divTrunc(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
@@ -2369,6 +2557,7 @@ fn remainingTimeoutMs(io: std.Io, deadline: std.Io.Timestamp) TransportError!u32
 
 fn timeoutUntil(io: std.Io, deadline: std.Io.Timestamp, max_slice_ms: u64) ?std.Io.Timeout {
     const now = std.Io.Timestamp.now(io, .boot);
+    if (now.nanoseconds <= 0) return null;
     const left = now.durationTo(deadline);
     if (left.nanoseconds <= 0) return null;
     const max_slice_ns = @as(i96, @intCast(max_slice_ms)) * std.time.ns_per_ms;
@@ -2383,15 +2572,17 @@ fn timeoutUntil(io: std.Io, deadline: std.Io.Timestamp, max_slice_ms: u64) ?std.
 
 fn deadlineExpired(io: std.Io, deadline: std.Io.Timestamp) bool {
     const now = std.Io.Timestamp.now(io, .boot);
-    return now.durationTo(deadline).nanoseconds <= 0;
+    return now.nanoseconds <= 0 or now.nanoseconds >= deadline.nanoseconds;
 }
 
 fn mapNetError(err: anyerror) TransportError {
     return switch (err) {
-        error.Timeout => error.Timeout,
+        error.Timeout, error.TimedOut, error.ConnectionTimedOut => error.Timeout,
         error.Canceled => error.Cancelled,
+        error.ConnectionReset,
         error.ConnectionResetByPeer,
-        error.ConnectionTimedOut,
+        error.ConnectionAborted,
+        error.BrokenPipe,
         error.SocketUnconnected,
         => error.ConnectionReset,
         error.ConnectionRefused,

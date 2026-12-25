@@ -3,10 +3,16 @@ const c = @import("cache");
 
 const testing = std.testing;
 
+// Distinct generation-local tags, including two suffix rules at the same peer.
+const public_namespace: u16 = 1;
+const parent_namespace: u16 = 0x0102;
+const child_namespace: u16 = 0x0202;
+
 fn makeKey(name: []const u8, qtype: u16) !c.Key {
     return .{
         .name = try c.Name.init(name),
         .qtype = qtype,
+        .route_namespace = public_namespace,
     };
 }
 
@@ -627,7 +633,7 @@ test "C01 pause bypass is capped by its boottime deadline and never persists" {
         var hit = try expectHit(&cache, &paused, 119_999);
         defer hit.deinit();
         try testing.expectEqual(@as(u32, 1), hit.remaining_ttl_sec);
-        try testing.expectEqual(@as(u32, 1000), hit.initial_ttl_sec);
+        try testing.expectEqual(@as(u32, 120), hit.initial_ttl_sec);
     }
     try expectMiss(&cache, &paused, 120_000);
     try testing.expectEqual(c.PutResult.skipped_policy_expired, try putPositive(&cache, &paused, "late", 1000, 120_000));
@@ -760,7 +766,7 @@ test "C02 every unsafe key dimension is isolated in cache and coalescer" {
     try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &base, "base", 60, 0));
     const base_handle = try asLeader(try join(&coalescer, &base, 1, .udp, 512, 0));
 
-    var variants: [17]c.Key = undefined;
+    var variants: [18]c.Key = undefined;
     variants[0] = base;
     variants[0].qtype = 28;
     variants[1] = base;
@@ -795,6 +801,8 @@ test "C02 every unsafe key dimension is isolated in cache and coalescer" {
     variants[15].options.edns_udp_size = 1232;
     variants[16] = base;
     variants[16].options.option_fingerprint = 99;
+    variants[17] = base;
+    variants[17].route_namespace = child_namespace;
 
     for (&variants) |*variant| {
         try expectMiss(&cache, variant, 0);
@@ -1129,4 +1137,349 @@ test "C01 hash lookup, lazy expiry, TTL offsets and prefetch threshold" {
         defer hit.deinit();
         try testing.expect(!hit.prefetch_due);
     }
+}
+
+test "C01 audit-F07 only reachable same-class answers and terminal-zone negatives qualify" {
+    const key = try makeKey("alias.example.", 1);
+    var scratch: [c.hard_max_cname_names][]const u8 = undefined;
+    const first = c.AnswerRecord{ .owner = "alias.example.", .rtype = 5, .target = "hop.example." };
+    const middle = c.AnswerRecord{ .owner = "hop.example.", .rtype = 5, .target = "last.other." };
+    const last = c.AnswerRecord{ .owner = "last.other.", .rtype = 1 };
+    const proof = try c.proveAnswer(&key, 0, &.{ last, middle, first }, null, &scratch);
+    try testing.expect(proof.cacheable and proof.has_data_answer);
+    try testing.expectEqualStrings("hop.example.", proof.cname_chain[0]);
+    try testing.expectEqualStrings("last.other.", proof.terminal_name);
+    const soa = c.Soa{ .owner = "other.", .ttl_sec = 120, .minimum_sec = 60 };
+    const negative = try c.proveAnswer(&key, 3, &.{ middle, first }, soa, &scratch);
+    try testing.expect(negative.cacheable and !negative.has_data_answer);
+    try testing.expectEqualStrings("last.other.", negative.cname_chain[1]);
+    const incomplete = try c.proveAnswer(&key, 0, &.{first}, null, &scratch);
+    try testing.expect(!incomplete.cacheable and !incomplete.has_data_answer);
+    try testing.expect(!(try c.proveAnswer(&key, 0, &.{}, null, &scratch)).cacheable);
+
+    var wrong_class = last;
+    wrong_class.class = 3;
+    var wrong_zone = soa;
+    wrong_zone.owner = "example.";
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{last}, null, &scratch));
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ first, middle, wrong_class }, null, &scratch));
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 3, &.{ first, middle, last }, soa, &scratch));
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 3, &.{ first, middle }, wrong_zone, &scratch));
+    wrong_zone.owner = "ther.";
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ first, middle }, wrong_zone, &scratch));
+    wrong_zone = soa;
+    wrong_zone.class = 3;
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ first, middle }, wrong_zone, &scratch));
+    var loop = middle;
+    loop.target = "ALIAS.example.";
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ loop, first }, null, &scratch));
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ middle, loop, first }, null, &scratch));
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ first, .{ .owner = "alias.example.", .rtype = 1 } }, null, &scratch));
+
+    var direct = key;
+    direct.qtype = 5;
+    try testing.expect((try c.proveAnswer(&direct, 0, &.{first}, null, &scratch)).has_data_answer);
+    direct.qtype = 255;
+    try testing.expect((try c.proveAnswer(&direct, 0, &.{first}, null, &scratch)).has_data_answer);
+    const dname = c.AnswerRecord{ .owner = "example.", .rtype = 39, .target = "other." };
+    const synthesized = c.AnswerRecord{ .owner = "alias.example.", .rtype = 5, .target = "alias.other." };
+    const address = c.AnswerRecord{ .owner = "alias.other.", .rtype = 1 };
+    try testing.expect((try c.proveAnswer(&key, 0, &.{ synthesized, address, dname }, null, &scratch)).cacheable);
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ first, middle, dname, last }, null, &scratch));
+}
+
+test "C02 audit-F08 owned and borrowed policy aliases retain every hop" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 1 });
+    defer cache.deinit();
+    const key = try makeKey("alias.example.", 1);
+    const names = [_][]const u8{ "first.example.", "other.example.", "much-longer.example." };
+    const spec = c.ReplySpec{ .payload = "aliases", .ttl_values_sec = &.{60}, .cname_chain = &names };
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, spec, 0));
+    const view = (try cache.lookupView(&key, 0)).?;
+    var scratch: [c.hard_max_cname_names][]const u8 = undefined;
+    const warm = c.borrowAliases(view.cname_chain, &scratch);
+    for (names, warm) |expected, actual| try testing.expectEqualStrings(expected, actual);
+    var hit = try expectHit(&cache, &key, 0);
+    defer hit.deinit();
+    const held = c.borrowAliases(hit.reply.cnameChain(), &scratch);
+    cache.clear();
+    for (names, held) |expected, actual| try testing.expectEqualStrings(expected, actual);
+    try testing.expectEqual(c.PutResult.skipped_uncacheable_scope, try cache.put(&key, .{
+        .payload = "cycle",
+        .ttl_values_sec = &.{60},
+        .cname_chain = &.{ "one.example.", "two.example.", "ONE.example." },
+    }, 0));
+    try expectMiss(&cache, &key, 0);
+}
+
+test "C01 audit-F11 NX reuse distinguishes question replay from matched route cuts" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 8, .prefetch_percent = 0 });
+    defer cache.deinit();
+    const nx = try makeKey("Example.Net.", 1);
+    const spec = c.ReplySpec{
+        .payload = "original question and SOA",
+        .rcode = c.rcode_nxdomain,
+        .soa = .{ .owner = "net.", .ttl_sec = 120, .minimum_sec = 60 },
+        .ttl_offsets = &.{12},
+    };
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&nx, spec, 0));
+    for ([_]u16{ 1, 28, 16 }) |qtype| {
+        const key = try makeKey("eXample.NET.", qtype);
+        const hit = (try cache.lookupView(&key, 0)).?;
+        try testing.expectEqual(c.EntryKind.negative_nxdomain, hit.kind);
+        try testing.expectEqual(qtype == 1, hit.exact_question);
+        try testing.expectEqual(qtype == 1, hit.ttl_offsets.len != 0);
+    }
+    var child = try makeKey("x.lab.example.net.", 1);
+    const cut = (try cache.lookupView(&child, 0)).?;
+    try testing.expect(!cut.exact_question and cut.ttl_offsets.len == 0);
+    child.route_namespace = child_namespace;
+    try expectMiss(&cache, &child, 0);
+    var local = nx;
+    local.route_namespace = parent_namespace;
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&local, spec, 0));
+    try expectMiss(&cache, &child, 0);
+    child.route_namespace = parent_namespace;
+    try testing.expectEqualStrings("example.net.", (try cache.lookupView(&child, 0)).?.matched_name.slice());
+    child.options.edns_present = true;
+    try expectMiss(&cache, &child, 0);
+    child.options.edns_present = false;
+    child.route_namespace = 0;
+    local.route_namespace = 0;
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&local, spec, 0));
+    try expectMiss(&cache, &child, 0);
+    try testing.expect((try cache.lookupView(&local, 0)).?.exact_question);
+}
+
+test "C01 audit-F12 effective SOA and per-record age expire at the freshness boundary" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 4, .prefetch_percent = 0, .max_negative_ttl_sec = 60 });
+    defer cache.deinit();
+    const key = try makeKey("absent.example.", 1);
+    for ([_]c.Soa{
+        .{ .ttl_sec = 120, .minimum_sec = 60 },
+        .{ .ttl_sec = 60, .minimum_sec = 120 },
+        .{ .ttl_sec = 300, .minimum_sec = 120 },
+    }) |soa| {
+        for ([_]u64{ 0, 55, 60, 61, c.max_u64 }) |age| {
+            const spec = c.ReplySpec{ .payload = "SOA", .rcode = 3, .soa = soa, .age_sec = age };
+            const result = try cache.put(&key, spec, 0);
+            if (age >= 60) {
+                try testing.expectEqual(c.PutResult.skipped_zero_ttl, result);
+                try expectMiss(&cache, &key, 0);
+                continue;
+            }
+            try testing.expectEqual(c.PutResult.inserted, result);
+            const hit = (try cache.lookupView(&key, 0)).?;
+            try testing.expectEqual(@as(u32, if (age == 0) 60 else 5), hit.remaining_ttl_sec);
+            try testing.expectEqual(age, hit.elapsed_sec);
+            const expiry = (60 - age) * 1000;
+            var last = try expectHit(&cache, &key, expiry - 1000);
+            defer last.deinit();
+            try testing.expectEqual(@as(u32, 1), last.remaining_ttl_sec);
+            try testing.expectEqual(@as(u64, 59), last.elapsed_sec);
+            try expectMiss(&cache, &key, expiry);
+        }
+    }
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, .{
+        .payload = "alias NODATA",
+        .nodata = true,
+        .cname_chain = &.{"other.example."},
+        .soa = .{ .ttl_sec = 120, .minimum_sec = 120 },
+        .ttl_values_sec = &.{ 30, 120 },
+        .age_sec = 25,
+    }, 0));
+    try testing.expectEqual(@as(u32, 5), (try cache.lookupView(&key, 0)).?.remaining_ttl_sec);
+    try expectMiss(&cache, &key, 5000);
+    try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, .{
+        .payload = "positive",
+        .ttl_values_sec = &.{ 120, 60 },
+        .age_sec = 55,
+    }, 0));
+    const positive = (try cache.lookupView(&key, 4000)).?;
+    try testing.expectEqual(@as(u64, 59), positive.elapsed_sec);
+    try testing.expectEqual(@as(u32, 1), positive.remaining_ttl_sec);
+    try expectMiss(&cache, &key, 5000);
+    try testing.expectEqual(c.PutResult.skipped_zero_ttl, try putPositive(&cache, &key, "bad", 0x80000001, 0));
+    try testing.expectEqual(c.PutResult.skipped_zero_ttl, try putNegative(&cache, &key, "bad", 3, 0x80000001, 60, 0));
+    try expectMiss(&cache, &key, 0);
+}
+
+test "C01 audit-F18 failed refresh cooldown neither extends nor replaces clipped warm data" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 2, .refresh_cooldown_ms = 5000 });
+    defer cache.deinit();
+    var key = try makeKey("hot.example.", 1);
+    key.policy.bypass_deadline_ms = 60_000;
+    try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &key, "warm", 3600, 0));
+    try testing.expect(!(try cache.lookupView(&key, 54_000)).?.prefetch_due);
+    try testing.expect((try cache.lookupView(&key, 54_001)).?.prefetch_due);
+    cache.noteRefreshFailure(&key, 54_001);
+    const warm = (try cache.lookupView(&key, 59_000)).?;
+    try testing.expect(!warm.prefetch_due);
+    try testing.expectEqualStrings("warm", warm.payload);
+    try testing.expect((try cache.lookupView(&key, 59_001)).?.prefetch_due);
+    cache.noteRefreshFailure(&key, 59_001);
+    try expectMiss(&cache, &key, 60_000);
+    key.policy.bypass_deadline_ms = null;
+    try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &key, "warm", 60, 0));
+    cache.noteRefreshFailure(&key, 55_000);
+    try testing.expectEqual(c.PutResult.replaced, try putPositive(&cache, &key, "fresh", 2, 55_001));
+    const fresh = (try cache.lookupView(&key, 56_999)).?;
+    try testing.expectEqualStrings("fresh", fresh.payload);
+    try testing.expect(fresh.prefetch_due);
+    try expectMiss(&cache, &key, 57_001);
+}
+
+test "C02 audit-F18 refresh burst reserves foreground slots and a real waiter can join" {
+    var coalescer = try c.Coalescer.init(testing.allocator, .{ .max_pending = 4, .max_waiters_per_lookup = 1 });
+    defer coalescer.deinit();
+    const hot = try makeKey("a.hot.example.", 1);
+    const leader = coalescer.beginRefresh(&hot, 0).?;
+    try testing.expect(coalescer.beginRefresh(&hot, 0) == null);
+    try testing.expectEqual(@as(usize, 0), coalescer.waiterCount(leader.lookup_id).?);
+    for ([_][]const u8{ "b.hot.example.", "c.hot.example." }) |name| {
+        const key = try makeKey(name, 1);
+        try testing.expect(coalescer.beginRefresh(&key, 0) != null);
+    }
+    const cold = try makeKey("cold.example.", 1);
+    try testing.expect(coalescer.beginRefresh(&cold, 0) == null);
+    const client = try asLeader(try join(&coalescer, &cold, 1, .udp, 512, 0));
+    const waiter = try asFollower(try join(&coalescer, &hot, 2, .tcp, 4096, 0));
+    try testing.expectEqual(leader.lookup_id, waiter.lookup_id);
+    var report = try coalescer.complete(leader.lookup_id, .{ .failure = .timeout }, 1);
+    defer report.deinit();
+    try testing.expectEqual(@as(usize, 1), report.deliveries.len);
+    try testing.expectEqual(@as(u16, 2), report.deliveries[0].client.id);
+    try testing.expect(coalescer.isPending(client.lookup_id));
+    try expectLookupRemoved(coalescer.cancel(client));
+    const next = coalescer.beginRefresh(&hot, 2).?;
+    try expectLookupRemoved(coalescer.cancel(next));
+
+    var single = try c.Coalescer.init(testing.allocator, .{ .max_pending = 1 });
+    defer single.deinit();
+    try testing.expect(single.beginRefresh(&hot, 0) == null);
+    _ = try asLeader(try join(&single, &cold, 1, .udp, 512, 0));
+}
+
+test "C01 audit-F24 suffix probes agree with longest live route cut across capacities" {
+    const cuts = [_]struct { name: []const u8, ttl: u32, route: u16 = public_namespace }{
+        .{ .name = "example.net.", .ttl = 100 },
+        .{ .name = "one.example.net.", .ttl = 10 },
+        .{ .name = "two.one.example.net.", .ttl = 5 },
+        .{ .name = "x.two.one.example.net.", .ttl = 80, .route = child_namespace },
+        .{ .name = "ample.net.", .ttl = 90 },
+        .{ .name = "other.org.", .ttl = 100 },
+        .{ .name = "org.", .ttl = 200 },
+    };
+    for ([_]usize{ 16, 256, 16_384 }) |capacity| {
+        var cache = try c.Cache.init(testing.allocator, .{ .max_entries = capacity });
+        defer cache.deinit();
+        const miss = try makeKey("unrelated.invalid.", 28);
+        try expectMiss(&cache, &miss, 0);
+        try testing.expectEqual(@as(u64, 0), cache.cutProbeCount());
+        const first = try makeKey("cut.example.", 1);
+        _ = try putNegative(&cache, &first, "cut", 3, 1, 1, 0);
+        try expectMiss(&cache, &miss, 0);
+        try expectMiss(&cache, &miss, 1000);
+        try testing.expect(cache.cutProbeCount() <= 6);
+        const child = try makeKey("below.cut.example.", 16);
+        try expectMiss(&cache, &child, 1000);
+        try testing.expectEqual(@as(usize, 0), cache.entryCount());
+        for (cuts) |cut| {
+            var key = try makeKey(cut.name, 1);
+            key.route_namespace = cut.route;
+            _ = try putNegative(&cache, &key, cut.name, 3, cut.ttl, cut.ttl, 1000);
+        }
+        for ([_]u64{ 0, 5, 10, 100, 200 }) |seconds| {
+            for ([_][]const u8{ "x.two.one.example.net.", "y.one.example.net.", "badexample.net.", "other.org.", "x.org.", "absent.invalid." }) |name| {
+                const query = try makeKey(name, 28);
+                var best: ?[]const u8 = null;
+                for (cuts) |cut| {
+                    if (cut.route != query.route_namespace or seconds >= cut.ttl) continue;
+                    if (!std.mem.endsWith(u8, name, cut.name)) continue;
+                    if (name.len > cut.name.len and name[name.len - cut.name.len - 1] != '.') continue;
+                    if (best == null or cut.name.len > best.?.len) best = cut.name;
+                }
+                const hit = try cache.lookupView(&query, 1000 + seconds * 1000);
+                if (best) |expected| {
+                    try testing.expectEqualStrings(expected, hit.?.payload);
+                } else try testing.expect(hit == null);
+            }
+        }
+    }
+}
+
+test "C01 audit-F29 only exhausted foreground timeouts suppress exact retries for five seconds" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 4, .max_failure_entries = 1 });
+    defer cache.deinit();
+    const key = try makeKey("outage.example.", 1);
+    const timeout = c.ResolutionFailure{ .code = .timeout, .exhausted = true, .refresh = false };
+    for ([_]c.FailureCode{ .cancelled, .policy_denied, .loop_detected, .no_route, .upstream_error, .refused }) |code| {
+        var ineligible = timeout;
+        ineligible.code = code;
+        _ = try cache.putResolutionFailure(&key, ineligible, 0);
+    }
+    _ = try cache.putResolutionFailure(&key, .{ .code = .timeout, .exhausted = false, .refresh = false }, 0);
+    _ = try cache.putResolutionFailure(&key, .{ .code = .timeout, .exhausted = true, .refresh = true }, 0);
+    try expectMiss(&cache, &key, 0);
+    try testing.expectEqual(c.PutResult.inserted, try cache.putResolutionFailure(&key, timeout, 0));
+    const hit = (try cache.lookupView(&key, 4999)).?;
+    try testing.expectEqual(c.EntryKind.failure, hit.kind);
+    try testing.expectEqual(c.rcode_servfail, hit.rcode);
+    try testing.expect(!hit.prefetch_due);
+    const child = try makeKey("sub.outage.example.", 1);
+    try expectMiss(&cache, &child, 4999);
+    var other = key;
+    other.route_namespace = child_namespace;
+    try expectMiss(&cache, &other, 4999);
+    other = key;
+    other.view = 1;
+    try expectMiss(&cache, &other, 4999);
+    other = key;
+    other.policy.revision = 3;
+    try expectMiss(&cache, &other, 4999);
+    try expectMiss(&cache, &key, 5000);
+    try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &key, "recovered", 60, 5000));
+    _ = try cache.putResolutionFailure(&key, timeout, 5001);
+    _ = try cache.putResolutionFailure(&key, .{ .code = .timeout, .exhausted = true, .refresh = true }, 60_000);
+    try testing.expectEqualStrings("recovered", (try cache.lookupView(&key, 64_999)).?.payload);
+    try expectMiss(&cache, &key, 65_000);
+}
+
+test "C01 audit-F24 exact answers outrank cuts and replacement unlinks only its own cut" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 2 });
+    defer cache.deinit();
+    const a = try makeKey("scope.example.", 1);
+    const aaaa = try makeKey("scope.example.", 28);
+    const child = try makeKey("deep.scope.example.", 16);
+    _ = try putNegative(&cache, &a, "first", 3, 60, 60, 0);
+    _ = try putNegative(&cache, &aaaa, "second", 3, 60, 60, 0);
+    try testing.expectEqualStrings("first", (try cache.lookupView(&a, 0)).?.payload);
+    try testing.expectEqualStrings("second", (try cache.lookupView(&child, 0)).?.payload);
+    try testing.expectEqual(c.PutResult.replaced, try putPositive(&cache, &aaaa, "address", 60, 0));
+    try testing.expectEqualStrings("first", (try cache.lookupView(&child, 0)).?.payload);
+    try testing.expectEqualStrings("address", (try cache.lookupView(&aaaa, 0)).?.payload);
+    const unrelated = try makeKey("other.example.", 1);
+    _ = try putPositive(&cache, &unrelated, "evict", 60, 0);
+    try expectMiss(&cache, &child, 0);
+}
+
+test "C02 audit-F18 cancelling refresh ownership preserves only live foreground waiters" {
+    var coalescer = try c.Coalescer.init(testing.allocator, .{ .max_pending = 2 });
+    defer coalescer.deinit();
+    const key = try makeKey("refresh.example.", 1);
+    const owner = coalescer.beginRefresh(&key, 0).?;
+    const first = try asFollower(try join(&coalescer, &key, 1, .udp, 512, 0));
+    try expectWaiterRemoved(coalescer.cancel(first));
+    const second = try asFollower(try join(&coalescer, &key, 2, .udp, 512, 0));
+    const promoted = switch (coalescer.cancel(owner)) {
+        .leader_promoted => |handle| handle,
+        else => return error.ExpectedPromotion,
+    };
+    try testing.expectEqual(second.ticket, promoted.ticket);
+    try expectLookupRemoved(coalescer.cancel(promoted));
+    const unattended = coalescer.beginRefresh(&key, 0).?;
+    var report = try coalescer.complete(unattended.lookup_id, .{ .reply = .{ .payload = "fresh" } }, 1);
+    defer report.deinit();
+    try testing.expectEqual(@as(usize, 0), report.deliveries.len);
+    try testing.expect(!coalescer.isPending(unattended.lookup_id));
 }

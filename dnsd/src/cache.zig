@@ -6,9 +6,9 @@
 //! caller as monotonic boottime milliseconds.
 //!
 //! Cache entries and coalescing keys cover the complete answer-affecting
-//! context: canonical name, type, class, view, route generation, policy
-//! context, DNS flags, and EDNS options. Unmodeled EDNS options are never
-//! cached or coalesced. A policy bypass deadline only caps entry lifetime and
+//! context: canonical name, type, class, view, route generation and matched
+//! namespace, policy context, DNS flags, and EDNS options. Unmodeled options
+//! are never cached or coalesced. A policy bypass deadline caps entry lifetime and
 //! invalidates stale contexts; no bypass permission is stored or persisted.
 
 const std = @import("std");
@@ -94,6 +94,13 @@ pub const Name = struct {
     }
 };
 
+/// The returned slices borrow the actual array elements, not loop temporaries.
+/// Keep both the reply (or unmodified cache) and `out` live for all checks.
+pub fn borrowAliases(chain: []const Name, out: *[hard_max_cname_names][]const u8) []const []const u8 {
+    for (chain, 0..) |*name, i| out[i] = name.slice();
+    return out[0..chain.len];
+}
+
 fn optionalU64Eql(a: ?u64, b: ?u64) bool {
     if (a) |av| {
         if (b) |bv| return av == bv;
@@ -177,19 +184,15 @@ pub const Key = struct {
     qclass: u16 = 1,
     view: u32 = 0,
     route_generation: u64 = 0,
+    /// Decision.namespace.tag(), meaningful only within route_generation.
+    /// An unknown namespace (zero) cannot authorize subtree reuse.
+    route_namespace: u16 = 0,
     policy: PolicyContext = .{},
     flags: Flags = .{},
     options: Options = .{},
 
     pub fn eqlExact(a: *const Key, b: *const Key) bool {
-        return Name.eql(&a.name, &b.name) and
-            a.qtype == b.qtype and
-            a.qclass == b.qclass and
-            a.view == b.view and
-            a.route_generation == b.route_generation and
-            PolicyContext.eql(a.policy, b.policy) and
-            Flags.eql(a.flags, b.flags) and
-            Options.eql(a.options, b.options);
+        return a.qtype == b.qtype and Name.eql(&a.name, &b.name) and sameContextAndClass(a, b);
     }
 
     /// Compare everything except the canonical name and qtype. Used only for
@@ -199,6 +202,7 @@ pub const Key = struct {
         return a.qclass == b.qclass and
             a.view == b.view and
             a.route_generation == b.route_generation and
+            a.route_namespace == b.route_namespace and
             PolicyContext.eql(a.policy, b.policy) and
             Flags.eql(a.flags, b.flags) and
             Options.eql(a.options, b.options);
@@ -221,7 +225,130 @@ pub const ReplyFlags = struct {
 pub const Soa = struct {
     ttl_sec: u32,
     minimum_sec: u32,
+    /// Required for proof of a decoded reply. Trusted, already-classified
+    /// wire-independent inputs may provide just the two lifetime fields.
+    owner: ?[]const u8 = null,
+    class: u16 = 1,
+
+    fn covers(self: Soa, terminal: []const u8, qclass: u16) bool {
+        const zone = self.owner orelse return false;
+        if (self.class != qclass) return false;
+        _ = Name.init(zone) catch return false;
+        return zone.len == 1 or inZone(terminal, zone);
+    }
 };
+
+/// A borrowed projection of a decoded answer RR. Only CNAME and DNAME
+/// require the decoded target; no packet bytes or compression offsets here.
+pub const AnswerRecord = struct {
+    owner: []const u8,
+    rtype: u16,
+    class: u16 = 1,
+    target: ?[]const u8 = null,
+};
+
+pub const AnswerProof = struct {
+    terminal_name: []const u8,
+    cname_chain: []const []const u8,
+    has_data_answer: bool,
+    cacheable: bool,
+};
+
+fn onPath(root: []const u8, chain: []const []const u8, name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(root, name)) return true;
+    for (chain) |hop| if (std.ascii.eqlIgnoreCase(hop, name)) return true;
+    return false;
+}
+
+fn inZone(name: []const u8, zone: []const u8) bool {
+    if (zone.len > name.len) return false;
+    const start = name.len - zone.len;
+    return (start == 0 or name[start - 1] == '.') and std.ascii.eqlIgnoreCase(name[start..], zone);
+}
+
+fn synthesizedBy(rr: *const AnswerRecord, root: []const u8, chain: []const []const u8) bool {
+    const replacement = rr.target orelse return false;
+    if (rr.owner.len <= 1) return false;
+    const suffix = if (std.mem.eql(u8, replacement, ".")) "" else replacement;
+    var source = root;
+    for (chain) |target| {
+        if (source.len > rr.owner.len and inZone(source, rr.owner)) {
+            const prefix = source[0 .. source.len - rr.owner.len];
+            if (target.len == prefix.len + suffix.len and
+                std.ascii.eqlIgnoreCase(prefix, target[0..prefix.len]) and
+                std.ascii.eqlIgnoreCase(suffix, target[prefix.len..])) return true;
+        }
+        source = target;
+    }
+    return false;
+}
+
+/// Call before applying alias policy or admitting a decoded NOERROR/NXDOMAIN
+/// reply. Supply the sole authority SOA, if present, with its owner and class.
+/// The proof borrows `key`, the decoded names and `out`. An incomplete alias
+/// or referral can be delivered without installing an unjustified negative.
+pub fn proveAnswer(
+    key: *const Key,
+    rcode: u16,
+    answers: []const AnswerRecord,
+    soa: ?Soa,
+    out: *[hard_max_cname_names][]const u8,
+) error{ InvalidAnswer, TooManyCnames }!AnswerProof {
+    if (rcode != rcode_noerror and rcode != rcode_nxdomain) return error.InvalidAnswer;
+    const root = key.name.slice();
+    var terminal = root;
+    var count: usize = 0;
+    while (true) {
+        var next: ?[]const u8 = null;
+        for (answers) |*rr| {
+            if (rr.rtype != 5 or !std.ascii.eqlIgnoreCase(rr.owner, terminal)) continue;
+            const target = rr.target orelse return error.InvalidAnswer;
+            if (next) |other| {
+                if (!std.ascii.eqlIgnoreCase(other, target)) return error.InvalidAnswer;
+            }
+            next = target;
+        }
+        const target = next orelse break;
+        if (count == out.len) return error.TooManyCnames;
+        _ = Name.init(target) catch return error.InvalidAnswer;
+        if (onPath(root, out[0..count], target)) return error.InvalidAnswer;
+        out[count] = target;
+        count += 1;
+        terminal = target;
+    }
+
+    const chain = out[0..count];
+    const any = key.qtype == 255;
+    var has_data = count != 0 and (key.qtype == 5 or any);
+    for (answers) |*rr| {
+        if (rr.class != key.qclass) return error.InvalidAnswer;
+        if (rr.rtype == 5) {
+            if (!onPath(root, chain, rr.owner)) return error.InvalidAnswer;
+            continue;
+        }
+        if (rr.rtype == 39) {
+            _ = Name.init(rr.target orelse return error.InvalidAnswer) catch return error.InvalidAnswer;
+            if (synthesizedBy(rr, root, chain)) continue;
+        }
+        // Accompanying signatures are not proof of the requested data.
+        if (rr.rtype == 46 and key.qtype != 46 and !any) {
+            if (!onPath(root, chain, rr.owner)) return error.InvalidAnswer;
+            continue;
+        }
+        if ((!any and rr.rtype != key.qtype) or !std.ascii.eqlIgnoreCase(rr.owner, terminal)) return error.InvalidAnswer;
+        has_data = true;
+    }
+    if (has_data and rcode == rcode_nxdomain) return error.InvalidAnswer;
+    if (soa) |authority| {
+        if (!authority.covers(terminal, key.qclass)) return error.InvalidAnswer;
+    }
+    return .{
+        .terminal_name = terminal,
+        .cname_chain = chain,
+        .has_data_answer = has_data,
+        .cacheable = has_data or soa != null,
+    };
+}
 
 /// Borrowed, wire-independent response description supplied by the wire layer.
 ///
@@ -246,6 +373,16 @@ pub const ReplySpec = struct {
     nodata: bool = false,
     cname_chain: []const []const u8 = &.{},
     failure_ttl_sec: ?u32 = null,
+    /// HTTP Age. Payload, ordinary RR TTLs and SOA fields are still unaged.
+    age_sec: u64 = 0,
+
+    /// Age applies to the effective lifetime, not just the SOA RR TTL.
+    /// MINIMUM in the SOA RDATA itself must never be patched.
+    pub fn negativeTtl(self: *const ReplySpec, cap_sec: u32) ?u32 {
+        const authority = self.soa orelse return null;
+        const ttl = @min(cap_sec, ordinaryTtl(authority.ttl_sec), authority.minimum_sec);
+        return agedTtl(capByValues(ttl, self.ttl_values_sec), self.age_sec);
+    }
 };
 
 pub const ReplyLimits = struct {
@@ -262,6 +399,7 @@ pub const OwnedReply = struct {
     ttl_offsets: []u16 = &.{},
     rcode: u16,
     flags: ReplyFlags,
+    age_sec: u64 = 0,
 
     pub const FromSpecError = error{
         InvalidName,
@@ -276,7 +414,7 @@ pub const OwnedReply = struct {
         limits: ReplyLimits,
     ) FromSpecError!OwnedReply {
         if (spec.payload.len > limits.max_reply_bytes) return error.ReplyTooLarge;
-        if (spec.cname_chain.len > limits.max_cname_names) return error.TooManyCnames;
+        if (spec.cname_chain.len > @min(limits.max_cname_names, hard_max_cname_names)) return error.TooManyCnames;
 
         const payload = try allocator.alloc(u8, spec.payload.len);
         errdefer allocator.free(payload);
@@ -303,23 +441,25 @@ pub const OwnedReply = struct {
             .ttl_offsets = offsets,
             .rcode = spec.rcode,
             .flags = spec.flags,
+            .age_sec = spec.age_sec,
         };
     }
 
     pub fn clone(self: *const OwnedReply) error{OutOfMemory}!OwnedReply {
+        return self.cloneForReplay(true);
+    }
+
+    fn cloneForReplay(self: *const OwnedReply, exact_question: bool) error{OutOfMemory}!OwnedReply {
         const payload = try self.allocator.alloc(u8, self.payload.len);
         errdefer self.allocator.free(payload);
         if (self.payload.len > 0) @memcpy(payload, self.payload);
 
         const chain = try self.allocator.alloc(Name, self.cname_chain.len);
         errdefer self.allocator.free(chain);
-        var i: usize = 0;
-        while (i < self.cname_chain.len) : (i += 1) {
-            chain[i] = self.cname_chain[i];
-        }
+        @memcpy(chain, self.cname_chain);
 
         var offsets: []u16 = &.{};
-        if (self.ttl_offsets.len > 0) {
+        if (exact_question and self.ttl_offsets.len > 0) {
             offsets = try self.allocator.alloc(u16, self.ttl_offsets.len);
             errdefer self.allocator.free(offsets);
             @memcpy(offsets, self.ttl_offsets);
@@ -332,6 +472,7 @@ pub const OwnedReply = struct {
             .ttl_offsets = offsets,
             .rcode = self.rcode,
             .flags = self.flags,
+            .age_sec = self.age_sec,
         };
     }
 
@@ -372,6 +513,8 @@ pub const CachedReply = struct {
     reply: OwnedReply,
     kind: EntryKind,
     matched_name: Name,
+    /// False for a reusable cut that must be rendered with a new question.
+    exact_question: bool = true,
     initial_ttl_sec: u32,
     remaining_ttl_sec: u32,
     elapsed_sec: u64,
@@ -390,8 +533,11 @@ pub const CachedView = struct {
     ttl_offsets: []const u16,
     kind: EntryKind,
     matched_name: Name,
+    /// Even a canonical match requires the renderer to verify client case.
+    exact_question: bool = true,
     initial_ttl_sec: u32,
     remaining_ttl_sec: u32,
+    /// HTTP Age plus whole seconds resident in this cache.
     elapsed_sec: u64,
     prefetch_due: bool = false,
     rcode: u16,
@@ -411,6 +557,7 @@ pub const CacheConfig = struct {
     /// Fire a background refresh when a hit has less than this percent of
     /// its original TTL remaining. 0 disables TTL-threshold prefetching.
     prefetch_percent: u8 = 10,
+    refresh_cooldown_ms: u32 = 5000,
 };
 
 pub const PutResult = enum {
@@ -454,10 +601,12 @@ const Entry = struct {
     hash: u64 = 0,
     key: Key = undefined,
     kind: EntryKind = .positive,
-    negative_scope: NegativeScope = .exact,
+    cut_bucket: u32 = empty_slot,
+    next_cut: u32 = empty_slot,
     reply: OwnedReply = undefined,
     inserted_at_ms: u64 = 0,
     expires_at_ms: u64 = 0,
+    refresh_after_ms: u64 = 0,
     initial_ttl_sec: u32 = 0,
     stored_seq: u64 = 0,
     last_used_seq: u64 = 0,
@@ -469,6 +618,8 @@ const empty_slot: u32 = std.math.maxInt(u32);
 const Slot = struct {
     hash: u64 = 0,
     index: u32 = empty_slot,
+    // Independent bucket head: never moved with a linear-probing slot.
+    cut_head: u32 = empty_slot,
 };
 
 fn hashBytes(seed: u64, bytes: []const u8) u64 {
@@ -486,13 +637,14 @@ fn hashInt(comptime T: type, seed: u64, value: T) u64 {
     return hashBytes(seed, &bytes);
 }
 
-fn keyHash(key: *const Key) u64 {
+const KeyHashes = struct { context: u64, owner: u64, exact: u64 };
+
+fn keyHashes(key: *const Key) KeyHashes {
     var h: u64 = 1469598103934665603;
-    h = hashBytes(h, key.name.slice());
-    h = hashInt(u16, h, key.qtype);
     h = hashInt(u16, h, key.qclass);
     h = hashInt(u32, h, key.view);
     h = hashInt(u64, h, key.route_generation);
+    h = hashInt(u16, h, key.route_namespace);
     h = hashInt(u64, h, key.policy.scope_id);
     h = hashInt(u64, h, key.policy.revision);
     h = hashInt(u64, h, key.policy.pause_generation);
@@ -508,7 +660,8 @@ fn keyHash(key: *const Key) u64 {
     h = hashInt(u16, h, key.options.edns_udp_size);
     h = hashInt(u64, h, key.options.option_fingerprint);
     h = hashInt(u8, h, @intFromBool(key.options.unmodeled));
-    return h;
+    const owner = hashBytes(h, key.name.slice());
+    return .{ .context = h, .owner = owner, .exact = hashInt(u16, owner, key.qtype) };
 }
 
 /// Bounded deterministic cache. The caller serializes access.
@@ -521,6 +674,7 @@ pub const Cache = struct {
     entry_count: usize = 0,
     failure_count: usize = 0,
     negative_subtree_count: usize = 0,
+    cut_probes: u64 = 0,
     used_bytes: usize = 0,
     sequence: u64 = 0,
 
@@ -584,6 +738,11 @@ pub const Cache = struct {
         return self.used_bytes;
     }
 
+    /// Cumulative suffix buckets and candidate entries examined on exact misses.
+    pub fn cutProbeCount(self: *const Cache) u64 {
+        return self.cut_probes;
+    }
+
     pub fn clear(self: *Cache) void {
         for (self.entries) |*entry| {
             if (entry.occupied) entry.reply.deinit();
@@ -609,6 +768,25 @@ pub const Cache = struct {
         return removed;
     }
 
+    /// Back off only the producing question. A failed refresh never extends
+    /// the lifetime, replaces the reply, or suppresses an ordinary miss.
+    pub fn noteRefreshFailure(self: *Cache, key: *const Key, now_ms: u64) void {
+        const idx = self.findExactOccupied(key, keyHashes(key).exact) orelse return;
+        const entry = &self.entries[idx];
+        entry.refresh_after_ms = @min(entry.expires_at_ms, now_ms +| self.config.refresh_cooldown_ms);
+    }
+
+    /// Service outage policy: only an exhausted foreground transport timeout.
+    /// The caller synthesizes SERVFAIL for the actual client on a failure hit.
+    pub fn putResolutionFailure(self: *Cache, key: *const Key, failure: ResolutionFailure, now_ms: u64) PutError!PutResult {
+        if (failure.refresh) {
+            self.noteRefreshFailure(key, now_ms);
+            return .skipped_uncacheable_scope;
+        }
+        if (!failure.exhausted or failure.code != .timeout) return .skipped_uncacheable_scope;
+        return self.put(key, .{ .payload = &.{}, .rcode = rcode_servfail }, now_ms);
+    }
+
     pub fn put(self: *Cache, key: *const Key, spec: ReplySpec, now_ms: u64) PutError!PutResult {
         if (!key.shareable()) return .skipped_unmodeled_options;
         if (key.policy.bypassExpiredAt(now_ms)) return .skipped_policy_expired;
@@ -624,8 +802,19 @@ pub const Cache = struct {
             .skipped_failure_limit => return .skipped_failure_limit,
         };
 
-        if (cls.kind == .negative_nxdomain and cls.scope == .subtree and key.name.slice().len == 1) {
-            return .skipped_uncacheable_scope;
+        const subtree = cls.scope == .subtree and key.route_namespace != 0;
+        if (subtree and key.name.len == 1) return .skipped_uncacheable_scope;
+        for (spec.cname_chain, 0..) |target, i| {
+            if (onPath(key.name.slice(), spec.cname_chain[0..i], target)) return .skipped_uncacheable_scope;
+        }
+        if (spec.soa) |soa| {
+            const terminal = if (spec.cname_chain.len == 0) key.name.slice() else spec.cname_chain[spec.cname_chain.len - 1];
+            if (soa.class != key.qclass or (soa.owner != null and !soa.covers(terminal, key.qclass))) return .skipped_uncacheable_scope;
+        }
+        if (cls.kind == .failure) {
+            if (self.findLookupIndex(key, now_ms)) |idx| {
+                if (self.entries[idx].kind != .failure) return .skipped_uncacheable_scope;
+            }
         }
 
         const ttl_ms: u64 = @as(u64, cls.ttl_sec) * 1000;
@@ -637,22 +826,22 @@ pub const Cache = struct {
         }
         if (expires_at_ms <= now_ms) return .skipped_zero_ttl;
 
+        const chain_cost = spec.cname_chain.len * @sizeOf(Name);
+        if (chain_cost > self.config.max_bytes) return error.ReplyTooLarge;
+        if (spec.ttl_offsets.len > (self.config.max_bytes - chain_cost) / @sizeOf(u16)) return error.ReplyTooLarge;
+        const offsets_cost = spec.ttl_offsets.len * @sizeOf(u16);
+        if (spec.payload.len > self.config.max_bytes - chain_cost - offsets_cost) return error.ReplyTooLarge;
+        const byte_cost = chain_cost + spec.payload.len + offsets_cost;
+
         var maybe_reply: ?OwnedReply = try OwnedReply.fromSpec(self.allocator, spec, .{
             .max_reply_bytes = self.config.max_reply_bytes,
             .max_cname_names = self.config.max_cname_names,
         });
         defer if (maybe_reply) |*reply| reply.deinit();
 
-        const chain_cost = maybe_reply.?.cname_chain.len * @sizeOf(Name);
-        if (chain_cost > self.config.max_bytes) return error.ReplyTooLarge;
-        const payload_len = maybe_reply.?.payload.len;
-        const offsets_cost = maybe_reply.?.ttl_offsets.len * @sizeOf(u16);
-        if (offsets_cost > self.config.max_bytes - chain_cost) return error.ReplyTooLarge;
-        if (payload_len > self.config.max_bytes - chain_cost - offsets_cost) return error.ReplyTooLarge;
-        const byte_cost = chain_cost + payload_len + offsets_cost;
-
+        const hashes = keyHashes(key);
         var replaced = false;
-        if (self.findExactOccupied(key, keyHash(key))) |idx| {
+        if (self.findExactOccupied(key, hashes.exact)) |idx| {
             self.removeEntry(idx);
             replaced = true;
         }
@@ -666,31 +855,37 @@ pub const Cache = struct {
         while (self.entry_count >= self.config.max_entries or
             self.used_bytes > self.config.max_bytes - byte_cost)
         {
-            if (!self.evictOne(false, now_ms)) return error.CacheFull;
+            if (cls.kind == .failure) {
+                if (!self.evictOne(true, now_ms) and self.purgeExpired(now_ms) == 0) return .skipped_failure_limit;
+            } else if (!self.evictOne(false, now_ms)) return error.CacheFull;
         }
 
         const slot = self.findFreeSlot() orelse return error.CacheFull;
         const seq = self.bumpSeq();
-        const hash = keyHash(key);
         const entry = &self.entries[slot];
         entry.occupied = true;
-        entry.hash = hash;
+        entry.hash = hashes.exact;
         entry.key = key.*;
         entry.kind = cls.kind;
-        entry.negative_scope = cls.scope;
         entry.reply = maybe_reply.?;
         maybe_reply = null;
         entry.inserted_at_ms = now_ms;
         entry.expires_at_ms = expires_at_ms;
-        entry.initial_ttl_sec = cls.ttl_sec;
+        entry.initial_ttl_sec = remainingTtlSec(expires_at_ms, now_ms);
         entry.stored_seq = seq;
         entry.last_used_seq = seq;
         entry.byte_cost = byte_cost;
-        self.insertSlot(hash, slot);
+        self.insertSlot(hashes.exact, slot);
 
         self.entry_count += 1;
         if (cls.kind == .failure) self.failure_count += 1;
-        if (cls.kind == .negative_nxdomain and cls.scope == .subtree) self.negative_subtree_count += 1;
+        if (subtree) {
+            entry.cut_bucket = @intCast(hashes.owner & self.slot_mask);
+            const head = &self.slots[entry.cut_bucket].cut_head;
+            entry.next_cut = head.*;
+            head.* = @intCast(slot);
+            self.negative_subtree_count += 1;
+        }
         self.used_bytes += byte_cost;
         return if (replaced) .replaced else .inserted;
     }
@@ -699,66 +894,59 @@ pub const Cache = struct {
         if (!key.shareable()) return null;
         if (key.policy.bypassExpiredAt(now_ms)) return null;
 
-        const hash = keyHash(key);
-        var probe = hash & self.slot_mask;
-        while (true) {
-            const slot = self.slots[probe];
-            if (slot.index == empty_slot) break;
-            if (slot.hash == hash) {
-                const idx: usize = slot.index;
-                const entry = &self.entries[idx];
-                if (entry.occupied and Key.eqlExact(&entry.key, key)) {
-                    if (now_ms < entry.expires_at_ms) return idx;
-                    // Lazy expiry: never scan the whole table from put().
-                    self.removeEntry(idx);
-                    break;
-                }
-            }
-            probe = (probe + 1) & self.slot_mask;
+        const hashes = keyHashes(key);
+        if (self.findExactOccupied(key, hashes.exact)) |idx| {
+            if (now_ms < self.entries[idx].expires_at_ms) return idx;
+            self.removeEntry(idx);
         }
+        if (key.route_namespace == 0) return null;
 
-        if (self.negative_subtree_count != 0) {
-            var best_idx: ?usize = null;
-            var best_name_len: usize = 0;
-            var best_stored_seq: u64 = 0;
-            var i: usize = 0;
-            while (i < self.entries.len) : (i += 1) {
-                const entry = &self.entries[i];
-                if (!entry.occupied) continue;
-                if (entry.kind != .negative_nxdomain or entry.negative_scope != .subtree) continue;
-                if (now_ms >= entry.expires_at_ms) continue;
-                if (!Key.sameContextAndClass(&entry.key, key)) continue;
-                const cached_name = entry.key.name.slice();
-                if (!isSubdomainOrEqual(key.name.slice(), cached_name)) continue;
-                const name_len = cached_name.len;
-                if (best_idx == null or name_len > best_name_len or
-                    (name_len == best_name_len and entry.stored_seq > best_stored_seq))
-                {
-                    best_idx = i;
-                    best_name_len = name_len;
-                    best_stored_seq = entry.stored_seq;
+        // Longest suffix first; each bucket is newest first. No table scan:
+        // at most one bucket per DNS label, and no work when there are no cuts.
+        var suffix = key.name.slice();
+        var owner_hash = hashes.owner;
+        while (self.negative_subtree_count != 0 and suffix.len > 1) {
+            self.cut_probes +|= 1;
+            var link = &self.slots[owner_hash & self.slot_mask].cut_head;
+            while (link.* != empty_slot) {
+                self.cut_probes +|= 1;
+                const idx = link.*;
+                const entry = &self.entries[idx];
+                if (now_ms >= entry.expires_at_ms) {
+                    self.removeEntry(idx);
+                    continue;
                 }
+                if (std.mem.eql(u8, suffix, entry.key.name.slice()) and
+                    Key.sameContextAndClass(&entry.key, key)) return idx;
+                link = &entry.next_cut;
             }
-            return best_idx;
+            const dot = std.mem.findScalar(u8, suffix, '.') orelse break;
+            suffix = suffix[dot + 1 ..];
+            owner_hash = hashBytes(hashes.context, suffix);
         }
         return null;
     }
 
     pub fn lookupView(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedView {
         const idx = self.findLookupIndex(key, now_ms) orelse return null;
+        return self.viewAt(idx, key, now_ms);
+    }
+
+    fn viewAt(self: *Cache, idx: usize, key: *const Key, now_ms: u64) CachedView {
         const entry = &self.entries[idx];
-        const seq = self.bumpSeq();
-        entry.last_used_seq = seq;
+        entry.last_used_seq = self.bumpSeq();
+        const exact = key.qtype == entry.key.qtype and key.qclass == entry.key.qclass and Name.eql(&key.name, &entry.key.name);
         return .{
             .payload = entry.reply.payloadSlice(),
             .cname_chain = entry.reply.cnameChain(),
-            .ttl_offsets = entry.reply.ttl_offsets,
+            .ttl_offsets = if (exact) entry.reply.ttl_offsets else &.{},
+            .exact_question = exact,
             .kind = entry.kind,
             .matched_name = entry.key.name,
             .initial_ttl_sec = entry.initial_ttl_sec,
             .remaining_ttl_sec = remainingTtlSec(entry.expires_at_ms, now_ms),
-            .elapsed_sec = if (now_ms >= entry.inserted_at_ms) (now_ms - entry.inserted_at_ms) / 1000 else 0,
-            .prefetch_due = self.prefetchDue(entry, now_ms),
+            .elapsed_sec = entry.reply.age_sec +| ((now_ms -| entry.inserted_at_ms) / 1000),
+            .prefetch_due = exact and self.prefetchDue(entry, now_ms),
             .rcode = entry.reply.rcode,
             .flags = entry.reply.flags,
         };
@@ -766,26 +954,24 @@ pub const Cache = struct {
 
     pub fn lookup(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedReply {
         const idx = self.findLookupIndex(key, now_ms) orelse return null;
-        const entry = &self.entries[idx];
-        entry.last_used_seq = self.bumpSeq();
-        var reply = try entry.reply.clone();
-        errdefer reply.deinit();
+        const view = self.viewAt(idx, key, now_ms);
         return CachedReply{
-            .reply = reply,
-            .kind = entry.kind,
-            .matched_name = entry.key.name,
-            .initial_ttl_sec = entry.initial_ttl_sec,
-            .remaining_ttl_sec = remainingTtlSec(entry.expires_at_ms, now_ms),
-            .elapsed_sec = if (now_ms >= entry.inserted_at_ms) (now_ms - entry.inserted_at_ms) / 1000 else 0,
-            .prefetch_due = self.prefetchDue(entry, now_ms),
+            .reply = try self.entries[idx].reply.cloneForReplay(view.exact_question),
+            .kind = view.kind,
+            .matched_name = view.matched_name,
+            .exact_question = view.exact_question,
+            .initial_ttl_sec = view.initial_ttl_sec,
+            .remaining_ttl_sec = view.remaining_ttl_sec,
+            .elapsed_sec = view.elapsed_sec,
+            .prefetch_due = view.prefetch_due,
         };
     }
 
     fn prefetchDue(self: *const Cache, entry: *const Entry, now_ms: u64) bool {
         if (entry.kind == .failure or self.config.prefetch_percent == 0) return false;
-        if (now_ms >= entry.expires_at_ms) return false;
+        if (now_ms < entry.refresh_after_ms or now_ms >= entry.expires_at_ms) return false;
         const remaining_ms = entry.expires_at_ms - now_ms;
-        const initial_ms = @as(u64, entry.initial_ttl_sec) * 1000;
+        const initial_ms = entry.expires_at_ms - entry.inserted_at_ms;
         return remaining_ms * 100 < initial_ms * @as(u64, self.config.prefetch_percent);
     }
 
@@ -793,7 +979,7 @@ pub const Cache = struct {
         if (spec.rcode == rcode_servfail or spec.rcode == rcode_refused) {
             if (self.config.max_failure_entries == 0) return .skipped_failure_limit;
             const requested = spec.failure_ttl_sec orelse self.config.default_failure_ttl_sec;
-            const ttl = minU32(requested, self.config.max_failure_ttl_sec);
+            const ttl = @min(requested, self.config.max_failure_ttl_sec);
             if (ttl == 0) return .skipped_zero_ttl;
             return .{ .cacheable = .{
                 .kind = .failure,
@@ -802,43 +988,22 @@ pub const Cache = struct {
             } };
         }
 
-        if (spec.rcode == rcode_noerror) {
-            const is_nodata = spec.nodata or spec.ttl_values_sec.len == 0;
-            if (!is_nodata) {
-                var ttl = capByValues(self.config.max_positive_ttl_sec, spec.ttl_values_sec);
-                if (spec.soa) |soa| ttl = minU32(ttl, soa.ttl_sec);
-                if (ttl == 0) return .skipped_zero_ttl;
-                return .{ .cacheable = .{
-                    .kind = .positive,
-                    .scope = .exact,
-                    .ttl_sec = ttl,
-                } };
-            }
-            const soa = spec.soa orelse return .skipped_missing_soa;
-            var ttl = minU32(self.config.max_negative_ttl_sec, minU32(soa.ttl_sec, soa.minimum_sec));
-            ttl = capByValues(ttl, spec.ttl_values_sec);
+        if (spec.rcode != rcode_noerror and spec.rcode != rcode_nxdomain) return .skipped_uncacheable_rcode;
+        const nx = spec.rcode == rcode_nxdomain;
+        if (nx or spec.nodata or spec.ttl_values_sec.len == 0) {
+            const ttl = spec.negativeTtl(self.config.max_negative_ttl_sec) orelse return .skipped_missing_soa;
             if (ttl == 0) return .skipped_zero_ttl;
             return .{ .cacheable = .{
-                .kind = .negative_nodata,
-                .scope = .exact,
+                .kind = if (nx) .negative_nxdomain else .negative_nodata,
+                .scope = if (nx and spec.cname_chain.len == 0) .subtree else .exact,
                 .ttl_sec = ttl,
             } };
         }
-
-        if (spec.rcode == rcode_nxdomain) {
-            const soa = spec.soa orelse return .skipped_missing_soa;
-            var ttl = minU32(self.config.max_negative_ttl_sec, minU32(soa.ttl_sec, soa.minimum_sec));
-            ttl = capByValues(ttl, spec.ttl_values_sec);
-            if (ttl == 0) return .skipped_zero_ttl;
-            const scope: NegativeScope = if (spec.cname_chain.len > 0) .exact else .subtree;
-            return .{ .cacheable = .{
-                .kind = .negative_nxdomain,
-                .scope = scope,
-                .ttl_sec = ttl,
-            } };
-        }
-
-        return .skipped_uncacheable_rcode;
+        var ttl = capByValues(self.config.max_positive_ttl_sec, spec.ttl_values_sec);
+        if (spec.soa) |soa| ttl = @min(ttl, ordinaryTtl(soa.ttl_sec));
+        ttl = agedTtl(ttl, spec.age_sec);
+        if (ttl == 0) return .skipped_zero_ttl;
+        return .{ .cacheable = .{ .kind = .positive, .scope = .exact, .ttl_sec = ttl } };
     }
 
     fn insertSlot(self: *Cache, hash: u64, idx: usize) void {
@@ -846,7 +1011,8 @@ pub const Cache = struct {
         while (self.slots[pos].index != empty_slot) {
             pos = (pos + 1) & self.slot_mask;
         }
-        self.slots[pos] = .{ .hash = hash, .index = @intCast(idx) };
+        self.slots[pos].hash = hash;
+        self.slots[pos].index = @intCast(idx);
     }
 
     fn deleteSlot(self: *Cache, hash: u64, idx: usize) void {
@@ -866,12 +1032,13 @@ pub const Cache = struct {
             const next_distance = (next -% home) & self.slot_mask;
             const hole_distance = (hole -% home) & self.slot_mask;
             if (next_distance > hole_distance) {
-                self.slots[hole] = self.slots[next];
+                self.slots[hole].hash = self.slots[next].hash;
+                self.slots[hole].index = self.slots[next].index;
                 hole = next;
             }
             next = (next + 1) & self.slot_mask;
         }
-        self.slots[hole] = .{};
+        self.slots[hole].index = empty_slot;
     }
 
     fn removeEntry(self: *Cache, idx: usize) void {
@@ -879,11 +1046,15 @@ pub const Cache = struct {
         if (!entry.occupied) return;
         const hash = entry.hash;
         const is_failure = entry.kind == .failure;
-        const is_subtree = entry.kind == .negative_nxdomain and entry.negative_scope == .subtree;
+        if (entry.cut_bucket != empty_slot) {
+            var link = &self.slots[entry.cut_bucket].cut_head;
+            while (link.* != idx) link = &self.entries[link.*].next_cut;
+            link.* = entry.next_cut;
+            self.negative_subtree_count -= 1;
+        }
         entry.reply.deinit();
         self.deleteSlot(hash, idx);
         if (is_failure and self.failure_count > 0) self.failure_count -= 1;
-        if (is_subtree and self.negative_subtree_count > 0) self.negative_subtree_count -= 1;
         if (self.entry_count > 0) self.entry_count -= 1;
         if (entry.byte_cost <= self.used_bytes) {
             self.used_bytes -= entry.byte_cost;
@@ -956,14 +1127,18 @@ pub const Cache = struct {
     }
 };
 
-fn minU32(a: u32, b: u32) u32 {
-    return if (a < b) a else b;
+fn ordinaryTtl(raw: u32) u32 {
+    return if (raw & 0x8000_0000 != 0) 0 else raw;
+}
+
+fn agedTtl(ttl: u32, age_sec: u64) u32 {
+    return @intCast(@as(u64, ttl) -| age_sec);
 }
 
 fn capByValues(initial: u32, values: []const u32) u32 {
     var ttl = initial;
     for (values) |value| {
-        ttl = minU32(ttl, value);
+        ttl = @min(ttl, ordinaryTtl(value));
     }
     return ttl;
 }
@@ -974,15 +1149,6 @@ fn remainingTtlSec(expires_at_ms: u64, now_ms: u64) u32 {
     const secs: u64 = (remaining_ms - 1) / 1000 + 1;
     if (secs > max_u32_u64) return @intCast(max_u32_u64);
     return @as(u32, @intCast(secs));
-}
-
-fn isSubdomainOrEqual(query: []const u8, cached: []const u8) bool {
-    if (std.mem.eql(u8, query, cached)) return true;
-    if (cached.len <= 1) return false; // root is not a wildcard ancestor
-    if (query.len <= cached.len) return false;
-    const start = query.len - cached.len;
-    if (query[start - 1] != '.') return false;
-    return std.mem.eql(u8, query[start..], cached);
 }
 
 pub const Transport = enum {
@@ -1016,6 +1182,12 @@ pub const FailureCode = enum {
     policy_denied,
     cancelled,
     upstream_error,
+};
+
+pub const ResolutionFailure = struct {
+    code: FailureCode,
+    exhausted: bool,
+    refresh: bool,
 };
 
 pub const UpstreamOutcome = union(enum) {
@@ -1099,6 +1271,7 @@ const Waiter = struct {
 
 const Pending = struct {
     active: bool = false,
+    refresh: bool = false,
     id: LookupId = 0,
     key: Key = undefined,
     parent_lookup: ?LookupId = null,
@@ -1189,6 +1362,15 @@ pub const Coalescer = struct {
         return self.findActiveIndexById(lookup_id) != null;
     }
 
+    /// Reserve one foreground slot even under refresh pressure. A refresh
+    /// owns a cancellation ticket, not a fictional client or waiter slot.
+    /// The service separately enforces the requesting peer's admission limit.
+    pub fn beginRefresh(self: *Coalescer, key: *const Key, now_ms: u64) ?LookupHandle {
+        if (!key.shareable() or key.policy.bypassExpiredAt(now_ms)) return null;
+        if (self.findActiveIndexByKey(key) != null) return null;
+        return self.startLookup(key, null, null);
+    }
+
     pub fn join(self: *Coalescer, req: JoinRequest) JoinError!JoinResult {
         if (!req.key.shareable()) return error.UnshareableOptions;
         if (req.key.policy.bypassExpiredAt(req.now_ms)) return error.PolicyContextExpired;
@@ -1216,54 +1398,49 @@ pub const Coalescer = struct {
             } };
         }
 
-        var free_slot: ?usize = null;
-        var i: usize = 0;
-        while (i < self.pending.len) : (i += 1) {
-            if (!self.pending[i].active) {
-                free_slot = i;
-                break;
+        const handle = self.startLookup(req.key, req.caused_by_lookup, req.client) orelse return error.TooManyPending;
+        return .{ .leader = handle };
+    }
+
+    fn startLookup(self: *Coalescer, key: *const Key, parent: ?LookupId, client: ?ClientMeta) ?LookupHandle {
+        var reserve = client == null;
+        for (self.pending) |*pending| {
+            if (pending.active) continue;
+            if (reserve) {
+                reserve = false;
+                continue;
             }
+            const handle = LookupHandle{ .lookup_id = self.bumpLookup(), .ticket = self.bumpTicket() };
+            pending.active = true;
+            pending.refresh = client == null;
+            pending.id = handle.lookup_id;
+            pending.key = key.*;
+            pending.parent_lookup = parent;
+            pending.leader_ticket = handle.ticket;
+            pending.waiter_count = @intFromBool(client != null);
+            if (client) |meta| pending.waiters[0] = .{ .ticket = handle.ticket, .client = meta };
+            return handle;
         }
-        const idx = free_slot orelse return error.TooManyPending;
-        const lookup_id = self.bumpLookup();
-        const ticket = self.bumpTicket();
-        const pending = &self.pending[idx];
-        pending.active = true;
-        pending.id = lookup_id;
-        pending.key = req.key.*;
-        pending.parent_lookup = req.caused_by_lookup;
-        pending.leader_ticket = ticket;
-        pending.waiter_count = 1;
-        pending.waiters[0] = .{
-            .ticket = ticket,
-            .client = req.client,
-        };
-        return .{ .leader = .{
-            .lookup_id = lookup_id,
-            .ticket = ticket,
-        } };
+        return null;
     }
 
     pub fn cancel(self: *Coalescer, handle: LookupHandle) CancelResult {
         const idx = self.findActiveIndexById(handle.lookup_id) orelse return .not_found;
         const pending = &self.pending[idx];
 
-        var waiter_idx: ?usize = null;
-        var i: usize = 0;
-        while (i < pending.waiter_count) : (i += 1) {
-            if (pending.waiters[i].ticket == handle.ticket) {
-                waiter_idx = i;
-                break;
-            }
-        }
-        const remove_idx = waiter_idx orelse return .not_found;
         const was_leader = pending.leader_ticket == handle.ticket;
-
-        var j: usize = remove_idx;
-        while (j + 1 < pending.waiter_count) : (j += 1) {
-            pending.waiters[j] = pending.waiters[j + 1];
+        if (pending.refresh and was_leader) {
+            pending.refresh = false;
+        } else {
+            var i: usize = 0;
+            while (i < pending.waiter_count and pending.waiters[i].ticket != handle.ticket) : (i += 1) {}
+            if (i == pending.waiter_count) return .not_found;
+            while (i + 1 < pending.waiter_count) : (i += 1) {
+                pending.waiters[i] = pending.waiters[i + 1];
+            }
+            pending.waiter_count -= 1;
+            if (pending.refresh) return .waiter_removed;
         }
-        pending.waiter_count -= 1;
 
         if (pending.waiter_count == 0) {
             pending.active = false;
@@ -1303,7 +1480,9 @@ pub const Coalescer = struct {
 
         const failure_code: ?FailureCode = switch (outcome) {
             .reply => |spec| blk: {
-                owned_reply = try OwnedReply.fromSpec(self.allocator, spec, .{});
+                // A refresh without foreground waiters has already updated
+                // the cache. No delivery needs a second owned packet copy.
+                if (pending.waiter_count != 0) owned_reply = try OwnedReply.fromSpec(self.allocator, spec, .{});
                 break :blk null;
             },
             .failure => |code| code,

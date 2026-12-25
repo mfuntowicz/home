@@ -41,39 +41,22 @@ TERMINAL_SUMMARY = re.compile(r"^(?P<passed>\d+) passed; (?P<skipped>\d+) skippe
 SIMPLE_SUMMARY = re.compile(r"^(?P<passed>\d+) passed, (?P<skipped>\d+) skipped, (?P<failed>\d+) failed$")
 SUITE_PREFIX = re.compile(r"^([A-Z][0-9]{2})(?:\s|\.|$)")
 
-# Suites whose test names do not carry an ID prefix are still tied to concrete
-# binaries.  Prefixed tests are preferred; a fallback to every test in a named
-# binary is explicit evidence, not an unconditional PASS.  Every required suite
-# must have at least one real executed test.
-SUITE_BINARIES = {
-    "W01": ("wire",),
-    "W02": ("wire",),
-    "W03": ("wire",),
-    "R01": ("routes",),
-    "R02": ("routes",),
-    "R03": ("integration", "routes"),
-    "R04": ("routes", "upstream", "integration"),
-    "C01": ("cache",),
-    "C02": ("cache",),
-    "P01": ("policy",),
-    "P02": ("policy", "integration"),
-    "B01": ("blocklist",),
-    "B02": ("blocklist",),
-    "S01": ("stats", "integration"),
-    "S02": ("stats",),
-    "S03": ("stats",),
-    "A01": ("control",),
-    "A02": ("home", "control"),
-    "F01": ("upstream", "integration"),
-    "N01": ("integration",),
-    "N02": ("integration", "routes"),
-    "N03": ("integration", "routes"),
-    "N04": ("integration", "routes", "upstream"),
-    "N05": ("integration", "routes"),
-    "N06": ("integration", "routes"),
-    "N07": ("integration",),
-    "N08": ("integration", "upstream"),
+# Zig prints the declaring module even for tests imported by another root.
+# Require both the build's --bin identity and the complete printed name.
+TEST_BINARIES = {
+    "wire_test": "wire",
+    "routes_test": "routes",
+    "cache_test": "cache",
+    "policy_test": "policy",
+    "blocklist_test": "blocklist",
+    "stats_test": "stats",
+    "control_test": "control",
+    "home_test": "home",
+    "upstream_test": "upstream",
+    "integration_test": "integration",
+    "main": "receiver",
 }
+CONTROL_TEST = "harness.test.negative controls fail their intended gates and are consumed as expected failures"
 
 
 class EvidenceError(Exception):
@@ -116,7 +99,7 @@ def _environment() -> Dict[str, Any]:
         "ci": os.environ.get("CI", "").lower() == "true" or os.environ.get("GITHUB_ACTIONS", "").lower() == "true",
         "timestamp_utc": _utc_now(),
         "kernel": platform.release() or "unknown",
-        "network": "in-process fixtures; no production listeners, DHCP or router changes",
+        "network": "in-process and isolated loopback fixtures; no production listeners, DHCP or router changes",
         "python": platform.python_version(),
     }
 
@@ -238,41 +221,136 @@ def _run_binary(binary: Tuple[str, str], seed: int, timeout_seconds: float) -> D
     for test in result["tests"]:
         if test["status"] == "SKIP":
             failures.append("unexpected skip: %s / %s" % (name, test["name"]))
+        elif test["status"] == "FAIL":
+            failures.append("failed test: %s / %s" % (name, test["name"]))
     result["failures"] = failures
     return result
 
 
-def _all_tests(results: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    tests: List[Dict[str, Any]] = []
+def _observations(results: Sequence[Dict[str, Any]], failures: List[str]) -> Dict[str, Dict[str, str]]:
+    observed: Dict[str, Dict[str, str]] = {}
     for result in results:
-        for test in result["tests"]:
-            item = dict(test)
-            item["binary"] = result["name"]
-            tests.append(item)
-    return tests
-
-
-def _suite_tests(suite_id: str, tests: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    prefixed: List[Dict[str, Any]] = []
-    for test in tests:
-        match = SUITE_PREFIX.match(test["name"])
-        if match and match.group(1) == suite_id:
-            prefixed.append(test)
-    if prefixed:
-        return prefixed
-    allowed = SUITE_BINARIES.get(suite_id, ())
-    return [test for test in tests if test["binary"] in allowed]
-
-
-def _suite_entries(manifest: Dict[str, Any], suite_id: str) -> Optional[Dict[str, Any]]:
-    for section in ("unit_suites", "scenarios"):
-        entries = manifest.get(section, [])
-        if not isinstance(entries, list):
+        binary = result["name"]
+        if binary in observed:
+            failures.append("duplicate test binary: %s" % binary)
+            observed[binary] = {}
             continue
-        for suite in entries:
-            if isinstance(suite, dict) and suite.get("id") == suite_id:
-                return suite
-    return None
+        tests: Dict[str, str] = {}
+        observed[binary] = tests
+        for test in result["tests"]:
+            name = test["name"]
+            if name in tests:
+                failures.append("duplicate test: %s / %s" % (binary, name))
+                tests[name] = "FAIL"
+            else:
+                tests[name] = test["status"]
+    return observed
+
+
+def _test_bindings(manifest: Dict[str, Any], index: Dict[str, Any], failures: List[str]) -> Dict[str, List[Tuple[str, str]]]:
+    required: Dict[str, List[Tuple[str, str]]] = {case_id: [] for case_id in index["cases"]}
+    bindings = manifest.get("test_bindings")
+    if not isinstance(bindings, list):
+        failures.append("manifest requires a test_bindings array")
+        return required
+    seen = set()
+    for pos, binding in enumerate(bindings):
+        if not isinstance(binding, dict) or not isinstance(binding.get("test"), str):
+            failures.append("invalid test_bindings[%d]" % pos)
+            continue
+        name = binding["test"]
+        module, _, title = name.partition(".test.")
+        binary = TEST_BINARIES.get(module)
+        if not binary or not title or name in seen:
+            failures.append("unknown root, empty or duplicate test binding: %s" % name)
+            continue
+        seen.add(name)
+        ids = binding.get("cases")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i in required for i in ids) or len(set(ids)) != len(ids):
+            failures.append("missing, unknown or duplicate case binding: %s" % name)
+            continue
+        prefix = SUITE_PREFIX.match(title)
+        suite = prefix.group(1) if prefix else binding.get("suite")
+        if (prefix and "suite" in binding) or not any(index["cases"][i]["suite"]["id"] == suite for i in ids):
+            failures.append("test suite prefix does not match declared cases: %s" % name)
+            continue
+        for case_id in ids:
+            required[case_id].append((binary, name))
+    for case_id, names in required.items():
+        if not names:
+            failures.append("no named test binding for %s" % case_id)
+    return required
+
+
+def _gate_case_ids(index: Dict[str, Any], gate_id: str, failures: List[str]) -> List[str]:
+    definition = index["gates"][gate_id]
+    suites = definition["required_suites"]
+    ids = [case["id"] for suite in suites for case in index["suites"][suite]["cases"]]
+    # A secondary gate can require selected cases without claiming an entire
+    # suite whose primary gate exercises different binaries.
+    extra = definition.get("required_cases", [])
+    if not isinstance(extra, list):
+        failures.append("%s required_cases must be an array" % gate_id)
+        return ids
+    for case_id in extra:
+        if not isinstance(case_id, str) or case_id in ids or case_id not in index["cases"]:
+            failures.append("%s duplicate or unknown required case: %s" % (gate_id, case_id))
+            continue
+        ids.append(case_id)
+    for case_id in ids:
+        if gate_id not in index["cases"][case_id]["case"]["gates"]:
+            failures.append("%s is not mapped to required gate %s" % (case_id, gate_id))
+    return ids
+
+
+def _case_result(case: Dict[str, Any], required: Sequence[Tuple[str, str]], observed: Dict[str, Dict[str, str]]) -> Dict[str, Any]:
+    matched = []
+    issues = []
+    status = "PASS" if required else "NOT RUN"
+    for binary, name in required:
+        tests = observed.get(binary)
+        outcome = tests.get(name, "NOT RUN") if tests else "NOT RUN"
+        if outcome != "NOT RUN":
+            matched.append(name)
+        if outcome != "PASS":
+            issues.append("%s / %s: %s" % (binary, name, outcome))
+            if outcome == "FAIL" or status == "PASS" or (outcome == "SKIP" and status == "NOT RUN"):
+                status = outcome
+    entry = {
+        "id": case["id"],
+        "suite_id": case["id"].partition(".")[0],
+        "gates": case["gates"],
+        "status": status,
+        "duration_ms": 0.0,
+        "test_count": len(matched),
+        "tests": matched,
+    }
+    if issues:
+        entry["message"] = "; ".join(issues)
+    return entry
+
+
+def _coverage_self_test(index: Dict[str, Any], bindings: Dict[str, List[Tuple[str, str]]]) -> List[Dict[str, Any]]:
+    # Keep mutations separate from run evidence, like gate.py's validator controls.
+    case_id = "N08.receiver_udp_match"
+    name = next((name for binary, name in bindings.get(case_id, []) if binary == "receiver"), None)
+    if not name or case_id not in index["gates"]["G3"].get("required_cases", []):
+        return [{"name": "named_case:receiver binding", "caught": False}]
+    case = index["cases"][case_id]["case"]
+    checks = []
+    for expected, outcomes in (("PASS", ["PASS"]), ("NOT RUN", []), ("SKIP", ["SKIP"]), ("FAIL", ["FAIL"]), ("FAIL", ["PASS", "PASS"])):
+        records = [{"name": name, "status": status} for status in outcomes]
+        records.append({"name": name + " extra", "status": "PASS"})
+        observed = _observations([
+            {"name": "receiver", "tests": records},
+            {"name": "integration", "tests": [{"name": name, "status": "PASS"}]},
+        ], [])
+        result = _case_result(case, [("receiver", name)], observed)
+        checks.append({
+            "name": "named_case:%s" % (",".join(outcomes) or "missing"),
+            "caught": result["status"] == expected and result["test_count"] == int(bool(outcomes)),
+        })
+    return checks
 
 
 def _base_report(args: argparse.Namespace, gate_id: str, source_digest: str, config_digest: str, fixture_digest: str) -> Dict[str, Any]:
@@ -300,62 +378,20 @@ def _base_report(args: argparse.Namespace, gate_id: str, source_digest: str, con
     }
 
 
-def _required_suites(manifest: Dict[str, Any], gate_id: str) -> List[str]:
-    entries = manifest.get("gates", [])
-    if isinstance(entries, list):
-        for entry in entries:
-            if isinstance(entry, dict) and entry.get("id") == gate_id:
-                suites = entry.get("required_suites", [])
-                return list(suites) if isinstance(suites, list) else []
-    return []
-
-
 def _fill_suite_report(report: Dict[str, Any], manifest: Dict[str, Any], results: Sequence[Dict[str, Any]]) -> None:
-    gate_id = report["gate_id"]
-    suites = _required_suites(manifest, gate_id)
-    tests = _all_tests(results)
-    report["suite_ids"] = suites
-    cases: List[Dict[str, Any]] = []
-    for suite_id in suites:
-        suite = _suite_entries(manifest, suite_id)
-        matched = _suite_tests(suite_id, tests)
-        if not matched:
-            suite_status = "NOT RUN"
-            message = "no executed tests cover required suite %s" % suite_id
-            report["failures"].append(message)
-        elif any(test["status"] != "PASS" for test in matched):
-            suite_status = "FAIL"
-            message = "one or more tests covering %s failed or skipped" % suite_id
-        else:
-            suite_status = "PASS"
-            message = ""
-        if suite is None:
-            report["failures"].append("manifest has no suite %s" % suite_id)
-            continue
-        raw_cases = suite.get("cases", [])
-        if not isinstance(raw_cases, list):
-            raw_cases = []
-        for case in raw_cases:
-            if not isinstance(case, dict) or not isinstance(case.get("id"), str):
-                continue
-            # The record is for this gate run.  Keep the declared gates and add
-            # the current gate for suite-level evidence (gate.py checks both
-            # required cases and their mapping to this report's gate).
-            gates = list(case.get("gates", [])) if isinstance(case.get("gates"), list) else []
-            if gate_id not in gates:
-                gates.append(gate_id)
-            entry: Dict[str, Any] = {
-                "id": case["id"],
-                "suite_id": suite_id,
-                "gates": gates,
-                "status": suite_status,
-                "duration_ms": 0.0,
-                "test_count": len(matched),
-                "tests": [test["name"] for test in matched],
-            }
-            if message:
-                entry["message"] = message
-            cases.append(entry)
+    index = gate.manifest_index(manifest)
+    failures = report["failures"]
+    bindings = _test_bindings(manifest, index, failures)
+    observed = _observations(results, failures)
+    ids = _gate_case_ids(index, report["gate_id"], failures)
+    cases = []
+    for case_id in ids:
+        case = index["cases"][case_id]["case"]
+        entry = _case_result(case, bindings[case_id], observed)
+        if entry["status"] != "PASS":
+            failures.append("%s: %s" % (case_id, entry.get("message", entry["status"])))
+        cases.append(entry)
+    report["suite_ids"] = list(dict.fromkeys(case["suite_id"] for case in cases))
     report["cases"] = cases
     report["counts"] = _counts(cases)
     test_counts = _test_counts(results)
@@ -365,19 +401,21 @@ def _fill_suite_report(report: Dict[str, Any], manifest: Dict[str, Any], results
         report["failures"].append("zero tests executed")
 
 
-def _validate_and_finalize(report: Dict[str, Any], manifest: Dict[str, Any], schema: Dict[str, Any], source_root: Path) -> List[Dict[str, str]]:
-    errors, warnings = gate.validate_report(report, manifest, schema, {"source_root": source_root})
+def _validate_and_finalize(report: Dict[str, Any], manifest: Dict[str, Any], schema: Dict[str, Any], args: argparse.Namespace) -> List[Dict[str, str]]:
+    errors, warnings = gate.validate_report(report, manifest, schema, {
+        "source_root": Path(args.source_root),
+        "expected_config_digest": _file_digest(Path(args.config)),
+        "expected_fixture_digest": _file_digest(Path(args.fixture)),
+    })
     if errors:
         report["status"] = "FAIL"
         for error in errors:
             if error["code"] == "gate_failed" and not report["failures"]:
                 continue
             report["failures"].append("%s: %s" % (error["code"], error["message"]))
-    if any(case.get("status") != "PASS" for case in report.get("cases", []) if isinstance(case, dict)):
+    if errors or report["failures"] or any(case["status"] != "PASS" for case in report["cases"]):
         report["status"] = "FAIL"
-    if report.get("failures"):
-        report["status"] = "FAIL"
-    elif not errors:
+    else:
         report["status"] = "PASS"
     report["warnings"] = warnings
     return errors
@@ -456,7 +494,6 @@ def _manifest_and_schema(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict
 
 
 def run_gate(args: argparse.Namespace) -> Tuple[Dict[str, Any], Optional[Sequence[Dict[str, Any]]]]:
-    source_root = Path(args.source_root)
     manifest, schema = _manifest_and_schema(args)
     source_digest, config_digest, fixture_digest = _digests(args)
     results = _run_all(args)
@@ -472,20 +509,27 @@ def run_gate(args: argparse.Namespace) -> Tuple[Dict[str, Any], Optional[Sequenc
         report["failures"].extend("%s: %s" % (error["code"], error["message"]) for error in manifest_errors)
 
     if args.gate == "G0":
-        harness_tests = _all_tests(results)
-        negative_test = next((test for test in harness_tests if "negative controls fail their intended gates" in test["name"]), None)
-        negative_ok = negative_test is not None and negative_test["status"] == "PASS"
+        index = gate.manifest_index(manifest)
+        observed = _observations(results, report["failures"])
+        negative_test = observed.get("harness", {}).get(CONTROL_TEST)
+        negative_ok = negative_test == "PASS"
         if negative_test is None:
             report["failures"].append("harness negative-control test was not discovered")
         elif not negative_ok:
             report["failures"].append("harness negative-control test did not pass")
         self_test = gate.run_negative_control_self_test(manifest, schema)
+        if not manifest_errors:
+            bindings = _test_bindings(manifest, index, report["failures"])
+            for gate_id in index["gates"]:
+                _gate_case_ids(index, gate_id, report["failures"])
+            if not report["failures"]:
+                self_test.extend(_coverage_self_test(index, bindings))
         for check in self_test:
             if not check.get("caught"):
                 report["failures"].append("validator self-test failed: %s" % check.get("name", "unknown"))
         controls = []
         for control_id, intended_gate in gate.NEGATIVE_CONTROL_GATES.items():
-            declared = gate.manifest_index(manifest)["negative_controls"].get(control_id, {})
+            declared = index["negative_controls"].get(control_id, {})
             controls.append({
                 "id": control_id,
                 "case_id": declared.get("case_id", "G0.negative_" + control_id),
@@ -508,7 +552,7 @@ def run_gate(args: argparse.Namespace) -> Tuple[Dict[str, Any], Optional[Sequenc
             }
         except (EvidenceError, OSError) as exc:
             report["failures"].append(str(exc))
-    else:
+    elif not manifest_errors:
         _fill_suite_report(report, manifest, results)
 
     report["duration_ms"] = round(sum(result["duration_ms"] for result in results) + (time.monotonic() - started) * 1000.0, 3)
@@ -517,17 +561,31 @@ def run_gate(args: argparse.Namespace) -> Tuple[Dict[str, Any], Optional[Sequenc
     # a hard failure and retains the error codes in the JSON evidence.
     if not report["failures"]:
         report["status"] = "PASS"
-    _validate_and_finalize(report, manifest, schema, source_root)
+    _validate_and_finalize(report, manifest, schema, args)
     return report, self_test
 
 
 def run_smoke(args: argparse.Namespace) -> Dict[str, Any]:
+    manifest, _ = _manifest_and_schema(args)
     source_digest, config_digest, fixture_digest = _digests(args)
     results = _run_all(args)
     counts = _test_counts(results)
     failures = [failure for result in results for failure in result["failures"]]
     if counts["total"] == 0:
         failures.append("zero tests executed")
+    manifest_errors = gate.validate_manifest(manifest)
+    failures.extend(error["message"] for error in manifest_errors)
+    if not manifest_errors:
+        index = gate.manifest_index(manifest)
+        bindings = _test_bindings(manifest, index, failures)
+        observed = _observations(results, failures)
+        for case in index["suites"]["W02"]["cases"]:
+            required = [("fuzz_smoke", name) for _, name in bindings[case["id"]]]
+            entry = _case_result(case, required, observed)
+            if entry["status"] != "PASS":
+                failures.append("%s: %s" % (case["id"], entry.get("message", entry["status"])))
+    if (source_digest, config_digest, fixture_digest) != _digests(args):
+        failures.append("stale_artifact: source, config or fixture changed while running fuzz-smoke")
     evidence: Dict[str, Any] = {
         "schema_version": 1,
         "kind": "dnsd-fuzz-smoke",

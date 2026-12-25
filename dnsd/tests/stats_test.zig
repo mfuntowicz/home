@@ -359,6 +359,41 @@ test "S01 pending closure and fixed width rollover" {
     try testing.expect(merged.overflow_events >= 2);
 }
 
+test "S01 F20 rejected admissions count once across a flush and physical retries" {
+    const alloc = testing.allocator;
+    var config = testConfig();
+    config.max_pending = 1;
+    var aggregator = try stats.Aggregator.init(alloc, config, 13);
+    defer aggregator.deinit();
+    var worker = try stats.Worker.init(alloc, config, 13, 0);
+    defer worker.deinit();
+
+    // Exercise both ways admission can fail without wrapping a ticket.
+    worker.pending[0].generation = stats.max_u64 - 1;
+    const ticket = try worker.admit(registered(1), 10, 0);
+    try worker.recordUpstreamSend(ticket);
+    try testing.expectError(error.PendingTableFull, worker.admit(registered(2), 20, 1));
+    _ = try flushMerge(&worker, &aggregator, alloc);
+    var held = try aggregator.snapshot(alloc, makeMeta(13, 1));
+    defer held.deinit(alloc);
+    try testing.expectEqual(@as(u64, 1), held.aux.dropped);
+    try testing.expectEqual(@as(u64, 1), held.pending);
+    try expectCounter(held.global, .{ .physical_sends = 1 });
+
+    try worker.recordUpstreamSend(ticket);
+    _ = try worker.complete(ticket, .{ .lookup = .forwarded });
+    try testing.expectError(error.GenerationExhausted, worker.admit(registered(3), 20, 2));
+    _ = try flushMerge(&worker, &aggregator, alloc);
+    var closed = try aggregator.snapshot(alloc, makeMeta(13, 2));
+    defer closed.deinit(alloc);
+    try testing.expectEqual(@as(u64, 1), closed.aux.admitted);
+    try testing.expectEqual(@as(u64, 2), closed.aux.dropped);
+    try testing.expectEqual(@as(u64, 0), closed.pending);
+    try expectHost(&closed, registered(1), .{ .queries = 1, .forwarded = 1, .physical_sends = 2 });
+    try testing.expect(closed.findVlan(20) == null);
+    try testing.expect(closed.reconcilesExact());
+}
+
 test "S01 restart epochs duplicate batches and sequence gaps" {
     const alloc = testing.allocator;
     const config = testConfig();
@@ -657,6 +692,148 @@ test "S02 lease identities isolate reuse stale PTR duplicate names and spaces" {
     try expectHost(&history, registered_new, .{ .queries = 1, .cached = 1 });
     try expectCounter(history.global, .{ .queries = 12, .cached = 12 });
     try testing.expect(history.reconcilesExact());
+}
+
+test "S02 F19 current observations order reassignment within a view and reject conflicts" {
+    var directory = try stats.HostDirectory.init(testing.allocator, 2);
+    defer directory.deinit();
+    const ip = ip4(192, 168, 10, 50);
+    const a = stats.LeaseBinding{
+        .space = 10,
+        .ip = ip,
+        .epoch = 99,
+        .observed_at_ms = 10,
+        .valid_until_ms = 500,
+        .registry_id = 11,
+    };
+    try testing.expectError(error.InvalidLease, directory.observeLeaseAt(a, 9));
+    try testing.expectEqual(stats.LeaseObserveResult.inserted, try directory.observeLeaseAt(a, 15));
+    try testing.expect(!isRegistered(directory.resolve(10, ip, 9), 11));
+    try testing.expect(isRegistered(directory.resolve(10, ip, 15), 11));
+
+    // A later authoritative observation wins even when the feed recycles epochs.
+    var b = a;
+    b.epoch = 2;
+    b.observed_at_ms = 20;
+    b.valid_until_ms = 100;
+    b.registry_id = 22;
+    try testing.expectEqual(stats.LeaseObserveResult.replaced, try directory.observeLeaseAt(b, 20));
+    var other = a;
+    other.space = 20;
+    _ = try directory.observeLeaseAt(other, 21);
+    try testing.expectError(error.StaleLease, directory.observeLeaseAt(a, 21));
+    try testing.expectError(error.StaleLease, directory.observeLease(a));
+    var invalid = b;
+    invalid.observed_at_ms = 22;
+    try testing.expectError(error.InvalidLease, directory.observeLeaseAt(invalid, 21));
+    invalid.observed_at_ms = 20;
+    invalid.valid_until_ms = 21;
+    try testing.expectError(error.InvalidLease, directory.observeLeaseAt(invalid, 21));
+    invalid = b;
+    invalid.registry_id = a.registry_id;
+    try testing.expectError(error.LeaseConflict, directory.observeLeaseAt(invalid, 21));
+    invalid = b;
+    invalid.valid_until_ms = 900;
+    try testing.expectError(error.LeaseConflict, directory.observeLeaseAt(invalid, 21));
+    try testing.expect(isRegistered(directory.resolve(10, ip, 21), 22));
+    try testing.expect(isRegistered(directory.resolve(20, ip, 21), 11));
+
+    b.ptr_hint = "not-identity.example.";
+    try testing.expectEqual(stats.LeaseObserveResult.renewed, try directory.observeLeaseAt(b, 21));
+    b.observed_at_ms = 30;
+    b.valid_until_ms = 200;
+    try testing.expectEqual(stats.LeaseObserveResult.renewed, try directory.observeLeaseAt(b, 30));
+    try testing.expect(isRegistered(directory.resolve(10, ip, 100), 22));
+    var next = b;
+    next.epoch += 1;
+    next.registry_id = 33;
+    try testing.expectEqual(stats.LeaseObserveResult.replaced, try directory.observeLeaseAt(next, 100));
+    try testing.expectError(error.StaleLease, directory.observeLeaseAt(b, 100));
+    try testing.expect(isRegistered(directory.resolve(10, ip, 100), 33));
+    try testing.expect(isRegistered(directory.resolve(20, ip, 100), 11));
+}
+
+test "S02 F19 pruning and single-slot churn cannot replay an unexpired predecessor" {
+    var directory = try stats.HostDirectory.init(testing.allocator, 1);
+    defer directory.deinit();
+    const a = stats.LeaseBinding{
+        .space = 10,
+        .ip = ip6(1),
+        .epoch = 1,
+        .observed_at_ms = 10,
+        .valid_until_ms = 500,
+    };
+    _ = try directory.observeLeaseAt(a, 10);
+    const original = directory.resolve(10, a.ip, 10);
+    var b = a;
+    b.epoch = 2;
+    b.observed_at_ms = 20;
+    b.valid_until_ms = 30;
+    _ = try directory.observeLeaseAt(b, 20);
+    const replacement = directory.resolve(10, a.ip, 20);
+    try testing.expect(!original.eql(replacement));
+    var different = b;
+    different.ip = ip6(2);
+    different.valid_until_ms = 40;
+    try testing.expectError(error.DirectoryFull, directory.observeLeaseAt(different, 29));
+    try testing.expect(replacement.eql(directory.resolve(10, a.ip, 29)));
+    const expired = directory.resolve(10, a.ip, 30);
+    try testing.expect(!replacement.eql(expired));
+    try testing.expectEqual(@as(usize, 1), directory.pruneExpired(30));
+    try testing.expect(expired.eql(directory.resolve(10, a.ip, 30)));
+    try testing.expectError(error.StaleLease, directory.observeLeaseAt(a, 30));
+
+    different.observed_at_ms = 30;
+    _ = try directory.observeLeaseAt(different, 30);
+    try testing.expect(provisionalEpoch(directory.resolve(10, different.ip, 30)) != 0);
+    // Also reclaim implicitly, without an intervening maintenance tick.
+    different.ip = ip6(3);
+    different.observed_at_ms = 40;
+    different.valid_until_ms = 50;
+    _ = try directory.observeLeaseAt(different, 40);
+    try testing.expectEqual(@as(usize, 1), directory.pruneExpired(50));
+    try testing.expectError(error.StaleLease, directory.observeLeaseAt(a, 50));
+    var current = a;
+    current.observed_at_ms = 50;
+    _ = try directory.observeLeaseAt(current, 50);
+    const recycled = directory.resolve(10, a.ip, 50);
+    try testing.expect(provisionalEpoch(recycled) != 0);
+    try testing.expect(!recycled.eql(original) and !recycled.eql(replacement) and !recycled.eql(expired));
+}
+
+test "S02 F19 an exhausted provisional replacement leaves the final registered slot usable" {
+    var directory = try stats.HostDirectory.init(testing.allocator, 1);
+    defer directory.deinit();
+    var lease = stats.LeaseBinding{ .space = 10, .ip = ip6(1), .epoch = 1, .valid_until_ms = 100 };
+    _ = try directory.observeLeaseAt(lease, 0);
+    const original = directory.resolve(10, lease.ip, 0);
+    directory.next_incarnation = stats.max_u64 - 1;
+    lease.epoch = 2;
+    try testing.expectError(error.EpochExhausted, directory.observeLeaseAt(lease, 1));
+    try testing.expect(original.eql(directory.resolve(10, lease.ip, 1)));
+    lease.registry_id = 77;
+    _ = try directory.observeLeaseAt(lease, 1);
+    try testing.expect(isRegistered(directory.resolve(10, lease.ip, 1), 77));
+}
+
+test "S02 F20 proxy tags map to views without merging hosts or overriding overlays" {
+    const ip = ip4(192, 168, 10, 1);
+    const direct = provisional(10, 0, ip);
+    const proxy = provisional(0x8000_000a, 0, ip);
+    try testing.expect(!direct.eql(proxy));
+    try testing.expectEqual(@as(stats.SpaceId, 0x8000_000a), stats.proxySpace(10));
+    try testing.expectEqual(@as(?stats.VlanId, 10), direct.viewId(null));
+    try testing.expectEqual(@as(?stats.VlanId, 10), proxy.viewId(null));
+    try testing.expectEqual(@as(?stats.VlanId, 10), proxy.viewId(0));
+    try testing.expectEqual(@as(?stats.VlanId, 20), proxy.viewId(20));
+    try testing.expectEqual(@as(?stats.VlanId, 65535), stats.viewForSpace(0x8000_ffff));
+    for ([_]stats.SpaceId{ 0, 0x1_0000, 0x4000_000a, 0x8000_0000, 0x8001_000a, 0xffff_ffff }) |space| {
+        const unknown = provisional(space, 0, ip);
+        try testing.expect(unknown.viewId(null) == null);
+        try testing.expectEqual(@as(?stats.VlanId, 30), unknown.viewId(30));
+    }
+    try testing.expect(registered(1).viewId(null) == null);
+    try testing.expectEqual(@as(?stats.VlanId, 20), registered(1).viewId(20));
 }
 
 test "S02 bounded known unknown VLAN and worker overflow accounting" {

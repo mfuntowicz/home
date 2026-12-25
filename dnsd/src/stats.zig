@@ -312,6 +312,20 @@ pub fn cacheLookupRatio(counter: CounterSnapshot) Ratio {
 // ---------------------------------------------------------------------------
 // Stable identity and lease-backed attribution.
 
+const proxy_space_tag: SpaceId = 0x8000_0000;
+
+pub fn proxySpace(view_id: VlanId) SpaceId {
+    return proxy_space_tag | @as(SpaceId, view_id);
+}
+
+/// Only a nonzero view, optionally tagged as a proxy aggregate, encodes a
+/// VLAN. Never truncate arbitrary address spaces into a different view.
+pub fn viewForSpace(space: SpaceId) ?VlanId {
+    const view = space & ~proxy_space_tag;
+    if (view == types.view_unknown or view > std.math.maxInt(VlanId)) return null;
+    return @intCast(view);
+}
+
 /// Provisional identities are scoped by address space, IP and an internal
 /// lease incarnation. Epoch zero means an address with no lease evidence;
 /// expired leases retain a distinct nonzero incarnation for post-expiry traffic.
@@ -366,6 +380,18 @@ pub const HostKey = union(enum) {
     pub fn eql(self: HostKey, other: HostKey) bool {
         return hostKeyEql(self, other);
     }
+
+    /// An explicit overlay takes precedence. The tag is decoded for view
+    /// attribution only; a proxy and a direct client remain distinct keys.
+    pub fn viewId(self: HostKey, overlay: ?VlanId) ?VlanId {
+        if (overlay) |view| {
+            if (view != types.view_unknown) return view;
+        }
+        return switch (self) {
+            .registered => null,
+            .provisional => |key| viewForSpace(key.space),
+        };
+    }
 };
 
 pub fn hostKeyEql(a: HostKey, b: HostKey) bool {
@@ -397,8 +423,8 @@ pub fn hostKeyLess(a: HostKey, b: HostKey) bool {
 pub const LeaseBinding = struct {
     space: SpaceId,
     ip: IpKey,
-    /// Nonzero lease incarnation supplied by trusted lease evidence. Zero is
-    /// reserved for the unleased/unknown identity.
+    /// Trusted incarnation, nonzero and ordered within one observation tick.
+    /// Across ticks it can be recycled; observation time takes precedence.
     epoch: u64,
     valid_until_ms: ClockMs,
     observed_at_ms: ClockMs = 0,
@@ -407,6 +433,11 @@ pub const LeaseBinding = struct {
     /// for identity, merging, and transfer decisions.
     ptr_hint: ?[]const u8 = null,
     hostname_hint: ?[]const u8 = null,
+
+    pub fn validateAt(self: *const LeaseBinding, now_ms: ClockMs) !void {
+        if (self.epoch == 0) return error.InvalidLeaseEpoch;
+        if (self.observed_at_ms > now_ms or now_ms >= self.valid_until_ms) return error.InvalidLease;
+    }
 };
 
 pub const LeaseObserveResult = enum {
@@ -424,7 +455,24 @@ const BindingSlot = struct {
     effective_epoch: u64 = 0,
     // Separate identity retained for traffic observed after this lease expires.
     expired_epoch: u64 = 0,
+    observed_at_ms: ClockMs = 0,
     valid_until_ms: ClockMs = 0,
+    // Longest validity seen for this address, including superseded evidence.
+    replay_until_ms: ClockMs = 0,
+
+    fn matches(self: *const BindingSlot, space: SpaceId, ip: IpKey) bool {
+        return self.lease_epoch != 0 and self.space == space and self.ip.eql(ip);
+    }
+
+    fn checkOrder(self: *const BindingSlot, binding: *const LeaseBinding) !void {
+        if (binding.observed_at_ms > self.observed_at_ms) return;
+        if (binding.observed_at_ms < self.observed_at_ms or binding.epoch < self.lease_epoch)
+            return error.StaleLease;
+        if (binding.epoch > self.lease_epoch) return;
+        if (!self.used) return error.StaleLease;
+        if (!sameOptionalRegistry(self.registry_id, binding.registry_id) or self.valid_until_ms != binding.valid_until_ms)
+            return error.LeaseConflict;
+    }
 };
 
 fn sameOptionalRegistry(a: ?RegistryId, b: ?RegistryId) bool {
@@ -445,6 +493,11 @@ pub const HostDirectory = struct {
     // Monotonic incarnation counter retained across expiry/pruning so a
     // recycled caller lease epoch can never revive an old provisional history.
     next_incarnation: u64 = 1,
+    // Once a slot holding a still-replayable predecessor is reused, require
+    // newly introduced addresses to come from beyond this feed watermark.
+    // This bounds replay state without retaining every historical address.
+    forgotten_through_ms: ClockMs = 0,
+    forgotten_until_ms: ClockMs = 0,
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !HostDirectory {
         if (capacity == 0) return error.InvalidCapacity;
@@ -459,87 +512,79 @@ pub const HostDirectory = struct {
         self.count = 0;
     }
 
-    fn findSlot(self: *HostDirectory, space: SpaceId, ip: IpKey) ?*BindingSlot {
+    fn leaseSlot(self: *HostDirectory, binding: *const LeaseBinding, now_ms: ClockMs) ?*BindingSlot {
+        var vacant: ?*BindingSlot = null;
+        var expired: ?*BindingSlot = null;
         for (self.slots) |*slot| {
-            if (slot.used and slot.space == space and slot.ip.eql(ip)) return slot;
-        }
-        return null;
-    }
-
-    fn allocateIncarnation(self: *HostDirectory) !u64 {
-        if (self.next_incarnation == max_u64) return error.EpochExhausted;
-        const incarnation = self.next_incarnation;
-        self.next_incarnation += 1;
-        return incarnation;
-    }
-
-    pub fn observeLease(self: *HostDirectory, binding: LeaseBinding) !LeaseObserveResult {
-        if (binding.epoch == 0) return error.InvalidLeaseEpoch;
-        if (binding.valid_until_ms <= binding.observed_at_ms) return error.InvalidLease;
-
-        if (self.findSlot(binding.space, binding.ip)) |slot| {
-            const expired = binding.observed_at_ms >= slot.valid_until_ms;
-            const same_registry = sameOptionalRegistry(slot.registry_id, binding.registry_id);
-            const same_lease_epoch = slot.lease_epoch == binding.epoch;
-
-            if (!expired and same_registry and same_lease_epoch) {
-                // Idempotent renewal of the same lease identity. Hint changes
-                // are intentionally ignored.
-                slot.valid_until_ms = binding.valid_until_ms;
-                return .renewed;
+            if (slot.matches(binding.space, binding.ip)) return slot;
+            if (slot.lease_epoch == 0) {
+                if (vacant == null) vacant = slot;
+            } else if (!slot.used or now_ms >= slot.valid_until_ms) {
+                // Prefer to recycle an address with no outstanding replay risk.
+                if (expired == null or (expired.?.replay_until_ms > now_ms and slot.replay_until_ms <= now_ms))
+                    expired = slot;
             }
+        }
+        return vacant orelse expired;
+    }
 
-            if (!expired and same_registry and binding.registry_id != null) {
-                // Stable registered device renewed across a lease epoch.
+    /// For synchronous evidence observed at the caller's current boot time.
+    /// A feed that can deliver delayed evidence must supply its clock separately.
+    pub fn observeLease(self: *HostDirectory, binding: LeaseBinding) !LeaseObserveResult {
+        return self.observeLeaseAt(binding, binding.observed_at_ms);
+    }
+
+    /// Check time, order and capacity before changing any state. A service
+    /// mirroring policy metadata must reserve its slot and check any additional
+    /// same-version fields first, then commit that slot only on success here.
+    pub fn observeLeaseAt(self: *HostDirectory, binding: LeaseBinding, now_ms: ClockMs) !LeaseObserveResult {
+        try binding.validateAt(now_ms);
+        const slot = self.leaseSlot(&binding, now_ms) orelse return error.DirectoryFull;
+        const same_address = slot.matches(binding.space, binding.ip);
+        if (same_address) {
+            try slot.checkOrder(&binding);
+            if (slot.used and now_ms < slot.valid_until_ms and
+                sameOptionalRegistry(slot.registry_id, binding.registry_id) and
+                (binding.registry_id != null or slot.lease_epoch == binding.epoch))
+            {
+                slot.observed_at_ms = binding.observed_at_ms;
                 slot.lease_epoch = binding.epoch;
                 slot.valid_until_ms = binding.valid_until_ms;
+                slot.replay_until_ms = @max(slot.replay_until_ms, binding.valid_until_ms);
                 return .renewed;
             }
+        } else if (now_ms < self.forgotten_until_ms and binding.observed_at_ms <= self.forgotten_through_ms) {
+            return error.StaleLease;
+        }
 
-            // A replacement, expiry, reassignment, or registry conflict gets
-            // a fresh internal incarnation for provisional identities. The
-            // counter survives pruning, so even a recycled external lease
-            // epoch cannot transfer history by address or name.
-            const next_effective: u64 = if (binding.registry_id == null)
-                try self.allocateIncarnation()
+        // Reserve both incarnations together. Even counter exhaustion must
+        // leave the live binding, available capacity and replay fence intact.
+        const needed: u64 = if (binding.registry_id == null) 2 else 1;
+        if (self.next_incarnation > max_u64 - needed) return error.EpochExhausted;
+        const result: LeaseObserveResult = if (same_address and slot.used) .replaced else .inserted;
+        const replay_until = if (same_address) @max(slot.replay_until_ms, binding.valid_until_ms) else binding.valid_until_ms;
+        if (!same_address and slot.replay_until_ms > now_ms) {
+            self.forgotten_through_ms = if (self.forgotten_until_ms > now_ms)
+                @max(self.forgotten_through_ms, slot.observed_at_ms)
             else
-                binding.epoch;
-            const next_expired = try self.allocateIncarnation();
-
-            slot.used = true;
-            slot.space = binding.space;
-            slot.ip = binding.ip;
-            slot.registry_id = binding.registry_id;
-            slot.lease_epoch = binding.epoch;
-            slot.effective_epoch = next_effective;
-            slot.expired_epoch = next_expired;
-            slot.valid_until_ms = binding.valid_until_ms;
-            return .replaced;
+                slot.observed_at_ms;
+            self.forgotten_until_ms = @max(self.forgotten_until_ms, slot.replay_until_ms);
         }
-
-        if (self.count >= self.slots.len) return error.DirectoryFull;
-        const effective_epoch: u64 = if (binding.registry_id == null)
-            try self.allocateIncarnation()
-        else
-            binding.epoch;
-        const expired_epoch = try self.allocateIncarnation();
-        for (self.slots) |*slot| {
-            if (!slot.used) {
-                slot.* = .{
-                    .used = true,
-                    .space = binding.space,
-                    .ip = binding.ip,
-                    .registry_id = binding.registry_id,
-                    .lease_epoch = binding.epoch,
-                    .effective_epoch = effective_epoch,
-                    .expired_epoch = expired_epoch,
-                    .valid_until_ms = binding.valid_until_ms,
-                };
-                self.count += 1;
-                return .inserted;
-            }
-        }
-        return error.DirectoryFull;
+        if (!slot.used) self.count += 1;
+        slot.* = .{
+            .used = true,
+            .space = binding.space,
+            .ip = binding.ip,
+            .registry_id = binding.registry_id,
+            .lease_epoch = binding.epoch,
+            .effective_epoch = if (binding.registry_id == null) self.next_incarnation else binding.epoch,
+            .expired_epoch = self.next_incarnation + needed - 1,
+            .observed_at_ms = binding.observed_at_ms,
+            .valid_until_ms = binding.valid_until_ms,
+            .replay_until_ms = replay_until,
+        };
+        self.next_incarnation += needed;
+        return result;
     }
 
     /// Resolve a trusted `(space, source ip, now)` to a host key. A missing
@@ -548,8 +593,9 @@ pub const HostDirectory = struct {
     /// identity or a different device's unknown history.
     pub fn resolve(self: *const HostDirectory, space: SpaceId, ip: IpKey, now_ms: ClockMs) HostKey {
         for (self.slots) |*slot| {
-            if (slot.used and slot.space == space and slot.ip.eql(ip)) {
-                if (now_ms < slot.valid_until_ms) {
+            if (slot.matches(space, ip)) {
+                if (now_ms < slot.observed_at_ms) break;
+                if (slot.used and now_ms < slot.valid_until_ms) {
                     if (slot.registry_id) |id| return .{ .registered = id };
                     return .{ .provisional = .{
                         .space = space,
@@ -563,13 +609,16 @@ pub const HostDirectory = struct {
         return .{ .provisional = .{ .space = space, .epoch = 0, .ip = ip } };
     }
 
-    /// Drop expired bindings off the query path so new leases can be recorded.
+    /// Release capacity and identity off-path. Keep only the address's order
+    /// and post-expiry identity until reuse, even if an older lease outlives it.
     pub fn pruneExpired(self: *HostDirectory, now_ms: ClockMs) usize {
         var removed: usize = 0;
         for (self.slots) |*slot| {
             if (slot.used and now_ms >= slot.valid_until_ms) {
-                slot.* = .{};
-                if (self.count > 0) self.count -= 1;
+                slot.used = false;
+                slot.registry_id = null;
+                slot.effective_epoch = 0;
+                self.count -= 1;
                 removed += 1;
             }
         }
@@ -941,7 +990,10 @@ pub const Worker = struct {
         return slot;
     }
 
+    /// Own the drop for every rejected admission. Callers must not also
+    /// recordDropped on this error path; no ticket or outcome was created.
     pub fn admit(self: *Worker, host: HostKey, vlan: VlanId, now_ms: ClockMs) !Ticket {
+        errdefer self.aux_delta.addDropped();
         var free_index: ?usize = null;
         for (self.pending, 0..) |slot, index| {
             if (!slot.active) {
@@ -949,11 +1001,7 @@ pub const Worker = struct {
                 break;
             }
         }
-        if (free_index == null) {
-            self.aux_delta.addDropped();
-            return error.PendingTableFull;
-        }
-        const index = free_index.?;
+        const index = free_index orelse return error.PendingTableFull;
         const slot = &self.pending[index];
         if (slot.generation == max_u64) return error.GenerationExhausted;
         const generation = slot.generation + 1;
@@ -997,6 +1045,7 @@ pub const Worker = struct {
         self.aux_delta.addMalformed();
     }
 
+    /// Count a drop outside admit, e.g. a packet rejected before admission.
     pub fn recordDropped(self: *Worker) void {
         self.aux_delta.addDropped();
     }

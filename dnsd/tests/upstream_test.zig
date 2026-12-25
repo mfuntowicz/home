@@ -3,6 +3,7 @@ const testing = std.testing;
 const upstream = @import("upstream");
 const wire = @import("wire");
 const types = @import("types");
+const httpx = @import("httpx");
 
 // ---------------------------------------------------------------------------
 // Deterministic fixtures (no sockets, no public traffic, no real sleeps)
@@ -16,6 +17,14 @@ fn v6Loopback() types.IpAddress {
     var bytes: [16]u8 = @splat(0);
     bytes[15] = 1;
     return .{ .v6 = bytes };
+}
+
+fn mapped(address: types.IpAddress) types.IpAddress {
+    return .{ .v6 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ address.v4 };
+}
+
+fn bootNow() u64 {
+    return @intCast(std.Io.Timestamp.now(testing.io, .boot).toMilliseconds());
 }
 
 fn be16(bytes: []const u8, offset: usize) u16 {
@@ -80,6 +89,9 @@ const Fault = enum {
     timeout,
     @"unreachable",
     tls_handshake_failed,
+    connection_reset,
+    ambiguous_write,
+    cancel_and_success,
     unsupported_transport,
     malformed_frame,
     wrong_txid,
@@ -93,6 +105,7 @@ const Fault = enum {
     wrong_peer_port,
     wrong_family,
     stale_received_at,
+    future_received_at,
     stale_clock,
     udp_truncated,
     tcp_truncated_flag,
@@ -107,7 +120,11 @@ const Fault = enum {
 
 const Step = struct {
     fault: Fault = .none,
-    rcode: u4 = 0,
+    rcode: u12 = 0,
+    edns_version: u8 = 0,
+    http_age_sec: u32 = 0,
+    soa_ttl: u32 = 300,
+    soa_minimum: u32 = 5,
     advance_ms: u64 = 0,
 };
 
@@ -140,15 +157,6 @@ const TestTlsPeer = struct {
             return error.TlsHostnameMismatch;
         }
     }
-};
-
-const soa_rdata = [_]u8{
-    0, 0, // root mname and rname
-    0, 0, 0, 1, // serial
-    0, 0, 0, 2, // refresh
-    0, 0, 0, 3, // retry
-    0, 0, 0, 4, // expire
-    0, 0, 0, 5, // minimum/negative TTL
 };
 
 const ScriptedTransport = struct {
@@ -241,12 +249,14 @@ const ScriptedTransport = struct {
         info.port = request.endpoint.bootstrap.port;
         info.received_at_ms = null;
         info.truncated_by_buffer = false;
+        info.http_age_sec = step.http_age_sec;
 
         if (request.transport.isEncrypted()) {
             const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
             try self.tls_peer.verify(identity);
         }
 
+        info.submission = .submitted;
         switch (step.fault) {
             .timeout => {
                 if (step.advance_ms != 0) self.clock.advance(step.advance_ms);
@@ -255,6 +265,14 @@ const ScriptedTransport = struct {
             .@"unreachable" => {
                 if (step.advance_ms != 0) self.clock.advance(step.advance_ms);
                 return error.Unreachable;
+            },
+            .connection_reset => return error.ConnectionReset,
+            .ambiguous_write => {
+                info.submission = .ambiguous;
+                return error.ConnectionReset;
+            },
+            .cancel_and_success => if (self.cancel_flag) |flag| {
+                flag.store(true, .release);
             },
             .tls_handshake_failed => return error.TlsHandshakeFailed,
             .unsupported_transport => return error.UnsupportedTransport,
@@ -271,6 +289,7 @@ const ScriptedTransport = struct {
         if (step.fault == .wrong_peer_port) info.port = request.endpoint.bootstrap.port + 1;
         if (step.fault == .wrong_family) info.from = v6Loopback();
         if (step.fault == .stale_received_at) info.received_at_ms = request.started_at_ms -| 1;
+        if (step.fault == .future_received_at) info.received_at_ms = self.clock.now_ms + 1;
         if (step.fault == .stale_clock) {
             self.clock.now_ms = request.deadline_ms +| 1;
             info.received_at_ms = request.deadline_ms;
@@ -300,6 +319,16 @@ const ScriptedTransport = struct {
             .question = query_msg.question,
         };
         response.header.setRd(query_msg.header.rd());
+        response.header.setCd(query_msg.header.cd());
+        if (query_msg.edns) |opt| {
+            response.edns = .{
+                .udp_payload_size = opt.udp_payload_size,
+                .flags = opt.flags,
+                .version = step.edns_version,
+                .ext_rcode = @intCast(step.rcode >> 4),
+                .options = "\x00\x0c\x00\x02\x00\x00",
+            };
+        }
 
         var answers: [1]wire.Record = undefined;
         var answer_count: usize = 0;
@@ -337,13 +366,22 @@ const ScriptedTransport = struct {
             answer_count = 1;
         }
 
+        const soa = wire.Soa{
+            .mname = wire.Name.initRoot(),
+            .rname = wire.Name.initRoot(),
+            .serial = 1,
+            .refresh = 2,
+            .retry = 3,
+            .expire = 4,
+            .minimum = step.soa_minimum,
+        };
         if (step.fault == .nxdomain_with_soa or step.fault == .nodata_with_soa) {
             authorities[0] = .{
                 .name = question.name,
-                .rtype = 6,
+                .rtype = wire.type_soa,
                 .class = wire.class_in,
-                .ttl = 300,
-                .data = .{ .unknown = soa_rdata[0..] },
+                .ttl = step.soa_ttl,
+                .data = .{ .soa = &soa },
             };
             authority_count = 1;
         }
@@ -366,7 +404,7 @@ const ScriptedTransport = struct {
             .nxdomain_with_soa => response.header.setRcode(3),
             .refused => response.header.setRcode(5),
             .servfail => response.header.setRcode(2),
-            else => if (step.rcode != 0) response.header.setRcode(step.rcode),
+            else => response.header.setRcode(@truncate(step.rcode)),
         }
         if (step.fault == .wrong_txid) response.header.id ^= 1;
         if (step.fault == .wrong_question_name) {
@@ -530,6 +568,7 @@ test "N08 wrong transaction question peer family and stale replies are rejected"
         .{ .fault = .wrong_peer_port, .expected = error.WrongPeer },
         .{ .fault = .wrong_family, .expected = error.WrongFamily },
         .{ .fault = .stale_received_at, .expected = error.StaleResponse },
+        .{ .fault = .future_received_at, .expected = error.StaleResponse },
         .{ .fault = .stale_clock, .expected = error.StaleResponse },
         .{ .fault = .malformed_frame, .expected = error.MalformedResponse },
         .{ .fault = .not_response, .expected = error.NotAResponse },
@@ -630,6 +669,189 @@ test "N08 unrelated additional records are excluded from cache payload" {
     try testing.expectEqual(original.question.?.qtype, cached.question.?.qtype);
 }
 
+test "N08 audit-F02 LAN-only primary and backup reject invalid unicast and mapped self before send" {
+    const ula: types.IpAddress = .{ .v6 = .{ 0xfd, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+    const multicast: types.IpAddress = .{ .v6 = .{ 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+    const invalid = [_]types.IpAddress{
+        v4(198, 51, 100, 1), mapped(v4(198, 51, 100, 1)), v4(224, 0, 0, 1), multicast,
+        v4(255, 255, 255, 255), v4(0, 0, 0, 0), .{ .v6 = @splat(0) }, mapped(v4(0, 0, 0, 0)),
+        mapped(v4(255, 255, 255, 255)), mapped(v4(224, 0, 0, 1)), v4(192, 168, 1, 255),
+        v4(172, 32, 0, 1), v4(100, 128, 0, 1),
+    };
+    var rig = TestRig{};
+    rig.init(1000);
+    const primary = routerServer(1, 10, 10);
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+    for (invalid) |addr| {
+        try testing.expect(!upstream.isLanAddress(addr));
+        for ([_]types.Transport{ .udp, .tcp }) |transport| {
+            var backup = makeServer(2, 10, .lan_router, transport, addr, 53);
+            backup.authorized_failover = true;
+            var req = basicRequest(10, &primary, "ptr.home.arpa.");
+            req.failover = &.{&backup};
+            const result = rig.resolver.exchange(testing.allocator, &req, &rig.out);
+            if (result) |_| return error.UnexpectedAnswer else |err| {
+                try testing.expect(err == error.LanRouterAddressRequired or err == error.InvalidEndpoint);
+            }
+            // Even bypassing Resolver must not initialize a socket backend.
+            // The expired deadline is a second barrier against real egress.
+            var info = upstream.ResponseInfo{ .submission = .submitted };
+            try testing.expectError(error.TransportFailure, system.exchange(&.{
+                .endpoint = backup.endpoint,
+                .transport = transport,
+                .payload = &.{},
+                .txid = 0,
+                .source_port = 0,
+                .started_at_ms = 0,
+                .deadline_ms = 0,
+                .timeout_ms = 0,
+            }, &rig.out, &info));
+            try testing.expectEqual(upstream.Submission.unsent, info.submission);
+        }
+    }
+    try testing.expect(system.ioProbe() == null);
+    const lan = v4(192, 168, 10, 1);
+    for ([_]types.IpAddress{ lan, mapped(lan) }) |addr| {
+        const alias = if (addr.isV4()) mapped(lan) else lan;
+        const target = makeServer(2, 10, .lan_router, .udp, addr, 53);
+        rig.resolver.self_exclusions = .{ .listeners = &.{.{ .address = alias, .port = 53 }} };
+        const req = basicRequest(10, &target, "ptr.home.arpa.");
+        try expectReject(error.SelfBootstrapForbidden, rig.resolver.exchange(testing.allocator, &req, &rig.out));
+        rig.resolver.self_exclusions = .{ .local_addresses = &.{alias} };
+        try expectReject(error.SelfBootstrapForbidden, rig.resolver.exchange(testing.allocator, &req, &rig.out));
+    }
+    try expectNoSends(&rig);
+    rig.resolver.self_exclusions = .{};
+    for ([_]types.IpAddress{ lan, ula, v6Loopback(), v4(127, 0, 0, 1), v4(10, 0, 0, 1), v4(172, 31, 0, 1), v4(169, 254, 1, 1), v4(100, 64, 0, 1) }) |addr| {
+        try testing.expect(upstream.isLanAddress(addr));
+        const target = makeServer(2, 10, .lan_router, .udp, addr, 53);
+        const req = basicRequest(10, &target, "printer.home.arpa.");
+        rig.scripted.addStep(.{ .fault = .udp_truncated });
+        rig.scripted.addStep(.{});
+        const answer = try rig.resolver.exchange(testing.allocator, &req, &rig.out);
+        try testing.expect(answer.from.eql(addr));
+        try testing.expectEqual(types.Transport.tcp, answer.transport);
+    }
+}
+
+test "N08 audit-F06 cacheable relocation rewrites moved targets but preserves opaque bytes" {
+    const question = "\x01x\x00\x00\x0f\x00\x01";
+    const timers = "\x80\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x3c";
+    // ns.x. starts at 32; compression moves it to 31. The SOA MNAME
+    // moves from 83 to 78 and RNAME references that moving target.
+    const packet = "\x20\x01\x81\xa0\x00\x01\x00\x03\x00\x01\x00\x01" ++ question ++
+        "\x01x\x00\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x06\x02ns\x01x\x00" ++
+        "\x01x\x00\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x04\x00\x0a\xc0\x20" ++
+        "\x01x\x00\xff\x00\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c" ++
+        "\x01x\x00\x00\x06\x00\x01\x00\x00\x00\x78\x00\x1e\x01a\x01b\xc0\x20\x01r\xc0\x53" ++ timers ++
+        "\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00";
+    const expected = "\x20\x01\x81\x80\x00\x01\x00\x03\x00\x01\x00\x00" ++ question ++
+        "\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x05\x02ns\xc0\x0c" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x04\x00\x0a\xc0\x1f" ++
+        "\xc0\x0c\xff\x00\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c" ++
+        "\xc0\x0c\x00\x06\x00\x01\x00\x00\x00\x78\x00\x1e\x01a\x01b\xc0\x1f\x01r\xc0\x4e" ++ timers;
+    var out: [256]u8 = undefined;
+    const response = upstream.ValidatedResponse{ .wire = packet };
+    const len = try response.encodeCacheable(testing.allocator, &out);
+    try testing.expectEqualSlices(u8, expected, out[0..len]);
+    var broken = packet.*;
+    broken[54] = 0x53; // forward pointer in MX
+    const invalid = upstream.ValidatedResponse{ .wire = &broken };
+    try testing.expectError(error.MalformedResponse, invalid.encodeCacheable(testing.allocator, &out));
+}
+
+test "N08 audit-F09 full extended status survives validation but never becomes cacheable base status" {
+    for ([_]types.Transport{ .udp, .tcp, .doh }) |transport| {
+        var rig = TestRig{};
+        rig.init(1000);
+        var primary = if (transport == .doh) encryptedServer(.doh) else routerServer(1, 10, 10);
+        primary.endpoint.transport = transport;
+        var request = basicRequest(10, &primary, "MiXeD.example.");
+        request.query.cd = true;
+        request.query.edns = .{ .udp_payload_size = 1232, .flags = wire.edns_flag_do | 1, .options = "\x00\x0a\x00\x08abcdefgh\x00\x0c\x00\x00" };
+        for ([_]u8{ 1, 255 }) |version| {
+            request.query.edns.?.version = version;
+            try expectReject(error.InvalidQuery, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        }
+        request.query.edns.?.version = 0;
+        request.query.qclass = wire.class_ch;
+        try expectReject(error.InvalidQuery, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        request.query.qclass = wire.class_in;
+        for ([_]u16{ 0, wire.type_opt, 249, 250, 251, 252, 253, 254, 65535 }) |qtype| {
+            request.query.qtype = qtype;
+            try expectReject(error.InvalidQuery, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        }
+        try expectNoSends(&rig);
+        request.query.qtype = wire.type_a;
+        const valid_options = request.query.edns.?.options;
+        request.query.edns.?.options = "\x00\x0c\x00\x02\x00";
+        try expectReject(error.InvalidQuery, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        try expectNoSends(&rig);
+        request.query.edns.?.options = valid_options;
+        for ([_]u12{ 16, 19, 23, 4095 }) |code| {
+            for ([_]Fault{ .none, .nodata_with_soa }) |fault| {
+                rig.scripted.addStep(.{ .fault = fault, .rcode = code });
+                const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
+                try testing.expectEqual(code, response.rcode_raw);
+                try testing.expectEqual(code, response.fullRcode().toU12());
+                try testing.expectEqual(types.ResponseCode.servfail, response.rcode);
+                try testing.expectEqual(upstream.ResponseClass.other, response.responseClass());
+                try testing.expect(response.edns_present);
+                try testing.expectEqual(@as(u8, @intCast(code >> 4)), response.edns.?.ext_rcode);
+                try testing.expectEqual(@as(u8, 0), response.edns.?.version);
+                try testing.expectEqual(wire.edns_flag_do, response.edns.?.flags);
+                try testing.expectEqual(@as(usize, 0), response.edns.?.options.len);
+                var cache_buf: [512]u8 = undefined;
+                try testing.expectError(error.UncacheableResponse, response.encodeCacheable(testing.allocator, &cache_buf));
+            }
+        }
+        const sent = rig.scripted.recorded[0].payload();
+        const offset: usize = if (transport.isFramed()) 2 else 0;
+        var msg = try wire.decodeQuery(testing.allocator, sent[offset..]);
+        defer msg.deinit(testing.allocator);
+        try testing.expectEqualStrings(request.query.name, msg.question.?.original_name.asSlice());
+        try testing.expect(msg.header.cd() and !msg.header.ad());
+        try testing.expectEqual(wire.edns_flag_do, msg.edns.?.flags);
+        try testing.expectEqual(@as(usize, 0), msg.edns.?.options.len);
+        rig.scripted.addStep(.{ .edns_version = 1 });
+        try expectReject(error.MalformedResponse, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    }
+}
+
+test "N04 audit-F12 DoH carries unaged wire and ages positive and negative cache material once" {
+    var rig = TestRig{};
+    rig.init(1000);
+    const primary = encryptedServer(.doh);
+    var request = basicRequest(10, &primary, "MiXeD.example.");
+    request.query.edns = .{ .udp_payload_size = 1232, .flags = wire.edns_flag_do };
+    for ([_]u32{ 0, 55, 60, 61, std.math.maxInt(u32) }) |age| {
+        for ([_]Fault{ .none, .nodata_with_soa, .nxdomain_with_soa }) |fault| {
+            const ttl: u32 = if (fault == .nodata_with_soa) 120 else 60;
+            const minimum: u32 = 180 - ttl;
+            rig.scripted.addStep(.{ .fault = fault, .soa_ttl = ttl, .soa_minimum = minimum, .http_age_sec = age });
+            const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
+            try testing.expectEqual(age, response.http_age_sec);
+            try testing.expectEqual(@as(u64, 0), response.elapsed_ms);
+            var buf: [512]u8 = undefined;
+            const len = try response.encodeCacheable(testing.allocator, &buf);
+            var decoded = try wire.decodeMessage(testing.allocator, response.wire);
+            defer decoded.deinit(testing.allocator);
+            const raw = if (fault == .none) decoded.answers else decoded.authorities;
+            try testing.expectEqual(ttl, raw[0].ttl);
+            try testing.expectEqual(wire.edns_flag_do, decoded.edns.?.flags);
+            var cache = try wire.decodeMessage(testing.allocator, buf[0..len]);
+            defer cache.deinit(testing.allocator);
+            const aged = if (fault == .none) cache.answers else cache.authorities;
+            try testing.expectEqual(@as(u32, 60) -| age, aged[0].ttl);
+            if (fault != .none) try testing.expectEqual(minimum, (try aged[0].soa()).minimum);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // N04: negative/failure answers, budgets and authorized failover
 // ---------------------------------------------------------------------------
@@ -649,7 +871,7 @@ test "N04 NXDOMAIN NODATA and REFUSED preserve rcode authority and TTL" {
         var request = basicRequest(10, &primary, "missing.home.home.arpa.");
         const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
         try testing.expect(response.responseClass() == case.class);
-        try testing.expectEqual(case.rcode, response.rcode_raw);
+        try testing.expectEqual(@as(u12, case.rcode), response.rcode_raw);
         try testing.expectEqual(case.authority, response.authority_count);
         try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
 
@@ -668,7 +890,8 @@ test "N04 NXDOMAIN NODATA and REFUSED preserve rcode authority and TTL" {
         defer cached.deinit(testing.allocator);
         try testing.expectEqual(case.authority, @as(u16, @intCast(cached.authorities.len)));
         if (case.authority != 0) {
-            try testing.expectEqual(@as(u32, 300), cached.authorities[0].ttl);
+            try testing.expectEqual(@as(u32, 5), cached.authorities[0].ttl);
+            try testing.expectEqual(@as(u32, 5), (try cached.authorities[0].soa()).minimum);
         }
     }
 }
@@ -1065,6 +1288,8 @@ test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute t
         .deadline_ms = sent.deadline_ms,
         .timeout_ms = sent.timeout_ms,
     }, &rig.out, &info));
+    try testing.expectEqual(upstream.Submission.unsent, info.submission);
+    try testing.expect(system.ioProbe() == null);
 }
 
 // Deterministic loopback peers for raw SystemTransport exchanges. The worker
@@ -1077,6 +1302,9 @@ const LoopbackUdpServer = struct {
     port: u16,
     expected_query: []const u8,
     reply: []const u8,
+    before_reply: []const []const u8 = &.{},
+    wrong_peer: ?[]const u8 = null,
+    observed_port: u16 = 0,
     thread: ?std.Thread = null,
     failure: ?anyerror = null,
 
@@ -1126,6 +1354,20 @@ const LoopbackUdpServer = struct {
         if (linux.errno(received) != .SUCCESS) return error.ReadFailed;
         if (received > buffer.len) return error.UnexpectedQuery;
         if (!std.mem.eql(u8, buffer[0..received], self.expected_query)) return error.UnexpectedQuery;
+        const peer: *const linux.sockaddr.in = @ptrCast(&source);
+        self.observed_port = std.mem.bigToNative(u16, peer.port);
+        if (self.wrong_peer) |extra| {
+            const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+            const other: i32 = @intCast(rc);
+            defer _ = linux.close(other);
+            const n = linux.sendto(other, extra.ptr, extra.len, linux.MSG.NOSIGNAL, @ptrCast(&source), source_len);
+            if (linux.errno(n) != .SUCCESS or n != extra.len) return error.WriteFailed;
+        }
+        for (self.before_reply) |extra| {
+            const n = linux.sendto(fd, extra.ptr, extra.len, linux.MSG.NOSIGNAL, @ptrCast(&source), source_len);
+            if (linux.errno(n) != .SUCCESS or n != extra.len) return error.WriteFailed;
+        }
         const sent = linux.sendto(fd, self.reply.ptr, self.reply.len, linux.MSG.NOSIGNAL, @ptrCast(&source), source_len);
         if (linux.errno(sent) != .SUCCESS or sent != self.reply.len) return error.WriteFailed;
     }
@@ -1138,6 +1380,12 @@ const LoopbackTcpServer = struct {
     port: u16,
     expected_query: []const u8,
     reply: []const u8,
+    attempts: usize = 1,
+    disconnects: usize = 0,
+    observed: usize = 0,
+    cancel: ?*upstream.CancelFlag = null,
+    interrupt: ?*upstream.StreamInterrupt = null,
+    late_interrupt: ?*upstream.StreamInterrupt = null,
     thread: ?std.Thread = null,
     failure: ?anyerror = null,
 
@@ -1178,6 +1426,10 @@ const LoopbackTcpServer = struct {
     }
 
     fn serve(self: *LoopbackTcpServer) !void {
+        for (0..self.attempts) |index| try self.serveOne(index);
+    }
+
+    fn serveOne(self: *LoopbackTcpServer, index: usize) !void {
         const fd = self.listener.socket.handle;
         if (!waitRaw(fd, linux.POLL.IN, 2_000)) return error.TestTimeout;
         const rc = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
@@ -1193,7 +1445,22 @@ const LoopbackTcpServer = struct {
         var body: [128]u8 = undefined;
         if (body_len_usize > body.len) return error.UnexpectedQuery;
         try readExactRaw(conn, body[0..body_len_usize]);
-        if (!std.mem.eql(u8, body[0..body_len_usize], self.expected_query)) return error.UnexpectedQuery;
+        if (index == 0) {
+            if (!std.mem.eql(u8, body[0..body_len_usize], self.expected_query)) return error.UnexpectedQuery;
+        } else {
+            if (!std.mem.eql(u8, body[2..body_len_usize], self.expected_query[2..]) or
+                be16(&body, 0) == be16(self.expected_query, 0)) return error.UnexpectedQuery;
+        }
+        self.observed += 1;
+        if (self.late_interrupt) |interrupt| interrupt.cancel(testing.io, self.cancel.?);
+        if (self.interrupt) |interrupt| {
+            interrupt.cancel(testing.io, self.cancel.?);
+            if (!waitRaw(conn, linux.POLL.IN, 500)) return error.TestTimeout;
+            const n = linux.recvfrom(conn, &body, body.len, linux.MSG.DONTWAIT, null, null);
+            if (n != 0) return error.ExpectedShutdown;
+            return;
+        }
+        if (index < self.disconnects) return;
         if (self.reply.len > std.math.maxInt(u16)) return error.UnexpectedReply;
         const reply_prefix = wire.tcpLengthPrefix(@intCast(self.reply.len));
         try writeAllRaw(conn, reply_prefix[0..]);
@@ -1251,9 +1518,39 @@ fn writeAllRaw(fd: i32, bytes: []const u8) !void {
     }
 }
 
-test "SystemTransport raw UDP exchange uses shared IoService on loopback" {
-    const query = "dns-query-udp";
-    const reply = "dns-reply-udp";
+test "N08 audit-F13 failed secure entropy never substitutes a predictable ID or source port" {
+    const Draw = struct {
+        count: usize = 0,
+        fail_at: usize,
+
+        fn random(ctx: ?*anyopaque, out: []u8) std.Io.RandomSecureError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            if (self.count == self.fail_at) return error.EntropyUnavailable;
+            @memset(out, 0xa5);
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.randomSecure = Draw.random;
+    for ([_]usize{ 1, 2 }) |fail_at| {
+        var draw = Draw{ .fail_at = fail_at };
+        var secure = upstream.SystemEntropy.init(.{ .vtable = &vtable, .userdata = &draw });
+        var rig = TestRig{};
+        rig.init(1000);
+        rig.resolver.entropy = secure.entropy();
+        const primary = routerServer(1, 10, 10);
+        const req = basicRequest(10, &primary, "x.");
+        try expectReject(error.EntropyUnavailable, rig.resolver.exchange(testing.allocator, &req, &rig.out));
+        try expectNoSends(&rig);
+        rig.scripted.addStep(.{});
+        const response = try rig.resolver.exchange(testing.allocator, &req, &rig.out);
+        try testing.expectEqual(@as(u16, 0xa5a5), be16(response.wire, 0));
+    }
+}
+
+test "N08 audit-F13 raw UDP discards unrelated datagrams before retiring the matching transaction" {
+    const query = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01X\x00\x00\x01\x00\x01";
+    const reply = "\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01";
     var bundle: std.crypto.Certificate.Bundle = .empty;
     defer bundle.deinit(testing.allocator);
     var lock: std.Io.RwLock = .init;
@@ -1262,25 +1559,34 @@ test "SystemTransport raw UDP exchange uses shared IoService on loopback" {
 
     var server = try LoopbackUdpServer.init(query, reply);
     defer server.deinit();
+    server.wrong_peer = "\x12\x34\x83" ++ reply[3..];
+    server.before_reply = &.{
+        "\x12\x35" ++ reply[2..],
+        query,
+        "\x12\x34\x89" ++ reply[3..],
+        reply[0..13] ++ "y" ++ reply[14..],
+        reply[0..16] ++ "\x1c\x00\x01",
+        reply[0..18] ++ "\x03",
+    };
     try server.start();
 
     const address = v4(127, 0, 0, 1);
     var out: [64]u8 = undefined;
     var info: upstream.ResponseInfo = .{};
+    const start = bootNow();
     const received = try system.exchange(&.{
         .endpoint = .{
             .id = 1,
-            .scope = .public_recursive,
+            .scope = .lan_router,
             .transport = .udp,
             .bootstrap = .{ .address = address, .port = server.port },
-            .allow_public_plaintext = true,
         },
         .transport = .udp,
         .payload = query,
-        .txid = 1,
+        .txid = 0x1234,
         .source_port = 0,
-        .started_at_ms = 0,
-        .deadline_ms = 2_000,
+        .started_at_ms = start,
+        .deadline_ms = start + 2_000,
         .timeout_ms = 2_000,
         .cancel = null,
     }, &out, &info);
@@ -1289,6 +1595,10 @@ test "SystemTransport raw UDP exchange uses shared IoService on loopback" {
     try testing.expectEqualSlices(u8, reply, out[0..received]);
     try testing.expect(info.from.eql(address));
     try testing.expectEqual(server.port, info.port);
+    try testing.expectEqual(upstream.Submission.submitted, info.submission);
+    try testing.expect(server.observed_port != 0);
+    try testing.expectEqual(server.observed_port, info.source_port);
+    try testing.expect(!waitRaw(server.socket.handle, std.os.linux.POLL.IN, 0));
     try testing.expect(!info.truncated_by_buffer);
     const probe = system.ioProbe() orelse return error.MissingIoProbe;
     switch (probe.backend) {
@@ -1315,6 +1625,7 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
     const frame_len = wire.writeTcpFrame(query, &query_frame) catch return error.TestUnexpectedResult;
     var out: [64]u8 = undefined;
     var info: upstream.ResponseInfo = .{};
+    const start = bootNow();
     const received = try system.exchange(&.{
         .endpoint = .{
             .id = 1,
@@ -1328,8 +1639,8 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
         .payload = query_frame[0..frame_len],
         .txid = 1,
         .source_port = 0,
-        .started_at_ms = 0,
-        .deadline_ms = 2_000,
+        .started_at_ms = start,
+        .deadline_ms = start + 2_000,
         .timeout_ms = 2_000,
         .cancel = null,
     }, &out, &info);
@@ -1340,6 +1651,7 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
     try testing.expectEqualSlices(u8, reply, out[wire.tcp_length_prefix_len..received]);
     try testing.expect(info.from.eql(address));
     try testing.expectEqual(server.port, info.port);
+    try testing.expectEqual(upstream.Submission.submitted, info.submission);
     try testing.expect(!info.truncated_by_buffer);
     const probe = system.ioProbe() orelse return error.MissingIoProbe;
     switch (probe.backend) {
@@ -1347,90 +1659,6 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
         else => return error.UnexpectedIoBackend,
     }
 }
-
-const LoopbackTcpCloseOnceServer = struct {
-    const linux = std.os.linux;
-
-    listener: std.Io.net.Server,
-    port: u16,
-    expected_query: []const u8,
-    reply: []const u8,
-    thread: ?std.Thread = null,
-    failure: ?anyerror = null,
-
-    fn init(expected_query: []const u8, reply: []const u8) !LoopbackTcpCloseOnceServer {
-        const address: std.Io.net.IpAddress = .{ .ip4 = .{
-            .bytes = .{ 127, 0, 0, 1 },
-            .port = 0,
-        } };
-        const listener = try address.listen(testing.io, .{});
-        return .{
-            .listener = listener,
-            .port = listener.socket.address.getPort(),
-            .expected_query = expected_query,
-            .reply = reply,
-        };
-    }
-
-    fn start(self: *LoopbackTcpCloseOnceServer) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
-    }
-
-    fn join(self: *LoopbackTcpCloseOnceServer) !void {
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
-        if (self.failure) |err| return err;
-    }
-
-    fn deinit(self: *LoopbackTcpCloseOnceServer) void {
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
-        self.listener.deinit(testing.io);
-    }
-
-    fn run(self: *LoopbackTcpCloseOnceServer) void {
-        self.serve() catch |err| {
-            self.failure = err;
-        };
-    }
-
-    fn accept(self: *LoopbackTcpCloseOnceServer) !i32 {
-        const fd = self.listener.socket.handle;
-        if (!waitRaw(fd, linux.POLL.IN, 2_000)) return error.TestTimeout;
-        const rc = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
-        if (linux.errno(rc) != .SUCCESS) return error.AcceptFailed;
-        return @intCast(rc);
-    }
-
-    fn serve(self: *LoopbackTcpCloseOnceServer) !void {
-        const stale = try self.accept();
-        var stale_open = true;
-        defer { if (stale_open) _ = linux.close(stale); }
-        var prefix: [2]u8 = undefined;
-        try readExactRaw(stale, prefix[0..]);
-        const body_len: usize = @intCast(wire.tcpLengthFromPrefix(prefix));
-        if (body_len != self.expected_query.len) return error.UnexpectedQuery;
-        var body: [128]u8 = undefined;
-        if (body_len > body.len) return error.UnexpectedQuery;
-        try readExactRaw(stale, body[0..body_len]);
-        if (!std.mem.eql(u8, body[0..body_len], self.expected_query)) return error.UnexpectedQuery;
-        // Close the first connection without a reply to simulate an idle/
-        // stale upstream socket closed before the request can complete.
-        _ = linux.close(stale);
-        stale_open = false;
-
-        const fresh = try self.accept();
-        defer _ = linux.close(fresh);
-        try readExactRaw(fresh, prefix[0..]);
-        const fresh_len: usize = @intCast(wire.tcpLengthFromPrefix(prefix));
-        if (fresh_len != self.expected_query.len) return error.UnexpectedQuery;
-        try readExactRaw(fresh, body[0..fresh_len]);
-        if (!std.mem.eql(u8, body[0..fresh_len], self.expected_query)) return error.UnexpectedQuery;
-        const reply_prefix = wire.tcpLengthPrefix(@intCast(self.reply.len));
-        try writeAllRaw(fresh, reply_prefix[0..]);
-        try writeAllRaw(fresh, self.reply);
-    }
-};
 
 test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to Timeout" {
     const query = "dns-query-timeout";
@@ -1451,6 +1679,7 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
     const frame_len = wire.writeTcpFrame(query, &query_frame) catch return error.TestUnexpectedResult;
     var out: [64]u8 = undefined;
     var info: upstream.ResponseInfo = .{};
+    const start = bootNow();
     try testing.expectError(error.Timeout, system.exchange(&.{
         .endpoint = .{
             .id = 1,
@@ -1464,11 +1693,12 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
         .payload = query_frame[0..frame_len],
         .txid = 1,
         .source_port = 0,
-        .started_at_ms = 0,
-        .deadline_ms = 100,
+        .started_at_ms = start,
+        .deadline_ms = start + 100,
         .timeout_ms = 100,
         .cancel = null,
     }, &out, &info));
+    try testing.expectEqual(upstream.Submission.submitted, info.submission);
     const probe = system.ioProbe() orelse return error.MissingIoProbe;
     switch (probe.backend) {
         .linux_io_uring, .fallback => {},
@@ -1476,52 +1706,360 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
     }
 }
 
-test "SystemTransport retries a stream exchange once after a closed connection" {
-    const query = "dns-query-retry";
-    const reply = "dns-reply-retry";
+const loop_query = "\x20\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01";
+const loop_reply = "\x20\x01\x81\x80" ++ loop_query[4..];
+
+test "N08 audit-F16 physical stream budget" {
     var bundle: std.crypto.Certificate.Bundle = .empty;
     defer bundle.deinit(testing.allocator);
     var lock: std.Io.RwLock = .init;
     var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
     defer system.deinit();
+    var clock = upstream.SystemClock.init(testing.io);
+    const Case = struct { per_peer: u8, total: u8, disconnects: usize };
+    for ([_]Case{
+        .{ .per_peer = 1, .total = 2, .disconnects = 1 },
+        .{ .per_peer = 2, .total = 1, .disconnects = 1 },
+        .{ .per_peer = 2, .total = 2, .disconnects = 2 },
+        .{ .per_peer = 2, .total = 2, .disconnects = 1 },
+    }) |case| {
+        var server = try LoopbackTcpServer.init(loop_query, "\x20\x02" ++ loop_reply[2..]);
+        defer server.deinit();
+        server.attempts = @min(case.per_peer, case.total);
+        server.disconnects = case.disconnects;
+        try server.start();
+        var random: ScriptedRandom = .{};
+        var resolver = upstream.Resolver.init(system.transport(), clock.clock(), random.entropy());
+        resolver.limits.max_attempts_per_server = case.per_peer;
+        resolver.limits.max_total_attempts = case.total;
+        resolver.limits.backoff_base_ms = 0;
+        const primary = makeServer(1, 10, .lan_router, .tcp, v4(127, 0, 0, 1), server.port);
+        const request = basicRequest(10, &primary, "x.");
+        var out: [256]u8 = undefined;
+        const result = resolver.exchange(testing.allocator, &request, &out);
+        try server.join();
+        try testing.expectEqual(server.attempts, server.observed);
+        try testing.expect(!waitRaw(server.listener.socket.handle, std.os.linux.POLL.IN, 0));
+        if (server.attempts == server.disconnects) {
+            try testing.expectError(error.ConnectionReset, result);
+        } else {
+            const response = try result;
+            try testing.expectEqual(@as(u8, 2), response.attempts);
+            try testing.expectEqualSlices(u8, server.reply, response.wire);
+        }
+    }
+}
 
-    var server = try LoopbackTcpCloseOnceServer.init(query, reply);
-    defer server.deinit();
-    try server.start();
+test "F01 audit-F15 blocked stream cancellation interrupts the socket without closing a later exchange" {
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+    var clock = upstream.SystemClock.init(testing.io);
+    var flag = upstream.CancelFlag.init(false);
+    var interrupt: upstream.StreamInterrupt = .{};
+    for ([_]bool{ true, false }) |cancel| {
+        var server = try LoopbackTcpServer.init(loop_query, loop_reply);
+        defer server.deinit();
+        server.cancel = &flag;
+        server.interrupt = if (cancel) &interrupt else null;
+        server.late_interrupt = if (!cancel) &interrupt else null;
+        try server.start();
+        var random: ScriptedRandom = .{};
+        const resolver = upstream.Resolver.init(system.transport(), clock.clock(), random.entropy());
+        const primary = makeServer(1, 10, .lan_router, .tcp, v4(127, 0, 0, 1), server.port);
+        var request = basicRequest(10, &primary, "x.");
+        request.cancel = if (cancel) &flag else null;
+        request.interrupt = if (cancel) &interrupt else null;
+        var out: [128]u8 = undefined;
+        const result = resolver.exchange(testing.allocator, &request, &out);
+        try server.join();
+        interrupt.cancel(testing.io, &flag);
+        try testing.expectEqual(@as(usize, 1), server.observed);
+        if (cancel) {
+            try testing.expectError(error.Cancelled, result);
+        } else {
+            try testing.expectEqualSlices(u8, loop_reply, (try result).wire);
+        }
+    }
+}
 
-    const address = v4(127, 0, 0, 1);
-    var query_frame: [wire.tcp_length_prefix_len + query.len]u8 = undefined;
-    const frame_len = wire.writeTcpFrame(query, &query_frame) catch return error.TestUnexpectedResult;
-    var out: [64]u8 = undefined;
-    var info: upstream.ResponseInfo = .{};
-    const received = try system.exchange(&.{
-        .endpoint = .{
-            .id = 1,
-            .scope = .public_recursive,
-            .transport = .tcp,
-            .bootstrap = .{ .address = address, .port = server.port },
-            .allow_public_plaintext = true,
-            .http_path = upstream.default_doh_path,
-        },
-        .transport = .tcp,
-        .payload = query_frame[0..frame_len],
-        .txid = 1,
-        .source_port = 0,
-        .started_at_ms = 0,
-        .deadline_ms = 2_000,
-        .timeout_ms = 2_000,
-        .cancel = null,
-    }, &out, &info);
-    try server.join();
-    try testing.expectEqual(wire.tcp_length_prefix_len + reply.len, received);
-    try testing.expectEqualSlices(u8, reply, out[wire.tcp_length_prefix_len..received]);
-    try testing.expect(info.from.eql(address));
+test "N08 audit-F16 one caller budget covers TC and ambiguous writes never replay" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = 1;
+    rig.scripted.addStep(.{ .fault = .udp_truncated });
+    const primary = routerServer(1, 10, 10);
+    const request = basicRequest(10, &primary, "x.");
+    try expectReject(error.AttemptBudgetExhausted, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+    for ([_]types.Transport{ .tls, .doh }) |transport| {
+        rig.init(1000);
+        const encrypted = encryptedServer(transport);
+        const req = basicRequest(10, &encrypted, "x.");
+        rig.scripted.addStep(.{ .fault = .ambiguous_write });
+        try expectReject(error.AmbiguousWrite, rig.resolver.exchange(testing.allocator, &req, &rig.out));
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+        rig.scripted.addStep(.{ .fault = .connection_reset });
+        rig.scripted.addStep(.{});
+        const answer = try rig.resolver.exchange(testing.allocator, &req, &rig.out);
+        try testing.expectEqual(@as(u8, 2), answer.attempts);
+        try testing.expectEqual(transport, answer.transport);
+        try testing.expectEqual(@as(usize, 3), rig.scripted.recorded_count);
+    }
+}
+
+// Exercise the real certificate, SAN, ALPN and request framing paths against
+// the repository's offline loopback credential. Freeze only certificate time;
+// all actual I/O deadlines use the live boot clock.
+const TlsPeer = struct {
+    const Kind = enum { dot, h2, h1 };
+    const Mode = enum { reply, disconnect, cancel, cancel_handshake, wrong_name, untrusted };
+
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    server: *httpx.tls.Server,
+    kind: Kind,
+    mode: Mode,
+    flag: upstream.CancelFlag = .init(false),
+    interrupt: upstream.StreamInterrupt = .{},
+    active_socket: ?*httpx.tcp.Connection = null,
+    observed: usize = 0,
+    failure: ?anyerror = null,
+
+    fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock == .real) return .fromNanoseconds(1_830_297_600 * std.time.ns_per_s);
+        return std.Io.Timestamp.now(testing.io, clock);
+    }
+
+    fn run(self: *TlsPeer) void {
+        self.serve() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn serve(self: *TlsPeer) !void {
+        if (self.kind == .h1) try self.accept(true);
+        try self.accept(false);
+    }
+
+    fn accept(self: *TlsPeer, negotiate_only: bool) !void {
+        if (!waitRaw(self.listener.socket.handle, std.os.linux.POLL.IN, 4_000)) return error.TestTimeout;
+        const stream = try self.listener.accept(self.io);
+        if (self.mode == .cancel_handshake) {
+            defer stream.close(self.io);
+            // Withhold ServerHello. Unlike the framed TCP loop, the native
+            // TLS client is blocked in a single read until its 4s deadline.
+            const fd = stream.socket.handle;
+            var header: [5]u8 = undefined;
+            try readExactRaw(fd, &header);
+            var hello: [16 * 1024]u8 = undefined;
+            const n = be16(&header, 3);
+            if (header[0] != 22 or n == 0 or n > hello.len) return error.UnexpectedQuery;
+            try readExactRaw(fd, hello[0..n]);
+            if (hello[0] != 1) return error.UnexpectedQuery;
+            self.interrupt.cancel(self.io, &self.flag);
+            if (!waitRaw(fd, std.os.linux.POLL.IN, 500)) return error.ExpectedShutdown;
+            if (std.os.linux.recvfrom(fd, &header, header.len, std.os.linux.MSG.DONTWAIT, null, null) != 0)
+                return error.UnexpectedQuery;
+            return;
+        }
+        var socket = httpx.tcp.Connection.init(stream, self.io);
+        defer socket.close();
+        socket.setReadTimeoutMs(4_000);
+        socket.setWriteTimeoutMs(4_000);
+        var tls = self.server.accept(&socket) catch |err| {
+            // A verifying client aborts before sending Finished.
+            if (self.mode == .wrong_name or self.mode == .untrusted) return;
+            return err;
+        };
+        defer tls.deinit();
+        if (self.mode == .wrong_name or self.mode == .untrusted) return error.AcceptedInvalidCertificate;
+        if (negotiate_only) {
+            if (tls.alpn != .@"http/1.1") return error.WrongAlpn;
+            var one: [1]u8 = undefined;
+            if (try tls.read(&one) != 0) return error.UnexpectedQuery;
+            return;
+        }
+        if (self.kind == .h2) {
+            if (tls.alpn != .h2) return error.WrongAlpn;
+            self.active_socket = &socket;
+            defer self.active_socket = null;
+            httpx.http2.transport.serveTlsConnection(std.heap.page_allocator, &tls, handle, self) catch |err| {
+                if (err != error.WriteFailed or self.mode == .reply) return err;
+            };
+            return;
+        }
+        if (self.kind == .dot) {
+            var prefix: [2]u8 = undefined;
+            try readExact(&tls, &prefix);
+            if (wire.tcpLengthFromPrefix(prefix) != loop_query.len) return error.UnexpectedQuery;
+        } else {
+            var headers: [1024]u8 = undefined;
+            var used: usize = 0;
+            while (!std.mem.endsWith(u8, headers[0..used], "\r\n\r\n")) {
+                if (used == headers.len) return error.UnexpectedQuery;
+                try readExact(&tls, headers[used..][0..1]);
+                used += 1;
+            }
+            if (!std.mem.startsWith(u8, headers[0..used], "POST /dns-query HTTP/1.1\r\n") or
+                std.mem.find(u8, headers[0..used], "\r\nContent-Length: 19\r\n") == null)
+                return error.UnexpectedQuery;
+        }
+        var query: [loop_query.len]u8 = undefined;
+        try readExact(&tls, &query);
+        if (!std.mem.eql(u8, loop_query, &query)) return error.UnexpectedQuery;
+        self.observed += 1;
+        if (self.mode == .disconnect) return;
+        if (self.mode == .cancel) {
+            self.interrupt.cancel(self.io, &self.flag);
+            var one: [1]u8 = undefined;
+            if (try tls.read(&one) != 0) return error.ExpectedShutdown;
+            return;
+        }
+        if (self.kind == .dot) {
+            try tls.writeAll("\x00\x13" ++ loop_reply);
+        } else {
+            try tls.writeAll(doh_head ++ "Age: 55\r\nContent-Length: 19\r\n\r\n" ++ loop_reply);
+        }
+    }
+
+    fn readExact(tls: *httpx.tls.Server.Connection, out: []u8) !void {
+        var used: usize = 0;
+        while (used < out.len) {
+            const n = try tls.read(out[used..]);
+            if (n == 0) return error.EndOfStream;
+            used += n;
+        }
+    }
+
+    fn handle(
+        ctx: ?*anyopaque,
+        method: []const u8,
+        path: []const u8,
+        _: []const upstream.DohHeader,
+        body: []const u8,
+    ) anyerror!httpx.http2.transport.HandlerResponse {
+        const self: *TlsPeer = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.eql(u8, method, "POST") or !std.mem.eql(u8, path, "/dns-query") or
+            !std.mem.eql(u8, body, loop_query)) return error.UnexpectedQuery;
+        self.observed += 1;
+        if (self.mode == .disconnect) self.active_socket.?.interruptIo();
+        if (self.mode == .cancel) self.interrupt.cancel(self.io, &self.flag);
+        return .{
+            .status = 200,
+            .headers = &.{
+                .{ .name = "content-type", .value = "application/dns-message" },
+                .{ .name = "age", .value = "55" },
+            },
+            .body = loop_reply,
+        };
+    }
+};
+
+test "N08 audit-F16 local CA DoT H2 and authenticated H1 send once and preserve trust reset and Age" {
+    const alloc = testing.allocator;
+    const fixtures = "vendor/httpx/src/protocols/tls/testdata/";
+    const cert_path = fixtures ++ "localhostCert.pem";
+    const cert = try std.Io.Dir.cwd().readFileAlloc(testing.io, cert_path, alloc, .limited(8192));
+    defer alloc.free(cert);
+    const key = try std.Io.Dir.cwd().readFileAlloc(testing.io, fixtures ++ "localhostKey.pem", alloc, .limited(8192));
+    defer alloc.free(key);
+    var vtable = testing.io.vtable.*;
+    vtable.now = TlsPeer.now;
+    const io = std.Io{ .vtable = &vtable, .userdata = testing.io.userdata };
+    for ([_]TlsPeer.Kind{ .dot, .h2, .h1 }) |kind| {
+        var server = try httpx.tls.Server.init(alloc, io, .{
+            .certificatePem = cert,
+            .privateKeyPem = key,
+            .alpn = if (kind == .h2) &.{.h2} else &.{.@"http/1.1"},
+        });
+        defer server.deinit();
+        for ([_]TlsPeer.Mode{ .reply, .disconnect, .cancel, .cancel_handshake, .wrong_name, .untrusted }) |mode| {
+            if (mode == .cancel_handshake and kind != .h2) continue;
+            if (kind == .h1 and mode != .reply) continue;
+            const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+            var listener = try addr.listen(io, .{});
+            defer listener.deinit(io);
+            var peer = TlsPeer{ .io = io, .server = &server, .listener = &listener, .kind = kind, .mode = mode };
+            var bundle: std.crypto.Certificate.Bundle = .empty;
+            defer bundle.deinit(alloc);
+            if (mode != .untrusted) try bundle.addCertsFromFilePath(alloc, io, .now(io, .real), .cwd(), cert_path);
+            var lock: std.Io.RwLock = .init;
+            var system = upstream.SystemTransport.init(io, alloc, upstream.system_trust_anchor_id, &bundle, &lock);
+            defer system.deinit();
+            if (kind != .dot) {
+                system.tls_client = try httpx.tls.Client.init(alloc, io, .{
+                    .verify = .caBundle,
+                    .caPem = cert,
+                    .alpn = &.{ .h2, .@"http/1.1" },
+                    .transport = .native,
+                });
+                if (mode == .untrusted) {
+                    // Same signed certificate, but an empty local trust store.
+                    const trust = &system.tls_client.?.trust.?;
+                    trust.deinit();
+                    trust.* = httpx.tls.TrustStore.init(alloc, io);
+                }
+            }
+            const thread = try std.Thread.spawn(.{}, TlsPeer.run, .{&peer});
+            const start = bootNow();
+            const transport: types.Transport = if (kind == .dot) .tls else .doh;
+            var endpoint = makeEndpoint(4, .public_recursive, transport, v4(127, 0, 0, 1), listener.socket.address.getPort());
+            endpoint.tls = .{
+                .server_name = if (mode == .wrong_name) "not-local.invalid" else "127.0.0.1",
+                .trust_anchor_id = upstream.system_trust_anchor_id,
+            };
+            var info: upstream.ResponseInfo = .{};
+            var out: [128]u8 = undefined;
+            const result = system.exchange(&.{
+                .endpoint = endpoint,
+                .transport = transport,
+                .payload = if (kind == .dot) "\x00\x13" ++ loop_query else loop_query,
+                .txid = 0x2001,
+                .source_port = 0,
+                .started_at_ms = start,
+                .deadline_ms = start + 4_000,
+                .timeout_ms = 4_000,
+                .cancel = &peer.flag,
+                .interrupt = &peer.interrupt,
+            }, &out, &info);
+            thread.join();
+            if (peer.failure) |err| return err;
+            try testing.expect(!waitRaw(listener.socket.handle, std.os.linux.POLL.IN, 0));
+            const sent = mode != .wrong_name and mode != .untrusted and mode != .cancel_handshake;
+            try testing.expectEqual(@as(usize, @intFromBool(sent)), peer.observed);
+            // A cancellation can race httpx's post-write check. Even if
+            // that completion is lost, the observed POST must not be unsent.
+            if (kind == .h2 and mode == .cancel) {
+                try testing.expect(info.submission == .submitted or info.submission == .ambiguous);
+            } else {
+                const submission: upstream.Submission = if (sent) .submitted else .unsent;
+                try testing.expectEqual(submission, info.submission);
+            }
+            switch (mode) {
+                .wrong_name => try testing.expectError(error.TlsHostnameMismatch, result),
+                .untrusted => try testing.expectError(error.TlsTrustFailed, result),
+                .disconnect => try testing.expectError(error.ConnectionReset, result),
+                .cancel, .cancel_handshake => try testing.expectError(error.Cancelled, result),
+                .reply => {
+                    const n = try result;
+                    const start_dns: usize = if (kind == .dot) 2 else 0;
+                    try testing.expectEqualSlices(u8, loop_reply, out[start_dns..n]);
+                    try testing.expectEqual(if (kind == .dot) @as(u32, 0) else 55, info.http_age_sec);
+                    try testing.expect(info.source_port != 0);
+                    try testing.expectEqual(endpoint.bootstrap.port, info.port);
+                },
+            }
+        }
+    }
 }
 
 test "stream retry classification rejects terminal TLS and protocol errors" {
     try testing.expect(upstream.isRetryableStreamFailure(error.ConnectionReset));
     try testing.expect(upstream.isRetryableStreamFailure(error.TransportFailure));
-    try testing.expect(upstream.isRetryableStreamFailure(error.TlsHandshakeFailed));
+    try testing.expect(!upstream.isRetryableStreamFailure(error.TlsHandshakeFailed));
     try testing.expect(upstream.isRetryableStreamFailure(error.Unreachable));
     try testing.expect(!upstream.isRetryableStreamFailure(error.TlsTrustFailed));
     try testing.expect(!upstream.isRetryableStreamFailure(error.TlsHostnameMismatch));
@@ -1533,6 +2071,114 @@ test "stream retry classification rejects terminal TLS and protocol errors" {
 
 const doh_head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n";
 const doh_body = "\x20\x01\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00";
+
+test "N08 audit-F12 HTTP Age is validated identically for H1 and H2" {
+    const Case = struct { value: []const u8, expected: u32 };
+    var out: [64]u8 = undefined;
+    const media: upstream.DohHeader = .{ .name = "content-type", .value = "application/dns-message" };
+    const nines: [100]u8 = @splat('9');
+    var absent = std.Io.Reader.fixed(doh_head ++ "\r\n" ++ doh_body);
+    try testing.expectEqual(@as(u32, 0), (try upstream.readDohResponseWithMetadata(&absent, &out)).http_age_sec);
+    try testing.expectEqual(@as(u32, 0), (try upstream.validateDohResponseWithMetadata(200, &.{media}, doh_body, &out)).http_age_sec);
+    var buf: [512]u8 = undefined;
+    for ([_]Case{
+        .{ .value = "0", .expected = 0 },
+        .{ .value = "\t0055 ", .expected = 55 },
+        .{ .value = "60", .expected = 60 },
+        .{ .value = "61", .expected = 61 },
+        .{ .value = &nines, .expected = std.math.maxInt(u32) },
+    }) |case| {
+        for ([_][]const u8{
+            "Content-Length: 12\r\n\r\n" ++ doh_body,
+            "Transfer-Encoding: chunked\r\n\r\nC\r\n" ++ doh_body ++ "\r\n0\r\n\r\n",
+            "Connection: close\r\n\r\n" ++ doh_body,
+        }) |tail| {
+            const bytes = try std.fmt.bufPrint(&buf, doh_head ++ "aGe: {s}\r\n{s}", .{ case.value, tail });
+            var reader = std.Io.Reader.fixed(bytes);
+            const h1 = try upstream.readDohResponseWithMetadata(&reader, &out);
+            try testing.expectEqual(case.expected, h1.http_age_sec);
+            try testing.expectEqualSlices(u8, doh_body, out[0..h1.len]);
+        }
+        const h2 = try upstream.validateDohResponseWithMetadata(200, &.{ media, .{ .name = "AGE", .value = case.value } }, doh_body, &out);
+        try testing.expectEqual(case.expected, h2.http_age_sec);
+        try testing.expectEqualSlices(u8, doh_body, out[0..h2.len]);
+    }
+    for ([_][]const u8{ "", " ", "-1", "+1", "1.5", "1_2", "0x1", "2, 3", nines ++ "z" }) |value| {
+        const bytes = try std.fmt.bufPrint(&buf, doh_head ++ "Age: {s}\r\n\r\n" ++ doh_body, .{value});
+        var reader = std.Io.Reader.fixed(bytes);
+        try testing.expectError(error.MalformedFrame, upstream.readDohResponse(&reader, &out));
+        try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &.{ media, .{ .name = "age", .value = value } }, doh_body, &out));
+    }
+    var duplicate = std.Io.Reader.fixed(doh_head ++ "Age: 0\r\nage: 0\r\n\r\n" ++ doh_body);
+    try testing.expectError(error.MalformedFrame, upstream.readDohResponse(&duplicate, &out));
+    const age: upstream.DohHeader = .{ .name = "Age", .value = "0" };
+    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &.{ media, age, age }, doh_body, &out));
+    var trailer = std.Io.Reader.fixed(doh_head ++ "Transfer-Encoding: chunked\r\n\r\nC\r\n" ++ doh_body ++ "\r\n0\r\nAge: 55\r\n\r\n");
+    try testing.expectError(error.MalformedFrame, upstream.readDohResponse(&trailer, &out));
+}
+
+const FragmentedReader = struct {
+    reader: std.Io.Reader,
+    rest: []const u8,
+    fail: bool = false,
+
+    fn init(prefix: []const u8, rest: []const u8) FragmentedReader {
+        var result = FragmentedReader{ .reader = .fixed(prefix), .rest = rest };
+        result.reader.vtable = &.{ .stream = stream };
+        return result;
+    }
+
+    fn stream(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *FragmentedReader = @alignCast(@fieldParentPtr("reader", reader));
+        if (self.rest.len == 0) return if (self.fail) error.ReadFailed else error.EndOfStream;
+        const n = try writer.write(limit.sliceConst(self.rest[0..1]));
+        self.rest = self.rest[n..];
+        return n;
+    }
+};
+
+test "N08 audit-F28 fragmented close-delimited body waits for EOF and rejects late errors or DNS garbage" {
+    const header = doh_head ++ "Age: 55\r\n\r\n";
+    const bytes = header ++ loop_reply;
+    var out: [128]u8 = undefined;
+    for (0..loop_reply.len + 1) |split| {
+        const prefix = bytes[0 .. header.len + split];
+        var reader = FragmentedReader.init(prefix, loop_reply[split..]);
+        const result = try upstream.readDohResponseWithMetadata(&reader.reader, &out);
+        try testing.expectEqual(@as(u32, 55), result.http_age_sec);
+        try testing.expectEqualSlices(u8, loop_reply, out[0..result.len]);
+        var failed = FragmentedReader.init(prefix, loop_reply[split..]);
+        failed.fail = true;
+        try testing.expectError(error.TransportFailure, upstream.readDohResponse(&failed.reader, &out));
+    }
+    var extra = FragmentedReader.init(bytes, "X");
+    const n = try upstream.readDohResponse(&extra.reader, &out);
+    try testing.expectError(error.TrailingBytes, wire.decodeMessage(testing.allocator, out[0..n]));
+    var too_long = FragmentedReader.init(bytes, "X");
+    try testing.expectError(error.ResponseTooLarge, upstream.readDohResponse(&too_long.reader, out[0..loop_reply.len]));
+    const nines: [100]u8 = @splat('9');
+    const hex: [100]u8 = @splat('f');
+    const zeros: [100]u8 = @splat('0');
+    for ([_][]const u8{
+        doh_head ++ "Content-Length: " ++ nines ++ "\r\n\r\n",
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\n" ++ hex ++ "\r\n",
+    }) |invalid| {
+        var reader = std.Io.Reader.fixed(invalid);
+        try testing.expectError(error.ResponseTooLarge, upstream.readDohResponse(&reader, &out));
+    }
+    var leading_zero = std.Io.Reader.fixed(doh_head ++ "Content-Length: " ++ zeros ++ "12\r\n\r\n" ++ doh_body);
+    try testing.expectEqual(doh_body.len, try upstream.readDohResponse(&leading_zero, &out));
+    const max: [wire.max_message_len]u8 = @splat(0xa5);
+    var full: [wire.max_message_len]u8 = undefined;
+    for ([_][]const u8{
+        doh_head ++ "Content-Length: 65535\r\n\r\n" ++ max,
+        doh_head ++ "Transfer-Encoding: chunked\r\n\r\nFFFF\r\n" ++ max ++ "\r\n0\r\n\r\n",
+    }) |response_payload| {
+        var reader = std.Io.Reader.fixed(response_payload);
+        const decoded = try upstream.readDohResponse(&reader, &full);
+        try testing.expectEqualSlices(u8, &max, full[0..decoded]);
+    }
+}
 
 test "N08 DoH accepts bounded fixed, chunked and close-delimited DNS bodies" {
     const responses = [_][]const u8{
@@ -1835,6 +2481,55 @@ test "F01 cancellation before and during exchange stops bounded work" {
     try testing.expectEqual(@as(usize, 1), during.random.txid_calls);
 }
 
+test "F01 audit-F14 F15 elapsed boot deadlines and cancellation beat a ready answer" {
+    var rig = TestRig{};
+    const primary = encryptedServer(.doh);
+    var request = basicRequest(10, &primary, "x.");
+    request.timeout_ms = 20;
+    rig.init(1000);
+    rig.scripted.addStep(.{ .advance_ms = 120_000 });
+    try expectReject(error.DeadlineExceeded, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(u64, 20), rig.scripted.recorded[0].timeout_ms);
+    try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+    var flag = upstream.CancelFlag.init(false);
+    rig.scripted.cancel_flag = &flag;
+    request.cancel = &flag;
+    rig.scripted.addStep(.{ .fault = .cancel_and_success });
+    try expectReject(error.Cancelled, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    var lock: std.Io.RwLock = .init;
+    var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
+    defer system.deinit();
+    const now = bootNow();
+    for ([_]types.Transport{ .udp, .tcp, .tls, .doh }) |transport| {
+        var target = if (transport.isEncrypted()) encryptedServer(transport) else routerServer(1, 10, 10);
+        target.endpoint.transport = transport;
+        target.endpoint.bootstrap.address = v4(127, 0, 0, 1);
+        var req = upstream.ExchangeRequest{
+            .endpoint = target.endpoint,
+            .transport = transport,
+            .payload = loop_query,
+            .txid = 0x2001,
+            .source_port = 0,
+            .started_at_ms = now -| 1000,
+            .deadline_ms = now,
+            .timeout_ms = 5_000,
+        };
+        var info = upstream.ResponseInfo{};
+        try testing.expectError(error.Timeout, system.exchange(&req, &rig.out, &info));
+        req.deadline_ms = now + 5_000;
+        req.timeout_ms = 1;
+        try testing.expectError(error.Timeout, system.exchange(&req, &rig.out, &info));
+        req.cancel = &flag;
+        try testing.expectError(error.Cancelled, system.exchange(&req, &rig.out, &info));
+        try testing.expectEqual(upstream.Submission.unsent, info.submission);
+    }
+    try testing.expect(system.ioProbe() == null);
+}
+
 test "F01 allocation failure and size limits are reported without partial answers" {
     var rig = TestRig{};
     rig.init(1000);
@@ -1890,4 +2585,23 @@ test "F01 retries backoff and source randomization hooks remain bounded" {
     try testing.expect(rig.scripted.recorded[0].txid != rig.scripted.recorded[1].txid);
     try testing.expect(rig.scripted.recorded[1].txid != rig.scripted.recorded[2].txid);
     try testing.expect(rig.scripted.recorded[0].source_port != rig.scripted.recorded[1].source_port);
+}
+
+test "F01 audit-F14 unavailable boot clock cannot create a fresh upstream budget" {
+    const Clock = struct {
+        fn unavailable(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 0 };
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.now = Clock.unavailable;
+    var clock = upstream.SystemClock.init(.{ .userdata = testing.io.userdata, .vtable = &vtable });
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.clock = clock.clock();
+    const primary = routerServer(1, 10, 10);
+    const req = basicRequest(10, &primary, "x.");
+    rig.scripted.addStep(.{});
+    try expectReject(error.DeadlineExceeded, rig.resolver.exchange(testing.allocator, &req, &rig.out));
+    try expectNoSends(&rig);
 }
