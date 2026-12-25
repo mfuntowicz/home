@@ -1,0 +1,79 @@
+{
+  "schema": "v75.s0.silu.v1",
+  "scope": "Host diagnostics only. No QF16 parity, V75 lane layout, execution, performance or promotion claim. MNN 9cb231e23b was the old comparator, not the table source.",
+  "mnn": {
+    "project": "https://github.com/alibaba/MNN",
+    "commit": "3ed5e9cb3818807b28929e7b7ca5930f7aae6a2e",
+    "license": "Apache-2.0",
+    "attribution": "Copyright [2018] [Alibaba Group]",
+    "changes": "Transcribed learned8 tables as unpadded words and adapted the input distribution for host tests only. No MNN runtime code.",
+    "redistribution": "Include LICENSE.txt, mark changed files and retain relevant notices, including any applicable NOTICE. No root NOTICE at this commit.",
+    "sha256": {
+      "LICENSE.txt": "a830d59c4f98d110e0540d0581efada06192ba6e798434307d1794b07a290302",
+      "docs/perf/hexagon_pwl_activations.md": "a973320a75f0cdb77c1bd64d60106e029051bc524bda60e078bb2d0345cdf70e",
+      "source/backend/hexagon/htp-ops-lib/include/dsp/pwl.h": "01490b51e705cbfe3af3733c38555c8045774ad4669cd672572772027d08ed3c",
+      "source/backend/hexagon/htp-ops-lib/src/dsp/pwl.cc": "1f3121ec80b3601547a6abdcf95ef35446e25af7c3067d4ffc63feb4b9350b5f",
+      "source/backend/hexagon/htp-ops-lib/src/dsp/eltwise_ops.cc": "8abdc9ce16150a67738f7ff3b4e72badcb318c02012bb5678d1fab2ec74a0e60",
+      "source/backend/hexagon/htp-ops-lib/tools/pwl_search.py": "df2cdc5577bea47b58d35da0d6456a0ef984d528ef26051eb353b01d7da3e1f4",
+      "test/op/HexagonMulSiluPWLTest.cpp": "84f43e22fdfd7cd2d71f5adb9acaa5571ae204bdb4044d14a8bf30e26c467080"
+    },
+    "tables": {
+      "index_lut": [0, 0, 1, 1, 2, 2, 3, 4, 4, 4, 4, 5, 5, 6, 7, 7],
+      "slope": ["387f", "3976", "3ab8", "3bed", "3c58", "3c2f", "3c13", "3c06"],
+      "bias": ["0000", "a816", "af57", "b436", "b67a", "b422", "affd", "aa33"]
+    }
+  },
+  "strict": {
+    "description": "H5.2F layer 8, three synthetic rows, no token cycling. Native ops.swiGlu must match the signed replay bitwise. Hash dense little-endian FP32; W2 pack is each little-endian dx then its live unsigned codes, in token/group order. The current H5.2F.NUM DSP control selects a central polynomial or general reciprocal per whole row. It is not expected to match Zig bitwise and has no captured device output here.",
+    "sha256": {
+      "src/engine/ops.zig": "22d4ab7a931c2edeedd647f2cf4445d2af1e34efd496b059440925a64061af2a",
+      "tools/ai/hmx_ffn.zig": "e452c6932a5d7084c1f8be2a38f6dd65fbb3737be9a8189cfec3104b52a77e11",
+      "dsp/hexagon/hmx/hmx_ffn_impl.h": "9759f960f947d8cc008c71e141797b5b4d462086cd95b5ff60c3736806e1a386",
+      "tools/ai/fixtures/h5/ffn_cases.json": "05b937c2a7dd1949627dfa09e2bc45292686fa9f645820d81524bd84f1537ec7",
+      "tools/ai/test_h5_ffn.py": "cefccd120a1a7ef9c71532b77a24eca7a26b777c238191cc43d77c8badc99316"
+    },
+    "capture": {
+      "layer": 8, "tokens": 3, "status": 0,
+      "gate": "96a230b6e3149f849d2a027174a2f13f76cbc113495ba37d1b85c36812c8be75",
+      "up": "ea562af698b5ddd2f7e514f43cb9d8689fb79b37aac2ffbe96eb236664d065d9",
+      "product": "2a1ba9e021bb929bd5813df3f8c738461b582e55f081cdf30ed66cd092bc5958",
+      "w2_pack": "1333869de7e4874cc61908b23dbb96bc2a1c77182513a718077f48d9637f4fe0",
+      "down": "08b7e0068f5a8256ed9827518a7154735174b4e31c869de6af155418cc9419fa",
+      "output": "1b80dda718df1c8ac7d49112c111a7a7f1d1e1b62eff06917da3bc32e3d3f9cd"
+    }
+  },
+  "host": {
+    "policy": "First bad lane, gate then up nonfinite before narrowing, then gate/up/product half overflow at |v| >= 65520. No clipping, no partial result. IEEE binary16 nearest-even with subnormals. Round once after the positive affine, then after negative reflection, then after up times activation. Both gate zeros yield +0; product retains IEEE zero sign. State and segment are -1 when saturated.",
+    "product_budget": "For arbitrary pairs bound conversion by |u-uh| |silu(g)| + 1.5 |uh| |g-gh|, activation by 0.008 |uh|, and final rounding by max(2^-25, 2^-11 (|uh silu(gh)| + activation bound)). The 0.08 cap applies only to the pinned MNN input bytes.",
+    "lengths": [1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1536, 2048, 7680, 8193],
+    "segment_edges": [0, 0.25, 0.5, 1, 1.5, 3.5, 5, 6, 8],
+    "state_edges": [0, 0.1875, 0.25, 0.375, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8],
+    "half_sweep": {
+      "finite": 63488, "active": 36864, "saturated": 26624, "infinities": 2, "nans": 2046,
+      "max_abs_limit": 0.008, "worst_gate16": "44fe", "max_abs": 0.006328502479663101,
+      "state_11_to_4_mismatches": 512
+    },
+    "mnn_product": {
+      "gate_sha256": "45e9094037a4db73a3a97099afb907c8172040dbb2c5cb7e660353e6a9990017",
+      "up_sha256": "ebb89de4cdfa72f587ef969fe39324614d49fdff73be8298eba769586da414a2",
+      "max_abs_limit": 0.08, "worst_fp32_lane": 7295, "worst_fp16_lane": 5772
+    },
+    "word_order": ["up32", "gate32", "silu16", "product16", "out32"],
+    "known_words": [
+      ["3f800000", "c1000000", "0000", "0000", "00000000"],
+      ["3f800000", "409fc000", "44f7", "44f7", "409ee000"],
+      ["3f800000", "bf800000", "b45c", "b45c", "be8b8000"],
+      ["c00ccccd", "bf933333", "b462", "38d2", "3f1a4000"],
+      ["80000000", "80000000", "0000", "8000", "80000000"],
+      ["3f800000", "80000000", "0000", "0000", "00000000"],
+      ["bf800000", "c1000000", "0000", "8000", "80000000"],
+      ["44004000", "409fc000", "44f7", "68f9", "451f2000"],
+      ["3f800000", "3e804000", "3073", "3073", "3e0e6000"],
+      ["3f99999a", "3f801000", "39d2", "3afc", "3f5f8000"],
+      ["3f800000", "33800000", "0001", "0001", "33800000"],
+      ["3f800000", "b3800000", "0000", "0000", "00000000"],
+      ["c77fe000", "c77fe000", "0000", "8000", "80000000"],
+      ["3f800000", "477fefff", "7bff", "7bff", "477fe000"]
+    ]
+  }
+}
