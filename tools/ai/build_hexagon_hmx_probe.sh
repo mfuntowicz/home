@@ -19,15 +19,30 @@ if [ -n "$context" ] && { [ "${context#/}" = "$context" ] || [ ! -f "$context" ]
 fi
 mkdir -p -- "$out"
 tmp=$(mktemp -d -- "$out/home_hmx_probe.XXXXXX")
-trap 'rm -f -- "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o"; rmdir -- "$tmp"' EXIT
+trap 'rm -f -- "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o" "$tmp/session_plan.bc" "$tmp/session_plan.o"; rmdir -- "$tmp"' EXIT
+session_plan=
+if [ -n "${H5_SESSION:-}" ]; then
+    H5_MAPPING=1
+    session_plan="$tmp/session_plan.o"
+    # Zig 0.17.1's Hexagon machine pipeliner loads SHA-256 schedule words
+    # before the preceding iteration stores them. Lower the optimized IR
+    # with that pass disabled for the registration verifier alone.
+    "$zig" build-obj -target hexagon-freestanding-none -mcpu hexagonv75 -O fast -fPIC -fllvm \
+        -fno-stack-protector --dep plan -Mroot="$root/tools/ai/hmx_session_plan.zig" \
+        -target hexagon-freestanding-none -mcpu hexagonv75 -O fast -Mplan="$root/src/engine/plan.zig" \
+        -fno-emit-bin -femit-llvm-bc="$tmp/session_plan.bc"
+    "$zig" cc -target hexagon-freestanding-none -mcpu=hexagonv75 -O3 -fPIC -G0 -fno-stack-protector \
+        -Xclang -disable-llvm-passes -mllvm -enable-pipeliner=false \
+        -c "$tmp/session_plan.bc" -o "$session_plan"
+fi
 for src in hmx_probe hmx_gemm; do
     "$clang" --target=hexagon -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhmx \
         -std=c11 -ffreestanding -O3 -fPIC -G0 -fno-fast-math -ffp-contract=off \
         -fno-vectorize -fno-slp-vectorize -fvisibility=hidden ${context:+-DHOME_HMX_CONTEXT} \
-        ${H5_MAPPING:+-DHOME_HMX_MAPPING} \
+        ${H5_MAPPING:+-DHOME_HMX_MAPPING} ${H5_SESSION:+-DHOME_HMX_SESSION} \
         -c "$root/dsp/hexagon/hmx/$src.c" -o "$tmp/$src.o"
 done
 "$zig" ld.lld -shared -Bsymbolic --hash-style=sysv -z max-page-size=4096 \
     -z norelro --no-rosegment -z separate-loadable-segments \
     -soname libhome_hmx_probe.so -o "$out/libhome_hmx_probe.so" \
-    "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o" ${context:+"$context"}
+    "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o" ${context:+"$context"} ${session_plan:+"$session_plan"}

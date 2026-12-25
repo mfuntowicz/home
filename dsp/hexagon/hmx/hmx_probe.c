@@ -2239,8 +2239,11 @@ static __attribute__((noinline)) int probe_fp16_attention(const remote_arg *a) {
 }
 
 #ifdef HOME_HMX_MAPPING
-/* Only the separately built H5.2B probe contains this entry point. */
+/* Also used by the separately built session probe. */
 #include "hmx_mapping_impl.h"
+#endif
+#ifdef HOME_HMX_SESSION
+#include "hmx_session_impl.h"
 #endif
 
 /* Bounded handle table. Fail concurrent invocation/close rather than
@@ -2250,6 +2253,9 @@ static struct {
     hap_session session;
 #ifdef HOME_HMX_MAPPING
     home_map_state maps;
+#endif
+#ifdef HOME_HMX_SESSION
+    hs_state graph;
 #endif
 } slots[4];
 
@@ -2286,7 +2292,16 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
 #ifdef HOME_HMX_MAPPING
             rc |= map_dispose(&slots[i].maps);
 #endif
+#ifdef HOME_HMX_SESSION
+            rc |= hs_dispose(&slots[i].graph);
+#endif
             slots[i].open = 0;
+#ifdef HOME_HMX_SESSION
+        } else if (sc == HOME_SESSION_SC && !slots[i].maps.generation) {
+            rc = probe_session(a, &slots[i].graph, s);
+        } else if (slots[i].graph.owner.epoch) {
+            rc = 1;
+#endif
 #ifdef HOME_HMX_MAPPING
         } else if (sc == HOME_HMX_MAPPING_SC) {
             rc = probe_mapping(a, &slots[i].maps, s);
