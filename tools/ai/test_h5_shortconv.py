@@ -14,6 +14,7 @@ execution, approved shared primitive nor a performance result is implied.
 """
 
 import hashlib
+import json
 import math
 import struct
 import unittest
