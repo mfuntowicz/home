@@ -1,0 +1,135 @@
+{
+  "description": "Synthetic schema 1 records, not a capture. Run-length encoding: per-shape wall and timer totals are divided among calls; byte and tile counters are per call. Integer oracles and rounded times are from the H5.1 report. No run descriptors or expected values go to the checker.",
+  "hmx": {
+    "schema_version": 1,
+    "total_ns": 1718847000,
+    "stages": {
+      "attention_core": 281588000, "swiglu": 215957000, "short_conv": 102298000,
+      "layer_norm": 55379000, "add": 12117000, "schedule": 443200, "embedding": 277200,
+      "batch_bind": 92200, "output_norm": 5200, "other": 2200
+    },
+    "conversions": [{"bytes": 1472457472, "ns": 1501156685, "repeated": false}],
+    "evidence": {
+      "model_sha256": "59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4",
+      "route": "hmx-q8-method14", "host_time_unit": "ns", "dsp_time_unit": "us",
+      "median_ns": 1690718000, "attribution_denominator_ns": 1718847000
+    }
+  },
+  "cpu": {
+    "schema_version": 1,
+    "total_ns": 3691263000,
+    "stages": {
+      "attention_core": 294987000, "swiglu": 208340000, "short_conv": 25901000,
+      "layer_norm": 38648000, "add": 8962000, "batch_bind": 63244000,
+      "embedding": 300000, "schedule": 600000, "output_norm": 5000, "other": 5000
+    },
+    "conversions": []
+  },
+  "head": {"m": 128000, "k": 2048, "n": 1, "dtype": "Q8_0", "path": "cpu"},
+  "head_wall_ns": {"hmx": 11865000, "cpu": 11371000},
+  "runs": [
+    {
+      "m": 7680, "k": 2048, "count": 48, "wall_ns": 431297200, "cpu_wall_ns": 1426852000,
+      "host_copy_bytes": 25751552,
+      "dsp": {"x_ddr_bytes": 2097152, "w_ddr_bytes": 15790080, "y_ddr_bytes": 7864320, "x_vtcm_bytes": 525312, "slabs": 240, "tiles": 122880, "hmx_kernel_calls": 960},
+      "host_timers": {"weight_copy_ns": 50578128, "input_copy_ns": 16283508, "rpc_wait_ns": 324719969, "output_copy_ns": 20672289, "finite_check_ns": 18886128},
+      "dsp_timers": {"locked_total_us": 151963, "hmx_active_us": 8681, "hmx_issue_us": 6181, "hmx_sync_us": 2839, "epilogue_us": 82727, "x_pack_us": 20911, "w_stage_us": 33386}
+    },
+    {
+      "m": 2048, "k": 7680, "count": 24, "wall_ns": 222180900, "cpu_wall_ns": 808473000,
+      "host_copy_bytes": 25755648,
+      "dsp": {"x_ddr_bytes": 7864320, "w_ddr_bytes": 15794176, "y_ddr_bytes": 2097152, "x_vtcm_bytes": 1970176, "slabs": 64, "tiles": 122880, "hmx_kernel_calls": 1024},
+      "host_timers": {"weight_copy_ns": 26055129, "input_copy_ns": 8388386, "rpc_wait_ns": 167278250, "output_copy_ns": 10649250, "finite_check_ns": 9729116},
+      "dsp_timers": {"locked_total_us": 78283, "hmx_active_us": 4472, "hmx_issue_us": 3184, "hmx_sync_us": 1462, "epilogue_us": 42617, "x_pack_us": 10772, "w_stage_us": 17199}
+    },
+    {
+      "m": 2048, "k": 2048, "count": 35, "wall_ns": 174306900, "cpu_wall_ns": 395200000,
+      "host_copy_bytes": 8404992,
+      "dsp": {"x_ddr_bytes": 2097152, "w_ddr_bytes": 4210688, "y_ddr_bytes": 2097152, "x_vtcm_bytes": 525312, "slabs": 64, "tiles": 32768, "hmx_kernel_calls": 256},
+      "host_timers": {"weight_copy_ns": 20440953, "input_copy_ns": 6580916, "rpc_wait_ns": 131234308, "output_copy_ns": 8354625, "finite_check_ns": 7632755},
+      "dsp_timers": {"locked_total_us": 61416, "hmx_active_us": 3509, "hmx_issue_us": 2498, "hmx_sync_us": 1147, "epilogue_us": 33434, "x_pack_us": 8451, "w_stage_us": 13492}
+    },
+    {
+      "m": 6144, "k": 2048, "count": 13, "wall_ns": 103203000, "cpu_wall_ns": 339546000,
+      "host_copy_bytes": 21020672,
+      "dsp": {"x_ddr_bytes": 2097152, "w_ddr_bytes": 12632064, "y_ddr_bytes": 6291456, "x_vtcm_bytes": 525312, "slabs": 192, "tiles": 98304, "hmx_kernel_calls": 768},
+      "host_timers": {"weight_copy_ns": 12102598, "input_copy_ns": 3896403, "rpc_wait_ns": 77700691, "output_copy_ns": 4946573, "finite_check_ns": 4519172},
+      "dsp_timers": {"locked_total_us": 36362, "hmx_active_us": 2077, "hmx_issue_us": 1480, "hmx_sync_us": 679, "epilogue_us": 19795, "x_pack_us": 5004, "w_stage_us": 7989}
+    },
+    {
+      "m": 512, "k": 2048, "count": 22, "wall_ns": 74743000, "cpu_wall_ns": 58232000,
+      "host_copy_bytes": 3674112,
+      "dsp": {"x_ddr_bytes": 2097152, "w_ddr_bytes": 1052672, "y_ddr_bytes": 524288, "x_vtcm_bytes": 525312, "slabs": 16, "tiles": 8192, "hmx_kernel_calls": 64},
+      "host_timers": {"weight_copy_ns": 8765100, "input_copy_ns": 2821903, "rpc_wait_ns": 56273391, "output_copy_ns": 3582471, "finite_check_ns": 3272932},
+      "dsp_timers": {"locked_total_us": 26335, "hmx_active_us": 1505, "hmx_issue_us": 1071, "hmx_sync_us": 492, "epilogue_us": 14337, "x_pack_us": 3624, "w_stage_us": 5786}
+    },
+    {
+      "m": 16, "k": 2048, "count": 11, "wall_ns": 32814000, "cpu_wall_ns": 4459000,
+      "host_copy_bytes": 2179328,
+      "dsp": {"x_ddr_bytes": 2097152, "w_ddr_bytes": 65792, "y_ddr_bytes": 16384, "x_vtcm_bytes": 525312, "slabs": 1, "tiles": 512, "hmx_kernel_calls": 4},
+      "host_timers": {"weight_copy_ns": 3848092, "input_copy_ns": 1238884, "rpc_wait_ns": 24705391, "output_copy_ns": 1572792, "finite_check_ns": 1436897},
+      "dsp_timers": {"locked_total_us": 11562, "hmx_active_us": 660, "hmx_issue_us": 470, "hmx_sync_us": 216, "epilogue_us": 6294, "x_pack_us": 1591, "w_stage_us": 2540}
+    }
+  ],
+  "historical": {
+    "case": "synthetic_h5_1_control",
+    "shape_columns": ["m", "k", "n", "path", "count", "wall_ms"],
+    "shapes": [
+      [7680, 2048, 256, "hmx", 48, 431.297], [2048, 7680, 256, "hmx", 24, 222.181],
+      [2048, 2048, 256, "hmx", 35, 174.307], [6144, 2048, 256, "hmx", 13, 103.203],
+      [512, 2048, 256, "hmx", 22, 74.743], [16, 2048, 256, "hmx", 11, 32.814],
+      [128000, 2048, 1, "cpu", 1, 11.865]
+    ],
+    "logical_macs": 375627186176, "body_macs": 375365042176, "path_counts": {"hmx": 153, "cpu": 1},
+    "host": {"host_copy_ops": 459, "host_copy_bytes": 2526456576, "rpc_calls": 153, "prepare_calls": 0},
+    "copy_bytes": {"weight_bytes": 1472457472, "input_bytes": 459276288, "output_bytes": 594722816},
+    "dsp": {"x_ddr_bytes": 459276288, "w_ddr_bytes": 1472457472, "y_ddr_bytes": 594722816, "tiles": 11458048, "dma_calls": 0, "dma_bytes": 0},
+    "ms": {
+      "capture": 1718.847, "covered": 1718.569, "unaccounted": 0.278, "body": 1038.545,
+      "ffn_including_swiglu": 869.435, "without_body": 680.302, "copies": 210.778,
+      "rpc_wait": 781.912, "locked": 365.921, "rpc_residual": 415.991,
+      "finite_check": 45.477, "epilogue": 199.204, "active": 20.904, "issue": 14.884, "sync": 6.835
+    },
+    "coverage_pct": 99.9838, "capture_tokens_per_s": 148.9, "median_tokens_per_s": 151.4
+  },
+  "other_valid": [
+    {"case": "bare_schema_1", "drop": ["evidence"], "expect": {"covered_ns": 1718569000, "unaccounted_ns": 278000, "logical_macs": 375627186176}},
+    {"case": "exact_95_percent", "drop": ["evidence"], "set": {"total_ns": 1809020000}, "expect": {"coverage": 0.95, "unaccounted_ns": 90451000}},
+    {"case": "untimed_repack_and_changed_head", "append": {"conversions": {"bytes": 1472457472, "ns": 987600123, "repeated": true}}, "set": {"events.153.wall_ns": 11965000}, "expect": {"covered_ns": 1718669000, "unaccounted_ns": 178000}, "repeated_count": 1},
+    {"case": "cpu_schema_1_tiled", "path": "cpu", "expect": {"path_counts": {"cpu": 2449}, "logical_macs": 375627186176, "covered_ns": 3685125000, "unaccounted_ns": 6138000}}
+  ],
+  "invalid": [
+    {"case": "schema_1_only", "set": {"schema_version": 2}, "error": "ProfileVersion"},
+    {"case": "nested_rpc_counted_again_as_other", "set": {"stages.other": 781914200}, "error": "OverCoverage"},
+    {"case": "host_children_exceed_event", "set": {"events.0.hmx.weight_copy_ns": 5000000}, "error": "HostScope"},
+    {"case": "nanoseconds_in_microsecond_field", "set": {"events.0.hmx.dsp.locked_total_us": 3166000}, "error": "DspScope"},
+    {"case": "wrong_dsp_time_unit", "set": {"evidence.dsp_time_unit": "ns"}, "error": "TimeUnitMismatch"},
+    {"case": "wrong_host_time_unit", "set": {"evidence.host_time_unit": "us"}, "error": "TimeUnitMismatch"},
+    {"case": "median_denominator_for_capture", "set": {"evidence.attribution_denominator_ns": 1690718000}, "error": "DenominatorMismatch"},
+    {"case": "one_ns_below_coverage_floor", "drop": ["evidence"], "set": {"total_ns": 1809020001}, "error": "UnderCoverage"},
+    {"case": "stricter_caller_floor", "min_coverage": 1.0, "error": "UnderCoverage"},
+    {"case": "duplicate_sequence", "set": {"events.1.seq": 0}, "error": "SequenceMismatch"},
+    {"case": "noncontiguous_sequence", "set": {"events.1.seq": 155}, "error": "SequenceMismatch"},
+    {"case": "m_n_inversion_preserves_macs", "set": {"events.0.m": 256, "events.0.n": 7680}, "error": "ShapeMismatch"},
+    {"case": "extra_logits", "append": {"events": {"seq": 154, "m": 128000, "k": 2048, "n": 1, "dtype": "Q8_0", "path": "cpu", "wall_ns": 100000}}, "error": "HeadCount"},
+    {"case": "nonfinal_vocab_or_larger", "set": {"events.0.m": 128001}, "error": "ExtraLogits"},
+    {"case": "multi_token_head", "set": {"events.153.n": 2}, "error": "HeadShape"},
+    {"case": "wrong_head_width", "set": {"events.153.k": 7680}, "error": "HeadShape"},
+    {"case": "no_head", "drop": ["events.153"], "error": "HeadCount"},
+    {"case": "stale_model", "set": {"evidence.model_sha256": "6d2273a383b92dd7c5db0eb4c8dfeae13e805b485a6621c4b391ae179c2b5f28"}, "error": "ModelMismatch"},
+    {"case": "stale_route", "set": {"evidence.route": "hmx-q8-method6"}, "error": "RouteMismatch"},
+    {"case": "cpu_fallback_in_hmx_inventory", "set": {"events.0.path": "cpu"}, "drop": ["events.0.hmx"], "error": "RouteMismatch"},
+    {"case": "wrong_weight_dtype", "set": {"events.0.dtype": "Q4_0"}, "error": "ModelMismatch"},
+    {"case": "negative_wrapped_dsp_count", "set": {"events.0.hmx.dsp.tiles": -1}, "error": "CounterRange"},
+    {"case": "u32_wire_counter_overflow", "set": {"events.0.hmx.dsp.tiles": 4294967296}, "error": "CounterRange"},
+    {"case": "u64_wall_sum_overflow", "set": {"stages.other": 18446744073709551615}, "error": "CounterOverflow"},
+    {"case": "fractional_wall_not_truncated", "set": {"events.2.wall_ns": 8985358.5}, "error": "CounterRange"},
+    {"case": "swapped_x_y_counters_same_total", "set": {"events.0.hmx.dsp.x_ddr_bytes": 7864320, "events.0.hmx.dsp.y_ddr_bytes": 2097152}, "error": "CopyBytesMismatch"},
+    {"case": "underreported_copy_ops", "set": {"events.0.hmx.host_copy_ops": 2}, "error": "CopyCountMismatch"},
+    {"case": "underreported_copy_bytes", "set": {"events.0.hmx.host_copy_bytes": 25751551}, "error": "CopyBytesMismatch"},
+    {"case": "missing_dsp_record", "drop": ["events.0.hmx.dsp"], "error": "MissingTelemetry"},
+    {"case": "missing_repeat_marker", "drop": ["conversions.0.repeated"], "error": "ConversionRecord"},
+    {"case": "missing_projection_resequenced", "set": {"events.153.seq": 152}, "drop": ["events.152"], "error": "InventoryMismatch"},
+    {"case": "six_shapes_wrong_multiplicities_still_153", "replace_run": [4, 5], "error": "InventoryMismatch"}
+  ]
+}
