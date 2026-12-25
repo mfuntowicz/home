@@ -1,0 +1,206 @@
+{
+  "description": "Synthetic controls only. The model pin, ABI and shape multiplicities describe the H5.1 workload; the raw sample times, run IDs, input and binary digests, temperatures and route records are illustrative, not board artifacts. Ranges are logical W/X/Y bytes in that order. The test expands each body independently and appends exactly one CPU head. seq and completed_seq are normalized zero-based event IDs within a sample, not the FastRPC wire sequence.",
+  "inventory": [
+    {"m": 7680, "k": 2048, "count": 48, "ranges": [15790080, 2097152, 7864320]},
+    {"m": 2048, "k": 7680, "count": 24, "ranges": [15794176, 7864320, 2097152]},
+    {"m": 2048, "k": 2048, "count": 35, "ranges": [4210688, 2097152, 2097152]},
+    {"m": 6144, "k": 2048, "count": 13, "ranges": [12632064, 2097152, 6291456]},
+    {"m": 512, "k": 2048, "count": 22, "ranges": [1052672, 2097152, 524288]},
+    {"m": 16, "k": 2048, "count": 11, "ranges": [65792, 2097152, 16384]}
+  ],
+  "routes": {
+    "m6": {
+      "requested": "hmx-q8-method6", "selected": "hmx-q8-method6", "reported": "hmx-q8-method6",
+      "reason": null, "profile_out": false,
+      "body": {"device": "cdsp", "implementation": "hmx.w8", "method": "0x06030200", "mode": 7, "reply_bytes": 116, "tag": "HMI1", "status": 0, "unlock_rc": 0, "profile_version": null}
+    },
+    "m14": {
+      "requested": "hmx-q8-method14", "selected": "hmx-q8-method14", "reported": "hmx-q8-method14",
+      "reason": null, "profile_out": true,
+      "body": {"device": "cdsp", "implementation": "hmx.w8", "method": "0x0e030200", "mode": 7, "reply_bytes": 272, "tag": "HMI1", "status": 0, "unlock_rc": 0, "profile_version": 1}
+    },
+    "cpu": {
+      "requested": "cpu", "selected": "cpu", "reported": "cpu", "reason": null, "profile_out": false,
+      "body": {"device": "cpu", "implementation": "cpu.q8_0", "method": null, "mode": null, "reply_bytes": null, "tag": null, "status": 0, "unlock_rc": null, "profile_version": null}
+    }
+  },
+  "route_cases": {
+    "valid": [
+      {"case": "plain_method6_only_cpu_head", "mode": "m6", "expect": {"executed": "hmx-q8-method6", "path_counts": {"hmx": 153, "cpu": 1}, "rpc_calls": 153}},
+      {"case": "method14_diagnostics_same_kernel", "mode": "m14", "expect": {"executed": "hmx-q8-method14", "path_counts": {"hmx": 153, "cpu": 1}, "rpc_calls": 153}},
+      {"case": "forced_cpu_n16_tiles_and_one_head", "mode": "cpu", "expect": {"executed": "cpu", "path_counts": {"cpu": 2449}, "rpc_calls": 0}},
+      {"case": "traceable_automatic_cpu_not_a_dsp_result", "mode": "cpu", "set": {"requested": "auto", "reason": "hmx_disabled"}, "expect": {"executed": "cpu", "path_counts": {"cpu": 2449}, "rpc_calls": 0}}
+    ],
+    "invalid": [
+      {"case": "cpu_result_reported_as_hmx", "mode": "cpu", "set": {"reported": "hmx-q8-method6"}, "error": "RouteMismatch"},
+      {"case": "all_labels_hmx_but_all_events_cpu", "mode": "cpu", "set": {"requested": "hmx-q8-method6", "selected": "hmx-q8-method6", "reported": "hmx-q8-method6"}, "error": "RouteMismatch"},
+      {"case": "forced_method6_fell_back_to_cpu", "mode": "cpu", "set": {"requested": "hmx-q8-method6", "reason": "unavailable"}, "error": "ForcedFallback"},
+      {"case": "forced_cpu_ran_on_dsp", "mode": "m6", "set": {"requested": "cpu"}, "error": "ForcedFallback"},
+      {"case": "auto_without_reason", "mode": "cpu", "set": {"requested": "auto"}, "error": "UntraceableRoute"},
+      {"case": "auto_without_selection", "mode": "cpu", "set": {"requested": "auto", "reason": "hmx_disabled"}, "drop": ["selected"], "error": "UntraceableRoute"},
+      {"case": "missing_request", "mode": "m6", "drop": ["requested"], "error": "UntraceableRoute"},
+      {"case": "labels_without_execution_evidence", "mode": "m14", "drop": ["events"], "error": "UntraceableRoute"},
+      {"case": "unreported_device", "mode": "m6", "drop": ["events.50.device"], "error": "MissingDevice"},
+      {"case": "unreported_implementation", "mode": "m14", "drop": ["events.91.implementation"], "error": "MissingImplementation"},
+      {"case": "one_hidden_cpu_fallback", "mode": "m6", "set": {"events.152.device": "cpu", "events.152.implementation": "cpu.q8_0", "events.152.method": null, "events.152.mode": null, "events.152.reply_bytes": null, "events.152.tag": null, "events.152.unlock_rc": null}, "error": "RouteMismatch"},
+      {"case": "cpu_claims_cdsp_event", "mode": "cpu", "set": {"events.800.device": "cdsp"}, "error": "RouteMismatch"},
+      {"case": "hvx_helper_not_hmx_dispatch", "mode": "m14", "set": {"events.88.implementation": "hvx.w8"}, "error": "RouteMismatch"},
+      {"case": "wrong_rpc_method", "mode": "m14", "set": {"events.0.method": "0x06030200"}, "error": "RouteMismatch"},
+      {"case": "q4_execution_with_same_hmi1_tag", "mode": "m6", "set": {"events.8.mode": 6}, "error": "RouteMismatch"},
+      {"case": "fp16_execution_tag", "mode": "m6", "set": {"events.47.tag": "HMF1"}, "error": "RouteMismatch"},
+      {"case": "missing_execution_tag", "mode": "m14", "drop": ["events.42.tag"], "error": "RouteMismatch"},
+      {"case": "method14_extension_not_entire_reply", "mode": "m14", "set": {"events.1.reply_bytes": 156}, "error": "RouteMismatch"},
+      {"case": "extended_reply_on_plain_method6", "mode": "m6", "set": {"events.1.reply_bytes": 272}, "error": "RouteMismatch"},
+      {"case": "wrong_profile_version", "mode": "m14", "set": {"events.2.profile_version": 2}, "error": "RouteMismatch"},
+      {"case": "profiled_plain_control", "mode": "m6", "set": {"profile_out": true}, "error": "RouteMismatch"},
+      {"case": "no_diagnostic_capture", "mode": "m14", "set": {"profile_out": false}, "error": "RouteMismatch"},
+      {"case": "tag_but_failed_status", "mode": "m6", "set": {"events.7.status": 18}, "error": "DispatchStatus"},
+      {"case": "tag_but_failed_unlock", "mode": "m14", "set": {"events.7.unlock_rc": 1}, "error": "DispatchStatus"},
+      {"case": "partial_output_after_success", "mode": "m6", "set": {"events.0.checked": 1966079}, "error": "CompletionMismatch"},
+      {"case": "missing_projection_with_resequenced_head", "mode": "m6", "set": {"events.153.seq": 152, "events.153.completed_seq": 152}, "drop": ["events.152"], "error": "InventoryMismatch"},
+      {"case": "duplicate_projection_id", "mode": "m14", "set": {"events.75.seq": 74, "events.75.completed_seq": 74}, "error": "SequenceMismatch"},
+      {"case": "missing_cpu_logits", "mode": "cpu", "drop": ["events.2448"], "error": "HeadCount"}
+    ]
+  },
+  "settings": {
+    "model_sha256": "59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4", "model_bytes": 1846240768,
+    "host_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "skeleton_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "input_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "board": "synthetic-v75", "target": "aarch64-linux-gnu", "cpu": "cortex_a78c", "optimize": "ReleaseFast",
+    "seed": 37, "threads": 4, "affinity": [0, 1, 2, 3], "placement": false,
+    "power_policy": "board_default", "thermal_regime": "nominal", "warmups": 1,
+    "tokens": 256, "sequences": 1, "decode_tokens": 128, "cached_tokens": 0, "logits": "last",
+    "phase": "input_ids_to_fenced_logits_and_state"
+  },
+  "baseline": {
+    "description": "Out-of-band evidence contains serialized warm prefill observations. Each run gets independent copies of settings and every sample gets a complete route log. The host clock is monotonic ns, intervals half-open. fence.through is inclusive. Only diagnostic samples have detailed disjoint body, nonprojection CPU and head spans. Signed paired differences estimate instrumentation overhead; no speedup, energy or promotion claim.",
+    "record": {
+      "evidence": {
+        "kind": "synthetic", "host_clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "bits": 64, "ticks_per_us": 1000},
+        "runs": [
+          {
+            "id": "plain", "role": "m6", "temperature_mc": 44000, "calibration_id": "synthetic-cal-1",
+            "samples": [
+              {"id": "six-a", "pair": "a", "start": 1000000000, "end": 2700000000, "wraps": 0, "dropped_events": 0, "fence": {"through": 153, "tick": 2700000000, "status": "ok"}},
+              {"id": "six-b", "pair": "b", "start": 3000000000, "end": 4800000000, "wraps": 0, "dropped_events": 0, "fence": {"through": 153, "tick": 4800000000, "status": "ok"}}
+            ]
+          },
+          {
+            "id": "diagnostic", "role": "m14", "temperature_mc": 45200, "calibration_id": "synthetic-cal-1",
+            "hap": {"power_get_rc": 0, "clk_freq_hz": 1497600000, "dcvs_enabled": 0},
+            "samples": [
+              {
+                "id": "fourteen-a", "pair": "a", "start": 5000000000, "end": 6800000000, "wraps": 0, "dropped_events": 0,
+                "fence": {"through": 153, "tick": 6800000000, "status": "ok"},
+                "phases": [
+                  {"id": "body", "start": 5000000000, "end": 6000000000},
+                  {"id": "cpu_stages", "start": 6020000000, "end": 6720000000},
+                  {"id": "head", "start": 6790000000, "end": 6800000000}
+                ]
+              },
+              {
+                "id": "fourteen-b", "pair": "b", "start": 7000000000, "end": 8750000000, "wraps": 0, "dropped_events": 0,
+                "fence": {"through": 153, "tick": 8750000000, "status": "ok"},
+                "phases": [
+                  {"id": "body", "start": 7000000000, "end": 8030000000},
+                  {"id": "cpu_stages", "start": 8030000000, "end": 8740000000},
+                  {"id": "head", "start": 8740000000, "end": 8750000000}
+                ]
+              }
+            ]
+          },
+          {
+            "id": "host-only", "role": "cpu", "temperature_mc": 46800, "calibration_id": null,
+            "samples": [
+              {"id": "cpu-a", "pair": "a", "start": 9000000000, "end": 12700000000, "wraps": 0, "dropped_events": 0, "fence": {"through": 2448, "tick": 12700000000, "status": "ok"}},
+              {"id": "cpu-b", "pair": "b", "start": 13000000000, "end": 16600000000, "wraps": 0, "dropped_events": 0, "fence": {"through": 2448, "tick": 16600000000, "status": "ok"}}
+            ]
+          }
+        ]
+      },
+      "comparison": {
+        "kind": "synthetic", "basis": "paired_m14_minus_m6", "decision_metric": "fenced_wall",
+        "pairs": [
+          {"id": "a", "m6": "six-a", "m14": "fourteen-a", "cpu": "cpu-a", "delta_ns": 100000000},
+          {"id": "b", "m6": "six-b", "m14": "fourteen-b", "cpu": "cpu-b", "delta_ns": -50000000}
+        ]
+      }
+    },
+    "valid": [
+      {
+        "case": "matched_forced_controls_95_and_100_percent_disjoint",
+        "expect": {
+          "kind": "synthetic", "decision_metric": "fenced_wall", "paired_delta_ns": {"a": 100000000, "b": -50000000},
+          "mean_delta_ns": 25000000, "cpu_wall_ns": {"a": 3700000000, "b": 3600000000},
+          "covered_ns": {"a": 1710000000, "b": 1750000000}, "unaccounted_ns": {"a": 90000000, "b": 0}
+        }
+      },
+      {
+        "case": "negative_instrumentation_estimate_is_not_clamped",
+        "set": {
+          "evidence.runs.0.samples.0.end": 2790000000, "evidence.runs.0.samples.0.fence.tick": 2790000000,
+          "comparison.pairs": [
+            {"id": "b", "m6": "six-b", "m14": "fourteen-b", "cpu": "cpu-b", "delta_ns": -50000000},
+            {"id": "a", "m6": "six-a", "m14": "fourteen-a", "cpu": "cpu-a", "delta_ns": 10000000}
+          ]
+        },
+        "expect": {"paired_delta_ns": {"a": 10000000, "b": -50000000}, "mean_delta_ns": -20000000}
+      }
+    ],
+    "invalid": [
+      {"case": "synthetic_log_cannot_be_promoted_to_board_evidence", "set": {"comparison.kind": "measured"}, "error": "EvidenceMismatch"},
+      {"case": "missing_plain_control", "drop": ["evidence.runs.0"], "error": "MissingControl"},
+      {"case": "missing_diagnostic_control", "drop": ["evidence.runs.1"], "error": "MissingControl"},
+      {"case": "missing_forced_cpu_control", "drop": ["evidence.runs.2"], "error": "MissingControl"},
+      {"case": "auto_cpu_cannot_replace_forced_cpu", "set": {"evidence.runs.2.samples.1.route.requested": "auto", "evidence.runs.2.samples.1.route.reason": "hmx_disabled"}, "error": "MissingControl"},
+      {"case": "raw_samples_missing", "drop": ["evidence.runs.1.samples"], "error": "MissingSamples"},
+      {"case": "missing_paired_overhead", "drop": ["comparison.pairs.0.delta_ns"], "error": "InstrumentationCost"},
+      {"case": "profiled_median_not_a_plain_control", "set": {"comparison.basis": "capture_minus_profiled_median"}, "error": "InstrumentationCost"},
+      {"case": "wrong_sign_of_overhead", "set": {"comparison.pairs.1.delta_ns": 50000000}, "error": "InstrumentationCost"},
+      {"case": "fabricated_sample_id", "set": {"comparison.pairs.0.m6": "invented"}, "error": "PairMismatch"},
+      {"case": "duplicate_run_id", "set": {"evidence.runs.1.id": "plain"}, "error": "DuplicateRecord"},
+      {"case": "duplicate_raw_sample", "set": {"evidence.runs.2.samples.1.id": "six-a"}, "error": "DuplicateRecord"},
+      {"case": "duplicate_pair", "set": {"comparison.pairs.1.id": "a"}, "error": "PairMismatch"},
+      {"case": "reused_raw_sample", "set": {"comparison.pairs.1.cpu": "cpu-a"}, "error": "PairMismatch"},
+      {"case": "crossed_cpu_pairs_same_sample_count", "set": {"comparison.pairs.0.cpu": "cpu-b", "comparison.pairs.1.cpu": "cpu-a"}, "error": "PairMismatch"},
+      {"case": "crossed_method_pairs_with_plausible_deltas", "set": {"comparison.pairs.0.m14": "fourteen-b", "comparison.pairs.0.delta_ns": 50000000, "comparison.pairs.1.m14": "fourteen-a", "comparison.pairs.1.delta_ns": 0}, "error": "PairMismatch"},
+      {"case": "cherry_picked_pair", "drop": ["comparison.pairs.1"], "error": "PairMismatch"},
+      {"case": "changed_model", "set": {"evidence.runs.0.settings.model_sha256": "6d2273a383b92dd7c5db0eb4c8dfeae13e805b485a6621c4b391ae179c2b5f28"}, "error": "ModelMismatch"},
+      {"case": "wrong_model_size", "set": {"evidence.runs.1.settings.model_bytes": 1846240767}, "error": "ModelMismatch"},
+      {"case": "different_host_binary", "set": {"evidence.runs.1.settings.host_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}, "error": "PairSettings"},
+      {"case": "different_skeleton", "set": {"evidence.runs.0.settings.skeleton_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, "error": "PairSettings"},
+      {"case": "different_input_ids", "set": {"evidence.runs.2.settings.input_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}, "error": "PairSettings"},
+      {"case": "no_seed", "drop": ["evidence.runs.0.settings.seed"], "error": "RunMetadata"},
+      {"case": "unmatched_seed", "set": {"evidence.runs.1.settings.seed": 38}, "error": "PairSettings"},
+      {"case": "missing_affinity", "drop": ["evidence.runs.2.settings.affinity"], "error": "RunMetadata"},
+      {"case": "different_core_set", "set": {"evidence.runs.1.settings.affinity": [4, 5, 6, 7]}, "error": "PairSettings"},
+      {"case": "missing_thermal_reading", "drop": ["evidence.runs.0.temperature_mc"], "error": "RunMetadata"},
+      {"case": "different_thermal_regime", "set": {"evidence.runs.1.settings.thermal_regime": "throttled"}, "error": "PairSettings"},
+      {"case": "missing_power_policy", "drop": ["evidence.runs.1.settings.power_policy"], "error": "RunMetadata"},
+      {"case": "different_power_policy", "set": {"evidence.runs.0.settings.power_policy": "performance"}, "error": "PairSettings"},
+      {"case": "failed_power_query", "set": {"evidence.runs.1.hap.power_get_rc": 4294967295}, "error": "MissingTelemetry"},
+      {"case": "zero_dsp_core_clock", "set": {"evidence.runs.1.hap.clk_freq_hz": 0}, "error": "MissingTelemetry"},
+      {"case": "different_decode_workload", "set": {"evidence.runs.2.settings.decode_tokens": 0}, "error": "PairSettings"},
+      {"case": "different_prefill_boundary", "set": {"evidence.runs.0.settings.phase": "stop_at_submit"}, "error": "PhaseDefinition"},
+      {"case": "changed_phase_semantics", "set": {"evidence.runs.1.samples.1.phases.1.id": "rpc_wait"}, "error": "PhaseDefinition"},
+      {"case": "missing_attribution", "drop": ["evidence.runs.1.samples.0.phases"], "error": "PhaseDefinition"},
+      {"case": "one_ns_below_95_even_if_other_sample_full", "set": {"evidence.runs.1.samples.0.phases.0.end": 5999999999}, "error": "UnderCoverage"},
+      {"case": "one_ns_overlap_still_sums_to_95", "set": {"evidence.runs.1.samples.0.phases.1.start": 5999999999, "evidence.runs.1.samples.0.phases.1.end": 6699999999}, "error": "PhaseNesting"},
+      {"case": "phase_outside_capture", "set": {"evidence.runs.1.samples.0.phases.2.end": 6800000001}, "error": "PhaseNesting"},
+      {"case": "over_100_percent", "set": {"evidence.runs.1.samples.1.phases.2.start": 8739999999}, "error": "PhaseNesting"},
+      {"case": "method14_only_claims_plain_execution", "set": {"evidence.runs.1.samples.1.route.reported": "hmx-q8-method6"}, "error": "RouteMismatch"},
+      {"case": "duplicate_completion_in_plain_control", "set": {"evidence.runs.0.samples.1.route.events.42.completed_seq": 41}, "error": "CompletionMismatch"},
+      {"case": "dropped_trace_records", "set": {"evidence.runs.1.samples.0.dropped_events": 1}, "error": "DroppedEvents"},
+      {"case": "unfenced_plain_control", "drop": ["evidence.runs.0.samples.0.fence"], "error": "CompletionFence"},
+      {"case": "cpu_head_not_fenced", "set": {"evidence.runs.2.samples.1.fence.through": 2447}, "error": "CompletionFence"},
+      {"case": "late_diagnostic_fence", "set": {"evidence.runs.1.samples.0.fence.tick": 6800000001}, "error": "CompletionFence"},
+      {"case": "backwards_baseline_clock", "set": {"evidence.runs.0.samples.0.end": 999999999}, "error": "TimerWrap"},
+      {"case": "host_elapsed_overflows_u64", "set": {"evidence.runs.0.samples.0.wraps": 1}, "error": "CounterOverflow"},
+      {"case": "missing_baseline_clock_calibration", "drop": ["evidence.calibration"], "error": "UncalibratedClock"},
+      {"case": "stale_clock_calibration", "set": {"evidence.runs.1.calibration_id": "other-calibration"}, "error": "UncalibratedClock"},
+      {"case": "matching_calibration_id_but_no_raw_reads", "drop": ["evidence.calibration.timer_read"], "error": "UncalibratedClock"},
+      {"case": "baseline_uses_active_proxy", "set": {"comparison.decision_metric": "hmx_active"}, "error": "HardwareActivity"}
+    ]
+  }
+}
