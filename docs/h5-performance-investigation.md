@@ -366,3 +366,22 @@ with the same engine tests.
   repeat runs with fixed CPU placement (`taskset -c 0-3`) and A78C build flags.
 - Profile artifacts are diagnostic, not committed model weights or production
   configuration. H5.1 does not change production defaults.
+
+## H5.2 gate progress
+
+Status as of 2026-12-25. All approved gates below have independent dual review
+(DeepSeek-1214 and Kimi-K3.1); `H4.TEXT`/`H4.VOICE` remain open and no route is
+promoted.
+
+| Gate | Status | Approved revision | Key evidence |
+|---|---|---|---|
+| H5.2A0 | RED/GREEN PASS | `53831fc953e8` | Portable H5.1 evidence gate/arithmetic; dual review |
+| H5.2A | RED/GREEN PASS | `b9b3f951ed45` | Ventuno paired m6/m14/cpu capture; timer calibration (30.056 ns/read, 2.672 ns/empty loop); transport controls; calibration/evidence gate PASS; `17.96 TMAC/s` remains unverified |
+| H5.2C0 | RED/GREEN PASS | `61d93db644a5` | Portable plan/ABI/compiler/scheduler; 27 named tests + root, 28/28 Debug & ReleaseSafe; static 153-op LFM3 plan |
+| H5.2B | RED/GREEN PASS | `03667346b2a6` | Method-16 persistent rpcmem/FastRPC mapping route; Ventuno 1-tensor and 153-tensor inventory captures (`measured_schema PASS`); zero application packed-W copies/stub weight bytes on warm path; 612 readbacks; 128 MiB capacity denial `InsufficientCapacity`; ownership rollback/quarantine controls |
+
+Remaining H5.2 gates (`C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`) and the final
+handoff ledger are open. They require session-resident multi-op execution,
+per-route correctness/performance evidence, ablations and acceptance review;
+none is claimed complete. H5.2A/B/C0 evidence packets are review artifacts, not
+production defaults.
