@@ -104,6 +104,8 @@ pub const Ffn = struct {
     pub const scratch = activation - 1;
     pub const io_bytes = tokens * k * 4;
     pub const out_offset = x_offset + io_bytes + 256;
+    pub const capture_offset = out_offset + io_bytes + 128;
+    pub const capture_bytes = 3 * tokens * (k + m) * 4;
     pub const down_bytes = (k / 32) * (m * 32 + 4 * 256);
     const Binding = extern struct { mapping: u32, offset: u32 };
     pub const Inventory = extern struct {
@@ -129,10 +131,14 @@ pub const Ffn = struct {
         if (segment + 1 != scratch) @compileError("wrong FFN segment cuts");
         lengths[segment] += 2 * layers * k * 4;
         lengths[scratch] = io_bytes + 2 * tokens * m * 4;
-        lengths[activation] = std.mem.alignForward(u32, out_offset + io_bytes + 128, 4096);
+        lengths[activation] = std.mem.alignForward(u32, capture_offset, 4096);
         break :blk .{ .sizes = lengths, .weights = weights };
     };
     pub const sizes = layout.sizes;
+
+    pub fn capacity(index: usize, diagnostic: bool) u32 {
+        return sizes[index] + if (diagnostic and index == activation) @as(u32, capture_bytes) else 0;
+    }
 
     pub fn image() Inventory {
         var result = Inventory{ .weights = layout.weights };
@@ -142,9 +148,9 @@ pub const Ffn = struct {
         return result;
     }
 
-    fn verifyFfn(actual: *const Inventory, maps: *const Mappings, epoch: u64) callconv(.c) u32 {
-        for (sizes, maps, 0..) |size, *live, i| {
-            const expected = mapping(@intCast(i), epoch, size, i >= scratch);
+    fn verifyFfn(actual: *const Inventory, maps: *const Mappings, epoch: u64, diagnostic: u32) callconv(.c) u32 {
+        for (maps, 0..) |*live, i| {
+            const expected = mapping(@intCast(i), epoch, capacity(i, diagnostic != 0), i >= scratch);
             if (!std.mem.eql(u8, std.mem.asBytes(live), std.mem.asBytes(&expected))) return 1;
         }
         const expected = image();

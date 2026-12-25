@@ -19,6 +19,11 @@ import struct
 import subprocess
 import sys
 
+if __package__:
+    from .h5_ffn_numeric import validate_output
+else:
+    from h5_ffn_numeric import validate_output
+
 
 MODEL = "59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4"
 LAYERS = [8, *range(24)]
@@ -52,17 +57,32 @@ def capture(args):
         subprocess.run(["scp", *options, *files, f"{args.ssh}:{tmp}/"], check=True, timeout=60)
         cmd = (f"set -e; cd {tmp}; sha256sum --status -c -; "
                f"exec env -u HOME_LFM3_MMPROJ -u HOME_LFM3_TOKENIZER DSP_LIBRARY_PATH={tmp} "
-               f"HOME_LFM3_BACKBONE={shlex.quote(args.model)} taskset -c 0-3 ./hmx_session ffn")
-        result = remote(cmd, input=("\n".join(sums) + "\n").encode())
-        if args.trace:
-            with args.trace.open("xb") as out:
-                out.write(result.stdout)
-        if result.returncode:
-            sys.stderr.buffer.write(result.stderr)
-            raise ValueError(f"H5.2F ffn mode unavailable or failed on {args.ssh} (exit {result.returncode})")
-        require(b"cdsp UNSIGNED_PD_SUPPORT id=1 rc=0 value=1" in result.stderr.splitlines(),
-                "unsigned cDSP support not confirmed")
-        return [json.loads(line) for line in result.stdout.splitlines()]
+               f"HOME_LFM3_BACKBONE={shlex.quote(args.model)} taskset -c 0-3 ./hmx_session ")
+
+        def run(mode, trace=None):
+            result = remote(cmd + mode, input=("\n".join(sums) + "\n").encode())
+            if trace:
+                with trace.open("xb") as out:
+                    out.write(result.stdout)
+            if result.returncode:
+                sys.stderr.buffer.write(result.stderr)
+                raise ValueError(f"H5.2F {mode} failed on {args.ssh} (exit {result.returncode})")
+            require(b"cdsp UNSIGNED_PD_SUPPORT id=1 rc=0 value=1" in result.stderr.splitlines(),
+                    "unsigned cDSP support not confirmed")
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        events = run("ffn", args.trace)
+        if args.diagnostic:
+            # A different process and session mode, not debug traffic in the timed trace.
+            raw = run("ffn_diagnostic")
+            require(raw[0]["data"]["mode"] == "ffn_diagnostic" and raw[-1]["event"] == "end" and
+                    raw[-1]["data"]["events"] == len(raw), "incomplete diagnostic pass")
+            stages = [e["data"] for e in raw if e["event"] == "ffn_diagnostic"]
+            require([row["layer"] for row in stages] == LAYERS, "incomplete diagnostic sweep")
+            with args.diagnostic.open("x", encoding="utf-8") as out:
+                for row in stages:
+                    print(json.dumps(row, allow_nan=False, separators=(",", ":")), file=out)
+        return events
     finally:
         remote(f"cd {tmp} && rm -f hmx_session libhome_hmx_probe.so && rmdir {tmp}", check=True)
 
@@ -75,6 +95,7 @@ def check(events):
     def records(name):
         return [e["data"] for e in events if e["event"] == name]
 
+    require(events[0]["data"]["mode"] == "ffn" and not records("ffn_diagnostic"), "timed debug capture")
     model, = records("model")
     require(model["sha256"] == MODEL and model["bytes"] == 1846240768 and model["tokens"] == TOKENS, "wrong model")
     packs = records("pack")
@@ -126,8 +147,7 @@ def check(events):
         steps = list(struct.iter_unpack("<II", rx[880:]))
         require([code for code, _ in steps] == list(range(1, 8)) and 0 < sum(t for _, t in steps) <= us,
                 "incomplete or misordered DSP stages")
-        require(result["compared_words"] == TOKENS * WIDTH and result["cpu_sha256"] == result["output_sha256"],
-                "CPU reference mismatch")
+        validate_output(result)
         rpc_us = (rpc["completed_ns"] - rpc["worker_ns"]) / 1000
         require(us <= rpc_us, "DSP work exceeds synchronous RPC window")
         elapsed.append(rpc_us)
@@ -151,6 +171,7 @@ def main():
     parser.add_argument("--ssh", default="ventuno")
     parser.add_argument("--model", default="/tmp/lfm3-q8/LFM3-Omni-2B-Q8_0.gguf", help="device path")
     parser.add_argument("--trace", type=Path, help="save raw device JSONL to a new file, including on failure")
+    parser.add_argument("--diagnostic", type=Path, help="also save a separate untimed seven-stage JSONL pass")
     print(json.dumps(check(capture(parser.parse_args())), indent=2))
 
 

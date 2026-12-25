@@ -10,7 +10,7 @@ const ffn = pair.Ffn;
 const FfnOracle = @import("hmx_ffn.zig").Oracle;
 const Io = std.Io;
 const allocator = std.heap.smp_allocator;
-const Mode = enum { primary, tail, minimum, traffic, controls, ffn };
+const Mode = enum { primary, tail, minimum, traffic, controls, ffn, ffn_diagnostic };
 const Memory = struct {
     rpcmem_alloc2: *const fn (c_int, u32, usize) callconv(.c) ?*anyopaque,
     rpcmem_to_fd: *const fn (*anyopaque) callconv(.c) c_int,
@@ -152,10 +152,14 @@ const Session = struct {
         return now(s.link.io());
     }
 
+    fn isFfn(s: *const Session) bool {
+        return s.mode == wire.ffn_mode or s.mode == wire.ffn_diagnostic_mode;
+    }
+
     fn accept(s: *Session, id: u64, n: u32, timeout_ns: u64, plan_id: u64) !plan.Request {
         if (s.invalid or s.close_claimed.load(.acquire) or s.registered == 0 or s.pending != null) return error.NotAvailable;
         const stamp = s.clock();
-        const graph = s.mode == wire.graph_mode or s.mode == wire.ffn_mode;
+        const graph = s.mode == wire.graph_mode or s.isFfn();
         const request = plan.Request{
             .plan_id = plan_id, .session_id = s.id, .epoch = s.epoch, .sequence_id = 51,
             .sequence_no = s.last.sequence_no + 1, .generation = if (graph) s.epoch + s.last.sequence_no + 1 else id,
@@ -339,7 +343,7 @@ const Session = struct {
             const i = s.allocated - 1;
             const r = &s.regions[i];
             if (r.mapped) {
-                if (s.mode == wire.ffn_mode and i == ffn.scratch and mprotect(r.bytes.ptr, r.bytes.len, 3) != 0)
+                if (s.isFfn() and i == ffn.scratch and mprotect(r.bytes.ptr, r.bytes.len, 3) != 0)
                     quarantine("could not restore detached scratch");
                 if (s.mode == wire.traffic_mode) {
                     s.sync(i, 3);
@@ -633,13 +637,16 @@ fn ffnTurn(s: *Session, inv: *const model.Inventory, image: *const ffn.Inventory
     const arena = s.regions[pair.activation].bytes;
     const x = arena[pair.x_offset..][0..ffn.io_bytes];
     const y = arena[ffn.out_offset..][0..ffn.io_bytes];
+    const diagnostic = s.mode == wire.ffn_diagnostic_mode;
+    const taps = arena[ffn.capture_offset..][0 .. if (diagnostic) ffn.capture_bytes else 0];
     const guards = [_][]u8{ arena[0..pair.x_offset], arena[pair.x_offset + x.len .. ffn.out_offset],
-        arena[ffn.out_offset + y.len ..] };
+        arena[ffn.out_offset + y.len .. ffn.capture_offset], arena[ffn.capture_offset + taps.len ..] };
     s.sync(pair.activation, 3);
     for (guards) |g| @memset(g, 0xa5);
     ref.fill(x);
     const before = hash(x);
     @memset(y, 0xff);
+    @memset(taps, 0xff);
     s.sync(pair.activation, 7);
     const ticket = try s.accept(100 + s.last.sequence_no, ffn.tokens, 5_000_000_000, ffn.base_id + layer);
     const reply = try s.call(wire.FfnExecution, wire.Call{ .h = s.header(wire.execute), .request = ticket }, 0);
@@ -649,14 +656,22 @@ fn ffnTurn(s: *Session, inv: *const model.Inventory, image: *const ffn.Inventory
     for (guards) |g| if (!std.mem.allEqual(u8, g, 0xa5)) s.fail("GuardChanged");
     const expected = ref.compare(layer, y) catch |err| s.fail(@errorName(err));
     const actual = hash(y);
+    const metrics = expected.metrics;
+    if (diagnostic) {
+        const stages = ref.diagnostics(layer, taps, metrics) catch |err| s.fail(@errorName(err));
+        s.link.trace.event("ffn_diagnostic", .{ .layer = layer, .timed = false, .input_sha256 = @as([]const u8, &before),
+            .output_sha256 = @as([]const u8, &actual), .stages = stages });
+    }
     s.sync(pair.activation, 5);
-    s.link.trace.event("ffn", .{ .layer = layer, .compared_words = y.len / 4, .input_sha256 = @as([]const u8, &before),
-        .cpu_sha256 = @as([]const u8, &expected), .output_sha256 = @as([]const u8, &actual) });
+    s.link.trace.event("ffn", .{ .layer = layer, .compared_words = metrics.compared_words, .input_sha256 = @as([]const u8, &before),
+        .cpu_sha256 = @as([]const u8, &expected.cpu_sha256), .output_sha256 = @as([]const u8, &actual),
+        .finite = metrics.finite, .max_abs_error = metrics.max_abs_error, .relative_l2 = metrics.relative_l2,
+        .cosine = metrics.cosine, .first_divergence = metrics.first_divergence });
     _ = try s.call(wire.Reply, wire.Call{ .h = s.header(wire.ack), .request = ticket }, 0);
     s.resolve("ok");
 }
 
-fn ffnTrial(link: *Link, path: []const u8) !void {
+fn ffnTrial(link: *Link, path: []const u8, diagnostic: bool) !void {
     const epoch = now(link.io());
     var file = try model.load(link.io(), path);
     defer file.deinit();
@@ -664,14 +679,16 @@ fn ffnTrial(link: *Link, path: []const u8) !void {
     const source = try inv.sourceWitness();
     link.trace.event("model", .{ .epoch = epoch, .sha256 = model.sha256, .bytes = file.fileSize(),
         .source = source, .count = 3 * ffn.layers, .tokens = ffn.tokens, .transform = 0 });
-    var s = try Session.open(link, wire.ffn_mode, epoch, epoch + 1);
+    var s = try Session.open(link, if (diagnostic) wire.ffn_diagnostic_mode else wire.ffn_mode, epoch, epoch + 1);
     defer s.close();
     const caps = try s.negotiate();
     if (caps.max_ops < 7 or caps.max_tokens != ffn.tokens or caps.max_tensors < 5 * ffn.layers + 8) return error.CapabilityMismatch;
     var reg = wire.FfnRegistration{ .h = s.header(wire.register), .image = ffn.image() };
-    for (ffn.sizes, 0..) |size, i| try s.map(&reg, size, i >= ffn.scratch);
+    for (0..ffn.sizes.len) |i| try s.map(&reg, ffn.capacity(i, diagnostic), i >= ffn.scratch);
     const ref = try allocator.create(FfnOracle);
     defer allocator.destroy(ref);
+    ref.taps = if (diagnostic) try allocator.alloc(FfnOracle.Taps, ffn.layers) else &.{};
+    defer allocator.free(ref.taps);
     try registerFfn(&s, &reg, &inv, ref);
     try ffnTurn(&s, &inv, &reg.image, ref, 8);
     for (0..ffn.layers) |layer| try ffnTurn(&s, &inv, &reg.image, ref, @intCast(layer));
@@ -848,13 +865,14 @@ pub fn main(init: std.process.Init) !void {
         link.worker.ready.set(link.io());
         thread.join();
     }
-    const schema: []const u8 = if (mode == .ffn) "h5.2f.raw.v1" else "h5.2c.raw.v1";
+    const schema: []const u8 = if (mode == .ffn or mode == .ffn_diagnostic) "h5.2f.raw.v1" else "h5.2c.raw.v1";
     link.trace.event("start", .{ .schema = schema, .mode = @tagName(mode), .owner = std.Thread.getCurrentId(),
         .at_ns = now(link.io()), .domain = 3, .map_flags = 3, .budget = model.budget_limit });
     switch (mode) {
         .primary, .tail, .minimum => try pairTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel,
             requested_tokens orelse if (mode == .primary) 256 else if (mode == .tail) 513 else 640),
-        .ffn => try ffnTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel),
+        .ffn, .ffn_diagnostic => try ffnTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel,
+            mode == .ffn_diagnostic),
         .traffic => try traffic(&link),
         .controls => try controls(&link),
     }

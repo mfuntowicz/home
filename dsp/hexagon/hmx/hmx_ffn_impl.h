@@ -9,6 +9,7 @@
 #define FFN_WORDS (HS_FFN_TOKENS * FFN_WIDTH)
 #define FFN_R 128u
 #define FFN_OUT (FFN_R + FFN_WORDS * 4 + 256u)
+#define FFN_CAPTURE (FFN_OUT + FFN_WORDS * 4 + 128u)
 #define FFN_GATE (FFN_WORDS * 4)
 #define FFN_UP (FFN_GATE + HS_FFN_TOKENS * FFN_HIDDEN * 4)
 _Static_assert(HOME_HMX_GROUP == FFN_WIDTH, "FFN requires complete K2048 activation groups");
@@ -41,10 +42,10 @@ HVX_Vector ffn_minus(HVX_Vector a, HVX_Vector b) {
     return __builtin_HEXAGON_V6_vsub_sf_sf_128B(a, b);
 }
 
-static inline int ffn_finite(HVX_Vector peak) {
+static inline uint32_t ffn_peak(HVX_Vector peak) {
     for (unsigned shift = 64; shift >= 4; shift >>= 1)
         peak = Q6_Vw_vmax_VwVw(peak, Q6_V_vror_VR(peak, shift));
-    return Q6_R_vextract_VR(peak, 0) < 0x7f800000u;
+    return Q6_R_vextract_VR(peak, 0);
 }
 
 /* The freestanding skeleton has no libm. The positive epsilon makes every
@@ -63,135 +64,126 @@ static float ffn_sqrt(float value) {
     return ((ffn_float){.bits = (((exp + 127) / 2 - 1) << 23) + root}).value;
 }
 
-/* Transpose each 32x32 tile by dealing even and odd words into separate
- * vectors. Lanes then span tokens, so every sum runs left to right exactly
- * as in ops.normalize. Complete all 32 sums before writing in place. */
+/* Four independent stripes, then a fixed binary tree within each row.
+ * No tile transpose, spills of 32 columns or dependence on worker order.
+ * Finish the complete row moment before overwriting an in-place input. */
 static __attribute__((noinline, target("hvx-ieee-fp")))
 uint32_t ffn_norm(const ffn_vec *x, const ffn_vec *restrict gamma, ffn_vec *out) {
     const unsigned stride = FFN_WIDTH / 32;
     HVX_Vector peak = Q6_V_vzero();
-    for (unsigned row = 0; row < HS_FFN_TOKENS; row += 32) {
-        union { HVX_Vector v; float lane[32]; } sum = {.v = Q6_V_vzero()};
+    for (unsigned row = 0; row < HS_FFN_TOKENS; ++row) {
+        const unsigned base = row * stride;
+        if (row + 1 < HS_FFN_TOKENS)
+            Q6_l2fetch_AP((void *)(x + base + stride), ((uint64_t)128 << 32) | (128 << 16) | stride);
+        HVX_Vector sums[4] = {0};
+        for (unsigned j = 0; j < stride; j += 4) {
+#pragma clang loop unroll(full)
+            for (unsigned i = 0; i < 4; ++i) {
+                const HVX_Vector v = x[base + j + i];
+                sums[i] = ffn_plus(sums[i], ffn_mul(v, v));
+            }
+        }
+        HVX_Vector total = ffn_plus(ffn_plus(sums[0], sums[1]), ffn_plus(sums[2], sums[3]));
+#pragma clang loop unroll(full)
+        for (unsigned shift = 64; shift >= 4; shift >>= 1)
+            total = ffn_plus(total, Q6_V_vror_VR(total, shift));
+        const ffn_float sum = {.bits = Q6_R_vextract_VR(total, 0)};
+        if (!__builtin_isfinite(sum.value)) return HS_KERNEL;
+        const HVX_Vector inv = ffn_splat(1.0f / ffn_sqrt(sum.value / FFN_WIDTH + 1e-5f));
         for (unsigned j = 0; j < stride; ++j) {
-            const ffn_vec *tile = x + row * stride + j;
-            if (j + 1 < stride)
-                Q6_l2fetch_AP((void *)(tile + 1), ((uint64_t)(FFN_WIDTH * 4) << 32) | (128 << 16) | 32);
-            HVX_Vector cols[32];
-#pragma clang loop unroll(full)
-            for (unsigned i = 0; i < 32; ++i) cols[i] = tile[i * stride];
-#pragma clang loop unroll(full)
-            for (unsigned span = 1; span < 32; span <<= 1) {
-#pragma clang loop unroll(full)
-                for (unsigned i = 0; i < 16; ++i) {
-                    const unsigned lo = i + (i / span) * span, hi = lo + span;
-                    const HVX_VectorPair pair = Q6_W_vdeal_VVR(cols[hi], cols[lo], -4);
-                    cols[lo] = Q6_V_lo_W(pair);
-                    cols[hi] = Q6_V_hi_W(pair);
-                }
-            }
-#pragma clang loop unroll(full)
-            for (unsigned i = 0; i < 32; ++i)
-                sum.v = ffn_plus(sum.v, ffn_mul(cols[i], cols[i]));
-        }
-        for (unsigned i = 0; i < 32; ++i) {
-            if (!__builtin_isfinite(sum.lane[i])) return HS_KERNEL;
-            const HVX_Vector inv = ffn_splat(1.0f / ffn_sqrt(sum.lane[i] / FFN_WIDTH + 1e-5f));
-            const unsigned base = (row + i) * stride;
-            for (unsigned j = 0; j < stride; ++j) {
-                const HVX_Vector y = ffn_mul(ffn_mul(x[base + j], inv), gamma[j]);
-                peak = Q6_Vw_vmax_VwVw(peak, y & Q6_V_vsplat_R(0x7fffffff));
-                out[base + j] = y;
-            }
+            const HVX_Vector y = ffn_mul(ffn_mul(x[base + j], inv), gamma[j]);
+            peak = Q6_Vw_vmax_VwVw(peak, y & Q6_V_vsplat_R(0x7fffffff));
+            out[base + j] = y;
         }
     }
-    return ffn_finite(peak) ? 0 : HS_KERNEL;
+    return ffn_peak(peak) < 0x7f800000u ? 0 : HS_KERNEL;
 }
 
-/* Rounded signed Q31 product, using the low and high halfwords of b. */
-static inline HVX_Vector ffn_q31(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vw_vmpyoacc_VwVwVh_s1_rnd_sat_shift(Q6_Vw_vmpye_VwVuh(a, b), a, b);
-}
-
-/* HVX has no IEEE divide. Both SiLU divisions have nonnegative numerators
- * and positive normal denominators. A subnormal tail has 1+tail == 1;
- * for a <= 2^-13 the exp correction is discarded. Other nonzero quotients
- * are normal. Estimate the significand, then round from the exact residue. */
-static inline HVX_Vector ffn_div(HVX_Vector num, HVX_Vector den) {
-    const HVX_Vector frac = Q6_V_vsplat_R(0x007fffff), unit = Q6_V_vsplat_R(0x00800000);
-    const HVX_Vector n = (num & frac) | unit, d = (den & frac) | unit;
-    const HVX_VectorPred small = Q6_Q_vcmp_gt_VwVw(d, n);
-
-    /* x = d / 2^24 in [1/2,1). Approximate 1/(2x) with (24-16x)/17.
-     * Three Newton steps square the relative error from <= 1/17 to
-     * < 2^-32 before Q31 rounding; the estimate is within one f32 ulp. */
-    const HVX_Vector x = Q6_Vw_vasl_VwR(d, 7);
-    HVX_Vector y = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0xb4b4b4b5), ffn_q31(x, Q6_V_vsplat_R(0x78787878)));
-#pragma clang loop unroll(full)
-    for (unsigned i = 0; i < 3; ++i) {
-        const HVX_Vector err = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x80000000), Q6_Vw_vasl_VwR(ffn_q31(x, y), 1));
-        y = Q6_Vw_vadd_VwVw_sat(y, ffn_q31(y, err));
-    }
-    HVX_Vector q = ffn_q31(Q6_Vw_vasl_VwR(n, 7), y);
-    q = Q6_Vw_condacc_QVwVw(small, q, q);
-    q = Q6_Vuw_vlsr_VuwR(Q6_Vw_vadd_VwVw(q, Q6_V_vsplat_R(64)), 7);
-
-    /* Twice the residual fits in a signed word, so the low product is
-     * sufficient. No halfway case: 2*N*2^23 = (2*q+1)*d would require
-     * 2^24 to divide the 24-bit significand d. */
-    const HVX_Vector scaled = Q6_Vw_vasl_VwR(Q6_Vw_condacc_QVwVw(small, n, n), 23);
-    const HVX_Vector prod = Q6_V_lo_W(Q6_W_vmpyoacc_WVwVh(Q6_W_vmpye_VwVuh(q, d), q, d));
-    const HVX_Vector twice = Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(scaled, prod), 1);
-    q = Q6_Vw_condacc_QVwVw(Q6_Q_vcmp_gt_VwVw(twice, d), q, Q6_V_vsplat_R(1));
-    q = Q6_Vw_condnac_QVwVw(Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), Q6_Vw_vadd_VwVw(twice, d)), q, Q6_V_vsplat_R(1));
-    HVX_Vector exp = Q6_Vw_vsub_VwVw(num & ~frac, den & ~frac);
-    exp = Q6_Vw_condnac_QVwVw(small, Q6_Vw_vadd_VwVw(exp, Q6_V_vsplat_R(126 << 23)), unit);
-    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(num, frac), Q6_Vw_vadd_VwVw(exp, q), num);
-}
-
-/* ops.expNeg4 and activate, including the split ln(2), separate rounded
- * multiplies/adds and a single final subnormal rounding. All range tests
- * on nonnegative floats compare their unsigned magnitudes. */
+/* exp(-|x|): reduce to |r| <= ln(2)/2, split ln(2) so k*hi is
+ * exact, and overlap the even/odd degree-7 Taylor chains. The truncation
+ * error is < 8e-9 before FP32 rounding. Keep the subnormal tail. */
 static inline __attribute__((always_inline, target("hvx-ieee-fp")))
 HVX_Vector ffn_silu(HVX_Vector x, HVX_Vector mag) {
     const HVX_Vector a = Q6_Vw_vmin_VwVw(mag, ffn_splat(104.0f)), one = ffn_splat(1.0f);
-    const HVX_Vector scaled = ffn_plus(ffn_mul(a, ffn_splat(1.4426950408889634f)), ffn_splat(0.5f));
-    /* Correct any upward conversion to implement truncation. */
-    HVX_Vector k = Q6_Vw_equals_Vsf(scaled);
-    k = Q6_Vw_condnac_QVwVw(Q6_Q_vcmp_gt_VwVw(Q6_Vsf_equals_Vw(k), scaled), k, Q6_V_vsplat_R(1));
-    k = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(a, ffn_splat(1.039720770839918f)), k,
-                      Q6_V_vand_QR(Q6_Q_vcmp_gt_VwVw(a, ffn_splat(0.34657359027997265f)), 1));
-    const HVX_Vector kf = Q6_Vsf_equals_Vw(k);
+    /* Adding 1.5*2^23 rounds k to nearest; its low bits also encode
+     * the integer directly for the exponent shift below. */
+    const HVX_Vector magic = ffn_splat(0x1.8p23f);
+    const HVX_Vector k = ffn_plus(ffn_mul(a, ffn_splat(1.4426950408889634f)), magic);
+    const HVX_Vector kf = ffn_minus(k, magic);
     const HVX_Vector hi = ffn_minus(a, ffn_mul(kf, ffn_splat(6.9314575195e-1f)));
     const HVX_Vector lo = ffn_mul(kf, ffn_splat(1.4286067653e-6f));
-    const HVX_Vector r = ffn_minus(hi, lo), square = ffn_mul(r, r);
-    const HVX_Vector p = ffn_minus(ffn_splat(1.6666625440e-1f), ffn_mul(square, ffn_splat(2.7667332906e-3f)));
-    const HVX_Vector c = ffn_plus(r, ffn_mul(square, p));
-    const HVX_Vector quot = ffn_div(ffn_mul(r, c), ffn_plus(ffn_splat(2.0f), c));
-    const HVX_Vector correction = ffn_minus(ffn_plus(quot, lo), hi);
-    const HVX_Vector reduced = ffn_plus(one, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(a, ffn_splat(0x1p-13f)),
-                                                            correction, a | Q6_V_vsplat_R(0x80000000)));
+    const HVX_Vector r = ffn_minus(lo, hi), square = ffn_mul(r, r);
+    HVX_Vector even = ffn_plus(ffn_splat(1.0f / 24), ffn_mul(square, ffn_splat(1.0f / 720)));
+    HVX_Vector odd = ffn_plus(ffn_splat(1.0f / 120), ffn_mul(square, ffn_splat(1.0f / 5040)));
+    even = ffn_plus(ffn_splat(0.5f), ffn_mul(square, even));
+    odd = ffn_plus(ffn_splat(1.0f / 6), ffn_mul(square, odd));
+    even = ffn_plus(one, ffn_mul(square, even));
+    odd = ffn_plus(one, ffn_mul(square, odd));
+    const HVX_Vector reduced = ffn_plus(even, ffn_mul(r, odd));
     const HVX_Vector scale = Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(159), k), 23);
     const HVX_Vector tail = ffn_mul(ffn_mul(reduced, scale), ffn_splat(0x1p-32f));
+
+    /* For d=1+t in [1,2], y=(98-80t+32t^2)/99 has relative
+     * error T3(2t-1)/99. Two Newton steps bound it by 99^-4 before
+     * rounding, avoiding both long fixed-point division chains. */
+    const HVX_Vector den = ffn_plus(one, tail);
+    HVX_Vector inv = ffn_minus(ffn_splat(80.0f / 99), ffn_mul(tail, ffn_splat(32.0f / 99)));
+    inv = ffn_minus(ffn_splat(98.0f / 99), ffn_mul(tail, inv));
+#pragma clang loop unroll(full)
+    for (unsigned i = 0; i < 2; ++i)
+        inv = ffn_mul(inv, ffn_minus(ffn_splat(2.0f), ffn_mul(den, inv)));
     const HVX_Vector num = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), x), tail, one);
-    return ffn_mul(x, ffn_div(num, ffn_plus(one, tail)));
+    return ffn_mul(x, ffn_mul(num, inv));
+}
+
+/* Interpolate tanh(x/2)/(2x) at the eight Chebyshev roots in
+ * z=x*x-8 on [-8,8]. Estrin evaluation keeps independent products
+ * in flight. Use the full-range path if any gate in the row exceeds 4. */
+static inline __attribute__((always_inline, target("hvx-ieee-fp")))
+HVX_Vector ffn_central_silu(HVX_Vector x) {
+    const HVX_Vector z = ffn_minus(ffn_mul(x, x), ffn_splat(8.0f));
+    const HVX_Vector z2 = ffn_mul(z, z), z4 = ffn_mul(z2, z2);
+    const HVX_Vector a = ffn_minus(ffn_splat(0.15704368055f), ffn_mul(z, ffn_splat(0.006521946285f)));
+    const HVX_Vector b = ffn_minus(ffn_splat(0.000353927375f), ffn_mul(z, ffn_splat(1.969805453e-5f)));
+    const HVX_Vector c = ffn_minus(ffn_splat(1.016119768e-6f), ffn_mul(z, ffn_splat(5.685220472e-8f)));
+    const HVX_Vector d = ffn_minus(ffn_splat(5.309811257e-9f), ffn_mul(z, ffn_splat(2.971409230e-10f)));
+    const HVX_Vector p = ffn_plus(ffn_plus(a, ffn_mul(z2, b)), ffn_mul(z4, ffn_plus(c, ffn_mul(z2, d))));
+    return ffn_mul(x, ffn_plus(ffn_splat(0.5f), ffn_mul(x, p)));
+}
+
+static inline __attribute__((always_inline, target("hvx-ieee-fp")))
+int ffn_mix(const ffn_vec *restrict gate, ffn_vec *restrict up, int central) {
+    HVX_Vector peak = Q6_V_vzero();
+    const HVX_Vector mask = Q6_V_vsplat_R(0x7fffffff);
+#pragma clang loop unroll_count(2)
+    for (unsigned j = 0; j < FFN_HIDDEN / 32; ++j) {
+        const HVX_Vector g = gate[j];
+        const HVX_Vector z = ffn_mul(central ? ffn_central_silu(g) : ffn_silu(g, g & mask), up[j]);
+        peak = Q6_Vw_vmax_VwVw(peak, z & mask);
+        up[j] = z;
+    }
+    return ffn_peak(peak) < 0x7f800000u;
 }
 
 static __attribute__((noinline, target("hvx-ieee-fp")))
 uint32_t ffn_swiglu(hs_state *s, const ffn_vec *restrict gate, ffn_vec *restrict up) {
     const HVX_Vector mask = Q6_V_vsplat_R(0x7fffffff);
+    const uint64_t fetch = ((uint64_t)128 << 32) | (128 << 16) | (FFN_HIDDEN / 32);
+    Q6_l2fetch_AP((void *)gate, fetch);
     for (unsigned row = 0; row < HS_FFN_TOKENS; ++row) {
         if (__atomic_load_n(&s->release_tick, __ATOMIC_ACQUIRE) != s->sentinel) return HS_REVOKED;
         HVX_Vector peak = Q6_V_vzero();
-        /* Interleave independent vectors across the two divide chains. */
-#pragma clang loop unroll_count(2)
-        for (unsigned i = 0; i < FFN_HIDDEN / 32; ++i) {
-            const unsigned j = row * (FFN_HIDDEN / 32) + i;
-            const HVX_Vector g = gate[j], mag = g & mask;
-            const HVX_Vector z = ffn_mul(ffn_silu(g, mag), up[j]);
-            peak = Q6_Vw_vmax_VwVw(peak, Q6_Vw_vmax_VwVw(mag, z & mask));
-            up[j] = z;
-        }
-        if (!ffn_finite(peak)) return HS_KERNEL;
+        /* Stream the next gate row while processing this one. Overlap
+         * the up read with the finite check on the current gate row. */
+        Q6_l2fetch_AP((void *)up, fetch);
+        for (unsigned i = 0; i < FFN_HIDDEN / 32; ++i)
+            peak = Q6_Vw_vmax_VwVw(peak, gate[i] & mask);
+        const unsigned max = ffn_peak(peak);
+        if (max >= 0x7f800000u) return HS_KERNEL;
+        if (row + 1 < HS_FFN_TOKENS) Q6_l2fetch_AP((void *)(gate + FFN_HIDDEN / 32), fetch);
+        if (!(max <= 0x40800000u ? ffn_mix(gate, up, 1) : ffn_mix(gate, up, 0))) return HS_KERNEL;
+        gate += FFN_HIDDEN / 32;
+        up += FFN_HIDDEN / 32;
     }
     return 0;
 }
@@ -204,7 +196,7 @@ uint32_t ffn_add(const ffn_vec *restrict residual, const ffn_vec *restrict post,
         peak = Q6_Vw_vmax_VwVw(peak, x & Q6_V_vsplat_R(0x7fffffff));
         out[i] = x;
     }
-    return ffn_finite(peak) ? 0 : HS_KERNEL;
+    return ffn_peak(peak) < 0x7f800000u ? 0 : HS_KERNEL;
 }
 
 static uint32_t ffn_project(hs_state *s, hs_ffn_execution *p, void *vtcm, unsigned layer, unsigned op) {
@@ -243,6 +235,14 @@ static uint32_t ffn_project(hs_state *s, hs_ffn_execution *p, void *vtcm, unsign
     return 0;
 }
 
+/* Only the diagnostic registration owns the extra guarded public space.
+ * Snapshot before the next stage can reuse the scratch slot; the normal
+ * execution never hands private pages or intermediate values to the host. */
+static __attribute__((noinline)) void ffn_snapshot(ffn_vec *restrict dst, const ffn_vec *restrict src,
+                                                   unsigned vectors) {
+    for (unsigned i = 0; i < vectors; ++i) dst[i] = src[i];
+}
+
 static uint32_t hs_ffn(hs_state *s, const hs_request *q, hs_ffn_execution *p, void *vtcm) {
     const unsigned layer = (unsigned)(q->plan_id - HS_FFN_PLAN);
     const home_map_region *bank = &s->regions[HS_FFN_SCRATCH - 1];
@@ -250,6 +250,7 @@ static uint32_t hs_ffn(hs_state *s, const hs_request *q, hs_ffn_execution *p, vo
     const ffn_vec *gamma = (const ffn_vec *)(bank->base + norm_offset);
     uint8_t *io = s->regions[HS_ACTIVATION].base, *scratch = s->regions[HS_FFN_SCRATCH].base;
     const ffn_vec *residual = (const ffn_vec *)(io + FFN_R);
+    ffn_vec *tap = s->owner.mode == HS_FFN_DIAGNOSTIC ? (ffn_vec *)(io + FFN_CAPTURE) : NULL;
     /* u dies after the fan-out. Reuse its slot for d and in-place post;
      * v becomes z. Neither scratch nor the shared A8 packs leave cDSP. */
     ffn_vec *branch = (ffn_vec *)scratch, *gate = (ffn_vec *)(scratch + FFN_GATE), *up = (ffn_vec *)(scratch + FFN_UP);
@@ -276,6 +277,16 @@ static uint32_t hs_ffn(hs_state *s, const hs_request *q, hs_ffn_execution *p, vo
         ++r->completed.writes;
         p->stages[op - 1] = (hs_ffn_stage){op, (uint32_t)HAP_perf_get_time_us() - start};
         if (status) return status;
+        if (tap && op < FFN_ADD) {
+            const int wide = op >= FFN_W1 && op <= FFN_SWIGLU;
+            const unsigned vectors = HS_FFN_TOKENS * (wide ? FFN_HIDDEN : FFN_WIDTH) / 32;
+            ++r->issued.reads;
+            ++r->issued.writes;
+            ffn_snapshot(tap, wide ? (op == FFN_W1 ? gate : up) : branch, vectors);
+            tap += vectors;
+            ++r->completed.reads;
+            ++r->completed.writes;
+        }
     }
     p->run.completion.failed_op = UINT32_MAX;
     return 0;

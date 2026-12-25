@@ -17,6 +17,7 @@
 #define HS_GRAPH 1u
 #define HS_TRAFFIC 2u
 #define HS_FFN 3u
+#define HS_FFN_DIAGNOSTIC 4u /* separate, untimed session with dense stage snapshots */
 #define HS_FFN_PLAN 0x4600u /* + zero-based layer */
 #define HS_FFN_LAYERS 24u
 #define HS_FFN_TOKENS 256u

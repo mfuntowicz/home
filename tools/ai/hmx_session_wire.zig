@@ -16,6 +16,7 @@ pub const echo = 7;
 pub const graph_mode = 1;
 pub const traffic_mode = 2;
 pub const ffn_mode = 3;
+pub const ffn_diagnostic_mode = 4;
 pub const Header = extern struct {
     version: u32 = 1,
     op: u32,
@@ -94,7 +95,7 @@ const Resources = extern struct {
     release_requested_us: u64,
     idle_us: u64,
 
-    fn validate(r: *const Resources, sequence: u64, reservation: u32, operations: u32) !void {
+    fn validate(r: *const Resources, sequence: u64, reservation: u32, operations: u32, copies: u32) !void {
         var last: u64 = 0;
         inline for (@typeInfo(Steps).@"struct".field_names) |key| {
             const step = @field(r.steps, key);
@@ -104,7 +105,8 @@ const Resources = extern struct {
         if (r.execution_thread == 0 or r.callback_rc != 0 or r.context == 0 or r.grant_id != sequence or
             r.idle_us < last or r.requested_bytes != 8 << 20 or r.granted_bytes > r.requested_bytes or r.bias_skip >= 2048 or
             r.reservation_bytes != r.bias_skip + reservation or r.reservation_bytes > r.granted_bytes or
-            !std.meta.eql(r.issued, Counts{ .reads = operations * 2, .writes = operations, .dma = 0 }) or !std.meta.eql(r.issued, r.completed) or
+            !std.meta.eql(r.issued, Counts{ .reads = operations * 2 + copies, .writes = operations + copies, .dma = 0 }) or
+            !std.meta.eql(r.issued, r.completed) or
             r.safe_points != operations + 1 or r.release_bound_us != 100000 or (r.release_requested_us != 0 and
             (r.release_requested_us > r.steps.crm_release.at_us or r.steps.crm_release.at_us - r.release_requested_us > r.release_bound_us)))
             return error.ResourceFailure;
@@ -160,7 +162,7 @@ pub const Execution = extern struct {
                 op.x_packs != packs or op.weight_samples != samples[i] or op.input_word != x_word or op.dma_calls != 0)
                 return error.WrongKernel;
         }
-        try p.resources.validate(req.sequence_no, 135168 + 133120 * packs, 2);
+        try p.resources.validate(req.sequence_no, 135168 + 133120 * packs, 2, 0);
     }
 };
 
@@ -200,7 +202,8 @@ pub const FfnExecution = extern struct {
                 op.weight_samples != samples[i] or op.input_word != 0 or op.dma_calls != 0) return error.WrongKernel;
         }
         for (p.stages, 1..) |stage, code| if (stage.code != code) return error.WrongFfnOrder;
-        try p.resources.validate(req.sequence_no, 413696 + 493568 * (f.tokens / 64), 7);
+        try p.resources.validate(req.sequence_no, 413696 + 493568 * (f.tokens / 64), 7,
+            if (p.base.h.mode == ffn_diagnostic_mode) 6 else 0);
     }
 };
 

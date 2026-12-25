@@ -5,7 +5,11 @@
 
 extern uint32_t qurt_thread_get_id(void) HOME_HAP_WEAK;
 extern uint32_t home_session_verify(const hs_image *, const hs_mapping *, uint64_t);
-extern uint32_t home_ffn_verify(const hs_ffn_image *, const hs_mapping *, uint64_t);
+extern uint32_t home_ffn_verify(const hs_ffn_image *, const hs_mapping *, uint64_t, uint32_t);
+
+static int hs_is_ffn(uint32_t mode) {
+    return mode == HS_FFN || mode == HS_FFN_DIAGNOSTIC;
+}
 
 typedef struct {
     hs_header owner;
@@ -31,7 +35,7 @@ static int hs_empty(const void *x, unsigned len) {
 
 static int hs_detach(hs_state *s) {
     int failed = 0;
-    if (s->owner.mode == HS_FFN && s->mapped == HS_MAPS && s->last.sequence_no) {
+    if (hs_is_ffn(s->owner.mode) && s->mapped == HS_MAPS && s->last.sequence_no) {
         /* Discard private dead activations before returning the pages. */
         const home_map_region *scratch = &s->regions[HS_FFN_SCRATCH];
         map_acquire(scratch->base, scratch->capacity);
@@ -53,7 +57,7 @@ static int hs_dispose(hs_state *s) {
 }
 
 static uint32_t hs_negotiate(hs_state *s, const hs_header *h, hs_caps *p, hap_session *legacy) {
-    if (s->owner.epoch || (h->mode != HS_GRAPH && h->mode != HS_TRAFFIC && h->mode != HS_FFN)) return HS_INVALID;
+    if (s->owner.epoch || (h->mode != HS_GRAPH && h->mode != HS_TRAFFIC && !hs_is_ffn(h->mode))) return HS_INVALID;
     if (h->capabilities != 3 || !HAP_mmap || !HAP_munmap || !HAP_perf_get_time_us ||
         !qurt_thread_get_id || !HAP_power_set || !HAP_power_destroy_client ||
         (!compute_resource_attr_init_v2 && !compute_resource_attr_init) ||
@@ -65,7 +69,7 @@ static uint32_t hs_negotiate(hs_state *s, const hs_header *h, hs_caps *p, hap_se
     s->owner = *h;
     p->session = (hs_session){1, 0x01020304, 3, HOME_HMX_ARCH, HOME_HMX_ARCH, h->epoch, h->session_id,
                               HOME_MAP_LIMIT, 5, 2, 512, 32768, HOME_HMX_VTCM_BYTES};
-    if (h->mode == HS_FFN) {
+    if (hs_is_ffn(h->mode)) {
         p->session.max_tensors = 5 * HS_FFN_LAYERS + 8;
         p->session.max_ops = 7;
         p->session.max_tokens = HS_FFN_TOKENS;
@@ -75,7 +79,7 @@ static uint32_t hs_negotiate(hs_state *s, const hs_header *h, hs_caps *p, hap_se
 
 static uint32_t hs_register(hs_state *s, const hs_registration *q, hs_seal *p, const remote_arg *a) {
     const int pair = q->h.mode == HS_GRAPH;
-    const int ffn = q->h.mode == HS_FFN;
+    const int ffn = hs_is_ffn(q->h.mode);
     const unsigned count = pair || ffn ? HS_MAPS : 1;
     if (s->mapped || q->reserved) return HS_INVALID;
     if (pair) {
@@ -83,7 +87,7 @@ static uint32_t hs_register(hs_state *s, const hs_registration *q, hs_seal *p, c
          * image, mapping rights, lifetimes and SHA-256 for this epoch. */
         if (home_session_verify(&q->image, q->mappings, q->h.epoch)) return HS_INVALID;
     } else if (ffn) {
-        if (home_ffn_verify(&q->ffn, q->mappings, q->h.epoch)) return HS_INVALID;
+        if (home_ffn_verify(&q->ffn, q->mappings, q->h.epoch, q->h.mode == HS_FFN_DIAGNOSTIC)) return HS_INVALID;
     } else {
         const hs_mapping page = {1, q->h.epoch, 4096, 3, 128, 2, 1};
         if (!hs_equal(q->mappings, &page, sizeof(page)) || !hs_empty(q->mappings + 1, (HS_MAPS - 1) * sizeof(page)) ||
@@ -195,7 +199,7 @@ static uint32_t hs_pair(hs_state *s, const hs_request *q, hs_execution *p, void 
 #include "hmx_ffn_impl.h"
 
 static uint32_t hs_run(hs_state *s, const hs_request *q, hs_ffn_execution *reply) {
-    const int ffn = s->owner.mode == HS_FFN;
+    const int ffn = hs_is_ffn(s->owner.mode);
     hs_execution *p = &reply->run;
     hs_resources *r = &p->resources;
     hs_steps *steps = &r->steps;
@@ -305,7 +309,7 @@ out:
 
 static uint32_t hs_submit(hs_state *s, const hs_call *cmd, hs_ffn_execution *p) {
     const hs_request *q = &cmd->request;
-    const int ffn = cmd->h.mode == HS_FFN, compute = cmd->h.mode != HS_TRAFFIC;
+    const int ffn = hs_is_ffn(cmd->h.mode), compute = cmd->h.mode != HS_TRAFFIC;
     if (s->mapped != (compute ? HS_MAPS : 1) || s->pending ||
         cmd->h.op != (compute ? HS_EXECUTE : HS_ECHO)) return HS_INVALID;
     if (ffn ? q->plan_id < HS_FFN_PLAN || q->plan_id >= HS_FFN_PLAN + HS_FFN_LAYERS
@@ -358,7 +362,7 @@ static __attribute__((noinline)) int probe_session(const remote_arg *a, hs_state
     const int registration = h->op == HS_REGISTER;
     const size_t out = registration ? sizeof(hs_seal) : h->op == HS_NEGOTIATE ? sizeof(hs_caps) :
                        h->op != HS_EXECUTE ? sizeof(hs_result) :
-                       h->mode == HS_FFN ? sizeof(hs_ffn_execution) : sizeof(hs_execution);
+                       hs_is_ffn(h->mode) ? sizeof(hs_ffn_execution) : sizeof(hs_execution);
     if (a[0].buf.nLen != (registration ? sizeof(hs_registration) : sizeof(hs_call)) || a[1].buf.nLen != out)
         return 1;
     union { hs_ffn_execution exec; hs_caps caps; hs_seal seal; } p = {0};

@@ -15,10 +15,12 @@ const group = 2048;
 const rows = 8;
 const Row = [width]f32;
 const Panel = [rows * width]f32;
+const Wide = [rows * hidden]f32;
 
-fn row(panel: *const Panel, token: usize) *const Row {
+fn row(panel: []const f32, token: usize) []const f32 {
+    const stride = panel.len / rows;
     const index = (token + 3 * (token / 64)) % rows;
-    return panel[index * width ..][0..width];
+    return panel[index * stride ..][0..stride];
 }
 
 fn Packed(comptime k: usize) type {
@@ -96,16 +98,88 @@ fn Packed(comptime k: usize) type {
     };
 }
 
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Metrics = struct {
+    compared_words: usize,
+    finite: bool,
+    max_abs_error: f64,
+    relative_l2: f64,
+    cosine: f64,
+    first_divergence: ?struct { token: usize, channel: usize } = null,
+
+    // The CPU oracle has already checked its intermediates. Observe every
+    // live DSP word, not just one copy of each challenge in the CPU panel.
+    fn measure(panel: []const f32, bytes: []const u8, sha: ?*Sha256) !Metrics {
+        @setFloatMode(.strict);
+        const stride = panel.len / rows;
+        if (bytes.len != ffn.tokens * stride * 4) return error.OutputCoverage;
+        const actual: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes));
+        try ops.checkFinite(actual);
+        var result = Metrics{ .compared_words = actual.len, .finite = true, .max_abs_error = 0, .relative_l2 = 0, .cosine = 1 };
+        var rr: f64 = 0;
+        var aa: f64 = 0;
+        var ra: f64 = 0;
+        var diff: f64 = 0;
+        for (0..ffn.tokens) |t| {
+            const expected = row(panel, t);
+            if (sha) |h| h.update(std.mem.sliceAsBytes(expected));
+            var ref_row: f64 = 0;
+            var dsp_row: f64 = 0;
+            for (expected, actual[t * stride ..][0..stride], 0..) |x, y, i| {
+                if (result.first_divergence == null and @as(u32, @bitCast(x)) != @as(u32, @bitCast(y)))
+                    result.first_divergence = .{ .token = t, .channel = i };
+                const a: f64 = x;
+                const b: f64 = y;
+                const delta = a - b;
+                result.max_abs_error = @max(result.max_abs_error, @abs(delta));
+                ref_row += a * a;
+                dsp_row += b * b;
+                ra += a * b;
+                diff += delta * delta;
+            }
+            if (ref_row == 0 and dsp_row != 0) return error.ZeroReference;
+            rr += ref_row;
+            aa += dsp_row;
+        }
+        if (diff != 0) {
+            result.relative_l2 = @sqrt(diff) / @sqrt(rr);
+            result.cosine = if (aa == 0) 0 else std.math.clamp(ra / (@sqrt(rr) * @sqrt(aa)), -1, 1);
+        }
+        return result;
+    }
+};
+
+const Stages = struct {
+    ffn_norm: Metrics,
+    W1: Metrics,
+    W3: Metrics,
+    swiglu: Metrics,
+    W2: Metrics,
+    post_ffn_norm: Metrics,
+    residual_add: Metrics,
+};
+
 pub const Oracle = struct {
     norms: [ffn.layers][2][]const f32,
     residual: Panel,
     output: [ffn.layers]Panel,
+    taps: []Taps,
 
-    // Not retained for any execution RPC. Only the residual and expected
-    // outputs are needed for the off-clock visibility and equality checks.
+    // Only the separate diagnostic process retains these compact CPU
+    // references. Declaration order is the order of the six DSP snapshots.
+    pub const Taps = struct {
+        ffn_norm: Panel,
+        W1: Wide,
+        W3: Wide,
+        swiglu: Wide,
+        W2: Panel,
+        post_ffn_norm: Panel,
+    };
+
+    // Not retained for any execution RPC.
     pub const Workspace = struct {
-        gate: [rows * hidden]f32,
-        up: [rows * hidden]f32,
+        gate: Wide,
+        up: Wide,
         shared: Packed(width),
         down: [ffn.layers]Packed(hidden),
     };
@@ -137,42 +211,54 @@ pub const Oracle = struct {
                 try ops.rmsNorm(&ref.residual, u, width, ref.norms[layer][0]);
                 try tmp.shared.quantize(u);
                 try tmp.shared.project(packed_w, &tmp.gate);
+                if (ref.taps.len != 0) {
+                    ref.taps[layer].ffn_norm = u.*;
+                    ref.taps[layer].W1 = tmp.gate;
+                }
             } else {
                 try tmp.shared.project(packed_w, &tmp.up);
+                if (ref.taps.len != 0) ref.taps[layer].W3 = tmp.up;
                 try ops.swiGlu(&tmp.up, &tmp.gate);
+                if (ref.taps.len != 0) ref.taps[layer].swiglu = tmp.up;
                 try tmp.down[layer].quantize(&tmp.up);
             }
         } else {
             const layer = index - 2 * ffn.layers;
             const branch = &ref.output[layer];
             try tmp.down[layer].project(packed_w, branch);
+            if (ref.taps.len != 0) ref.taps[layer].W2 = branch.*;
             try ops.rmsNorm(branch, branch, width, ref.norms[layer][1]);
+            if (ref.taps.len != 0) ref.taps[layer].post_ffn_norm = branch.*;
             try ops.add(branch, &ref.residual);
         }
     }
 
     pub fn fill(ref: *const Oracle, bytes: []u8) void {
         const x: []Row = @alignCast(std.mem.bytesAsSlice(Row, bytes));
-        for (x, 0..) |*dst, t| dst.* = row(&ref.residual, t).*;
+        for (x, 0..) |*dst, t| @memcpy(dst, row(&ref.residual, t));
     }
 
-    pub fn compare(ref: *const Oracle, layer: usize, bytes: []const u8) ![64]u8 {
-        const y: []const Row = @alignCast(std.mem.bytesAsSlice(Row, bytes));
-        var sha = std.crypto.hash.sha2.Sha256.init(.{});
-        for (y, 0..) |*actual, t| {
-            const expected = row(&ref.output[layer], t);
-            sha.update(std.mem.asBytes(expected));
-            if (!std.mem.eql(u8, std.mem.asBytes(expected), std.mem.asBytes(actual))) {
-                for (expected, actual, 0..) |a, b, i| {
-                    const want: u32 = @bitCast(a);
-                    const got: u32 = @bitCast(b);
-                    if (want != got) {
-                        std.debug.print("FFN layer={d} token={d} channel={d} CPU=0x{x} cDSP=0x{x}\n", .{ layer, t, i, want, got });
-                        return error.OutputMismatch;
-                    }
-                }
-            }
+    pub fn compare(ref: *const Oracle, layer: usize, bytes: []const u8) !struct { cpu_sha256: [64]u8, metrics: Metrics } {
+        var sha = Sha256.init(.{});
+        const metrics = try Metrics.measure(&ref.output[layer], bytes, &sha);
+        if (metrics.max_abs_error > 0.125 or metrics.relative_l2 > 0.02 or metrics.cosine < 0.999) {
+            std.debug.print("FFN layer={d} residual_add {any}\n", .{ layer, metrics });
+            return error.OutputMismatch;
         }
-        return std.fmt.bytesToHex(sha.finalResult(), .lower);
+        return .{ .cpu_sha256 = std.fmt.bytesToHex(sha.finalResult(), .lower), .metrics = metrics };
+    }
+
+    pub fn diagnostics(ref: *const Oracle, layer: usize, bytes: []const u8, final: Metrics) !Stages {
+        var stages: Stages = undefined;
+        var offset: usize = 0;
+        inline for (@typeInfo(Taps).@"struct".field_names) |key| {
+            const panel = &@field(ref.taps[layer], key);
+            const size = @sizeOf(@TypeOf(panel.*)) / rows * ffn.tokens;
+            @field(stages, key) = try Metrics.measure(panel, bytes[offset..][0..size], null);
+            offset += size;
+        }
+        if (offset != bytes.len) return error.OutputCoverage;
+        stages.residual_add = final;
+        return stages;
     }
 };
