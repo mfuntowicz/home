@@ -7,7 +7,8 @@
 //! Set HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and/or HOME_LFM3_TOKENIZER
 //! to local model files. Unset paths skip only the dependent stages.
 //! Use --json for a single record consumable by tools/ai/bench_compare.py.
-//! --profile-out PATH writes a separate profile of the last timed long prefill.
+//! --profile-out PATH records the last timed long text prefill and actual
+//! HMX packs across all loads of the same backbone.
 const std = @import("std");
 const engine = @import("engine");
 const hexagon = engine.kernels.hexagon;
@@ -270,7 +271,10 @@ const Bench = struct {
             if (backbone_path == null) return error.ProfileRequiresBackbone;
             self.exec.profile = &profiler;
         }
-        defer if (self.profile_out != null) profiler.deinit();
+        defer if (self.profile_out != null) {
+            self.exec.profile = null;
+            profiler.deinit();
+        };
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
         self.exec.pool = &self.pool;
@@ -471,6 +475,12 @@ const Bench = struct {
             self.exec.hmx_backend = null;
             try accelerator.close();
         }
+        // Only benchText captures prefill timings. Wait for any combined-audio
+        // reload of the same backbone before exporting its conversion history.
+        if (self.profile_out) |path| {
+            self.current = "profile_out";
+            try profiler.writeJson(path);
+        }
         if (self.json != null) {
             self.current = "json";
             try json.endArray();
@@ -517,16 +527,24 @@ const Bench = struct {
         return std.math.cast(u64, ns) orelse error.InvalidClock;
     }
 
+    /// The model owns one immutable packed cache. Idempotent enable requests
+    /// add no bytes and are not conversions.
+    fn packHmxWeights(model: *text.Model) !usize {
+        const before = model.hmxPackedBytes();
+        try model.enableHmxW8(allocator);
+        return model.hmxPackedBytes() - before;
+    }
+
     fn prepackHmx(self: *Bench, model: *text.Model, tokens: usize) !void {
         const dtype = self.hmx_dtype orelse return;
         self.current = "hmx_prepack";
         if (model.layers[0].up.dtype != dtype) return error.HmxWeightTypeMismatch;
         if (tokens < engine.kernels.hmx_min_tokens) return;
-        const repeated = model.hmx != null;
         const begin = self.start("hmx_prepack");
-        try model.enableHmxW8(allocator);
+        const bytes = try packHmxWeights(model);
+        if (bytes == 0) return;
         const ns = try self.elapsed(begin);
-        if (self.exec.profile) |p| try p.recordConversion(model.hmxPackedBytes(), ns, repeated);
+        if (self.exec.profile) |p| try p.recordConversion(bytes, ns);
         self.hmx_prepack_ns = (self.hmx_prepack_ns orelse 0) + ns;
         if (self.json == null) try self.line("hmx_prepack_ns={d}", .{ns});
     }
@@ -738,11 +756,6 @@ fn benchText(b: *Bench, model: *text.Model) !void {
         .context_tokens = long_tokens.len,
         .prefill_tokens = long_tokens.len,
     });
-    if (b.profile_out) |path| {
-        b.current = "profile_out";
-        try b.exec.profile.?.writeJson(path);
-        b.exec.profile = null;
-    }
 }
 
 const AudioShape = struct {

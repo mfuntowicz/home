@@ -64,8 +64,8 @@ pub const HmxDetail = struct {
     prepare_calls: usize = 0,
     host_copy_ops: usize = 0,
     host_copy_bytes: usize = 0,
-    // Last validated RPC. A text panel fits in one RPC; host counters cover
-    // every chunk if the backend is used directly for a larger product.
+    // Last validated method-14 RPC only. A text panel fits in one RPC; host
+    // counters cover every chunk for larger products, even with method 6.
     dsp: ?HmxStats = null,
 };
 
@@ -147,9 +147,12 @@ pub const Profiler = struct {
         self.events.items[seq].seq = seq;
     }
 
-    pub fn recordConversion(self: *Profiler, bytes: usize, ns: u64, repeated: bool) !void {
-        if (self.conversions.items.len == max_conversions) return error.Overflow;
-        try self.conversions.append(self.allocator, .{ .bytes = bytes, .ns = ns, .repeated = repeated });
+    /// One backbone per benchmark. Count successful packs across all model
+    /// loads, not cache reuse. This history outlives individual captures.
+    pub fn recordConversion(self: *Profiler, bytes: usize, ns: u64) !void {
+        const prior = self.conversions.items.len;
+        if (prior == max_conversions) return error.Overflow;
+        try self.conversions.append(self.allocator, .{ .bytes = bytes, .ns = ns, .repeated = prior != 0 });
     }
 
     pub fn writeJson(self: *const Profiler, path: []const u8) !void {
@@ -168,6 +171,20 @@ pub const Profiler = struct {
         try out.interface.flush();
     }
 };
+
+test "backbone conversions survive prefill capture resets and flag a later repack" {
+    var p: Profiler = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer p.deinit();
+    try p.recordConversion(4096, 100);
+    p.beginCapture();
+    p.endCapture();
+    p.beginCapture();
+    p.endCapture();
+    try p.recordConversion(4096, 90);
+    try std.testing.expectEqual(2, p.conversions.items.len);
+    try std.testing.expect(!p.conversions.items[0].repeated);
+    try std.testing.expect(p.conversions.items[1].repeated);
+}
 
 /// One conditional clock at a scope boundary. Consecutive stages share a
 /// boundary; restart after a separately measured projection or binding.

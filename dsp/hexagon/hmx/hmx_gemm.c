@@ -612,7 +612,8 @@ static inline uint32_t profile_mark(const home_hmx_profile_stats *stats) {
     return stats ? clock_us() : 0;
 }
 
-/* A staging sync is counted but is not part of an active HMX batch. */
+/* hmx_sync_us counts staging barriers as well as draining syncs. Only
+ * the latter overlap the issue-to-drain span measured by prefill_drain. */
 static inline uint32_t prefill_sync(home_hmx_profile_stats *stats) {
     const uint32_t start = profile_mark(stats);
     hmx_syncht();
@@ -623,6 +624,8 @@ static inline uint32_t prefill_sync(home_hmx_profile_stats *stats) {
     return end;
 }
 
+/* hmx_active_us is a software wall proxy from the start of the issue loop
+ * through its draining sync, including wait and timer overhead. */
 static inline void prefill_drain(home_hmx_profile_stats *stats, uint32_t batch_start) {
     const uint32_t end = prefill_sync(stats);
     if (stats) stats->hmx_active_us += end - batch_start;
@@ -708,6 +711,10 @@ int finish_w8(const hmx_vec *p, const hmx_vec *meta, const hmx_bits *dx, unsigne
     }
     return max_word(peak) < 0x7f800000u;
 }
+
+_Static_assert((uint64_t)HOME_HMX_MAX_DIM * HOME_HMX_PREFILL_MAX_N * 4 *
+               ((HOME_HMX_MAX_DIM + HOME_HMX_GROUP - 1) / HOME_HMX_GROUP) <= UINT32_MAX,
+               "W8 accumulator readout must fit the profile ABI");
 
 /* Panel one pass over X; reuse each staged W slab across the entire
  * resident panel. Distinct slots for every pending tile/group. A drain
@@ -837,7 +844,7 @@ uint32_t prefill_panels(home_hmx_gemm_job *j, void *vtcm, uint32_t size,
         stats->x_vtcm_bytes = xbytes;
         stats->w_vtcm_bytes = panels * wbytes;
         stats->w_ddr_bytes = j->packed_stride ? panels * wbytes : panels * j->m * j->k * 2;
-        stats->y_vtcm_bytes = stats->y_ddr_bytes;
+        stats->y_vtcm_bytes = stats->y_ddr_bytes * (w8 ? ng : 1u);
     }
     if (j->mode == HOME_HMX_W8A8_Q8 || j->mode == HOME_HMX_W8A8_Q4)
         j->reply.hap.sample_bits = HOME_HMX_W8A8_KERNEL;
@@ -857,6 +864,7 @@ uint32_t home_hmx_prefill_locked(home_hmx_gemm_job *j, void *vtcm, uint32_t size
     if (!stats) return prefill_panels(j, vtcm, size, start, NULL);
     const uint32_t status = prefill_panels(j, vtcm, size, start, stats);
     stats->locked_total_us = clock_us() - start;
+    /* Locked wall outside issue-to-drain spans, not hardware idle time. */
     stats->hmx_idle_us = stats->locked_total_us > stats->hmx_active_us
         ? stats->locked_total_us - stats->hmx_active_us : 0;
     return status;

@@ -428,7 +428,10 @@ pub const Backend = struct {
             }
             pos += chunk;
         }
-        if (self.last_detail) |*d| d.dsp = w.last_stats;
+        if (self.last_detail) |*d| {
+            // The worker's method is fixed at open, independently of host timing.
+            if (w.profiled) d.dsp = w.last_stats;
+        }
     }
 };
 
@@ -510,5 +513,16 @@ test "HMX device rejects a late chunk and malformed weights then reuses the hand
     weights[0] ^= 1;
     try backend.matmulW8(.Q8_0, &weights, input, &output, shape);
     for (output) |value| try std.testing.expectApproxEqAbs(@as(f32, 32 * 128.0 / 127.0), value, 1e-4);
+
+    // Enabling host timing after open cannot switch the worker to method 14.
+    var profiler: profile.Profiler = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer profiler.deinit();
+    backend.profiler = &profiler;
+    profiler.beginCapture();
+    defer profiler.endCapture();
+    try backend.matmulW8(.Q8_0, &weights, input[0..shape.k], output[0..1], .{ .m = 1, .k = shape.k, .n = 1 });
+    const detail = backend.takeLastDetail().?;
+    try std.testing.expectEqual(1, detail.rpc_calls);
+    try std.testing.expect(detail.dsp == null);
     try backend.close();
 }
