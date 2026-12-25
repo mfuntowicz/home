@@ -189,6 +189,13 @@ fn parseListenerId(text: []const u8) !u16 {
     return id;
 }
 
+fn validListenerAddress(address: routes.IpAddress) bool {
+    return switch (address) {
+        .v4 => |ip| ip[0] != 0 and ip[0] < 224 and ip[3] != 255,
+        .v6 => |ip| !address.isUnspecified() and ip[0] != 0xff,
+    };
+}
+
 fn parseListeners(config: *server.Config, value: std.json.Value) !void {
     const listeners = try arrayValue(value);
     if (listeners.items.len == 0) return error.NoListeners;
@@ -197,10 +204,7 @@ fn parseListeners(config: *server.Config, value: std.json.Value) !void {
         const id = try parseU16(try requiredField(obj, "id"), "id");
         const address_text = try stringValue(try requiredField(obj, "address"));
         const address = canonicalAddress(routes.IpAddress.parse(address_text) catch return error.InvalidIpAddress);
-        switch (address) {
-            .v4 => |ip| if (ip[0] == 0 or ip[0] >= 224 or ip[3] == 255) return error.InvalidListenerAddress,
-            .v6 => |ip| if (address.isUnspecified() or ip[0] == 0xff) return error.InvalidListenerAddress,
-        }
+        if (!validListenerAddress(address)) return error.InvalidListenerAddress;
         const port = if (field(obj, "port")) |port_value| try parseU16(port_value, "port") else routes.default_dns_port;
         for (&config.routes.listeners) |*listener| {
             if (listener.used and listener.port == port and listener.address.eql(address)) return error.DuplicateListener;
@@ -1520,7 +1524,7 @@ const RuntimeState = struct {
             }
             for (config.routes.listeners) |slot| {
                 if (!slot.used or slot.id != selected_id) continue;
-                if (!upstream.isLanAddress(server.toTypesIp(slot.address))) return error.InvalidListenerAddress;
+                if (!validListenerAddress(slot.address)) return error.InvalidListenerAddress;
                 self.listeners[self.listener_count] = .{
                     .used = true,
                     .id = slot.id,
@@ -2254,6 +2258,28 @@ fn testLocalAddress(fd: i32) !linux.sockaddr.in {
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(fd, @ptrCast(&local), &len)));
     return local;
+}
+
+test "runtime accepts explicit global unicast listeners and rejects unspecified, multicast and broadcast addresses" {
+    const ipv4 = routes.IpAddress{ .v4 = .{ 192, 0, 2, 10 } };
+    const ipv6 = routes.IpAddress{ .v6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+    var config = server.Config.init();
+    config.limits = .{ .udp_batch_limit = 1, .max_connections = 1, .max_connections_per_peer = 1 };
+    try config.routes.addListener(1, ipv4, 53);
+    try config.routes.addListener(2, ipv6, 53);
+
+    const state = try RuntimeState.create(testing.allocator, testing.io, config, &.{}, &.{ 1, 2 });
+    defer state.deinit();
+    try testing.expectEqual(2, state.listener_count);
+    try testing.expect(state.listeners[0].address.eql(ipv4));
+    try testing.expect(state.listeners[1].address.eql(ipv6));
+
+    try testing.expect(!validListenerAddress(.{ .v4 = @splat(0) }));
+    try testing.expect(!validListenerAddress(.{ .v6 = @splat(0) }));
+    try testing.expect(!validListenerAddress(.{ .v4 = .{ 224, 0, 0, 1 } }));
+    try testing.expect(!validListenerAddress(.{ .v6 = .{ 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }));
+    try testing.expect(!validListenerAddress(.{ .v4 = .{ 192, 0, 2, 255 } }));
+    try testing.expect(!validListenerAddress(.{ .v4 = @splat(255) }));
 }
 
 test "UDP replies copy ephemeral bytes, drop excess and count failed sends while draining" {
