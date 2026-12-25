@@ -43,6 +43,7 @@
   },
   "qfloat": {
     "hypothesis": "Pre-V79 signed significand, implicit odd LSB, 5-bit exponent biased by 15. These are proposed raw intermediate words, NOT measured outputs or an assumption of generic FMA. Convert the product independently without feeding that conversion back into the mixed add. The last two columns are counterfactual IEEE diagnostics only.",
+    "fma_encoding": "Inputs 3c01,3bff,bc00 give the exact IEEE residual 2^-11 - 2^-21 = 8184 * 2^-24. Word 0ffe has exponent field 3 and significand 2046, i.e. 2046 * 2^(3-1) such units. This diagnostic is not the proposed Qfloat result 1400.",
     "columns": ["a16", "b16", "c16", "mul_q16", "add_q16", "mul_h16", "add_h16", "rounded_product_then_add", "single_round_fma"],
     "cases": [
       ["3c00", "3c00", "bc00", "400f", "000f", "3c01", "1400", "0000", "0000"],

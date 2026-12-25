@@ -284,6 +284,25 @@ def mutations(record):
     yield "unchecked-return", bad["returned-nan"], "status", "ok", "InvalidFailure returned-nan"
 
 
+def check_exact_fma(a, b, c, fused):
+    """All eight diagnostic residuals are exactly representable in binary16."""
+    def units(word):
+        # Decode in multiples of the smallest subnormal without using host FP.
+        exponent = (word >> 10) & 31
+        require(exponent != 31, "Nonfinite FMA diagnostic")
+        n = word & 1023
+        if exponent:
+            n = (1024 + n) << (exponent - 1)
+        return -n if word & 0x8000 else n
+
+    # Multiply in 2^-48 units before adding c. No intermediate rounding.
+    expected, remainder = divmod(units(a) * units(b) + (units(c) << 24), 1 << 24)
+    require(remainder == 0, "Inexact FMA diagnostic")
+    got = units(fused)
+    if got != expected:
+        raise ValueError(f"FMA {fused:#06x}: expected {expected} units of 2^-24, got {got}")
+
+
 class PrimitiveControls(unittest.TestCase):
     def test_sentinels_and_lane_markers(self):
         split, duplicate = lookups()
@@ -315,6 +334,14 @@ class PrimitiveControls(unittest.TestCase):
             self.assertEqual(hbits(exact + half(c)), fused)
         # A single cancellation lane must separate all three paths.
         self.assertTrue(any(len(set(row[-3:])) == 3 for row in q["cases"]))
+
+    def test_exact_fma_residuals(self):
+        for row in CASE["qfloat"]["cases"]:
+            check_exact_fma(*(int(word, 16) for word in (*row[:3], row[-1])))
+        # (1+2^-10)(1-2^-11)-1 = 8184 * 2^-24. This is a NORMAL
+        # half: exponent field 3, significand 2046, spacing 4 * 2^-24.
+        with self.assertRaisesRegex(ValueError, r"^FMA 0x1ff8: expected 8184 units of 2\^-24, got 130560$"):
+            check_exact_fma(0x3c01, 0x3bff, 0xbc00, 0x1ff8)
 
     def test_false_claims(self):
         record = synthetic()
