@@ -408,6 +408,51 @@ pub const Entropy = struct {
 /// is unknown consumes a physical attempt and must never be blindly replayed.
 pub const Submission = enum { unsent, ambiguous, submitted };
 
+/// One submitted (or possibly submitted) DNS request. No endpoint, peer,
+/// query data or absolute timestamps. Null durations mean unmeasured, not
+/// a zero-length phase. UDP socket setup does not open a stream.
+pub const AttemptTelemetry = struct {
+    fresh_connection_attempts: u8 = 0,
+    setup_ns: ?u64 = null,
+    dns_exchange_ns: ?u64 = null,
+
+    // An injected transport can report just its setup duration using the
+    // caller's clock. Never mix that clock with complete native measurements
+    // or attribute an unknown handshake to the DNS exchange.
+    fn finishWithClock(self: *AttemptTelemetry, start_ms: u64, end_ms: u64) void {
+        if (self.dns_exchange_ns != null or end_ms < start_ms) return;
+        const setup = self.setup_ns orelse return;
+        const total = std.math.mul(u64, end_ms - start_ms, std.time.ns_per_ms) catch return;
+        if (setup <= total) self.dns_exchange_ns = total - setup;
+    }
+};
+
+/// Optional caller-owned history, bounded by the same validated attempt
+/// budget as Resolver. A pre-send rejection produces no entry.
+pub const AttemptHistory = struct {
+    pub const Sample = struct {
+        transport: types.Transport,
+        submission: Submission,
+        telemetry: AttemptTelemetry,
+    };
+
+    samples: [max_total_attempts_cap]Sample = undefined,
+    len: u8 = 0,
+
+    pub fn items(self: *const AttemptHistory) []const Sample {
+        return self.samples[0..self.len];
+    }
+
+    fn record(self: *AttemptHistory, transport: types.Transport, info: *const ResponseInfo) void {
+        self.samples[self.len] = .{
+            .transport = transport,
+            .submission = info.submission,
+            .telemetry = info.telemetry,
+        };
+        self.len += 1;
+    }
+};
+
 pub const ResponseInfo = struct {
     from: types.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
     port: u16 = 0,
@@ -418,6 +463,8 @@ pub const ResponseInfo = struct {
     /// Absolute boot-clock time, or null for a transport using Resolver's clock.
     received_at_ms: ?u64 = null,
     truncated_by_buffer: bool = false,
+    /// Also available on transport failure after a possible submission.
+    telemetry: AttemptTelemetry = .{},
 };
 
 pub const ExchangeRequest = struct {
@@ -466,6 +513,8 @@ pub const ResolveRequest = struct {
     timeout_ms: u64 = default_timeout_ms,
     cancel: ?*const CancelFlag = null,
     interrupt: ?*StreamInterrupt = null,
+    /// Reset at exchange entry; includes retries and TC even on final error.
+    attempt_history: ?*AttemptHistory = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -508,6 +557,9 @@ pub const ValidatedResponse = struct {
     edns: ?wire.Edns = null,
     attempts: u8 = 0,
     elapsed_ms: u64 = 0,
+    /// Only the successful attempt. elapsed_ms still includes all backoff,
+    /// retries and validation; request.attempt_history exposes earlier sends.
+    telemetry: AttemptTelemetry = .{},
 
     pub fn fullRcode(self: *const ValidatedResponse) wire.FullRcode {
         return @fromBackingInt(self.rcode_raw);
@@ -892,6 +944,7 @@ pub const Resolver = struct {
         request: *const ResolveRequest,
         out: []u8,
     ) Error!ValidatedResponse {
+        if (request.attempt_history) |history| history.len = 0;
         try self.limits.validate();
         if (request.timeout_ms == 0 or request.timeout_ms > self.limits.max_timeout_ms) {
             return error.InvalidLimits;
@@ -994,6 +1047,7 @@ pub const Resolver = struct {
                     request.query.qclass,
                     cancel,
                     request.interrupt,
+                    request.attempt_history,
                     out,
                 )) |value| {
                     var response = value;
@@ -1090,6 +1144,7 @@ pub const Resolver = struct {
         expected_qclass: u16,
         cancel: ?*const CancelFlag,
         interrupt: ?*StreamInterrupt,
+        attempt_history: ?*AttemptHistory,
         out: []u8,
     ) Error!ValidatedResponse {
         const endpoint_address = endpoint.bootstrap.address orelse return error.MissingBootstrap;
@@ -1111,9 +1166,17 @@ pub const Resolver = struct {
         const before_send = self.clock.now();
         if (before_send < started_at_ms or before_send >= deadline_ms) return error.DeadlineExceeded;
         if (before_send >= exchange_request.attemptDeadlineMs()) return error.UpstreamTimeout;
-        const received_len = self.transport.exchange(self.transport.ctx, &exchange_request, out, &info) catch |transport_err| {
+        const result = self.transport.exchange(self.transport.ctx, &exchange_request, out, &info);
+        const now_after = self.clock.now();
+        // Record at the transport boundary, before cancellation, validation
+        // or a TC retry can discard an already submitted attempt.
+        if (info.submission != .unsent) {
+            info.telemetry.finishWithClock(before_send, now_after);
+            if (attempt_history) |history| history.record(attempt_transport, &info);
+        } else info.telemetry = .{};
+        const received_len = result catch |transport_err| {
             if (transport_err == error.Cancelled or isCancelled(cancel)) return error.Cancelled;
-            if (self.clock.now() >= deadline_ms) return error.DeadlineExceeded;
+            if (now_after >= deadline_ms) return error.DeadlineExceeded;
             if (info.submission == .ambiguous) return error.AmbiguousWrite;
             return mapTransportError(transport_err);
         };
@@ -1121,7 +1184,6 @@ pub const Resolver = struct {
 
         if (info.truncated_by_buffer) return error.ResponseTooLarge;
 
-        const now_after = self.clock.now();
         if (now_after < started_at_ms) return error.StaleResponse;
         if (info.received_at_ms) |received_at| {
             if (received_at < started_at_ms or received_at > now_after or received_at >= deadline_ms)
@@ -1189,6 +1251,7 @@ pub const Resolver = struct {
             .source_port = info.source_port,
             .received_at_ms = info.received_at_ms orelse now_after,
             .submission = info.submission,
+            .telemetry = info.telemetry,
             .http_age_sec = if (attempt_transport == .doh) info.http_age_sec else 0,
             .rcode = types.ResponseCode.fromU4(@intCast(status.forClient(false).toU12())),
             .rcode_raw = status.toU12(),
@@ -1285,6 +1348,24 @@ pub const SystemEntropy = struct {
     fn sourcePortFn(ctx: ?*anyopaque) u16 {
         const raw = txidFn(ctx);
         return 1024 + raw % (65536 - 1024);
+    }
+};
+
+/// One timer spans both authenticated connections if ALPN selects H1. Only
+/// publish setup work once DNS may have been sent. Stop before stream teardown.
+const SystemAttempt = struct {
+    info: *ResponseInfo,
+    started: std.Io.Timestamp,
+    fresh_connection_attempts: u8 = 0,
+
+    fn finishDns(self: *const SystemAttempt, io: std.Io, dns_started: std.Io.Timestamp) void {
+        if (self.info.submission == .unsent) return;
+        const finished = std.Io.Timestamp.now(io, .boot);
+        const telemetry = &self.info.telemetry;
+        telemetry.fresh_connection_attempts = self.fresh_connection_attempts;
+        if (dns_started.nanoseconds < self.started.nanoseconds or finished.nanoseconds < dns_started.nanoseconds) return;
+        telemetry.setup_ns = std.math.cast(u64, self.started.durationTo(dns_started).nanoseconds);
+        telemetry.dns_exchange_ns = std.math.cast(u64, dns_started.durationTo(finished).nanoseconds);
     }
 };
 
@@ -1396,13 +1477,16 @@ pub const SystemTransport = struct {
         if (now.nanoseconds <= 0 or @as(u64, @intCast(now.toMilliseconds())) < request.started_at_ms or
             now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
 
-        // Exactly one DNS request per call. Resolver (or the runtime) owns
-        // every retry, including stale connections and TC fallback.
+        // Do not pool or multiplex authenticated streams, even for H2. Fresh
+        // setup costs latency, but reuse needs trust and hostname isolation,
+        // reply demultiplexing and cancellation that cannot affect other jobs.
+        // Resolver (or the runtime) owns every retry, including TC fallback.
+        var attempt = SystemAttempt{ .info = info, .started = now };
         const result = switch (request.transport) {
-            .udp => self.exchangeUdp(request, address, out, info, deadline),
-            .tcp => self.exchangeTcp(request, address, out, info, deadline),
-            .tls => self.exchangeTlsUntil(request, address, out, info, deadline),
-            .doh => self.exchangeDoh(request, address, out, info, deadline),
+            .udp => self.exchangeUdp(request, address, out, &attempt, deadline),
+            .tcp => self.exchangeTcp(request, address, out, &attempt, deadline),
+            .tls => self.exchangeTlsUntil(request, address, out, &attempt, deadline),
+            .doh => self.exchangeDoh(request, address, out, &attempt, deadline),
             .doq => unreachable,
         };
         if (isCancelled(request.cancel)) return error.Cancelled;
@@ -1420,9 +1504,10 @@ pub const SystemTransport = struct {
         request: *const ExchangeRequest,
         address: types.IpAddress,
         out: []u8,
-        info: *ResponseInfo,
+        attempt: *SystemAttempt,
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
+        const info = attempt.info;
         if (out.len == 0) return error.ResponseTooLarge;
         const question = wire.queryQuestion(request.payload) catch return error.MalformedFrame;
         if (std.mem.readInt(u16, request.payload[0..2], .big) != request.txid) return error.MalformedFrame;
@@ -1454,6 +1539,8 @@ pub const SystemTransport = struct {
             null,
         );
         try verifyConnectedPeer(socket.handle, &destination);
+        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
+        defer attempt.finishDns(self.io, dns_started);
         const written = try submitRawAndWait(
             service,
             .write,
@@ -1485,9 +1572,10 @@ pub const SystemTransport = struct {
         request: *const ExchangeRequest,
         address: types.IpAddress,
         out: []u8,
-        info: *ResponseInfo,
+        attempt: *SystemAttempt,
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
+        const info = attempt.info;
         if (out.len < wire.tcp_length_prefix_len + wire.header_len) return error.ResponseTooLarge;
         if (request.payload.len < wire.tcp_length_prefix_len + wire.header_len or
             request.payload.len > max_tcp_frame_cap) return error.MalformedFrame;
@@ -1497,12 +1585,14 @@ pub const SystemTransport = struct {
         const budget = RawDeadline{ .io = self.io, .at = deadline };
         const service = try self.ensureRawIo();
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const stream = try connectRawStream(service, &destination, budget, request.cancel);
+        const stream = try connectRawStream(service, &destination, budget, request.cancel, attempt);
         defer stream.close(self.io);
         if (request.interrupt) |interrupt| try interrupt.attach(self.io, stream, request.cancel);
         defer if (request.interrupt) |interrupt| interrupt.detach(self.io);
         info.source_port = stream.socket.address.getPort();
 
+        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
+        defer attempt.finishDns(self.io, dns_started);
         var sent: usize = 0;
         while (sent < request.payload.len) {
             const written = try submitRawAndWait(
@@ -1571,7 +1661,7 @@ pub const SystemTransport = struct {
         request: *const ExchangeRequest,
         address: types.IpAddress,
         out: []u8,
-        info: *ResponseInfo,
+        attempt: *SystemAttempt,
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
         const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
@@ -1590,10 +1680,10 @@ pub const SystemTransport = struct {
         if (!validDohPath(request.endpoint.http_path)) return error.MalformedFrame;
         if (isCancelled(request.cancel)) return error.Cancelled;
 
-        if (try self.exchangeDohH2(request, address, out, info, deadline, identity)) |n| return n;
+        if (try self.exchangeDohH2(request, address, out, attempt, deadline, identity)) |n| return n;
         // An authenticated peer selected HTTP/1.x before we sent any DNS.
         // The replacement handshake does not renew the original deadline.
-        return self.exchangeTlsUntil(request, address, out, info, deadline);
+        return self.exchangeTlsUntil(request, address, out, attempt, deadline);
     }
 
     fn exchangeDohH2(
@@ -1601,12 +1691,13 @@ pub const SystemTransport = struct {
         request: *const ExchangeRequest,
         address: types.IpAddress,
         out: []u8,
-        info: *ResponseInfo,
+        attempt: *SystemAttempt,
         deadline: std.Io.Timestamp,
         identity: TlsIdentity,
     ) TransportError!?usize {
+        const info = attempt.info;
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const stream = try connectStream(self, &destination, deadline, request.cancel);
+        const stream = try connectStream(self, &destination, deadline, request.cancel, attempt);
         var sock = httpx.tcp.Connection.init(stream, self.io);
         sock.setCancelFlag(request.cancel);
         if (request.interrupt) |interrupt| interrupt.attach(self.io, stream, request.cancel) catch |err| {
@@ -1655,7 +1746,8 @@ pub const SystemTransport = struct {
         };
         const max_bytes = @min(out.len, wire.max_message_len);
         if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
+        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
+        defer attempt.finishDns(self.io, dns_started);
         const sid = h2.beginRequest(
             "POST",
             request.endpoint.http_path,
@@ -1692,9 +1784,10 @@ pub const SystemTransport = struct {
         request: *const ExchangeRequest,
         address: types.IpAddress,
         out: []u8,
-        info: *ResponseInfo,
+        attempt: *SystemAttempt,
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
+        const info = attempt.info;
         const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
         if (!validTlsIdentity(identity)) return error.TlsTrustFailed;
         if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id)) {
@@ -1711,7 +1804,7 @@ pub const SystemTransport = struct {
         }
 
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const stream = try connectStream(self, &destination, deadline, request.cancel);
+        const stream = try connectStream(self, &destination, deadline, request.cancel, attempt);
         defer stream.close(self.io);
         if (request.interrupt) |interrupt| try interrupt.attach(self.io, stream, request.cancel);
         defer if (request.interrupt) |interrupt| interrupt.detach(self.io);
@@ -1802,7 +1895,8 @@ pub const SystemTransport = struct {
         };
 
         if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
+        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
+        defer attempt.finishDns(self.io, dns_started);
         output.submission = &info.submission;
         writeTlsRequest(&client, request, identity) catch {
             if (isCancelled(request.cancel)) return error.Cancelled;
@@ -2002,10 +2096,11 @@ fn connectStream(
     destination: *const std.Io.net.IpAddress,
     deadline: std.Io.Timestamp,
     cancel: ?*const CancelFlag,
+    attempt: *SystemAttempt,
 ) TransportError!std.Io.net.Stream {
     if (deadlineExpired(self.io, deadline)) return error.Timeout;
     const service = try self.ensureRawIo();
-    return connectRawStream(service, destination, .{ .io = self.io, .at = deadline }, cancel);
+    return connectRawStream(service, destination, .{ .io = self.io, .at = deadline }, cancel, attempt);
 }
 
 fn connectRawStream(
@@ -2013,6 +2108,7 @@ fn connectRawStream(
     destination: *const std.Io.net.IpAddress,
     deadline: RawDeadline,
     cancel: ?*const CancelFlag,
+    attempt: *SystemAttempt,
 ) TransportError!std.Io.net.Stream {
     const os = @import("builtin").os.tag;
     if (os == .windows or os == .wasi) return error.UnsupportedTransport;
@@ -2028,6 +2124,7 @@ fn connectRawStream(
     var storage: std.Io.Threaded.PosixAddress = undefined;
     const addr_bytes = toPosixAddressBytes(destination, &storage);
     const connect_backend = service.probe().ops[@backingInt(home_io.OpKind.connect)].backend;
+    attempt.fresh_connection_attempts += 1;
     if (connect_backend == .linux_io_uring) {
         var empty: [0]u8 = .{};
         _ = try submitRawAndWait(service, .connect, socket.handle, empty[0..], addr_bytes, deadline, cancel, null);
@@ -2571,9 +2668,14 @@ fn timeoutUntil(io: std.Io, deadline: std.Io.Timestamp, max_slice_ms: u64) ?std.
     };
 }
 
-fn deadlineExpired(io: std.Io, deadline: std.Io.Timestamp) bool {
+fn nowBeforeDeadline(io: std.Io, deadline: std.Io.Timestamp) ?std.Io.Timestamp {
     const now = std.Io.Timestamp.now(io, .boot);
-    return now.nanoseconds <= 0 or now.nanoseconds >= deadline.nanoseconds;
+    if (now.nanoseconds <= 0 or now.nanoseconds >= deadline.nanoseconds) return null;
+    return now;
+}
+
+fn deadlineExpired(io: std.Io, deadline: std.Io.Timestamp) bool {
+    return nowBeforeDeadline(io, deadline) == null;
 }
 
 fn mapNetError(err: anyerror) TransportError {

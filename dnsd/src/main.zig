@@ -805,7 +805,7 @@ fn enqueueAsyncUdp(self: *RuntimeState, req: *const server.ExchangeRequest, dead
         .question = question,
         .started_at_ms = req.now_ms,
         .deadline_ms = deadline_ms,
-        .response_cap = req.response_buf.len,
+        .response_cap = req.response_capacity,
         .query_len = req.query.len,
         .send_slot = null,
     };
@@ -933,14 +933,20 @@ fn hasPendingUdpSends(self: *const RuntimeState) bool {
     return false;
 }
 
-fn expireAsyncUdpAttempts(self: *RuntimeState, now_ms: u64) void {
+fn expireAsyncUdpAttempts(self: *RuntimeState, now_ms: u64) u64 {
+    var nearest: u64 = std.math.maxInt(u64);
     for (&self.async_udp_attempts, 0..) |*attempt, index| {
-        if (!attempt.active or now_ms < attempt.deadline_ms) continue;
+        if (!attempt.active) continue;
+        if (now_ms < attempt.deadline_ms) {
+            nearest = @min(nearest, attempt.deadline_ms);
+            continue;
+        }
         const token = attempt.token;
         const failure: server.TransportFailure = if (attempt.send_slot != null) .ambiguous_write else .timeout;
         cancelAsyncUdpAttempt(self, index);
         _ = self.service.deliverUpstreamFailure(token, failure);
     }
+    return nearest;
 }
 
 fn realUpstreamCancel(ptr: ?*anyopaque, endpoint: routes.Endpoint, token: u64) void {
@@ -975,7 +981,7 @@ fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) se
     if (req.attempt_id == 0 or req.view_id == types.view_unknown or req.endpoint.port == 0 or req.source_port < 1024 or
         req.query.len < wire.header_len or req.query.len > upstream.max_query_wire_len or
         std.mem.readInt(u16, req.query[0..2], .big) != req.upstream_id or
-        req.response_buf.len < wire.header_len or req.response_buf.len > wire.max_message_len)
+        req.response_capacity < wire.header_len or req.response_capacity > state.config.limits.max_upstream_response_bytes)
         return .{ .failure = .malformed_response };
     const deadline_ms = req.now_ms +| req.timeout_ms;
     const now_ms = state.receiver.clock.nowMs();
@@ -990,13 +996,7 @@ fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) se
     _ = wire.queryQuestion(req.query) catch return .{ .failure = .malformed_response };
     state.ensureSystemForTransport(encrypted) catch return .{ .failure = if (encrypted) .tls_unavailable else .io_error };
     if (state.upstream_pool == null) {
-        state.upstream_pool = UpstreamPool.create(
-            state.allocator,
-            state.io,
-            upstream.system_trust_anchor_id,
-            &state.ca_bundle,
-            &state.ca_lock,
-        ) catch return .{ .failure = .io_error };
+        state.upstream_pool = UpstreamPool.create(state) catch return .{ .failure = .io_error };
     }
     const job = state.allocator.create(UpstreamJob) catch return .{ .failure = .io_error };
     const prefix: usize = if (req.transport.isFramed()) wire.tcp_length_prefix_len else 0;
@@ -1011,7 +1011,7 @@ fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) se
         .source_port = req.source_port,
         .started_at_ms = req.now_ms,
         .deadline_ms = deadline_ms,
-        .response_cap = req.response_buf.len,
+        .response_cap = req.response_capacity,
     };
     @memcpy(job.tls_name[0..job.tls_name_len], req.tls_server_name);
     @memcpy(job.http_path[0..job.http_path_len], req.http_path);
@@ -1175,12 +1175,58 @@ const UpstreamCompletion = struct {
     }
 };
 
+// IoService probes blocking pipe reads and their cancellation. Use separate
+// ends so the worker and signal handler can write without blocking, while
+// an empty io_uring read waits for readiness instead of returning EAGAIN.
+const ReceiverWake = struct {
+    read_fd: i32,
+    write_fd: i32,
+    slot: ?home_io.Slot = null,
+    bytes: [upstream_completion_capacity]u8 = undefined,
+
+    fn init() !ReceiverWake {
+        var fds: [2]i32 = undefined;
+        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.WakeFailed;
+        const wake = ReceiverWake{ .read_fd = fds[0], .write_fd = fds[1] };
+        errdefer wake.close();
+        const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+        if (linux.errno(linux.fcntl(wake.write_fd, linux.F.SETFL, nonblock)) != .SUCCESS) return error.WakeFailed;
+        return wake;
+    }
+
+    fn close(self: *const ReceiverWake) void {
+        _ = linux.close(self.write_fd);
+        _ = linux.close(self.read_fd);
+    }
+
+    fn arm(self: *ReceiverWake, receiver: *home_io.IoService) !void {
+        if (self.slot != null) return;
+        self.slot = try receiver.submit(.{
+            .op = .read,
+            .fd = self.read_fd,
+            .buffer = &self.bytes,
+            .borrow_buffer = true,
+            .priority = .control,
+        });
+    }
+};
+
+fn notifyReceiver(fd: i32) bool {
+    while (true) switch (linux.errno(linux.write(fd, "\x01", 1))) {
+        .SUCCESS, .AGAIN => return true, // A full pipe already has a wake pending.
+        .INTR => continue,
+        else => return false,
+    };
+}
+
 const UpstreamPool = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     trust_anchor_id: []const u8,
     ca_bundle: *std.crypto.Certificate.Bundle,
     ca_lock: *std.Io.RwLock,
+    wake_fd: i32,
+    wake_failed: bool = false,
     mutex: std.Io.Mutex = .init,
     jobs_ready: std.Io.Condition = .init,
     completion_space: std.Io.Condition = .init,
@@ -1196,27 +1242,26 @@ const UpstreamPool = struct {
     completions: [upstream_completion_capacity]UpstreamCompletion = undefined,
     completions_head: usize = 0,
     completions_len: usize = 0,
-    inflight: usize = 0,
     stopping: bool = false,
     threads: [upstream_worker_count]std.Thread = undefined,
     thread_count: usize = 0,
 
-    fn create(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        trust_anchor_id: []const u8,
-        ca_bundle: *std.crypto.Certificate.Bundle,
-        ca_lock: *std.Io.RwLock,
-    ) !*UpstreamPool {
-        const self = try allocator.create(UpstreamPool);
+    fn allocate(state: *RuntimeState) !*UpstreamPool {
+        const self = try state.allocator.create(UpstreamPool);
         self.* = .{
-            .allocator = allocator,
-            .io = io,
-            .trust_anchor_id = trust_anchor_id,
-            .ca_bundle = ca_bundle,
-            .ca_lock = ca_lock,
+            .allocator = state.allocator,
+            .io = state.io,
+            .trust_anchor_id = upstream.system_trust_anchor_id,
+            .ca_bundle = &state.ca_bundle,
+            .ca_lock = &state.ca_lock,
+            .wake_fd = state.wake.write_fd,
         };
-        errdefer allocator.destroy(self);
+        return self;
+    }
+
+    fn create(state: *RuntimeState) !*UpstreamPool {
+        const self = try allocate(state);
+        errdefer self.allocator.destroy(self);
         for (0..upstream_worker_count) |i| {
             self.threads[i] = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, upstreamWorkerMain, .{ self, i }) catch {
                 self.mutex.lockUncancelable(self.io);
@@ -1287,7 +1332,6 @@ const UpstreamPool = struct {
         const index = (self.jobs_head + self.jobs_len) % self.jobs.len;
         self.jobs[index] = job;
         self.jobs_len += 1;
-        self.inflight += 1;
         self.jobs_ready.signal(self.io);
         return true;
     }
@@ -1313,7 +1357,6 @@ const UpstreamPool = struct {
         while (!self.stopping and self.completions_len == self.completions.len and
             (completion.sent or !upstream.isCancelled(&job.cancel_flag)))
             self.completion_space.waitUncancelable(self.io, &self.mutex);
-        self.inflight -= 1;
         if (self.stopping) {
             if (completion.sent) self.shutdown_sends[worker] = completion.token;
             return false;
@@ -1325,24 +1368,26 @@ const UpstreamPool = struct {
         self.completions[index] = completion;
         self.completions[index].canceled = canceled;
         self.completions_len += 1;
+        // Publish under the same mutex used by the final empty check. The
+        // byte remains readable even if no receiver read is armed yet.
+        if (self.completions_len == 1 and !notifyReceiver(self.wake_fd)) self.wake_failed = true;
         return true;
     }
 
-    fn popCompletion(self: *UpstreamPool) ?UpstreamCompletion {
+    fn popCompletion(self: *UpstreamPool) error{WakeFailed}!?UpstreamCompletion {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.completions_len == 0) return null;
+        if (self.completions_len == 0) {
+            // On a failed write the service timer still bounds the wait.
+            // Drain the owned results before reporting the broken wake.
+            if (self.wake_failed) return error.WakeFailed;
+            return null;
+        }
         const completion = self.completions[self.completions_head];
         self.completions_head = (self.completions_head + 1) % self.completions.len;
         self.completions_len -= 1;
         self.completion_space.broadcast(self.io);
         return completion;
-    }
-
-    fn hasInflight(self: *UpstreamPool) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.inflight != 0 or self.completions_len != 0;
     }
 };
 
@@ -1463,6 +1508,7 @@ const RuntimeState = struct {
     listener_count: usize = 0,
     connections: []TcpConnection = &.{},
     receiver: home_io.IoService,
+    wake: ReceiverWake,
     udp_buffer: []u8 = &.{},
     udp_replies: usize = 0,
     output_drops: u64 = 0,
@@ -1472,17 +1518,21 @@ const RuntimeState = struct {
         // Reserve independent windows for receives and replies so output
         // backpressure cannot prevent listener rearming or TCP progress.
         const datagrams = selected_ids.len * config.limits.udp_batch_limit;
-        const capacity: u32 = @intCast(2 * datagrams + selected_ids.len + 2 * config.limits.max_connections + async_udp_socket_count + async_udp_attempt_capacity);
+        const capacity: u32 = @intCast(2 * datagrams + selected_ids.len + 2 * config.limits.max_connections +
+            async_udp_socket_count + async_udp_attempt_capacity + 1); // One outstanding wake read.
         const max_buffer_bytes = @max(
             @max(config.limits.max_query_bytes, config.limits.max_udp_response_bytes),
             @max(config.limits.max_tcp_output_bytes, @max(tcp_read_bytes, config.limits.max_upstream_response_bytes)),
         );
         {
             errdefer allocator.destroy(self);
+            const wake = try ReceiverWake.init();
+            errdefer wake.close();
             self.* = .{
                 .allocator = allocator,
                 .io = io,
                 .config = config,
+                .wake = wake,
                 .receiver = try home_io.IoService.init(allocator, .{
                     .max_inflight = capacity + 1,
                     .reserved_control = 1,
@@ -1509,7 +1559,12 @@ const RuntimeState = struct {
 
         const options = server.ServiceOptions{
             .clock = .{ .ptr = self, .now_fn = realClockNow },
-            .transport = .{ .ptr = self, .exchange_fn = realUpstreamExchange, .cancel_fn = realUpstreamCancel },
+            .transport = .{
+                .ptr = self,
+                .exchange_fn = realUpstreamExchange,
+                .cancel_fn = realUpstreamCancel,
+                .response_mode = .external_capacity,
+            },
             .sink = .{ .ptr = self, .deliver_fn = realClientDeliver },
             .random = .{ .ptr = self, .fill_fn = realRandomFill },
             .embedded_baseline = embedded_baseline,
@@ -1551,6 +1606,7 @@ const RuntimeState = struct {
         // Drain original operations, not just cancellation acknowledgements,
         // before closing descriptors or releasing any borrowed buffers.
         self.receiver.deinit();
+        self.wake.close();
         for (&self.async_udp_sockets) |*sock| {
             if (sock.fd >= 0) _ = linux.close(sock.fd);
             if (sock.buffer.len > 0) self.allocator.free(sock.buffer);
@@ -1751,7 +1807,7 @@ fn acceptTcp(self: *RuntimeState, listener_index: usize, fd: i32) !void {
     connection.source_port = address.port;
     connection.out_len = 0;
     connection.out_head = 0;
-    connection.last_activity_ms = realNowMs();
+    connection.last_activity_ms = self.receiver.clock.nowMs();
     connection.close_after_flush = false;
 }
 
@@ -1772,7 +1828,7 @@ fn handleUdp(self: *RuntimeState, completion: *const home_io.Completion) void {
 
 fn handleTcpRead(self: *RuntimeState, index: usize, received: usize) void {
     const connection = &self.connections[index];
-    const now_ms = realNowMs();
+    const now_ms = self.receiver.clock.nowMs();
     if (received == 0) {
         connection.close_after_flush = true;
         connection.decoder.finish() catch self.closeConnection(index);
@@ -1835,18 +1891,24 @@ fn completeTcp(self: *RuntimeState, completion: *const home_io.Completion, drain
     }
 }
 
-fn driveTcp(self: *RuntimeState, now_ms: u64, draining: bool) !bool {
-    var writing = false;
+const TcpProgress = struct {
+    writing: bool = false,
+    idle_deadline_ms: u64 = std.math.maxInt(u64),
+};
+
+fn driveTcp(self: *RuntimeState, now_ms: u64, draining: bool) !TcpProgress {
+    var progress = TcpProgress{};
     for (self.connections, 0..) |*connection, index| {
         if (connection.fd < 0) continue;
-        const idle = now_ms -| connection.last_activity_ms >= self.config.limits.tcp_idle_timeout_ms;
-        if (!draining and (idle or (connection.close_after_flush and connection.out_len == 0))) {
+        const idle_deadline_ms = connection.last_activity_ms +| self.config.limits.tcp_idle_timeout_ms;
+        if (!draining and (now_ms >= idle_deadline_ms or (connection.close_after_flush and connection.out_len == 0))) {
             self.closeConnection(index);
         }
         if (!connection.open) {
             if (connection.read_slot == null and connection.write_slot == null) connection.retire();
             continue;
         }
+        progress.idle_deadline_ms = @min(progress.idle_deadline_ms, idle_deadline_ms);
         if (!draining and !connection.close_after_flush and connection.read_slot == null) {
             connection.read_slot = try self.receiver.submit(.{
                 .op = .read,
@@ -1857,7 +1919,7 @@ fn driveTcp(self: *RuntimeState, now_ms: u64, draining: bool) !bool {
             });
         }
         if (connection.out_len == 0) continue;
-        writing = true;
+        progress.writing = true;
         if (connection.write_slot == null) {
             const start = connection.out_head;
             const end = @min(start + connection.out_len, connection.out.len);
@@ -1870,12 +1932,13 @@ fn driveTcp(self: *RuntimeState, now_ms: u64, draining: bool) !bool {
             });
         }
     }
-    return writing;
+    return progress;
 }
 
 fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
     var completions: [64]home_io.Completion = undefined;
     const count = try self.receiver.poll(&completions, timeout_ms);
+    var wake_failed = false;
     for (completions[0..count]) |*completion| {
         switch (completion.op) {
             .recvfrom => {
@@ -1903,12 +1966,20 @@ fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
                     };
                 }
             },
-            .read, .write => completeTcp(self, completion, draining),
+            .read, .write => {
+                if (self.wake.slot != null and self.wake.slot.?.eql(completion.slot)) {
+                    self.wake.slot = null;
+                    wake_failed = completion.result != .ok or completion.result.ok == 0;
+                } else {
+                    completeTcp(self, completion, draining);
+                }
+            },
             .connect => unreachable,
         }
     }
     // Take ownership of all accepted fds before any fallible resubmission.
     if (draining) return;
+    if (wake_failed) return error.WakeFailed;
     for (completions[0..count]) |*completion| {
         if (completion.op != .accept and completion.op != .recvfrom) continue;
         if (completion.op == .recvfrom and (completion.tag & async_udp_recv_tag_bit) != 0) continue;
@@ -1920,9 +1991,9 @@ fn pollReceiver(self: *RuntimeState, timeout_ms: i32, draining: bool) !void {
     }
 }
 
-fn drainUpstreamCompletions(self: *RuntimeState) void {
+fn drainUpstreamCompletions(self: *RuntimeState) !void {
     const pool = self.upstream_pool orelse return;
-    while (pool.popCompletion()) |completion_value| {
+    while (try pool.popCompletion()) |completion_value| {
         var completion = completion_value;
         defer completion.deinit(self.allocator);
         if (completion.sent) self.service.noteUpstreamSent(completion.token);
@@ -1944,34 +2015,45 @@ fn drainUpstreamCompletions(self: *RuntimeState) void {
     }
 }
 
+fn prepareReceiver(self: *RuntimeState) !i32 {
+    // Drain before sleeping. If a producer races the empty check, either
+    // the armed read completes or the next arm consumes its queued byte.
+    try drainUpstreamCompletions(self);
+    try self.wake.arm(&self.receiver);
+    const now_ms = self.receiver.clock.nowMs();
+    const udp_deadline = expireAsyncUdpAttempts(self, now_ms);
+    self.service.tick();
+    const tcp = try driveTcp(self, now_ms, false);
+    self.service.advanceStatsWindowIfDue(now_ms);
+    armPendingAsyncUdpSockets(self);
+
+    // IoService additionally clips the wait to its own operation deadlines.
+    // Never spin on an overdue stats window if publishing failed.
+    const interval = self.config.stats_snapshot.interval_ms;
+    const stats_deadline = self.service.last_stats_window_end_ms +| interval;
+    const deadline = @min(
+        self.service.nextDeadlineMs() orelse std.math.maxInt(u64),
+        udp_deadline,
+        tcp.idle_deadline_ms,
+        if (stats_deadline > now_ms) stats_deadline else now_ms +| interval,
+    );
+    const before_poll = self.receiver.clock.nowMs();
+    if (before_poll == std.math.maxInt(u64)) return error.ClockFailed;
+    return @intCast(@min(std.math.maxInt(i32), deadline -| before_poll));
+}
+
 fn serveRuntime(self: *RuntimeState) !void {
     errdefer self.service.shutdown();
     while (!shutdown_requested.load(.acquire)) {
-        armPendingAsyncUdpSockets(self);
-        const poll_cap_ms: u64 = if (self.upstream_pool) |pool|
-            (if (pool.hasInflight()) 2 else 100)
-        else
-            100;
-        const timeout_ms: i32 = @intCast(if (self.service.nextDeadlineMs()) |deadline|
-            @min(poll_cap_ms, deadline -| realNowMs())
-        else
-            poll_cap_ms);
+        const timeout_ms = try prepareReceiver(self);
         try pollReceiver(self, timeout_ms, false);
-        drainUpstreamCompletions(self);
-        const now_ms = realNowMs();
-        expireAsyncUdpAttempts(self, now_ms);
-        self.service.tick();
-        _ = try driveTcp(self, now_ms, false);
-        if (self.service.publishStatsIfDue(self.allocator, now_ms) catch null) |snapshot_value| {
-            var snapshot = snapshot_value;
-            snapshot.deinit(self.allocator);
-        }
     }
+    try drainUpstreamCompletions(self);
     self.service.shutdown();
     // Give queued replies a bounded opportunity to finish, without accepting
     // new requests. Receiver teardown cancels and drains any remaining I/O.
     const deadline = realNowMs() +| 100;
-    while (try driveTcp(self, realNowMs(), true) or self.udp_replies != 0 or hasPendingUdpSends(self)) {
+    while ((try driveTcp(self, realNowMs(), true)).writing or self.udp_replies != 0 or hasPendingUdpSends(self)) {
         const remaining = deadline -| realNowMs();
         if (remaining == 0) break;
         try pollReceiver(self, @intCast(remaining), true);
@@ -2005,6 +2087,9 @@ fn runServe(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.pr
         try errorText(io, "dnsd: listener startup failed: {s}\n", .{@errorName(err)});
         return 1;
     };
+    try state.wake.arm(&state.receiver);
+    shutdown_wake_fd.store(state.wake.write_fd, .release);
+    defer shutdown_wake_fd.store(-1, .release);
     installServeSignals();
     sendNotify(environ_map, "READY=1") catch |err| {
         try errorText(io, "dnsd: systemd readiness notification failed: {s}\n", .{@errorName(err)});
@@ -2188,9 +2273,13 @@ pub fn main(init: std.process.Init) !void {
 }
 
 var shutdown_requested = std.atomic.Value(bool).init(false);
+var shutdown_wake_fd = std.atomic.Value(i32).init(-1);
 
 fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     shutdown_requested.store(true, .release);
+    // IoService retries interrupted waits; a signal can also land on a worker.
+    const fd = shutdown_wake_fd.load(.acquire);
+    if (fd >= 0) _ = notifyReceiver(fd);
 }
 
 // Install signal handlers only in the explicitly requested serve path. The
@@ -2342,7 +2431,7 @@ test "full listener and reply windows preserve TCP capacity, pending writes and 
     realClientDeliver(state, &reply);
     try testing.expect(first.enqueue("abcd"));
     try testing.expect(state.connections[1].enqueue("z"));
-    try testing.expect(try driveTcp(state, realNowMs(), false));
+    try testing.expect((try driveTcp(state, state.receiver.clock.nowMs(), false)).writing);
     // Accept, receive, send, and two independent read/write pairs.
     try testing.expectEqual(7, state.receiver.activeCount());
     // Fill the remaining ring slots (reserved for upstream UDP I/O) and verify
@@ -2379,7 +2468,7 @@ test "full listener and reply windows preserve TCP capacity, pending writes and 
     realClientDeliver(state, &reply);
     try state.receiver.testComplete(first.write_slot.?, .{ .ok = 3 });
     try pollReceiver(state, 0, false);
-    _ = try driveTcp(state, realNowMs(), false);
+    _ = try driveTcp(state, state.receiver.clock.nowMs(), false);
     const writing = first.write_slot.?;
     const reading = first.read_slot.?;
     reply.bytes = "ghij";
@@ -2392,11 +2481,11 @@ test "full listener and reply windows preserve TCP capacity, pending writes and 
     try testing.expect(state.findConnection(token) == null);
     try state.receiver.testComplete(reading, .cancelled);
     try pollReceiver(state, 0, false);
-    _ = try driveTcp(state, realNowMs(), false);
+    _ = try driveTcp(state, state.receiver.clock.nowMs(), false);
     try testing.expectError(error.TooManyConnections, testAccept(state));
     try state.receiver.testComplete(writing, .{ .ok = 3 });
     try pollReceiver(state, 0, false);
-    _ = try driveTcp(state, realNowMs(), false);
+    _ = try driveTcp(state, state.receiver.clock.nowMs(), false);
     try testing.expectEqual(-1, first.fd);
     try testAccept(state);
     realClientDeliver(state, &reply);
@@ -2409,7 +2498,6 @@ test "async UDP upstream matches peer and transaction id, rearms, and reports se
     const endpoint = routes.Endpoint{ .address = .{ .v4 = .{ 192, 168, 1, 1 } }, .port = 53 };
     const query = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01X\x00\x00\x01\x00\x01";
     const response = "\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01";
-    var response_buf: [512]u8 = undefined;
     const req = server.ExchangeRequest{
         .service = &state.service,
         .attempt_id = 42,
@@ -2423,8 +2511,14 @@ test "async UDP upstream matches peer and transaction id, rearms, and reports se
         .upstream_id = 0x1234,
         .source_port = 40_001,
         .query = query,
-        .response_buf = &response_buf,
+        .response_buf = &.{},
+        .response_capacity = response.len,
     };
+    var invalid = req;
+    invalid.response_capacity = wire.header_len - 1;
+    try testing.expectEqual(server.TransportFailure.malformed_response, realUpstreamExchange(state, &invalid).failure);
+    invalid.response_capacity = wire.max_message_len + 1;
+    try testing.expectEqual(server.TransportFailure.malformed_response, realUpstreamExchange(state, &invalid).failure);
     const result = realUpstreamExchange(state, &req);
     try testing.expect(result == .pending);
     try testing.expectEqual(@as(u64, 42), result.pending.token);
@@ -2448,13 +2542,18 @@ test "async UDP upstream matches peer and transaction id, rearms, and reports se
     try testing.expectEqual(std.mem.bigToNative(u16, local.port), result.pending.source_port.?);
     const first_recv_slot = sock.recv_slot orelse return error.TestUnexpectedResult;
     var peer_storage: linux.sockaddr.storage = undefined;
+    // A valid but larger answer fits the shared socket, not this exchange.
+    const larger = response[0..7] ++ "\x01" ++ response[8..] ++ "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\xa8\x01\x02";
     const peer_len = setSockaddr(endpoint.address, endpoint.port, &peer_storage);
     const peer_bytes = std.mem.asBytes(&peer_storage)[0..peer_len];
     const wrong_id = "\x99\x99" ++ response[2..];
-    try state.receiver.testComplete(first_recv_slot, .{ .datagram = .{ .data = wrong_id, .peer = peer_bytes } });
+    try state.receiver.testComplete(first_recv_slot, .{ .datagram = .{ .data = larger, .peer = peer_bytes } });
     try pollReceiver(state, 0, false);
     try testing.expect(attempt.active);
-    try testing.expectEqual(1, state.upstream_udp_drops);
+    try state.receiver.testComplete(sock.recv_slot.?, .{ .datagram = .{ .data = wrong_id, .peer = peer_bytes } });
+    try pollReceiver(state, 0, false);
+    try testing.expect(attempt.active);
+    try testing.expectEqual(2, state.upstream_udp_drops);
     const second_recv_slot = sock.recv_slot orelse return error.TestUnexpectedResult;
     try testing.expect(!second_recv_slot.eql(first_recv_slot));
 
@@ -2473,7 +2572,7 @@ test "async UDP upstream matches peer and transaction id, rearms, and reports se
     try state.receiver.testComplete(sock.recv_slot.?, .{ .datagram = .{ .data = response, .peer = peer_bytes } });
     try pollReceiver(state, 0, false);
     try testing.expect(!attempt.active);
-    try testing.expectEqual(4, state.upstream_udp_drops);
+    try testing.expectEqual(5, state.upstream_udp_drops);
     try testing.expect(sock.recv_slot != null);
 
     var req2 = req;
@@ -2535,8 +2634,242 @@ test "async UDP upstream matches peer and transaction id, rearms, and reports se
     try state.receiver.testComplete(queued.send_slot.?, .{ .ok = query.len });
     try pollReceiver(state, 0, false);
     try testing.expect(queued.active);
-    expireAsyncUdpAttempts(state, state.receiver.clock.nowMs());
+    _ = expireAsyncUdpAttempts(state, state.receiver.clock.nowMs());
     try testing.expect(!queued.active);
     armPendingAsyncUdpSockets(state);
     try testing.expect(pending_socket.recv_slot != null);
+}
+
+test "idle receiver sleeps to the stats window, TCP idle time or UDP deadline and retires its wake on shutdown" {
+    const state = try testReceiver(true);
+    defer state.deinit();
+    const interval: i32 = @intCast(state.config.stats_snapshot.interval_ms);
+    try testing.expectEqual(interval, try prepareReceiver(state));
+    const wake = state.wake.slot.?;
+    try state.receiver.testAdvanceClock(7);
+    try testing.expectEqual(interval - 7, try prepareReceiver(state));
+
+    state.config.limits.tcp_idle_timeout_ms = 31;
+    try testAccept(state);
+    try testing.expectEqual(31, try prepareReceiver(state));
+    const read_slot = state.connections[0].read_slot.?;
+    state.async_udp_attempts[0] = .{ .active = true, .token = 17, .deadline_ms = 16 };
+    try testing.expectEqual(9, try prepareReceiver(state));
+    try state.receiver.testAdvanceClock(9);
+    try testing.expectEqual(22, try prepareReceiver(state));
+    try testing.expect(!state.async_udp_attempts[0].active);
+    try state.receiver.testAdvanceClock(22);
+    try testing.expectEqual(interval - 38, try prepareReceiver(state));
+    try testing.expect(!state.connections[0].open);
+    try state.receiver.testComplete(read_slot, .cancelled);
+    try pollReceiver(state, 0, false);
+    try state.receiver.testAdvanceClock(@intCast(interval - 38));
+    try testing.expectEqual(interval, try prepareReceiver(state));
+    try testing.expectEqual(-1, state.connections[0].fd);
+    try testing.expect(wake.eql(state.wake.slot.?));
+
+    try state.receiver.testComplete(wake, .{ .data = "w" });
+    try pollReceiver(state, 0, false);
+    try testing.expect(state.wake.slot == null);
+    _ = try prepareReceiver(state);
+    try testing.expect(!wake.eql(state.wake.slot.?));
+    try state.receiver.testComplete(state.wake.slot.?, .cancelled);
+    try pollReceiver(state, 0, true);
+    try testing.expect(state.wake.slot == null);
+    try testing.expectEqual(2, state.receiver.activeCount()); // Only the two listeners.
+}
+
+test "final worker answer between drain and sleep beats a 20 ms deadline without other traffic" {
+    const Fixture = struct {
+        now_ms: u64 = 1_000,
+        replies: usize = 0,
+        valid_answer: bool = false,
+
+        fn now(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.now_ms;
+        }
+
+        fn exchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
+            if (req.response_buf.len != 0 or req.response_capacity != 512) return .{ .failure = .malformed_response };
+            // Hold the first datagram for a synthetic TC reply. The service
+            // then submits the stream retry to the real runtime queue.
+            if (req.transport == .udp) return .{ .pending = .{} };
+            return realUpstreamExchange(ptr, req);
+        }
+
+        fn deliver(ptr: ?*anyopaque, reply: *const server.ClientReply) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.replies += 1;
+            self.valid_answer = reply.bytes.len >= wire.header_len and
+                std.mem.eql(u8, reply.bytes[0..2], "\x12\x34") and
+                reply.bytes[3] & 0x0f == 0 and reply.bytes[7] == 1 and
+                std.mem.endsWith(u8, reply.bytes, "\xc0\xa8\x0a\x02");
+        }
+    };
+    var config = server.Config.init();
+    config.limits = .{ .max_connections = 1, .max_connections_per_peer = 1, .upstream_timeout_ms = 20, .max_upstream_response_bytes = 512 };
+    try config.routes.addListener(1, loopback, 53);
+    try config.routes.addView("home");
+    try config.setViewId("home", 10);
+    try config.routes.addTrustedPrefix("home", try routes.IpPrefix.parse("192.168.10.0/24"), null);
+    try config.routes.importRevServerLine("home", "R10", "true,192.168.10.0/24,192.168.10.1,home.home.arpa");
+    try config.routes.allowDestination("home", "R10");
+    const query = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x04home\x04home\x04arpa\x00\x00\x01\x00\x01";
+    for ([_]home_io.BackendPreference{ .auto, .fallback }) |backend| {
+        var fixture = Fixture{};
+        const state = try RuntimeState.create(testing.allocator, testing.io, config, &.{}, &.{1});
+        defer state.deinit();
+        if (backend == .fallback) {
+            var options = state.receiver.config;
+            options.backend = .fallback;
+            const receiver = try home_io.IoService.init(testing.allocator, options);
+            state.receiver.deinit();
+            state.receiver = receiver;
+        }
+        state.service.options.random = null; // Deterministic service IDs and ports.
+        state.receiver.clock = .{ .context = &fixture, .now_ms_fn = Fixture.now };
+        state.service.options.transport.exchange_fn = Fixture.exchange;
+        state.service.options.sink = .{ .ptr = &fixture, .deliver_fn = Fixture.deliver };
+        const pool = try UpstreamPool.allocate(state);
+        state.upstream_pool = pool; // Drive the worker handoff synchronously.
+        try testing.expectEqual(server.SubmitStatus.pending, state.service.submit(.{
+            .listener_id = 1,
+            .source = .{ .v4 = .{ 192, 168, 10, 50 } },
+            .source_port = 41_000,
+            .wire = query,
+        }));
+        const pending = for (state.service.pending) |*lookup| {
+            if (lookup.active) break lookup;
+        } else return error.TestUnexpectedResult;
+        var truncated = query.*;
+        std.mem.writeInt(u16, truncated[0..2], pending.upstream_id, .big);
+        truncated[2] = 0x83;
+        try testing.expect(state.service.deliverUpstream(pending.pending_token, .{
+            .peer_address = pending.current_endpoint.address,
+            .peer_port = pending.current_endpoint.port,
+            .source_port = pending.source_port,
+        }, &truncated));
+        try testing.expectEqual(1, pool.jobs_len);
+        const job = pool.popJob(0).?;
+        defer {
+            pool.running[0] = null;
+            testing.allocator.destroy(job);
+        }
+        try testing.expectEqual(512, job.response_cap);
+        const wait_ms = try prepareReceiver(state);
+        try testing.expectEqual(20, wait_ms);
+        const first_wake = state.wake.slot.?;
+        fixture.now_ms += 19;
+        const answer = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\xa8\x0a\x02";
+        const frame = try testing.allocator.dupe(u8, "\x00\x00" ++ query ++ answer);
+        frame[0..2].* = wire.tcpLengthPrefix(@intCast(frame.len - 2));
+        std.mem.writeInt(u16, frame[2..4], job.upstream_id, .big);
+        frame[4] = 0x81;
+        frame[5] = 0x80;
+        frame[9] = 1;
+        try testing.expect(pool.pushCompletion(0, .{
+            .token = job.token,
+            .sent = true,
+            .result = .{ .response = .{
+                .meta = .{
+                    .peer_address = job.endpoint.address,
+                    .peer_port = job.endpoint.port,
+                    .transport = .tcp,
+                    .received_at_ms = fixture.now_ms,
+                },
+                .buffer = frame,
+                .offset = 2,
+                .len = frame.len - 2,
+                .tls_name = job.tls_name,
+                .tls_name_len = 0,
+            } },
+        }));
+        try pollReceiver(state, wait_ms, false);
+        try testing.expect(state.wake.slot == null);
+        try drainUpstreamCompletions(state);
+        try testing.expectEqual(1, fixture.replies);
+        try testing.expect(fixture.valid_answer);
+        try testing.expectEqual(2, state.service.physical_upstream_sends);
+
+        // Two sent results race cancellation on opposite sides of the
+        // handoff, after the drain but before rearm. Neither may be delivered.
+        for ([_]u64{ 91, 92 }) |token| {
+            const result = realUpstreamExchange(state, &.{
+                .service = &state.service,
+                .attempt_id = token,
+                .listener_id = 1,
+                .endpoint = job.endpoint,
+                .transport = .tcp,
+                .view_id = 10,
+                .now_ms = fixture.now_ms,
+                .timeout_ms = 20,
+                .tls_server_name = "",
+                .upstream_id = 0x1234,
+                .source_port = 41_001,
+                .query = query,
+                .response_buf = &.{},
+                .response_capacity = 512,
+            });
+            try testing.expect(result == .pending);
+            const buffer = try testing.allocator.dupe(u8, &truncated);
+            errdefer testing.allocator.free(buffer);
+            const canceled = pool.popJob(1).?;
+            defer testing.allocator.destroy(canceled);
+            if (token == 91) realUpstreamCancel(state, job.endpoint, token);
+            try testing.expect(pool.pushCompletion(1, .{
+                .token = token,
+                .sent = true,
+                .result = .{ .response = .{
+                    .meta = .{ .transport = .tcp },
+                    .buffer = buffer,
+                    .offset = 0,
+                    .len = truncated.len,
+                    .tls_name = canceled.tls_name,
+                    .tls_name_len = 0,
+                } },
+            }));
+            if (token == 92) realUpstreamCancel(state, job.endpoint, token);
+        }
+        _ = try prepareReceiver(state);
+        try testing.expectEqual(0, pool.completions_len);
+        try testing.expectEqual(0, state.service.integrity_rejections);
+        try testing.expect(!first_wake.eql(state.wake.slot.?));
+        try pollReceiver(state, wait_ms, false);
+        try testing.expect(state.wake.slot == null);
+        _ = try prepareReceiver(state);
+        const armed = state.wake.slot.?;
+        try pollReceiver(state, 0, false);
+        try testing.expect(armed.eql(state.wake.slot.?));
+        try testing.expectEqual(1, fixture.replies);
+        // Leave the borrowed read active for receiver shutdown to cancel.
+    }
+}
+
+test "broken wake reports failure only after draining the accepted worker result" {
+    const state = try testReceiver(true);
+    defer state.deinit();
+    const pool = try UpstreamPool.allocate(state);
+    state.upstream_pool = pool;
+    pool.wake_fd = -1; // Inject a failed notification without closing a borrowed descriptor.
+    var job = UpstreamJob{
+        .token = 71,
+        .endpoint = .{ .address = .{ .v4 = .{ 192, 168, 1, 1 } }, .port = 53 },
+        .transport = .tcp,
+        .payload_len = 0,
+        .upstream_id = 12,
+        .source_port = 40_001,
+        .started_at_ms = 0,
+        .deadline_ms = 20,
+        .response_cap = 512,
+    };
+    pool.running[0] = &job;
+    try testing.expect(pool.pushCompletion(0, .{
+        .token = job.token,
+        .sent = false,
+        .result = .{ .failure = .io_error },
+    }));
+    try testing.expectError(error.WakeFailed, prepareReceiver(state));
+    try testing.expectEqual(0, pool.completions_len);
+    try testing.expect(pool.running[0] == null);
 }

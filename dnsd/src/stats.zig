@@ -725,21 +725,6 @@ pub const AuxCounters = struct {
 // ---------------------------------------------------------------------------
 // Worker-local fixed-width counters, pending tickets and bounded flush batches.
 
-const LocalSlot = struct {
-    used: bool = false,
-    // Dense first-observed position within the current unflushed batch.
-    order: usize = 0,
-    host: HostKey = .{ .registered = 0 },
-    vlan: VlanId = 0,
-    counter: Counter = .{},
-};
-
-const OverflowSlot = struct {
-    used: bool = false,
-    vlan: VlanId = 0,
-    counter: Counter = .{},
-};
-
 const PendingSlot = struct {
     active: bool = false,
     host: HostKey = .{ .registered = 0 },
@@ -781,12 +766,6 @@ pub const Batch = struct {
         self.entries = &.{};
         self.overflow_entries = &.{};
     }
-};
-
-const LocalTarget = union(enum) {
-    slot: *LocalSlot,
-    overflow: *OverflowSlot,
-    unscoped: *Counter,
 };
 
 fn hashU64(h0: u64, value: u64) u64 {
@@ -857,9 +836,12 @@ pub const Worker = struct {
     epoch: u64,
     worker_id: u16,
 
-    slots: []LocalSlot,
-    slot_count: usize = 0,
-    overflow_slots: []OverflowSlot,
+    // The hash table stores one-based indices into a dense batch. Its entries
+    // stay in first-observed order, including when central tables fill up.
+    indices: []usize,
+    entries: []BatchEntry,
+    entry_count: usize = 0,
+    overflow_entries: []OverflowEntry,
     overflow_count: usize = 0,
     unscoped_overflow: Counter = .{},
 
@@ -871,13 +853,13 @@ pub const Worker = struct {
         try config.validate();
         if (@as(usize, worker_id) >= config.max_workers) return error.InvalidWorkerId;
 
-        const slots = try allocator.alloc(LocalSlot, config.worker_max_entries);
-        errdefer allocator.free(slots);
-        for (slots) |*slot| slot.* = .{};
-
-        const overflow_slots = try allocator.alloc(OverflowSlot, config.max_vlans);
-        errdefer allocator.free(overflow_slots);
-        for (overflow_slots) |*slot| slot.* = .{};
+        const indices = try allocator.alloc(usize, config.worker_max_entries);
+        errdefer allocator.free(indices);
+        @memset(indices, 0);
+        const entries = try allocator.alloc(BatchEntry, config.worker_max_entries);
+        errdefer allocator.free(entries);
+        const overflow_entries = try allocator.alloc(OverflowEntry, config.max_vlans);
+        errdefer allocator.free(overflow_entries);
 
         const pending = try allocator.alloc(PendingSlot, config.max_pending);
         errdefer allocator.free(pending);
@@ -888,93 +870,53 @@ pub const Worker = struct {
             .config = config,
             .epoch = epoch,
             .worker_id = worker_id,
-            .slots = slots,
-            .overflow_slots = overflow_slots,
+            .indices = indices,
+            .entries = entries,
+            .overflow_entries = overflow_entries,
             .pending = pending,
         };
     }
 
     pub fn deinit(self: *Worker) void {
-        if (self.slots.len > 0) self.allocator.free(self.slots);
-        if (self.overflow_slots.len > 0) self.allocator.free(self.overflow_slots);
+        self.allocator.free(self.indices);
+        self.allocator.free(self.entries);
+        self.allocator.free(self.overflow_entries);
         if (self.pending.len > 0) self.allocator.free(self.pending);
-        self.slots = &.{};
-        self.overflow_slots = &.{};
+        self.indices = &.{};
+        self.entries = &.{};
+        self.overflow_entries = &.{};
         self.pending = &.{};
-        self.slot_count = 0;
+        self.entry_count = 0;
         self.overflow_count = 0;
     }
 
-    fn findSlot(self: *Worker, host: HostKey, vlan: VlanId) ?*LocalSlot {
-        if (self.slots.len == 0) return null;
-        const len_u64: u64 = @intCast(self.slots.len);
-        var idx: usize = @intCast(hashKey(host, vlan) % len_u64);
-        var probes: usize = 0;
-        while (probes < self.slots.len) : (probes += 1) {
-            const slot = &self.slots[idx];
-            if (!slot.used) return null;
-            if (slot.vlan == vlan and hostKeyEql(slot.host, host)) return slot;
+    fn localCounter(self: *Worker, host: HostKey, vlan: VlanId) *Counter {
+        var idx: usize = @intCast(hashKey(host, vlan) % self.indices.len);
+        for (0..self.indices.len) |_| {
+            const index = self.indices[idx];
+            if (index == 0) {
+                const entry = &self.entries[self.entry_count];
+                entry.* = .{ .host = host, .vlan = vlan, .counter = .{} };
+                self.entry_count += 1;
+                self.indices[idx] = self.entry_count;
+                return &entry.counter;
+            }
+            const entry = &self.entries[index - 1];
+            if (entry.vlan == vlan and hostKeyEql(entry.host, host)) return &entry.counter;
             idx += 1;
-            if (idx == self.slots.len) idx = 0;
-        }
-        return null;
-    }
-
-    fn localTarget(self: *Worker, host: HostKey, vlan: VlanId) LocalTarget {
-        if (self.findSlot(host, vlan)) |slot| return .{ .slot = slot };
-
-        if (self.slot_count < self.slots.len) {
-            const len_u64: u64 = @intCast(self.slots.len);
-            var idx: usize = @intCast(hashKey(host, vlan) % len_u64);
-            var probes: usize = 0;
-            while (probes < self.slots.len) : (probes += 1) {
-                const slot = &self.slots[idx];
-                if (!slot.used) {
-                    slot.* = .{
-                        .used = true,
-                        .order = self.slot_count,
-                        .host = host,
-                        .vlan = vlan,
-                        .counter = .{},
-                    };
-                    self.slot_count += 1;
-                    return .{ .slot = slot };
-                }
-                idx += 1;
-                if (idx == self.slots.len) idx = 0;
-            }
+            if (idx == self.indices.len) idx = 0;
         }
 
-        // Bounded local table is full. Route to explicit per-VLAN overflow,
-        // then to unattributed overflow rather than evicting known hosts.
+        // Never evict a host: overflow by VLAN first, then without attribution.
         self.aux_delta.addWorkerOverflowEvent();
-        for (self.overflow_slots) |*slot| {
-            if (slot.used and slot.vlan == vlan) return .{ .overflow = slot };
+        for (self.overflow_entries[0..self.overflow_count]) |*entry| {
+            if (entry.vlan == vlan) return &entry.counter;
         }
-        for (self.overflow_slots) |*slot| {
-            if (!slot.used) {
-                slot.* = .{ .used = true, .vlan = vlan, .counter = .{} };
-                self.overflow_count += 1;
-                return .{ .overflow = slot };
-            }
-        }
-        return .{ .unscoped = &self.unscoped_overflow };
-    }
-
-    fn addOutcomeLocal(self: *Worker, host: HostKey, vlan: VlanId, outcome: Outcome) void {
-        switch (self.localTarget(host, vlan)) {
-            .slot => |slot| slot.counter.addOutcome(outcome),
-            .overflow => |slot| slot.counter.addOutcome(outcome),
-            .unscoped => |counter| counter.addOutcome(outcome),
-        }
-    }
-
-    fn addSendLocal(self: *Worker, host: HostKey, vlan: VlanId) void {
-        switch (self.localTarget(host, vlan)) {
-            .slot => |slot| slot.counter.addPhysicalSend(),
-            .overflow => |slot| slot.counter.addPhysicalSend(),
-            .unscoped => |counter| counter.addPhysicalSend(),
-        }
+        if (self.overflow_count == self.overflow_entries.len) return &self.unscoped_overflow;
+        const entry = &self.overflow_entries[self.overflow_count];
+        entry.* = .{ .vlan = vlan, .counter = .{} };
+        self.overflow_count += 1;
+        return &entry.counter;
     }
 
     fn pendingFor(self: *Worker, ticket: Ticket) !*PendingSlot {
@@ -1023,7 +965,7 @@ pub const Worker = struct {
 
     pub fn recordUpstreamSend(self: *Worker, ticket: Ticket) !void {
         const slot = try self.pendingFor(ticket);
-        self.addSendLocal(slot.host, slot.vlan);
+        self.localCounter(slot.host, slot.vlan).addPhysicalSend();
     }
 
     /// Complete exactly one admitted question. A duplicate completion is
@@ -1036,7 +978,7 @@ pub const Worker = struct {
             return err;
         };
         const outcome = resolveOutcome(terminal);
-        self.addOutcomeLocal(slot.host, slot.vlan, outcome);
+        self.localCounter(slot.host, slot.vlan).addOutcome(outcome);
         slot.active = false;
         return outcome;
     }
@@ -1062,63 +1004,46 @@ pub const Worker = struct {
         return count;
     }
 
-    /// Flush local deltas into an immutable bounded batch and reset local
-    /// counters. Allocation happens before mutation, so OOM leaves the worker
-    /// intact. Active pending questions remain pending across the flush.
-    pub fn flush(self: *Worker, allocator: std.mem.Allocator) !Batch {
+    fn borrowBatch(self: *const Worker) !Batch {
         if (self.next_batch_sequence == max_u64) return error.SequenceExhausted;
-        const next_sequence = self.next_batch_sequence + 1;
-
-        const entries_len = self.slot_count;
-        const overflow_len = self.overflow_count;
-        const entries: []BatchEntry = if (entries_len == 0)
-            &.{}
-        else
-            try allocator.alloc(BatchEntry, entries_len);
-        errdefer if (entries.len > 0) allocator.free(entries);
-        const overflow_entries: []OverflowEntry = if (overflow_len == 0)
-            &.{}
-        else
-            try allocator.alloc(OverflowEntry, overflow_len);
-        errdefer if (overflow_entries.len > 0) allocator.free(overflow_entries);
-
-        // Preserve first-observed order so bounded central tables retain the
-        // hosts the worker saw first rather than whichever hashes lowest.
-        for (self.slots) |slot| {
-            if (!slot.used) continue;
-            entries[slot.order] = .{
-                .host = slot.host,
-                .vlan = slot.vlan,
-                .counter = slot.counter,
-            };
-        }
-        var overflow_index: usize = 0;
-        for (self.overflow_slots) |slot| {
-            if (!slot.used) continue;
-            overflow_entries[overflow_index] = .{
-                .vlan = slot.vlan,
-                .counter = slot.counter,
-            };
-            overflow_index += 1;
-        }
-
-        const batch = Batch{
+        return .{
             .epoch = self.epoch,
             .worker_id = self.worker_id,
-            .sequence = next_sequence,
-            .entries = entries,
-            .overflow_entries = overflow_entries,
+            .sequence = self.next_batch_sequence + 1,
+            .entries = self.entries[0..self.entry_count],
+            .overflow_entries = self.overflow_entries[0..self.overflow_count],
             .unscoped_overflow = self.unscoped_overflow,
             .aux = self.aux_delta,
         };
+    }
 
-        for (self.slots) |*slot| slot.* = .{};
-        for (self.overflow_slots) |*slot| slot.* = .{};
-        self.slot_count = 0;
+    fn finishFlush(self: *Worker, sequence: u64) void {
+        if (self.entry_count != 0) @memset(self.indices, 0);
+        self.entry_count = 0;
         self.overflow_count = 0;
         self.unscoped_overflow = .{};
         self.aux_delta = .{};
-        self.next_batch_sequence = next_sequence;
+        self.next_batch_sequence = sequence;
+    }
+
+    /// A colocated aggregator consumes the borrowed batch synchronously.
+    /// Keep deltas on rejection; pending questions survive every flush.
+    pub fn flushInto(self: *Worker, aggregator: *Aggregator) !void {
+        const batch = try self.borrowBatch();
+        switch (aggregator.mergeBatch(&batch)) {
+            .applied, .applied_with_gap => self.finishFlush(batch.sequence),
+            else => return error.BatchRejected,
+        }
+    }
+
+    /// An ordered channel needs its own immutable batch. Copy before resetting
+    /// so an allocation failure leaves every worker delta intact.
+    pub fn flush(self: *Worker, allocator: std.mem.Allocator) !Batch {
+        var batch = try self.borrowBatch();
+        batch.entries = try allocator.dupe(BatchEntry, batch.entries);
+        errdefer allocator.free(batch.entries);
+        batch.overflow_entries = try allocator.dupe(OverflowEntry, batch.overflow_entries);
+        self.finishFlush(batch.sequence);
         return batch;
     }
 };

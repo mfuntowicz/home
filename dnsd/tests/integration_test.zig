@@ -1215,6 +1215,253 @@ test "N07 voice crash cannot leave an indefinite bypass" {
     try testing.expectEqual(types.Outcome.blocked, expired.meta.outcome);
 }
 
+test "N08 F24 deferred transport owns response storage for misses and PTR enrichment" {
+    const Probe = struct {
+        fixture: *FixtureTransport,
+        capacity: usize = 0,
+        buffer_len: usize = 0,
+
+        fn configure(config: *server.Config) !void {
+            config.limits.max_upstream_response_bytes = 8192;
+        }
+
+        fn exchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) server.ExchangeResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.capacity = req.response_capacity;
+            self.buffer_len = req.response_buf.len;
+            var request = req.*;
+            var external: [512]u8 = undefined;
+            if (request.response_buf.len == 0) request.response_buf = &external;
+            return FixtureTransport.exchange(self.fixture, &request);
+        }
+    };
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const env = try TestEnv.createWith(counter.allocator(), &.{}, Probe.configure);
+    defer env.destroy();
+    var probe = Probe{ .fixture = &env.transport };
+    const transport = &env.driver.service.options.transport;
+    transport.* = .{ .ptr = &probe, .exchange_fn = Probe.exchange };
+    const capacity = env.config.limits.max_upstream_response_bytes;
+
+    env.transport.hold_next = true;
+    const start = counter.allocated_bytes;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, "www.example.com."));
+    const caller_bytes = counter.allocated_bytes - start;
+    try testing.expectEqual(capacity, probe.capacity);
+    try testing.expectEqual(capacity, probe.buffer_len);
+    try env.deliverPending();
+    var caller = try env.pop();
+    defer caller.deinit();
+    try flushCache(env, 1);
+
+    transport.response_mode = .external_capacity;
+    env.transport.hold_next = true;
+    const before = counter.allocated_bytes;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, "www.example.com."));
+    const deferred_bytes = counter.allocated_bytes - before;
+    try testing.expect(deferred_bytes < capacity);
+    try testing.expectEqual(caller_bytes, deferred_bytes + capacity);
+    try testing.expectEqual(capacity, probe.capacity);
+    try testing.expectEqual(@as(usize, 0), probe.buffer_len);
+    try env.deliverPending();
+    var deferred = try env.pop();
+    defer deferred.deinit();
+    try testing.expectEqual(types.Outcome.forwarded, deferred.meta.outcome);
+    try testing.expectEqualSlices(u8, caller.bytes, deferred.bytes);
+
+    // A valid but oversized deferred datagram must fail before its additional
+    // record can be stripped to make a smaller, apparently usable answer.
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_iot, 2, .a, "tv.iot.home.arpa."));
+    const pending = &env.transport.pending;
+    put16(&pending.bytes, 10, 1);
+    try writeRecordHeader(&pending.bytes, pending.len, 0xff00, 1, 60, capacity + 1 - pending.len - 12);
+    @memset(pending.bytes[pending.len + 12 .. capacity + 1], 0);
+    pending.len = capacity + 1;
+    try env.deliverPending();
+    var oversized = try env.pop();
+    defer oversized.deinit();
+    try testing.expectEqual(types.ResponseCode.servfail, try responseRcode(&oversized));
+
+    // The adapter cannot return a synchronous length into storage it owns.
+    try flushCache(env, 2);
+    var invalid = try expectSingle(env, harness.view_home, .a, "www.example.com.", .servfail);
+    defer invalid.deinit();
+    try testing.expectEqual(types.Outcome.failed, invalid.meta.outcome);
+
+    // Earlier client queries would queue their own PTR lookups ahead of this lease.
+    env.config.enrichment_enabled = true;
+    try env.driver.swapConfig(env.config, env.clock.nowBoottime());
+    try env.driver.observeLease(.{
+        .view_id = harness.view_home,
+        .listener_id = 1,
+        .source = ip("192.168.10.77"),
+        .lease_epoch = 1,
+        .valid_until_ms = env.clock.nowBoottime() + 100_000,
+        .observed_at_ms = env.clock.nowBoottime(),
+    });
+    env.transport.hold_next = true;
+    const ptr_start = counter.allocated_bytes;
+    env.driver.tick();
+    try testing.expect(counter.allocated_bytes - ptr_start < capacity);
+    try testing.expectEqual(capacity, probe.capacity);
+    try testing.expectEqual(@as(usize, 0), probe.buffer_len);
+    const packet = env.cluster.r10.packetAt(0) orelse return error.ExpectedPtrQuery;
+    var name: [types.max_wire_name]u8 = undefined;
+    const question = try harness.parseQuery(packet.payload(), &name);
+    try testing.expectEqual(types.QType.ptr, question.qtype);
+    try testing.expectEqualStrings("77.10.168.192.in-addr.arpa.", name[0..question.name_len]);
+    try env.deliverPending();
+    try testing.expectEqual(@as(u64, 1), env.driver.enrichmentCounters().negative);
+}
+
+test "N08 F24 sanitized fresh, coalesced and cached answers match independent client bytes" {
+    const Fixture = struct {
+        // A literal owner forces relocation. Neither the extra address nor the
+        // upstream cookie, flags or OPT size belongs in any client's answer.
+        const answer = "\x01x\x04info\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
+        const extras = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x11\x00\x04\xc0\x00\x02\x77" ++
+            "\x00\x00\x29\x10\x00\x00\x00\x00\x00\x00\x0c\x00\x0a\x00\x08upstream";
+
+        fn respond(ctx: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
+            const count: *const u16 = @ptrCast(@alignCast(ctx.?));
+            const started = try startResponse(req.query, out, .noerror, count.*, 0);
+            put16(out, 2, 0x8460); // QR AA Z AD, no RD/RA
+            put16(out, 10, 2);
+            var pos = started.pos;
+            for (0..count.*) |i| {
+                @memcpy(out[pos..][0..answer.len], answer);
+                pos += answer.len;
+                out[pos - 1] = @intCast(i + 1);
+            }
+            @memcpy(out[pos..][0..extras.len], extras);
+            return pos + extras.len;
+        }
+    };
+    const Probe = struct {
+        sink: server.OutputSink,
+        counter: *testing.FailingAllocator,
+        after_leader: ?usize = null,
+        follower_allocations: ?usize = null,
+
+        fn deliver(ptr: ?*anyopaque, reply: *const server.ClientReply) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (reply.client_id == 2) self.follower_allocations = self.counter.allocations - self.after_leader.?;
+            self.sink.deliver(reply);
+            if (reply.client_id == 1) self.after_leader = self.counter.allocations;
+        }
+    };
+    const clients = [_]struct { name: []const u8, transport: types.Transport, budget: u16 }{
+        .{ .name = "x.info.", .transport = .udp, .budget = 512 },
+        .{ .name = "x.info.", .transport = .udp, .budget = 1232 },
+        .{ .name = "X.Info.", .transport = .udp, .budget = 1232 },
+        .{ .name = "x.info.", .transport = .tcp, .budget = 512 },
+    };
+    const cases = [_]struct { records: u16, edns: bool }{
+        .{ .records = 1, .edns = false },
+        .{ .records = 31, .edns = false }, // Bare answer exceeds 512 bytes.
+        .{ .records = 30, .edns = true }, // Only the client OPT pushes it over.
+    };
+    for (cases) |case| {
+        const edns = case.edns;
+        var counter = testing.FailingAllocator.init(testing.allocator, .{});
+        const env = try TestEnv.create(counter.allocator(), &.{});
+        defer env.destroy();
+        var probe = Probe{ .sink = env.driver.service.options.sink, .counter = &counter };
+        env.driver.service.options.sink = .{ .ptr = &probe, .deliver_fn = Probe.deliver };
+        var count = case.records;
+        env.transport.custom_fn = Fixture.respond;
+        env.transport.custom_ctx = &count;
+        env.transport.hold_next = true;
+        for (0..2) |round| {
+            for (clients, 1..) |client, id| {
+                var query: [64]u8 = undefined;
+                const len = if (edns)
+                    try buildEdnsAQuery(&query, @intCast(id), client.name, "\x00\x0a\x00\x08client01")
+                else
+                    try harness.buildQuery(&query, @intCast(id), .a, client.name);
+                if (edns) {
+                    put16(&query, 2, 0x0130); // RD AD CD
+                    put32(&query, 24 + 5, 0x8000); // DO
+                    query[len - 1] = @intCast(id);
+                }
+                const result = env.driver.submit(.{
+                    .listener_id = 1,
+                    .source = viewSource(harness.view_home),
+                    .source_port = @intCast(53000 + id),
+                    .client_tag = id,
+                    .transport = client.transport,
+                    .udp_budget = client.budget,
+                    .wire = query[0..len],
+                });
+                try testing.expectEqual(if (round == 0) server.SubmitStatus.pending else .replied, result);
+            }
+            if (round == 0) {
+                env.transport.pending.meta.http_age_sec = 5;
+                try env.deliverPending();
+                if (!edns) try testing.expectEqual(@as(usize, 0), probe.follower_allocations.?);
+            }
+            for (clients, 1..) |client, id| {
+                var reply = try env.pop();
+                defer reply.deinit();
+                const tc = count > 1 and client.transport == .udp and client.budget == 512;
+                const prefix_len: usize = if (client.transport == .tcp) 2 else 0;
+                var expected: [600]u8 = undefined;
+                const packet = expected[prefix_len..];
+                var pos = try harness.buildQuery(packet, @intCast(id), .a, client.name);
+                const flags: u16 = if (edns) 0x8590 else 0x8580;
+                put16(packet, 2, if (tc) flags | 0x0200 else flags);
+                if (!tc) {
+                    put16(packet, 6, count);
+                    for (0..count) |i| {
+                        try writeRecordHeader(packet, pos, 1, 1, if (round == 0) 55 else 52, 4);
+                        put32(packet, pos + 12, 0xc0000201 + @as(u32, @intCast(i)));
+                        pos += 16;
+                    }
+                }
+                if (edns) {
+                    put16(packet, 10, 1);
+                    @memcpy(packet[pos..][0..11], "\x00\x00\x29\x00\x00\x00\x00\x80\x00\x00\x00");
+                    put16(packet, pos + 3, client.budget);
+                    pos += 11;
+                }
+                if (prefix_len != 0) put16(&expected, 0, @intCast(pos));
+                try testing.expectEqualSlices(u8, expected[0 .. pos + prefix_len], reply.bytes);
+                try testing.expectEqual(tc, reply.meta.truncated);
+                const outcome: types.Outcome = if (round == 1) .cached else if (id == 1) .forwarded else .coalesced;
+                try testing.expectEqual(outcome, reply.meta.outcome);
+            }
+            try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+            env.clock.elapse(3000);
+        }
+    }
+}
+
+test "N08 F24 aged negative replies cap only the authority TTL and echo the actual question" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    env.transport.custom_fn = customNxdomain;
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, "x.info."));
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 2, .a, "X.Info."));
+    env.transport.pending.meta.http_age_sec = 55;
+    try env.deliverPending();
+    env.clock.elapse(1000);
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 3, .aaaa, "x.info."));
+    for (1..4) |id| {
+        var reply = try env.pop();
+        defer reply.deinit();
+        var query: [64]u8 = undefined;
+        const len = try harness.buildQuery(&query, @intCast(id), if (id == 3) .aaaa else .a, if (id == 2) "X.Info." else "x.info.");
+        var expected: [128]u8 = undefined;
+        const end = try buildNegativeWithSoa(query[0..len], &expected, .nxdomain);
+        put32(&expected, len + 6, if (id == 3) 4 else 5);
+        try testing.expectEqualSlices(u8, expected[0..end], reply.bytes);
+        try testing.expectEqual(types.ResponseCode.nxdomain, reply.meta.explanation.response_code);
+    }
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+}
+
 test "N08 mismatched responses are rejected without cache pollution" {
     const faults = [_]ResponseFault{ .wrong_id, .wrong_question, .wrong_address, .wrong_port, .wrong_family, .malformed };
     for (faults) |fault| {
@@ -1468,6 +1715,67 @@ fn hostCounterForIp(snapshot: *const stats.Snapshot, view: types.ViewId, source:
         }
     }
     return null;
+}
+
+test "S03 F24 consumerless windows flush pending work and signal policy changes without allocating" {
+    const Observer = struct {
+        calls: usize = 0,
+        last: stats.SnapshotMeta = .{},
+
+        fn notify(ptr: ?*anyopaque, event: server.HookEvent) server.HookError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (event != .stats_published) return;
+            self.calls += 1;
+            self.last = event.stats_published;
+        }
+    };
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const env = try TestEnv.create(counter.allocator(), &.{});
+    defer env.destroy();
+    const service = &env.driver.service;
+    var observer = Observer{};
+    service.options.hooks = .{ .ptr = &observer, .notify_fn = Observer.notify };
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, "www.example.com."));
+    const start = env.clock.nowBoottime();
+    const before = counter.allocations;
+    service.advanceStatsWindowIfDue(start);
+    try testing.expectEqual(before, counter.allocations);
+    try testing.expectEqual(@as(usize, 1), observer.calls);
+    try testing.expectEqual(stats.PublishReason.scheduled, observer.last.reason);
+    try testing.expectEqual(stats.Freshness.fresh, service.healthSnapshot(start).stats_freshness);
+    var held = try service.aggregator.snapshot(testing.allocator, observer.last);
+    defer held.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), held.pending);
+    try testing.expectEqual(@as(u64, 1), held.global.physical_sends);
+    try env.deliverPending();
+    env.clock.elapse(100);
+    const now = env.clock.nowBoottime();
+    service.advanceStatsWindowIfDue(now);
+    try testing.expectEqual(@as(usize, 1), observer.calls);
+    try flushCache(env, 1);
+    const at_policy = counter.allocations;
+    service.advanceStatsWindowIfDue(now);
+    try testing.expectEqual(at_policy, counter.allocations);
+    try testing.expectEqual(@as(usize, 2), observer.calls);
+    try testing.expectEqual(stats.PublishReason.policy_change, observer.last.reason);
+    try testing.expectEqual(start, observer.last.window.start_ms);
+    try testing.expectEqual(now, observer.last.window.end_ms);
+    try testing.expect((try service.publishStatsIfDue(testing.allocator, now)) == null);
+    var closed = try service.aggregator.snapshot(testing.allocator, observer.last);
+    defer closed.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), closed.pending);
+    try testing.expectEqual(@as(u64, 1), closed.global.forwarded);
+    try testing.expect(closed.reconcilesExact());
+    const next = now + env.config.stats_snapshot.interval_ms;
+    var published = (try service.publishStatsIfDue(testing.allocator, next)).?;
+    defer published.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 3), published.meta.sequence);
+    try testing.expectEqualDeep(published.meta, observer.last);
+    try testing.expectEqual(now, published.meta.window.start_ms);
+    try testing.expectEqual(next, published.meta.window.end_ms);
+    closed.meta = published.meta;
+    try testing.expectEqualDeep(closed, published);
 }
 
 test "S01 exact terminal outcome and physical-send reconciliation" {

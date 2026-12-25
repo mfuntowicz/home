@@ -13,6 +13,7 @@ const usage_text =
     "Host-native deterministic dnsd benchmark driver. It exercises the pure\n" ++
     "wire, routing, cache, coalescer, policy and blocklist modules in-process\n" ++
     "with synthetic fixture data. It opens no sockets and contacts no network.\n" ++
+    "Negative-cut cases compare exact misses at 16, 256 and 16384 entries.\n" ++
     "On a host without a verified Ventuno device-tree model, measurements are\n" ++
     "emitted but the G6 report status is BLOCKED, never a hardware PASS.\n" ++
     "\n" ++
@@ -64,7 +65,28 @@ const Options = struct {
     timestamp_utc: ?[]const u8 = null,
 };
 
-const CaseKind = enum {
+const CutLoad = enum { zero, one_live, one_expired, many };
+const cut_loads = [_]CutLoad{ .zero, .one_live, .one_expired, .many };
+const cut_capacities = [_]usize{ 16, 256, 16_384 };
+const cut_case_count = cut_loads.len * cut_capacities.len;
+
+const CutCase = struct {
+    capacity: usize,
+    load: CutLoad,
+    id: []const u8,
+    workload: []const u8,
+};
+
+fn cutCase(comptime capacity: usize, comptime load: CutLoad) CutCase {
+    return .{
+        .capacity = capacity,
+        .load = load,
+        .id = std.fmt.comptimePrint("G6.negative_cut.{s}.{d}", .{ @tagName(load), capacity }),
+        .workload = std.fmt.comptimePrint("negative-cut-{s}-{d}", .{ @tagName(load), capacity }),
+    };
+}
+
+const CaseKind = union(enum) {
     warm_cache,
     cold_cache,
     mixed,
@@ -73,6 +95,7 @@ const CaseKind = enum {
     local_router,
     ipv6,
     swap_under_load,
+    negative_cut: CutCase,
 
     fn id(self: CaseKind) []const u8 {
         return switch (self) {
@@ -84,6 +107,7 @@ const CaseKind = enum {
             .local_router => "G6.local_router",
             .ipv6 => "G6.ipv6",
             .swap_under_load => "G6.swap_under_load",
+            .negative_cut => |spec| spec.id,
         };
     }
 
@@ -97,6 +121,7 @@ const CaseKind = enum {
             .local_router => "local-router",
             .ipv6 => "ipv6",
             .swap_under_load => "swap-under-load",
+            .negative_cut => |spec| spec.workload,
         };
     }
 };
@@ -110,6 +135,81 @@ const case_kinds = [_]CaseKind{
     .local_router,
     .ipv6,
     .swap_under_load,
+} ++ blk: {
+    @setEvalBranchQuota(100_000);
+    var matrix: [cut_case_count]CaseKind = undefined;
+    for (cut_capacities, 0..) |capacity, i| {
+        for (cut_loads, 0..) |load, j| {
+            matrix[i * cut_loads.len + j] = .{ .negative_cut = cutCase(capacity, load) };
+        }
+    }
+    break :blk matrix;
+};
+
+// No failures injected: use the allocator's successful-call and byte counters
+// above the arena, not the number of pages acquired by its backing allocator.
+const AllocationCounter = std.testing.FailingAllocator;
+
+const Work = struct {
+    allocations: usize = 0,
+    allocated_bytes: usize = 0,
+    payload_copies: usize = 0,
+    payload_copy_bytes: usize = 0,
+    cut_probes: u64 = 0,
+    cuts_reclaimed: usize = 0,
+
+    fn ownedPayload(self: *Work, len: usize) void {
+        if (len == 0) return;
+        self.payload_copies += 1;
+        self.payload_copy_bytes += len;
+    }
+
+    fn add(self: *Work, other: Work) void {
+        self.allocations += other.allocations;
+        self.allocated_bytes += other.allocated_bytes;
+        self.payload_copies += other.payload_copies;
+        self.payload_copy_bytes += other.payload_copy_bytes;
+        self.cut_probes += other.cut_probes;
+        self.cuts_reclaimed += other.cuts_reclaimed;
+    }
+};
+
+const CacheSize = struct {
+    capacity: usize,
+    entries: usize,
+    cuts: usize,
+
+    fn read(store: *const cache.Cache) CacheSize {
+        return .{ .capacity = store.config.max_entries, .entries = store.entryCount(), .cuts = store.negativeCutCount() };
+    }
+};
+
+const Observation = struct {
+    work: Work,
+    before: ?CacheSize = null,
+    after: ?CacheSize = null,
+
+    fn begin(counter: *const AllocationCounter, store: ?*const cache.Cache) Observation {
+        return .{
+            .work = .{
+                .allocations = counter.allocations,
+                .allocated_bytes = counter.allocated_bytes,
+                .cut_probes = if (store) |s| s.cutProbeCount() else 0,
+            },
+            .before = if (store) |s| CacheSize.read(s) else null,
+        };
+    }
+
+    fn finish(self: *Observation, counter: *const AllocationCounter, store: ?*const cache.Cache) Observation {
+        self.work.allocations = counter.allocations - self.work.allocations;
+        self.work.allocated_bytes = counter.allocated_bytes - self.work.allocated_bytes;
+        if (store) |s| {
+            self.after = CacheSize.read(s);
+            self.work.cut_probes = s.cutProbeCount() - self.work.cut_probes;
+            self.work.cuts_reclaimed = self.before.?.cuts -| self.after.?.cuts;
+        }
+        return self.*;
+    }
 };
 
 const Outcome = struct {
@@ -131,6 +231,8 @@ const Sample = struct {
     dropped: bool,
     correct: bool,
     detail: []const u8,
+    cut_load: ?CutLoad,
+    observation: ?Observation,
 };
 
 const CaseStats = struct {
@@ -148,6 +250,12 @@ const CaseStats = struct {
     rep_sequence: usize = 0,
     rep_previous_completion_ns: u64 = 0,
     rep_index: u16 = 0,
+    cut_fixture: ?*CutFixture = null,
+    measured_operations: usize = 0,
+    total_work: Work = .{},
+    max_cut_probes: u64 = 0,
+    first_size: ?CacheSize = null,
+    last_size: ?CacheSize = null,
 
     fn beginRep(self: *CaseStats, repetition: u16) void {
         self.rep_index = repetition;
@@ -161,6 +269,7 @@ const CaseStats = struct {
         samples: *std.ArrayList(Sample),
         latency_ns: u64,
         outcome: Outcome,
+        observation: ?Observation,
     ) !void {
         const period_ns: u64 = if (self.offered_qps == 0) 1 else @max(1, 1_000_000_000 / self.offered_qps);
         const seq_u64: u64 = @intCast(self.rep_sequence);
@@ -179,6 +288,13 @@ const CaseStats = struct {
         if ((completion_ns -| arrival_ns) > self.timeout_budget_ns) self.deadlines_missed += 1;
         if (dropped) self.drops += 1;
         if (!correct) self.correctness_failures += 1;
+        if (observation) |observed| {
+            if (self.measured_operations == 0) self.first_size = observed.before;
+            self.last_size = observed.after;
+            self.measured_operations += 1;
+            self.total_work.add(observed.work);
+            self.max_cut_probes = @max(self.max_cut_probes, observed.work.cut_probes);
+        }
         try self.latencies_ns.append(allocator, latency_ns);
         try samples.append(allocator, .{
             .case_id = self.kind.id(),
@@ -193,6 +309,8 @@ const CaseStats = struct {
             .dropped = dropped,
             .correct = correct,
             .detail = outcome.detail,
+            .cut_load = if (self.kind == .negative_cut) self.kind.negative_cut.load else null,
+            .observation = observation,
         });
 
         self.rep_previous_completion_ns = completion_ns;
@@ -404,40 +522,44 @@ fn warmKey(name_text: []const u8) !cache.Key {
     };
 }
 
-fn prewarmCache(allocator: std.mem.Allocator, cache_ptr: *cache.Cache, key: *const cache.Key, now_ms: u64) !void {
+fn prewarmCache(cache_ptr: *cache.Cache, key: *const cache.Key, now_ms: u64) !void {
     const result = try cache_ptr.put(key, .{ .payload = "benchmark-answer", .ttl_values_sec = &.{60} }, now_ms);
     if (result != .inserted and result != .replaced) return error.InvalidBenchFixture;
-    _ = allocator;
 }
 
-fn doWarmLookup(cache_ptr: *cache.Cache, key: *const cache.Key, now_ms: u64) Outcome {
+fn doWarmLookup(cache_ptr: *cache.Cache, key: *const cache.Key, now_ms: u64, work: *Work) Outcome {
     var hit = cache_ptr.lookup(key, now_ms) catch
         return .{ .ok = false, .correct = false, .detail = "cache lookup error" };
     if (hit) |*cached| {
         defer cached.deinit();
+        work.ownedPayload(cached.reply.payloadSlice().len);
         const valid = cached.kind == .positive and
-            cached.reply.payloadSlice().len == "benchmark-answer".len;
+            std.mem.eql(u8, cached.reply.payloadSlice(), "benchmark-answer");
         if (!valid) return .{ .ok = true, .correct = false, .detail = "unexpected cached answer" };
         return .{ .ok = true, .correct = true, .detail = "warm-hit" };
     }
     return .{ .ok = true, .correct = false, .detail = "warm miss" };
 }
 
-fn doColdLookup(cache_ptr: *cache.Cache, key: *const cache.Key, now_ms: u64) Outcome {
+fn doColdLookup(cache_ptr: *cache.Cache, key: *const cache.Key, now_ms: u64, work: *Work) Outcome {
     cache_ptr.clear();
     const result = cache_ptr.put(key, .{ .payload = "benchmark-answer", .ttl_values_sec = &.{60} }, now_ms) catch
         return .{ .ok = false, .correct = false, .detail = "cache put error" };
     if (result != .inserted) return .{ .ok = true, .correct = false, .detail = "cold put skipped" };
+    // This fixture stores exactly one payload and no aliases or TTL offsets.
+    work.ownedPayload(cache_ptr.usedBytes());
     var hit = cache_ptr.lookup(key, now_ms) catch
         return .{ .ok = false, .correct = false, .detail = "cache lookup error" };
     if (hit) |*cached| {
         defer cached.deinit();
-        return .{ .ok = true, .correct = cached.kind == .positive, .detail = "cold-hit" };
+        work.ownedPayload(cached.reply.payloadSlice().len);
+        const valid = cached.kind == .positive and std.mem.eql(u8, cached.reply.payloadSlice(), "benchmark-answer");
+        return .{ .ok = true, .correct = valid, .detail = "cold-hit" };
     }
     return .{ .ok = true, .correct = false, .detail = "cold miss" };
 }
 
-fn doCoalesced(allocator: std.mem.Allocator, key: *const cache.Key, now_ms: u64, client_id: u16) !Outcome {
+fn doCoalesced(allocator: std.mem.Allocator, key: *const cache.Key, now_ms: u64, client_id: u16, work: *Work) !Outcome {
     var coalescer = try cache.Coalescer.init(allocator, .{ .max_pending = 1, .max_waiters_per_lookup = 2 });
     defer coalescer.deinit();
 
@@ -473,15 +595,147 @@ fn doCoalesced(allocator: std.mem.Allocator, key: *const cache.Key, now_ms: u64,
         now_ms,
     ) catch return .{ .ok = true, .correct = false, .detail = "coalesce completion failed" };
     defer report.deinit();
+    if (report.reply) |*reply| work.ownedPayload(reply.payloadSlice().len);
 
     const valid = report.failure == null and
         report.reply != null and
+        std.mem.eql(u8, report.reply.?.payloadSlice(), "coalesced-answer") and
         report.deliveries.len == 2 and
         report.deliveries[0].client.id == client_id and
         report.deliveries[1].client.id == client_id +% 1 and
         report.deliveries[1].client.transport == .tcp;
     if (!valid) return .{ .ok = true, .correct = false, .detail = "coalesced waiter mismatch" };
     return .{ .ok = true, .correct = true, .detail = "coalesced" };
+}
+
+const Cut = struct { name: []const u8, ttl_sec: u32 };
+const live_cuts = [_]Cut{
+    .{ .name = "cut.example.", .ttl_sec = 60 },
+    .{ .name = "deep.cut.example.", .ttl_sec = 30 },
+};
+const expired_cuts = [_]Cut{.{ .name = "cut.example.", .ttl_sec = 1 }};
+
+fn matchingCuts(load: CutLoad) []const Cut {
+    return switch (load) {
+        .zero => &.{},
+        .one_live => live_cuts[0..1],
+        .one_expired => &expired_cuts,
+        .many => &live_cuts,
+    };
+}
+
+fn cutKey(name: []const u8) !cache.Key {
+    var key = try warmKey(name);
+    key.route_namespace = 1;
+    return key;
+}
+
+fn putCut(store: *cache.Cache, cut: Cut, now_ms: u64) !void {
+    const key = try cutKey(cut.name);
+    const result = try store.put(&key, .{
+        .payload = cut.name,
+        .rcode = cache.rcode_nxdomain,
+        .soa = .{ .ttl_sec = cut.ttl_sec, .minimum_sec = cut.ttl_sec },
+    }, now_ms);
+    if (result != .inserted) return error.InvalidBenchFixture;
+}
+
+// Populate once, outside the timed repetitions. All loads have the same
+// occupancy and unrelated names. Only the kind of stored answer changes.
+const CutFixture = struct {
+    counter: AllocationCounter,
+    store: cache.Cache,
+
+    fn init(self: *CutFixture, allocator: std.mem.Allocator, spec: CutCase) !void {
+        self.counter = AllocationCounter.init(allocator, .{});
+        self.store = try cache.Cache.init(self.counter.allocator(), .{ .max_entries = spec.capacity });
+        errdefer self.store.deinit();
+        const cuts = matchingCuts(spec.load);
+        for (cuts) |cut| try putCut(&self.store, cut, 0);
+        for (cuts.len..spec.capacity) |i| {
+            var buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "p{d}.filler.invalid.", .{i});
+            if (spec.load == .many) {
+                try putCut(&self.store, .{ .name = name, .ttl_sec = 60 }, 0);
+            } else {
+                const key = try cutKey(name);
+                const result = try self.store.put(&key, .{ .payload = name, .ttl_values_sec = &.{604_800} }, 0);
+                if (result != .inserted) return error.InvalidBenchFixture;
+            }
+        }
+    }
+};
+
+// The only possible ancestors of .example. queries are the explicit cuts
+// above; unrelated capacity fillers are under .invalid. Scan the fixture,
+// independently of the cache's index, label traversal and expiry checks.
+fn checkCut(load: CutLoad, key: *const cache.Key, hit: ?cache.CachedView) Outcome {
+    const name = key.name.slice();
+    var best: ?Cut = null;
+    for (matchingCuts(load)) |candidate| {
+        if (key.route_namespace != 1 or candidate.ttl_sec <= 1) continue;
+        if (!std.mem.endsWith(u8, name, candidate.name)) continue;
+        if (name.len > candidate.name.len and name[name.len - candidate.name.len - 1] != '.') continue;
+        if (best == null or candidate.name.len > best.?.name.len) best = candidate;
+    }
+    const expected = best orelse return .{
+        .ok = true,
+        .correct = hit == null,
+        .detail = if (hit == null) "cut-miss" else "unexpected cut hit",
+    };
+    const view = hit orelse return .{ .ok = true, .correct = false, .detail = "missing cut hit" };
+    const valid = view.kind == .negative_nxdomain and view.rcode == cache.rcode_nxdomain and
+        !view.exact_question and view.ttl_offsets.len == 0 and view.cname_chain.len == 0 and
+        view.initial_ttl_sec == expected.ttl_sec and view.remaining_ttl_sec == expected.ttl_sec - 1 and
+        view.elapsed_sec == 1 and std.mem.eql(u8, view.matched_name.slice(), expected.name) and
+        std.mem.eql(u8, view.payload, expected.name);
+    return .{ .ok = true, .correct = valid, .detail = if (valid) expected.name else "wrong cut reply" };
+}
+
+fn runCutRep(allocator: std.mem.Allocator, stats: *CaseStats, samples: *std.ArrayList(Sample), queries: usize, seed: u64) !void {
+    const spec = stats.kind.negative_cut;
+    const fixture = stats.cut_fixture.?;
+    const store = &fixture.store;
+    const counter = &fixture.counter;
+    // Every capacity/load pair sees the same sequence of unique exact misses:
+    // overlapping cuts, unrelated, parent only, other route and label boundary.
+    const suffixes = [_][]const u8{ "deep.cut.example.", "missing.example.", "cut.example.", "deep.cut.example.", "notcut.example." };
+    var state = seed ^ (@as(u64, stats.rep_index) << 32) ^ 0x637574;
+    for (0..queries) |i| {
+        const branch = i % suffixes.len;
+        var buf: [64]u8 = undefined;
+        var key = try cutKey(try std.fmt.bufPrint(&buf, "q{x}.{s}", .{ nextRandom(&state), suffixes[branch] }));
+        key.qtype = 28;
+        if (branch == 3) key.route_namespace = 0x0202;
+
+        // Expiry can reclaim the only indexed cut. Re-arm it before the next
+        // observation and advance virtual time by its TTL, never time the put.
+        const epoch_ms: u64 = if (spec.load == .one_expired) @as(u64, @intCast(stats.attempted)) * 1000 else 0;
+        if (spec.load == .one_expired and store.negativeCutCount() == 0) {
+            try putCut(store, expired_cuts[0], epoch_ms);
+        }
+        var observation = Observation.begin(counter, store);
+        const t0 = monotonicNs();
+        const result = store.lookupView(&key, epoch_ms + 1000);
+        const t1 = monotonicNs();
+        const observed = observation.finish(counter, store);
+        var outcome = if (result) |hit| checkCut(spec.load, &key, hit) else |_| Outcome{
+            .ok = false,
+            .correct = false,
+            .detail = "cut lookup error",
+        };
+        const expected_count: usize = switch (spec.load) {
+            .zero => 0,
+            .one_live, .one_expired => 1,
+            .many => spec.capacity,
+        };
+        if (observed.before.?.entries != spec.capacity or observed.before.?.cuts != expected_count) {
+            outcome.correct = false;
+            outcome.detail = "wrong cut population";
+        }
+        const timed = timedOutcome(t0, t1, outcome);
+        try stats.record(allocator, samples, timed.latency_ns, timed.outcome, observed);
+    }
 }
 
 fn monotonicNs() u64 {
@@ -507,46 +761,50 @@ fn runCaseRep(
     seed: u64,
 ) !void {
     stats.beginRep(repetition);
+    var counter = AllocationCounter.init(allocator, .{});
     switch (stats.kind) {
+        .negative_cut => try runCutRep(allocator, stats, samples, queries, seed),
         .warm_cache => {
-            var cache_ptr = try cache.Cache.init(allocator, .{});
+            var cache_ptr = try cache.Cache.init(counter.allocator(), .{});
             defer cache_ptr.deinit();
             var keys = [_]cache.Key{
                 try warmKey("www.example.com."),
                 try warmKey("cdn.example.net."),
             };
-            try prewarmCache(allocator, &cache_ptr, &keys[0], 1000);
-            try prewarmCache(allocator, &cache_ptr, &keys[1], 1000);
+            try prewarmCache(&cache_ptr, &keys[0], 1000);
+            try prewarmCache(&cache_ptr, &keys[1], 1000);
             var i: usize = 0;
             while (i < queries) : (i += 1) {
                 const key = &keys[i % keys.len];
                 const now_ms: u64 = 1001 + @as(u64, @intCast(i));
+                var observation = Observation.begin(&counter, &cache_ptr);
                 const t0 = monotonicNs();
-                const outcome = doWarmLookup(&cache_ptr, key, now_ms);
+                const outcome = doWarmLookup(&cache_ptr, key, now_ms, &observation.work);
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, observation.finish(&counter, &cache_ptr));
             }
         },
         .cold_cache => {
-            var cache_ptr = try cache.Cache.init(allocator, .{});
+            var cache_ptr = try cache.Cache.init(counter.allocator(), .{});
             defer cache_ptr.deinit();
             const key = try warmKey("cold.example.com.");
             var i: usize = 0;
             while (i < queries) : (i += 1) {
                 const now_ms: u64 = 1001 + @as(u64, @intCast(i));
+                var observation = Observation.begin(&counter, &cache_ptr);
                 const t0 = monotonicNs();
-                const outcome = doColdLookup(&cache_ptr, &key, now_ms);
+                const outcome = doColdLookup(&cache_ptr, &key, now_ms, &observation.work);
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, observation.finish(&counter, &cache_ptr));
             }
         },
         .mixed => {
-            var cache_ptr = try cache.Cache.init(allocator, .{});
+            var cache_ptr = try cache.Cache.init(counter.allocator(), .{});
             defer cache_ptr.deinit();
             const warm_key = try warmKey("www.example.com.");
-            try prewarmCache(allocator, &cache_ptr, &warm_key, 1000);
+            try prewarmCache(&cache_ptr, &warm_key, 1000);
             const ingress_home = try ingressV4("192.168.10.50");
             const ingress_guest = try ingressV4("192.168.30.50");
             const allowed_ctx = policy.QueryContext{ .vlan_id = 10, .access = .allowed };
@@ -555,10 +813,11 @@ fn runCaseRep(
             while (i < queries) : (i += 1) {
                 const branch = nextRandom(&state) % 100;
                 const now_ms: u64 = 1001 + @as(u64, @intCast(i));
+                var observation = Observation.begin(&counter, &cache_ptr);
                 const t0 = monotonicNs();
                 var outcome: Outcome = undefined;
                 if (branch < 55) {
-                    outcome = doWarmLookup(&cache_ptr, &warm_key, now_ms);
+                    outcome = doWarmLookup(&cache_ptr, &warm_key, now_ms, &observation.work);
                 } else if (branch < 70) {
                     outcome = evaluatePolicyExpected(&ctx.policy_engine, "ads.example.com.", allowed_ctx, now_ms, .block);
                 } else if (branch < 82) {
@@ -566,11 +825,12 @@ fn runCaseRep(
                 } else if (branch < 92) {
                     outcome = expectDecision(&ctx.route_primary, ingress_guest, "tv.iot.home.arpa.", .a, "none", .refused);
                 } else {
-                    outcome = doColdLookup(&cache_ptr, &warm_key, now_ms);
+                    outcome = doColdLookup(&cache_ptr, &warm_key, now_ms, &observation.work);
                 }
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                const measured = if (branch < 55 or branch >= 92) observation.finish(&counter, &cache_ptr) else null;
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, measured);
             }
         },
         .coalesced => {
@@ -579,12 +839,13 @@ fn runCaseRep(
             while (i < queries) : (i += 1) {
                 const now_ms: u64 = 1001 + @as(u64, @intCast(i));
                 const client_id: u16 = @truncate((@as(usize, repetition) * 1000 + i) & 0xfffe);
+                var observation = Observation.begin(&counter, null);
                 const t0 = monotonicNs();
-                const outcome = doCoalesced(allocator, &key, now_ms, client_id) catch
+                const outcome = doCoalesced(counter.allocator(), &key, now_ms, client_id, &observation.work) catch
                     Outcome{ .ok = false, .correct = false, .detail = "coalescer allocation error" };
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, observation.finish(&counter, null));
             }
         },
         .denied => {
@@ -602,7 +863,7 @@ fn runCaseRep(
                 };
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, null);
             }
         },
         .local_router => {
@@ -616,7 +877,7 @@ fn runCaseRep(
                     expectDecision(&ctx.route_primary, ingress_home, "42.20.168.192.in-addr.arpa.", .ptr, "R20", .noerror);
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, null);
             }
         },
         .ipv6 => {
@@ -634,7 +895,7 @@ fn runCaseRep(
                 };
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, null);
             }
         },
         .swap_under_load => {
@@ -660,7 +921,7 @@ fn runCaseRep(
                 }
                 const t1 = monotonicNs();
                 const timed = timedOutcome(t0, t1, outcome);
-                try stats.record(allocator, samples, timed.latency_ns, timed.outcome);
+                try stats.record(allocator, samples, timed.latency_ns, timed.outcome, null);
             }
         },
     }
@@ -829,7 +1090,7 @@ fn computeSourceDigest(io: std.Io, allocator: std.mem.Allocator, configured_root
 }
 
 fn datasetDigest(allocator: std.mem.Allocator, fixture_digest: []const u8, config_digest: []const u8, seed: u64, queries: usize, repetitions: usize, offered_qps: u64) ![]const u8 {
-    const text = try std.fmt.allocPrint(allocator, "dnsd-bench-dataset-v1\nfixture={s}\nconfig={s}\nseed={d}\nqueries={d}\nrepetitions={d}\noffered_qps={d}\n", .{
+    const text = try std.fmt.allocPrint(allocator, "dnsd-bench-dataset-v2\nfixture={s}\nconfig={s}\nseed={d}\nqueries={d}\nrepetitions={d}\noffered_qps={d}\n", .{
         fixture_digest, config_digest, seed, queries, repetitions, offered_qps,
     });
     return digestBytes(allocator, text);
@@ -923,6 +1184,43 @@ fn writeNumber(writer: anytype, value: f64) !void {
     } else {
         try writer.writeAll("0");
     }
+}
+
+fn emitCounters(writer: anytype, work: Work, before: ?CacheSize, after: ?CacheSize) !void {
+    try writer.print("\"allocations\": {d}, \"allocated_bytes\": {d}, \"payload_copies\": {d}, \"payload_copy_bytes\": {d}", .{
+        work.allocations, work.allocated_bytes, work.payload_copies, work.payload_copy_bytes,
+    });
+    if (before) |size| {
+        try writer.print(", \"cache_capacity\": {d}, \"entry_count\": {d}, \"cut_count\": {d}, \"entry_count_after\": {d}, \"cut_count_after\": {d}, \"cut_probes\": {d}, \"cuts_reclaimed\": {d}", .{
+            size.capacity, size.entries, size.cuts, after.?.entries, after.?.cuts, work.cut_probes, work.cuts_reclaimed,
+        });
+    }
+}
+
+fn emitSample(writer: anytype, sample: *const Sample) !void {
+    try writer.writeAll("{\"case\": ");
+    try writeJsonString(writer, sample.case_id);
+    try writer.writeAll(", \"workload\": ");
+    try writeJsonString(writer, sample.workload);
+    try writer.print(", \"repetition\": {d}, \"sequence\": {d}, \"latency_ns\": {d}, \"arrival_ns\": {d}, \"start_ns\": {d}, \"completion_ns\": {d}, \"timeout\": {s}, \"dropped\": {s}, \"correct\": {s}, \"detail\": ", .{
+        sample.repetition,
+        sample.sequence,
+        sample.latency_ns,
+        sample.arrival_ns,
+        sample.start_ns,
+        sample.completion_ns,
+        if (sample.timeout) "true" else "false",
+        if (sample.dropped) "true" else "false",
+        if (sample.correct) "true" else "false",
+    });
+    try writeJsonString(writer, sample.detail);
+    if (sample.cut_load) |load| try writer.print(", \"cut_load\": \"{s}\"", .{@tagName(load)});
+    if (sample.observation) |observed| {
+        try writer.writeAll(", \"counters\": {");
+        try emitCounters(writer, observed.work, observed.before, observed.after);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("}");
 }
 
 const ReportMeta = struct {
@@ -1089,6 +1387,11 @@ fn emitJsonReport(
     try writeJsonString(writer, meta.fixture_source);
     try writer.writeAll(", \"dataset_digest\": ");
     try writeJsonString(writer, meta.dataset_digest);
+    try writer.print(", \"queries_per_repetition\": {d}", .{options.queries});
+    try writer.writeAll(", \"connection_attempts\": null, \"counter_scope\": ");
+    try writeJsonString(writer, "No transport: connection attempts not measured. Counters cover cache and coalescer operations only; setup, reporting and mixed non-cache branches excluded. Allocations are successful allocator calls above the arena, not heap events. Copies count nonempty owned reply payloads on store, clone and completion, not all memory traffic. Cache counts are resident entries and indexed cuts before/after each lookup (first/last for case totals), including unreclaimed expiry. Probes count suffix buckets plus candidates.");
+    try writer.writeAll(", \"negative_cut_method\": ");
+    try writeJsonString(writer, "Full caches, identical seeded exact misses, one-second fake age for live answers. Timed lookupView only; expired cut re-armed outside timing when reclaimed. Check longest live same-route label ancestor, payload, RCODE and TTL outside timing.");
     try writer.print(", \"wire_correctness\": {s}, \"open_loop_source\": \"deterministic virtual arrival deadlines at offered_qps\", \"cases\": [", .{if (meta.wire_ok) "true" else "false"});
     for (stats, 0..) |case_stats, case_index| {
         if (case_index != 0) try writer.writeAll(", ");
@@ -1118,6 +1421,15 @@ fn emitJsonReport(
         else
             @as(f64, @floatFromInt(case_stats.completed)) * 1_000_000_000.0 / @as(f64, @floatFromInt(case_stats.virtual_elapsed_ns));
         try writeNumber(writer, case_throughput);
+        if (case_stats.kind == .negative_cut) {
+            try writer.print(", \"cut_load\": \"{s}\"", .{@tagName(case_stats.kind.negative_cut.load)});
+        }
+        if (case_stats.measured_operations != 0) {
+            try writer.print(", \"counters\": {{\"measured_operations\": {d}, ", .{case_stats.measured_operations});
+            try emitCounters(writer, case_stats.total_work, case_stats.first_size, case_stats.last_size);
+            if (case_stats.first_size != null) try writer.print(", \"max_cut_probes\": {d}", .{case_stats.max_cut_probes});
+            try writer.writeAll("}");
+        }
         try writer.writeAll("}");
     }
     try writer.writeAll("], \"targets\": [");
@@ -1138,7 +1450,7 @@ fn emitJsonReport(
     try writer.writeAll("}, {\"metric\": \"throughput_qps\", \"proposed_target\": \"> 20000\", \"measured\": ");
     try writeNumber(writer, throughput_qps);
     try writer.print(", \"met\": {s}, \"scope\": \"in-process open-loop model\"", .{if (throughput_qps > 20_000.0) "true" else "false"});
-    try writer.writeAll("}, {\"metric\": \"heap_allocs_per_query\", \"proposed_target\": \"0\", \"measured\": null, \"met\": false, \"scope\": \"NOT MEASURED in this driver\"}, {\"metric\": \"start_ms\", \"proposed_target\": \"< 250\", \"measured\": null, \"met\": false, \"scope\": \"NOT MEASURED in this driver\"}, {\"metric\": \"soak_hours\", \"proposed_target\": \">= 72\", \"measured\": null, \"met\": false, \"scope\": \"NOT MEASURED; live soak required for G7\"}], \"limitations\": [\"Host-native in-process measurements only; no live network traffic or target hardware verification.\", \"No soak, live VLAN canary, rollback or router changes are performed by this tool.\"]},\n");
+    try writer.writeAll("}, {\"metric\": \"heap_allocs_per_query\", \"proposed_target\": \"0\", \"measured\": null, \"met\": false, \"scope\": \"NOT MEASURED end-to-end; allocator calls above the arena are not heap events\"}, {\"metric\": \"start_ms\", \"proposed_target\": \"< 250\", \"measured\": null, \"met\": false, \"scope\": \"NOT MEASURED in this driver\"}, {\"metric\": \"soak_hours\", \"proposed_target\": \">= 72\", \"measured\": null, \"met\": false, \"scope\": \"NOT MEASURED; live soak required for G7\"}], \"limitations\": [\"Host-native in-process measurements only; no live network traffic or target hardware verification.\", \"No soak, live VLAN canary, rollback or router changes are performed by this tool.\"]},\n");
 
     try writer.writeAll("  \"cases\": [],\n  \"negative_controls\": [],\n  \"skips\": [],\n  \"failures\": [");
     var first_failure = true;
@@ -1164,25 +1476,9 @@ fn emitJsonReport(
         try writer.writeAll(", \"missing_evidence\": [\"target board hardware verification\", \"live UDP/TCP/TLS boundary\", \"target soak\"]}]");
     }
     try writer.writeAll(",\n  \"raw_samples\": [");
-    for (samples, 0..) |sample, sample_index| {
+    for (samples, 0..) |*sample, sample_index| {
         if (sample_index != 0) try writer.writeAll(", ");
-        try writer.writeAll("{\"case\": ");
-        try writeJsonString(writer, sample.case_id);
-        try writer.print(", \"workload\": ", .{});
-        try writeJsonString(writer, sample.workload);
-        try writer.print(", \"repetition\": {d}, \"sequence\": {d}, \"latency_ns\": {d}, \"arrival_ns\": {d}, \"start_ns\": {d}, \"completion_ns\": {d}, \"timeout\": {s}, \"dropped\": {s}, \"correct\": {s}, \"detail\": ", .{
-            sample.repetition,
-            sample.sequence,
-            sample.latency_ns,
-            sample.arrival_ns,
-            sample.start_ns,
-            sample.completion_ns,
-            if (sample.timeout) "true" else "false",
-            if (sample.dropped) "true" else "false",
-            if (sample.correct) "true" else "false",
-        });
-        try writeJsonString(writer, sample.detail);
-        try writer.writeAll("}");
+        try emitSample(writer, sample);
     }
     try writer.writeAll("]\n}\n");
 }
@@ -1191,24 +1487,9 @@ fn emitJsonLinesSamples(allocator: std.mem.Allocator, samples: []const Sample) !
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
     const writer = &out.writer;
-    for (samples) |sample| {
-        try writer.writeAll("{\"case\": ");
-        try writeJsonString(writer, sample.case_id);
-        try writer.writeAll(", \"workload\": ");
-        try writeJsonString(writer, sample.workload);
-        try writer.print(", \"repetition\": {d}, \"sequence\": {d}, \"latency_ns\": {d}, \"arrival_ns\": {d}, \"start_ns\": {d}, \"completion_ns\": {d}, \"timeout\": {s}, \"dropped\": {s}, \"correct\": {s}, \"detail\": ", .{
-            sample.repetition,
-            sample.sequence,
-            sample.latency_ns,
-            sample.arrival_ns,
-            sample.start_ns,
-            sample.completion_ns,
-            if (sample.timeout) "true" else "false",
-            if (sample.dropped) "true" else "false",
-            if (sample.correct) "true" else "false",
-        });
-        try writeJsonString(writer, sample.detail);
-        try writer.writeAll("}\n");
+    for (samples) |*sample| {
+        try emitSample(writer, sample);
+        try writer.writeByte('\n');
     }
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
@@ -1284,7 +1565,20 @@ fn emitHumanSummary(
             asMs(percentileNs(case_sorted, 95)),
             asMs(percentileNs(case_sorted, 99)),
         });
+        if (case_stats.measured_operations != 0) {
+            const work = case_stats.total_work;
+            try writer.print("    measured_operations={d} allocations={d} allocated_bytes={d} payload_copies={d} payload_copy_bytes={d}", .{
+                case_stats.measured_operations, work.allocations, work.allocated_bytes, work.payload_copies, work.payload_copy_bytes,
+            });
+            if (case_stats.first_size) |size| {
+                try writer.print(" capacity={d} entries={d} cuts={d} cut_probes={d} max_cut_probes={d} cuts_reclaimed={d}", .{
+                    size.capacity, size.entries, size.cuts, work.cut_probes, case_stats.max_cut_probes, work.cuts_reclaimed,
+                });
+            }
+            try writer.writeByte('\n');
+        }
     }
+    try writer.writeAll("counters: cache/coalescer operations only, allocator calls above the arena and owned payload copies; no connection attempts measured.\n");
     try writer.writeAll("unverified: host-native in-process boundary, target-board thermals/governor, live UDP/TCP/TLS, soak, live VLAN canary, rollback.\n");
 }
 
@@ -1487,14 +1781,27 @@ fn run(init: std.process.Init) !u8 {
     var ctx = try Context.init(allocator);
     defer ctx.deinit();
 
-    var samples: std.ArrayList(Sample) = .empty;
+    const per_case = options.queries * options.repetitions;
+    var samples = try std.ArrayList(Sample).initCapacity(allocator, per_case * case_kinds.len);
+    var cut_fixtures: [cut_case_count]CutFixture = undefined;
+    var initialized: usize = 0;
+    defer {
+        for (cut_fixtures[0..initialized]) |*fixture| fixture.store.deinit();
+    }
     var stats: [case_kinds.len]CaseStats = undefined;
     for (case_kinds, 0..) |kind, index| {
         stats[index] = .{
             .kind = kind,
             .offered_qps = options.offered_qps,
             .timeout_budget_ns = options.timeout_budget_ns,
+            .latencies_ns = try std.ArrayList(u64).initCapacity(allocator, per_case),
         };
+        if (kind == .negative_cut) {
+            const fixture = &cut_fixtures[initialized];
+            try fixture.init(allocator, kind.negative_cut);
+            stats[index].cut_fixture = fixture;
+            initialized += 1;
+        }
     }
     defer {
         for (&stats) |*case_stats| case_stats.latencies_ns.deinit(allocator);
@@ -1620,4 +1927,77 @@ pub fn main(init: std.process.Init) !void {
         break :blk @as(u8, 1);
     };
     if (code != 0) std.process.exit(code);
+}
+
+test "F24 measures the requested cut population on every lookup, including after expiry" {
+    const allocator = std.testing.allocator;
+    inline for (cut_loads) |load| {
+        const spec = comptime cutCase(16, load);
+        var fixture: CutFixture = undefined;
+        try fixture.init(allocator, spec);
+        defer fixture.store.deinit();
+        var samples: std.ArrayList(Sample) = .empty;
+        defer samples.deinit(allocator);
+        var stats = CaseStats{
+            .kind = .{ .negative_cut = spec },
+            .cut_fixture = &fixture,
+            .offered_qps = 1,
+            .timeout_budget_ns = std.math.maxInt(u64),
+        };
+        defer stats.latencies_ns.deinit(allocator);
+        for (0..2) |rep| {
+            stats.beginRep(@intCast(rep));
+            try runCutRep(allocator, &stats, &samples, 5, 42);
+            stats.finishRep();
+        }
+        try std.testing.expect(!stats.failed());
+        try std.testing.expectEqual(@as(usize, 10), samples.items.len);
+        var probes: u64 = 0;
+        for (samples.items) |sample| {
+            const observation = sample.observation.?;
+            try std.testing.expectEqual(@as(usize, 16), observation.before.?.entries);
+            const cuts: usize = switch (load) {
+                .zero => 0,
+                .one_live, .one_expired => 1,
+                .many => 16,
+            };
+            try std.testing.expectEqual(cuts, observation.before.?.cuts);
+            try std.testing.expectEqual(@as(usize, 0), observation.work.allocations);
+            probes += observation.work.cut_probes;
+            const expected = switch (sample.sequence) {
+                0 => switch (load) {
+                    .many => "deep.cut.example.",
+                    .one_live => "cut.example.",
+                    else => "cut-miss",
+                },
+                2 => if (load == .many or load == .one_live) "cut.example." else "cut-miss",
+                else => "cut-miss",
+            };
+            try std.testing.expectEqualStrings(expected, sample.detail);
+            if (load == .one_expired and sample.sequence == 0) {
+                try std.testing.expectEqual(@as(usize, 0), observation.after.?.cuts);
+            }
+        }
+        try std.testing.expectEqual(load != .zero, probes > 0);
+        try std.testing.expectEqual(probes, stats.total_work.cut_probes);
+    }
+}
+
+test "cache counters distinguish cold storage and owned replay from warm replay alone" {
+    var counter = AllocationCounter.init(std.testing.allocator, .{});
+    var store = try cache.Cache.init(counter.allocator(), .{ .max_entries = 16 });
+    defer store.deinit();
+    const key = try warmKey("cold.example.");
+    var cold = Observation.begin(&counter, &store);
+    try std.testing.expect(doColdLookup(&store, &key, 1000, &cold.work).correct);
+    const inserted = cold.finish(&counter, &store);
+    var warm = Observation.begin(&counter, &store);
+    try std.testing.expect(doWarmLookup(&store, &key, 1001, &warm.work).correct);
+    const replayed = warm.finish(&counter, &store);
+    try std.testing.expectEqual(@as(usize, 2), inserted.work.payload_copies);
+    try std.testing.expectEqual(@as(usize, 1), replayed.work.payload_copies);
+    try std.testing.expectEqual(@as(usize, "benchmark-answer".len), replayed.work.payload_copy_bytes);
+    try std.testing.expectEqual(2 * replayed.work.payload_copy_bytes, inserted.work.payload_copy_bytes);
+    try std.testing.expect(inserted.work.allocations > replayed.work.allocations);
+    try std.testing.expectEqual(replayed.work.payload_copy_bytes, replayed.work.allocated_bytes);
 }

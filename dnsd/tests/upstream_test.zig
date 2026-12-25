@@ -125,6 +125,7 @@ const Step = struct {
     http_age_sec: u32 = 0,
     soa_ttl: u32 = 300,
     soa_minimum: u32 = 5,
+    setup_ms: ?u64 = null,
     advance_ms: u64 = 0,
 };
 
@@ -251,11 +252,19 @@ const ScriptedTransport = struct {
         info.truncated_by_buffer = false;
         info.http_age_sec = step.http_age_sec;
 
+        if (step.fault == .unsupported_transport) return error.UnsupportedTransport;
+        if (step.fault == .tls_handshake_failed) return error.TlsHandshakeFailed;
         if (request.transport.isEncrypted()) {
             const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
             try self.tls_peer.verify(identity);
         }
 
+        // A transport with only the caller's millisecond clock can report
+        // just the setup boundary. Resolver measures the remaining exchange.
+        if (step.setup_ms) |setup_ms| {
+            self.clock.advance(setup_ms);
+            info.telemetry.setup_ns = setup_ms * std.time.ns_per_ms;
+        }
         info.submission = .submitted;
         switch (step.fault) {
             .timeout => {
@@ -274,8 +283,6 @@ const ScriptedTransport = struct {
             .cancel_and_success => if (self.cancel_flag) |flag| {
                 flag.store(true, .release);
             },
-            .tls_handshake_failed => return error.TlsHandshakeFailed,
-            .unsupported_transport => return error.UnsupportedTransport,
             .response_too_large => return error.ResponseTooLarge,
             .cancel_and_timeout => {
                 if (self.cancel_flag) |flag| flag.store(true, .release);
@@ -588,17 +595,80 @@ test "N08 wrong transaction question peer family and stale replies are rejected"
     }
 }
 
+test "N08 audit-F24 setup and DNS timings exclude retry backoff and reset on pre-send cancellation" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.backoff_base_ms = 31;
+    rig.scripted.addStep(.{ .fault = .timeout, .setup_ms = 3, .advance_ms = 7 });
+    rig.scripted.addStep(.{ .setup_ms = 5, .advance_ms = 11 });
+    const primary = encryptedServer(.tls);
+    var request = basicRequest(10, &primary, "x.");
+    var history: upstream.AttemptHistory = .{};
+    request.attempt_history = &history;
+    const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
+    try testing.expectEqual(@as(u64, 57), response.elapsed_ms);
+    const attempts = history.items();
+    try testing.expectEqual(@as(usize, 2), attempts.len);
+    try testing.expectEqual(@as(?u64, 3 * std.time.ns_per_ms), attempts[0].telemetry.setup_ns);
+    try testing.expectEqual(@as(?u64, 7 * std.time.ns_per_ms), attempts[0].telemetry.dns_exchange_ns);
+    try testing.expectEqual(@as(?u64, 5 * std.time.ns_per_ms), response.telemetry.setup_ns);
+    try testing.expectEqual(@as(?u64, 11 * std.time.ns_per_ms), response.telemetry.dns_exchange_ns);
+    try testing.expectEqualDeep(attempts[1].telemetry, response.telemetry);
+
+    var cancelled = upstream.CancelFlag.init(true);
+    request.cancel = &cancelled;
+    try expectReject(error.Cancelled, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(usize, 0), history.items().len);
+    try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
+}
+
+test "N08 audit-F24 attempt history retains the entire bounded failure path across failover" {
+    var rig = TestRig{};
+    rig.init(1000);
+    rig.resolver.limits.max_attempts_per_server = upstream.max_attempts_per_server_cap;
+    rig.resolver.limits.max_total_attempts = upstream.max_total_attempts_cap;
+    rig.resolver.limits.backoff_base_ms = 0;
+    const primary = encryptedServer(.doh);
+    var backup = encryptedServer(.tls);
+    backup.endpoint.id = 5;
+    backup.authorized_failover = true;
+    var request = basicRequest(10, &primary, "x.");
+    request.failover = &.{&backup};
+    var history: upstream.AttemptHistory = .{};
+    request.attempt_history = &history;
+    for (0..upstream.max_total_attempts_cap) |_| {
+        rig.scripted.addStep(.{ .fault = .timeout, .setup_ms = 1, .advance_ms = 2 });
+    }
+    try expectReject(error.UpstreamTimeout, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(usize, upstream.max_total_attempts_cap), history.items().len);
+    for (history.items(), 0..) |sample, index| {
+        const transport: types.Transport = if (index < upstream.max_attempts_per_server_cap) .doh else .tls;
+        try testing.expectEqual(transport, sample.transport);
+        try testing.expectEqual(@as(?u64, 2 * std.time.ns_per_ms), sample.telemetry.dns_exchange_ns);
+    }
+}
+
 test "N08 truncated UDP response retries over TCP on same route with wire framing" {
     var rig = TestRig{};
     rig.init(1000);
-    rig.scripted.addStep(.{ .fault = .udp_truncated });
-    rig.scripted.addStep(.{});
+    rig.scripted.addStep(.{ .fault = .udp_truncated, .setup_ms = 0, .advance_ms = 2 });
+    rig.scripted.addStep(.{ .setup_ms = 4, .advance_ms = 9 });
     var primary = routerServer(1, 10, 10);
     var request = basicRequest(10, &primary, "tv.home.home.arpa.");
+    var history: upstream.AttemptHistory = .{};
+    request.attempt_history = &history;
 
     const response = try rig.resolver.exchange(testing.allocator, &request, rig.out[0..]);
     try testing.expect(response.transport == .tcp);
     try testing.expectEqual(@as(u8, 2), response.attempts);
+    const attempts = history.items();
+    try testing.expectEqual(@as(usize, 2), attempts.len);
+    try testing.expectEqual(types.Transport.udp, attempts[0].transport);
+    try testing.expectEqual(@as(?u64, 2 * std.time.ns_per_ms), attempts[0].telemetry.dns_exchange_ns);
+    try testing.expectEqual(types.Transport.tcp, attempts[1].transport);
+    try testing.expectEqual(@as(?u64, 4 * std.time.ns_per_ms), attempts[1].telemetry.setup_ns);
+    try testing.expectEqual(@as(?u64, 9 * std.time.ns_per_ms), attempts[1].telemetry.dns_exchange_ns);
+    try testing.expectEqualDeep(attempts[1].telemetry, response.telemetry);
     try testing.expectEqual(@as(usize, 2), rig.scripted.recorded_count);
     try testing.expectEqual(@as(usize, 2), rig.random.txid_calls);
     try testing.expectEqual(@as(usize, 2), rig.random.source_port_calls);
@@ -1280,9 +1350,12 @@ test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute t
     var rig = TestRig{};
     rig.init(1000);
     const primary = encryptedServer(.doq);
-    const request = basicRequest(10, &primary, "www.example.com.");
+    var request = basicRequest(10, &primary, "www.example.com.");
+    var history: upstream.AttemptHistory = .{};
+    request.attempt_history = &history;
     rig.scripted.addStep(.{ .fault = .unsupported_transport });
     try expectReject(error.UnsupportedTransport, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+    try testing.expectEqual(@as(usize, 0), history.items().len);
     try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
     try testing.expectEqual(upstream.FailureClass.configuration, upstream.classifyFailure(error.UnsupportedTransport));
     try testing.expectEqual(types.ResponseCode.servfail, upstream.serverResultForFailure(error.UnsupportedTransport));
@@ -1293,7 +1366,11 @@ test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute t
     var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
     defer system.deinit();
     const sent = &rig.scripted.recorded[0];
-    var info: upstream.ResponseInfo = .{};
+    var info: upstream.ResponseInfo = .{ .telemetry = .{
+        .fresh_connection_attempts = 1,
+        .setup_ns = 10,
+        .dns_exchange_ns = 20,
+    } };
     try testing.expectError(error.UnsupportedTransport, system.exchange(&.{
         .endpoint = primary.endpoint,
         .transport = .doq,
@@ -1305,6 +1382,7 @@ test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute t
         .timeout_ms = sent.timeout_ms,
     }, &rig.out, &info));
     try testing.expectEqual(upstream.Submission.unsent, info.submission);
+    try testing.expectEqualDeep(upstream.AttemptTelemetry{}, info.telemetry);
     try testing.expect(system.ioProbe() == null);
 }
 
@@ -1564,6 +1642,14 @@ test "N08 audit-F13 failed secure entropy never substitutes a predictable ID or 
     }
 }
 
+fn expectSystemTelemetry(telemetry: upstream.AttemptTelemetry, connections: u8) !void {
+    try testing.expectEqual(connections, telemetry.fresh_connection_attempts);
+    // Nanosecond boot samples span a socket setup and a loopback round trip.
+    // Do not impose a latency target or a minimum number of milliseconds.
+    try testing.expect((telemetry.setup_ns orelse return error.MissingSetupTiming) > 0);
+    try testing.expect((telemetry.dns_exchange_ns orelse return error.MissingDnsTiming) > 0);
+}
+
 test "N08 audit-F13 raw UDP discards unrelated datagrams before retiring the matching transaction" {
     const query = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01X\x00\x00\x01\x00\x01";
     const reply = "\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01";
@@ -1612,6 +1698,7 @@ test "N08 audit-F13 raw UDP discards unrelated datagrams before retiring the mat
     try testing.expect(info.from.eql(address));
     try testing.expectEqual(server.port, info.port);
     try testing.expectEqual(upstream.Submission.submitted, info.submission);
+    try expectSystemTelemetry(info.telemetry, 0);
     try testing.expect(server.observed_port != 0);
     try testing.expectEqual(server.observed_port, info.source_port);
     try testing.expect(!waitRaw(server.socket.handle, std.os.linux.POLL.IN, 0));
@@ -1668,6 +1755,7 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
     try testing.expect(info.from.eql(address));
     try testing.expectEqual(server.port, info.port);
     try testing.expectEqual(upstream.Submission.submitted, info.submission);
+    try expectSystemTelemetry(info.telemetry, 1);
     try testing.expect(!info.truncated_by_buffer);
     const probe = system.ioProbe() orelse return error.MissingIoProbe;
     switch (probe.backend) {
@@ -1715,6 +1803,7 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
         .cancel = null,
     }, &out, &info));
     try testing.expectEqual(upstream.Submission.submitted, info.submission);
+    try expectSystemTelemetry(info.telemetry, 1);
     const probe = system.ioProbe() orelse return error.MissingIoProbe;
     switch (probe.backend) {
         .linux_io_uring, .fallback => {},
@@ -1750,17 +1839,26 @@ test "N08 audit-F16 physical stream budget" {
         resolver.limits.max_total_attempts = case.total;
         resolver.limits.backoff_base_ms = 0;
         const primary = makeServer(1, 10, .lan_router, .tcp, v4(127, 0, 0, 1), server.port);
-        const request = basicRequest(10, &primary, "x.");
+        var request = basicRequest(10, &primary, "x.");
+        var history: upstream.AttemptHistory = .{};
+        request.attempt_history = &history;
         var out: [256]u8 = undefined;
         const result = resolver.exchange(testing.allocator, &request, &out);
         try server.join();
         try testing.expectEqual(server.attempts, server.observed);
+        try testing.expectEqual(server.observed, history.items().len);
+        for (history.items()) |attempt| {
+            try testing.expectEqual(types.Transport.tcp, attempt.transport);
+            try testing.expectEqual(upstream.Submission.submitted, attempt.submission);
+            try expectSystemTelemetry(attempt.telemetry, 1);
+        }
         try testing.expect(!waitRaw(server.listener.socket.handle, std.os.linux.POLL.IN, 0));
         if (server.attempts == server.disconnects) {
             try testing.expectError(error.ConnectionReset, result);
         } else {
             const response = try result;
             try testing.expectEqual(@as(u8, 2), response.attempts);
+            try testing.expectEqualDeep(history.items()[1].telemetry, response.telemetry);
             try testing.expectEqualSlices(u8, server.reply, response.wire);
         }
     }
@@ -1788,11 +1886,15 @@ test "F01 audit-F15 blocked stream cancellation interrupts the socket without cl
         var request = basicRequest(10, &primary, "x.");
         request.cancel = if (cancel) &flag else null;
         request.interrupt = if (cancel) &interrupt else null;
+        var history: upstream.AttemptHistory = .{};
+        request.attempt_history = &history;
         var out: [128]u8 = undefined;
         const result = resolver.exchange(testing.allocator, &request, &out);
         try server.join();
         interrupt.cancel(testing.io, &flag);
         try testing.expectEqual(@as(usize, 1), server.observed);
+        try testing.expectEqual(@as(usize, 1), history.items().len);
+        try expectSystemTelemetry(history.items()[0].telemetry, 1);
         if (cancel) {
             try testing.expectError(error.Cancelled, result);
         } else {
@@ -1813,10 +1915,14 @@ test "N08 audit-F16 one caller budget covers TC and ambiguous writes never repla
     for ([_]types.Transport{ .tls, .doh }) |transport| {
         rig.init(1000);
         const encrypted = encryptedServer(transport);
-        const req = basicRequest(10, &encrypted, "x.");
+        var req = basicRequest(10, &encrypted, "x.");
+        var history: upstream.AttemptHistory = .{};
+        req.attempt_history = &history;
         rig.scripted.addStep(.{ .fault = .ambiguous_write });
         try expectReject(error.AmbiguousWrite, rig.resolver.exchange(testing.allocator, &req, &rig.out));
         try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+        try testing.expectEqual(@as(usize, 1), history.items().len);
+        try testing.expectEqual(upstream.Submission.ambiguous, history.items()[0].submission);
         rig.scripted.addStep(.{ .fault = .connection_reset });
         rig.scripted.addStep(.{});
         const answer = try rig.resolver.exchange(testing.allocator, &req, &rig.out);
@@ -1841,6 +1947,7 @@ const TlsPeer = struct {
     flag: upstream.CancelFlag = .init(false),
     interrupt: upstream.StreamInterrupt = .{},
     active_socket: ?*httpx.tcp.Connection = null,
+    accepted: u8 = 0,
     observed: usize = 0,
     failure: ?anyerror = null,
 
@@ -1863,6 +1970,7 @@ const TlsPeer = struct {
     fn accept(self: *TlsPeer, negotiate_only: bool) !void {
         if (!waitRaw(self.listener.socket.handle, std.os.linux.POLL.IN, 4_000)) return error.TestTimeout;
         const stream = try self.listener.accept(self.io);
+        self.accepted += 1;
         if (self.mode == .cancel_handshake) {
             defer stream.close(self.io);
             // Withhold ServerHello. Unlike the framed TCP loop, the native
@@ -2046,6 +2154,12 @@ test "N08 audit-F16 local CA DoT H2 and authenticated H1 send once and preserve 
             try testing.expect(!waitRaw(listener.socket.handle, std.os.linux.POLL.IN, 0));
             const sent = mode != .wrong_name and mode != .untrusted and mode != .cancel_handshake;
             try testing.expectEqual(@as(usize, @intFromBool(sent)), peer.observed);
+            try testing.expectEqual(if (kind == .h1) @as(u8, 2) else 1, peer.accepted);
+            if (sent) {
+                try expectSystemTelemetry(info.telemetry, peer.accepted);
+            } else {
+                try testing.expectEqualDeep(upstream.AttemptTelemetry{}, info.telemetry);
+            }
             // A cancellation can race httpx's post-write check. Even if
             // that completion is lost, the observed POST must not be unsent.
             if (kind == .h2 and mode == .cancel) {
@@ -2536,12 +2650,14 @@ test "F01 audit-F14 F15 elapsed boot deadlines and cancellation beat a ready ans
         };
         var info = upstream.ResponseInfo{};
         try testing.expectError(error.Timeout, system.exchange(&req, &rig.out, &info));
+        try testing.expectEqualDeep(upstream.AttemptTelemetry{}, info.telemetry);
         req.deadline_ms = now + 5_000;
         req.timeout_ms = 1;
         try testing.expectError(error.Timeout, system.exchange(&req, &rig.out, &info));
         req.cancel = &flag;
         try testing.expectError(error.Cancelled, system.exchange(&req, &rig.out, &info));
         try testing.expectEqual(upstream.Submission.unsent, info.submission);
+        try testing.expectEqualDeep(upstream.AttemptTelemetry{}, info.telemetry);
     }
     try testing.expect(system.ioProbe() == null);
 }

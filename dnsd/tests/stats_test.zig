@@ -394,6 +394,66 @@ test "S01 F20 rejected admissions count once across a flush and physical retries
     try testing.expect(closed.reconcilesExact());
 }
 
+test "S01 F24 synchronous flush matches ordered owned batches across overflow and pending completion" {
+    const alloc = testing.allocator;
+    var counter = testing.FailingAllocator.init(alloc, .{});
+    var config = testConfig();
+    config.worker_max_entries = 2;
+    config.max_known_hosts = 1;
+    config.max_vlans = 1;
+    var direct = try stats.Worker.init(counter.allocator(), config, 7, 0);
+    defer direct.deinit();
+    var aggregate = try stats.Aggregator.init(counter.allocator(), config, 7);
+    defer aggregate.deinit();
+    var queued = try stats.Worker.init(alloc, config, 7, 0);
+    defer queued.deinit();
+    var reference = try stats.Aggregator.init(alloc, config, 7);
+    defer reference.deinit();
+    const workers = [_]*stats.Worker{ &direct, &queued };
+    var tickets: [2]stats.Ticket = undefined;
+    for (workers, &tickets) |worker, *ticket| {
+        ticket.* = try worker.admit(registered(8), 10, 0);
+        try worker.recordUpstreamSend(ticket.*);
+        _ = try question(worker, registered(7), 10, 1, 0, .{ .lookup = .cached });
+        _ = try question(worker, registered(6), 10, 2, 0, .{ .lookup = .local });
+        _ = try question(worker, registered(5), 20, 3, 0, .{ .lookup = .failed });
+        worker.recordDropped();
+    }
+    // A failed attempt to own the overflow array must leave every delta live.
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, direct.flush(failing.allocator()));
+    const allocations = counter.allocations;
+    for (1..4) |seq| {
+        if (seq == 2) {
+            for (workers, tickets) |worker, ticket| {
+                try worker.recordUpstreamSend(ticket);
+                _ = try worker.complete(ticket, .{ .lookup = .forwarded });
+            }
+        }
+        if (seq == 1) {
+            var stale = try stats.Aggregator.init(alloc, config, 8);
+            defer stale.deinit();
+            try testing.expectError(error.BatchRejected, direct.flushInto(&stale));
+        }
+        try direct.flushInto(&aggregate);
+        try testing.expectEqual(allocations, counter.allocations);
+        try testing.expectEqual(stats.MergeStatus.applied, try flushMerge(&queued, &reference, alloc));
+        var actual = try aggregate.snapshot(alloc, makeMeta(7, seq));
+        defer actual.deinit(alloc);
+        var expected = try reference.snapshot(alloc, makeMeta(7, seq));
+        defer expected.deinit(alloc);
+        try testing.expectEqualDeep(expected, actual);
+        try testing.expectEqual(@as(u64, if (seq == 1) 1 else 0), actual.pending);
+        try testing.expectEqual(@as(u64, 1), actual.aux.dropped);
+        try testing.expectEqual(@as(u64, 2), actual.aux.worker_overflow_events);
+        try testing.expectEqual(@as(u64, 3), actual.overflow.host_overflow.queries);
+        try testing.expectEqual(@as(u64, 1), actual.overflow.vlan_overflow.queries);
+        try testing.expect(actual.findHost(registered(7)) == null);
+        const retained = actual.findHost(registered(8)) orelse return error.MissingHost;
+        try testing.expectEqual(@as(u64, if (seq == 1) 1 else 2), retained.counter.physical_sends);
+    }
+}
+
 test "S01 restart epochs duplicate batches and sequence gaps" {
     const alloc = testing.allocator;
     const config = testConfig();

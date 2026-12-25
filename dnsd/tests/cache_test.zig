@@ -1375,37 +1375,230 @@ test "C01 audit-F24 suffix probes agree with longest live route cut across capac
         defer cache.deinit();
         const miss = try makeKey("unrelated.invalid.", 28);
         try expectMiss(&cache, &miss, 0);
+        try testing.expectEqual(@as(usize, 0), cache.negativeCutCount());
         try testing.expectEqual(@as(u64, 0), cache.cutProbeCount());
         const first = try makeKey("cut.example.", 1);
         _ = try putNegative(&cache, &first, "cut", 3, 1, 1, 0);
+        try testing.expectEqual(@as(usize, 1), cache.negativeCutCount());
         try expectMiss(&cache, &miss, 0);
         try expectMiss(&cache, &miss, 1000);
         try testing.expect(cache.cutProbeCount() <= 6);
         const child = try makeKey("below.cut.example.", 16);
         try expectMiss(&cache, &child, 1000);
         try testing.expectEqual(@as(usize, 0), cache.entryCount());
+        try testing.expectEqual(@as(usize, 0), cache.negativeCutCount());
+
+        // Fill the rest of the table with unrelated owners in the same context.
+        // None can be an ancestor of the oracle questions below.
+        for (0..capacity - cuts.len) |i| {
+            var buf: [32]u8 = undefined;
+            const key = try makeKey(try std.fmt.bufPrint(&buf, "fill-{d}.test.", .{i}), 1);
+            _ = try putNegative(&cache, &key, "", c.rcode_nxdomain, 600, 600, 1000);
+        }
         for (cuts) |cut| {
             var key = try makeKey(cut.name, 1);
             key.route_namespace = cut.route;
             _ = try putNegative(&cache, &key, cut.name, 3, cut.ttl, cut.ttl, 1000);
         }
+        try testing.expectEqual(capacity, cache.negativeCutCount());
         for ([_]u64{ 0, 5, 10, 100, 200 }) |seconds| {
             for ([_][]const u8{ "x.two.one.example.net.", "y.one.example.net.", "badexample.net.", "other.org.", "x.org.", "absent.invalid." }) |name| {
                 const query = try makeKey(name, 28);
-                var best: ?[]const u8 = null;
-                for (cuts) |cut| {
+                var best: ?usize = null;
+                for (cuts, 0..) |cut, i| {
                     if (cut.route != query.route_namespace or seconds >= cut.ttl) continue;
                     if (!std.mem.endsWith(u8, name, cut.name)) continue;
                     if (name.len > cut.name.len and name[name.len - cut.name.len - 1] != '.') continue;
-                    if (best == null or cut.name.len > best.?.len) best = cut.name;
+                    if (best == null or cut.name.len > cuts[best.?].name.len) best = i;
                 }
+                const before = cache.cutProbeCount();
                 const hit = try cache.lookupView(&query, 1000 + seconds * 1000);
-                if (best) |expected| {
-                    try testing.expectEqualStrings(expected, hit.?.payload);
+                // One bucket per label plus collisions in this fixed corpus.
+                var labels: u64 = 0;
+                for (name) |byte| labels += @intFromBool(byte == '.');
+                try testing.expect(cache.cutProbeCount() - before <= 6 * labels);
+                if (best) |i| {
+                    try testing.expectEqualStrings(cuts[i].name, hit.?.payload);
+                    try testing.expectEqualStrings(cuts[i].name, hit.?.matched_name.slice());
+                    try testing.expectEqual(cuts[i].ttl - @as(u32, @intCast(seconds)), hit.?.remaining_ttl_sec);
+                    try testing.expect(!hit.?.exact_question);
                 } else try testing.expect(hit == null);
             }
         }
     }
+}
+
+test "C01 audit-F24 full cache hits replacements and evictions match a linear LRU oracle" {
+    const Resident = struct { qtype: u16, last_use: usize, ttl: u32 = 60 };
+    for ([_]usize{ 16, 256, 16_384 }) |capacity| {
+        var cache = try c.Cache.init(testing.allocator, .{ .max_entries = capacity });
+        defer cache.deinit();
+        const residents = try testing.allocator.alloc(Resident, capacity);
+        defer testing.allocator.free(residents);
+        var key = try makeKey("packed.example.", 1);
+        for (residents, 0..) |*item, i| {
+            key.qtype = @intCast(i + 1);
+            try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &key, "", 60, 0));
+            item.* = .{ .qtype = key.qtype, .last_use = i };
+        }
+        for (0..32) |round| {
+            const touched = &residents[(round * 17) % capacity];
+            key.qtype = touched.qtype;
+            if (round % 2 == 0) {
+                try testing.expectEqual(touched.ttl, (try cache.lookupView(&key, 0)).?.initial_ttl_sec);
+            } else {
+                touched.ttl += 1;
+                try testing.expectEqual(c.PutResult.replaced, try putPositive(&cache, &key, "", touched.ttl, 0));
+            }
+            touched.last_use = capacity + round * 2;
+            var victim = &residents[0];
+            for (residents[1..]) |*item| {
+                if (item.last_use < victim.last_use) victim = item;
+            }
+            const old_type = victim.qtype;
+            key.qtype = @intCast(capacity + round + 1);
+            try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &key, "", 60, 0));
+            victim.* = .{ .qtype = key.qtype, .last_use = touched.last_use + 1 };
+            key.qtype = old_type;
+            try expectMiss(&cache, &key, 0);
+        }
+        try testing.expectEqual(capacity, cache.entryCount());
+        try testing.expectEqual(@as(u64, 0), cache.expiryProbeCount());
+        try testing.expectEqual(@as(u64, 0), cache.cutProbeCount());
+        for (residents) |item| {
+            key.qtype = item.qtype;
+            try testing.expectEqual(item.ttl, (try cache.lookupView(&key, 0)).?.initial_ttl_sec);
+        }
+
+        // A single cut among live exact answers must not turn a miss into a
+        // capacity scan, even at the maximum legal DNS name depth.
+        try testing.expectEqual(c.PutResult.replaced, try putNegative(&cache, &key, "nx", c.rcode_nxdomain, 1, 1, 0));
+        key.qtype = residents[0].qtype;
+        try testing.expectEqual(c.EntryKind.positive, (try cache.lookupView(&key, 0)).?.kind);
+        try testing.expectEqual(@as(u64, 0), cache.cutProbeCount());
+        var deep: [c.max_name_len]u8 = @splat('.');
+        for (0..c.max_labels) |i| deep[2 * i] = 'a';
+        const miss = try makeKey(&deep, 28);
+        try expectMiss(&cache, &miss, 0);
+        try testing.expect(cache.cutProbeCount() >= c.max_labels and cache.cutProbeCount() <= 2 * c.max_labels);
+        const child = try makeKey("below.packed.example.", 28);
+        try testing.expectEqualStrings("nx", (try cache.lookupView(&child, 999)).?.payload);
+        try expectMiss(&cache, &child, 1000);
+        try testing.expectEqual(capacity - 1, cache.entryCount());
+        try testing.expectEqual(@as(usize, 0), cache.negativeCutCount());
+        const before = cache.cutProbeCount();
+        try expectMiss(&cache, &miss, 1000);
+        try testing.expectEqual(before, cache.cutProbeCount());
+    }
+}
+
+test "C01 audit-F24 pressure reuses the lowest hole and reclaims the first expired slot" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 5 });
+    defer cache.deinit();
+    const keep = try makeKey("keep.example.", 1);
+    const low = try makeKey("low.example.", 1);
+    const early = try makeKey("early.example.", 1);
+    const other = try makeKey("other.example.", 1);
+    const high = try makeKey("high.example.", 1);
+    _ = try putPositive(&cache, &keep, "live", 60, 0);
+    _ = try putPositive(&cache, &low, "", 1, 0);
+    _ = try putPositive(&cache, &early, "", 2, 0);
+    _ = try putPositive(&cache, &other, "", 60, 0);
+    _ = try putPositive(&cache, &high, "", 1, 0);
+    try expectMiss(&cache, &low, 1000);
+    try expectMiss(&cache, &high, 1000);
+    _ = try putNegative(&cache, &low, "cut", c.rcode_nxdomain, 2, 2, 1000);
+    _ = try putPositive(&cache, &high, "", 2, 1000);
+    // Both the global LRU and the earliest deadline differ from the first
+    // expired slot. Reclaim exactly that slot, not the whole expired set.
+    const fresh = try makeKey("fresh.example.", 1);
+    _ = try putPositive(&cache, &fresh, "", 60, 3000);
+    try testing.expectEqual(@as(usize, 0), cache.negativeCutCount());
+    try testing.expectEqual(c.PutResult.replaced, try putPositive(&cache, &high, "new", 60, 3000));
+    try testing.expectEqual(@as(usize, 1), cache.purgeExpired(3000));
+    try testing.expectEqualStrings("live", (try cache.lookupView(&keep, 3000)).?.payload);
+    try testing.expectEqualStrings("new", (try cache.lookupView(&high, 3000)).?.payload);
+    try testing.expectEqual(@as(usize, 0), cache.purgeExpired(3000));
+}
+
+test "C01 audit-F24 failure pressure stays separate and normal pressure compares both LRUs" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 4, .max_failure_entries = 2 });
+    defer cache.deinit();
+    const good = try makeKey("good.example.", 1);
+    const other = try makeKey("other.example.", 1);
+    const a = try makeKey("a.example.", 1);
+    const b = try makeKey("b.example.", 1);
+    const d = try makeKey("d.example.", 1);
+    _ = try putPositive(&cache, &good, "warm", 60, 0);
+    _ = try putFailure(&cache, &a, "a", c.rcode_servfail, 2, 0);
+    _ = try putFailure(&cache, &b, "b", c.rcode_servfail, 5, 0);
+    _ = try putPositive(&cache, &other, "live", 60, 0);
+    try testing.expectEqualStrings("a", (try cache.lookupView(&a, 1000)).?.payload);
+    _ = try putFailure(&cache, &d, "d", c.rcode_servfail, 5, 1000);
+    try expectMiss(&cache, &b, 1000);
+    try testing.expectEqualStrings("a", (try cache.lookupView(&a, 1999)).?.payload);
+    _ = try putFailure(&cache, &b, "b", c.rcode_servfail, 5, 2000);
+    try testing.expectEqual(@as(usize, 2), cache.failureCount());
+    try testing.expectEqualStrings("warm", (try cache.lookupView(&good, 2000)).?.payload);
+    try testing.expectEqualStrings("live", (try cache.lookupView(&other, 2000)).?.payload);
+    try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &a, "recovered", 60, 2000));
+    try expectMiss(&cache, &d, 2000);
+    try testing.expectEqualStrings("b", (try cache.lookupView(&b, 2000)).?.payload);
+    try testing.expectEqual(@as(usize, 1), cache.failureCount());
+
+    cache.clear();
+    for ([_]*const c.Key{ &good, &other, &a, &b }, 0..) |key, i| {
+        _ = try putPositive(&cache, key, "warm", if (i < 2) 1 else 60, 3000);
+    }
+    try testing.expectEqual(c.PutResult.skipped_failure_limit, try putFailure(&cache, &d, "", c.rcode_servfail, 1, 3999));
+    try testing.expectEqual(c.PutResult.inserted, try putFailure(&cache, &d, "", c.rcode_servfail, 1, 4000));
+    try testing.expectEqual(@as(usize, 3), cache.entryCount());
+    try testing.expectEqual(@as(usize, 1), cache.failureCount());
+}
+
+test "C01 audit-F24 replacing a middle cut and expiring the head promotes the surviving ancestor" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 4 });
+    defer cache.deinit();
+    const a = try makeKey("cut.example.", 1);
+    const aaaa = try makeKey("cut.example.", 28);
+    const txt = try makeKey("cut.example.", 16);
+    const child = try makeKey("below.cut.example.", 1);
+    const old = try makeKey("old.example.", 1);
+    _ = try putNegative(&cache, &a, "first", c.rcode_nxdomain, 60, 60, 0);
+    _ = try putNegative(&cache, &aaaa, "middle", c.rcode_nxdomain, 60, 60, 0);
+    _ = try putNegative(&cache, &txt, "last", c.rcode_nxdomain, 1, 1, 0);
+    _ = try putPositive(&cache, &old, "", 60, 0);
+    try testing.expectEqual(c.PutResult.replaced, try putPositive(&cache, &aaaa, "exact", 60, 0));
+    try testing.expectEqualStrings("last", (try cache.lookupView(&child, 999)).?.payload);
+    try testing.expectEqualStrings("first", (try cache.lookupView(&child, 1000)).?.payload);
+    try testing.expectEqual(@as(usize, 1), cache.negativeCutCount());
+    // The subtree hit touched A, so the first live victim is now `old`.
+    for ([_][]const u8{ "new.example.", "newer.example." }) |name| {
+        const fresh = try makeKey(name, 1);
+        _ = try putPositive(&cache, &fresh, "", 60, 1000);
+    }
+    try expectMiss(&cache, &old, 1000);
+    try testing.expectEqualStrings("first", (try cache.lookupView(&child, 1000)).?.payload);
+    try testing.expectEqualStrings("exact", (try cache.lookupView(&aaaa, 1000)).?.payload);
+}
+
+test "C01 audit-F24 sequence wrap breaks eviction ties by store sequence then slot" {
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 3 });
+    defer cache.deinit();
+    const keys = [_]c.Key{
+        try makeKey("a.example.", 1), try makeKey("b.example.", 1), try makeKey("c.example.", 1),
+        try makeKey("d.example.", 1), try makeKey("e.example.", 1), try makeKey("f.example.", 1),
+    };
+    for (keys[0..3]) |*key| _ = try putPositive(&cache, key, "old", 60, 0);
+    cache.sequence = c.max_u64;
+    try testing.expectEqualStrings("old", (try cache.lookupView(&keys[2], 0)).?.payload);
+    // A and C now both have use=1. A was stored first. D then occupies
+    // slot zero with use=store=2, tied with B in slot one.
+    for (keys[3..], [_]usize{ 0, 2, 3 }) |*key, victim| {
+        _ = try putPositive(&cache, key, "new", 60, 0);
+        try expectMiss(&cache, &keys[victim], 0);
+    }
+    try testing.expectEqualStrings("old", (try cache.lookupView(&keys[1], 0)).?.payload);
 }
 
 test "C01 audit-F29 only exhausted foreground timeouts suppress exact retries for five seconds" {

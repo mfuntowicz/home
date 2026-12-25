@@ -585,6 +585,13 @@ pub const ExchangeResult = union(enum) {
     failure: TransportFailure,
 };
 
+pub const ResponseMode = enum {
+    /// May return a synchronous response in ExchangeRequest.response_buf.
+    caller_buffer,
+    /// Owns its receive storage. Must return pending or failure.
+    external_capacity,
+};
+
 pub const ExchangeRequest = struct {
     service: *Service,
     attempt_id: u64,
@@ -599,13 +606,27 @@ pub const ExchangeRequest = struct {
     upstream_id: u16,
     source_port: u16,
     query: []const u8,
+    /// Maximum unframed reply size, including for deferred completions.
+    response_capacity: usize,
+    /// Borrowed for exchange() only; empty for external_capacity.
     response_buf: []u8,
+
+    fn synchronousResponse(self: *const ExchangeRequest, len: usize) ?[]const u8 {
+        if (len == 0 or len > self.response_capacity or len > self.response_buf.len) return null;
+        return self.response_buf[0..len];
+    }
 };
 
 pub const UpstreamTransport = struct {
     ptr: ?*anyopaque = null,
+    response_mode: ResponseMode = .caller_buffer,
     exchange_fn: *const fn (?*anyopaque, *const ExchangeRequest) ExchangeResult,
     cancel_fn: ?*const fn (?*anyopaque, endpoint: routes.Endpoint, token: u64) void = null,
+
+    fn responseBuffer(self: UpstreamTransport, allocator: std.mem.Allocator, capacity: usize) ![]u8 {
+        if (self.response_mode == .external_capacity) return &.{};
+        return allocator.alloc(u8, capacity);
+    }
 
     pub fn exchange(self: UpstreamTransport, req: *const ExchangeRequest) ExchangeResult {
         return self.exchange_fn(self.ptr, req);
@@ -1241,6 +1262,17 @@ pub const Service = struct {
     pub fn publishStatsIfDue(self: *Service, allocator: std.mem.Allocator, now_ms: u64) !?stats.Snapshot {
         if (!self.snapshot_tracker.shouldPublish(now_ms)) return null;
         return try serviceStatsSnapshot(self, allocator, now_ms);
+    }
+
+    /// Maintain the same counters, freshness and hook sequence as publication
+    /// when no consumer needs owned, sorted host and VLAN tables.
+    pub fn advanceStatsWindowIfDue(self: *Service, now_ms: u64) void {
+        if (!self.snapshot_tracker.shouldPublish(now_ms)) return;
+        const meta = advanceStatsWindow(self, now_ms) catch {
+            recordHealth(self, .control_failure, now_ms);
+            return;
+        };
+        notifyHook(self, .{ .stats_published = meta });
     }
 
     pub fn healthSnapshot(self: *Service, now_ms: u64) HealthSnapshot {
@@ -1904,7 +1936,7 @@ fn deliverLocalRecord(
     finishAndDeliver(self, stats_ticket, client, &template, null, .{}, .{ .lookup = .local }, explanation);
 }
 
-fn cachedQuestionMatches(payload: []const u8, client: *const ClientQuestion) bool {
+fn sharedQuestionMatches(payload: []const u8, client: *const ClientQuestion) bool {
     const spelling = client.original_name.asSlice();
     if (payload.len < 12 or payload[4] != 0 or payload[5] != 1) return false;
     var pos: usize = 12;
@@ -1928,42 +1960,6 @@ fn cachedQuestionMatches(payload: []const u8, client: *const ClientQuestion) boo
         name_pos += 1;
     }
     return false;
-}
-
-/// Patch a cached wire response directly into caller storage: copy once, patch
-/// ID/flags and age pre-recorded TTL fields. Returns null for cases requiring
-/// full re-encoding (EDNS clients, requester case, truncation, missing offsets
-/// or insufficient output space).
-fn writeFastCachedResponse(
-    out: []u8,
-    client: *const ClientQuestion,
-    cached: *const cache.CachedView,
-) ?usize {
-    const payload = cached.payload;
-    const ttl_offsets = cached.ttl_offsets;
-    if (!cached.exact_question or client.edns_present or !cachedQuestionMatches(payload, client)) return null;
-    const ancount: usize = (@as(usize, payload[6]) << 8) | payload[7];
-    const nscount: usize = (@as(usize, payload[8]) << 8) | payload[9];
-    const arcount: usize = (@as(usize, payload[10]) << 8) | payload[11];
-    if (ttl_offsets.len != ancount + nscount + arcount) return null;
-    const framed = client.client_transport == .tcp;
-    if (!framed and payload.len > client.udp_budget) return null;
-    const prefix: usize = if (framed) wire.tcp_length_prefix_len else 0;
-    if (payload.len > wire.max_message_len or (framed and payload.len > std.math.maxInt(u16))) return null;
-    const total_len = prefix + payload.len;
-    if (out.len < total_len) return null;
-    for (ttl_offsets) |offset| {
-        if (offset < 4 or @as(usize, offset) + 4 > payload.len) return null;
-    }
-    if (framed) {
-        out[0] = @truncate(payload.len >> 8);
-        out[1] = @truncate(payload.len);
-    }
-    @memcpy(out[prefix..total_len], payload);
-
-    const hdr = out[prefix..total_len];
-    patchWireResponse(hdr, client, ttl_offsets, cached.elapsed_sec, if (cached.kind == .positive) null else cached.remaining_ttl_sec);
-    return total_len;
 }
 
 fn patchWireResponse(
@@ -2079,39 +2075,43 @@ fn deliverEncodedReply(
     });
 }
 
-fn deliverCachedView(
+/// Only for owned, re-encoded answers with upstream OPT and additionals
+/// removed. Never patch the transport's original packet through this path.
+fn deliverSharedReply(
     self: *Service,
     stats_ticket: stats.Ticket,
     client: *const ClientQuestion,
-    cached: *const cache.CachedView,
+    payload: []const u8,
+    ttl_offsets: ?[]const u16,
+    render: Render,
     terminal: stats.Terminal,
     explanation: DecisionExplanation,
 ) void {
-    // Common UDP/no-EDNS cache hit: patching into stack storage performs no
-    // heap allocation, parsing or re-serialization.
-    if (cached.exact_question and client.client_transport == .udp and !client.edns_present and
-        cached.payload.len <= client.udp_budget and cached.payload.len <= 4096)
-    {
-        var stack_buf: [4096]u8 = undefined;
-        if (writeFastCachedResponse(&stack_buf, client, cached)) |len| {
-            deliverEncodedReply(self, stats_ticket, client, stack_buf[0..len], terminal, explanation);
-            return;
+    fast: {
+        // Cuts, changed spelling, client OPT and truncation all need the
+        // general renderer. Never change the shared bytes between waiters.
+        const offsets = ttl_offsets orelse break :fast;
+        if (client.edns_present or !sharedQuestionMatches(payload, client)) break :fast;
+        const answers: usize = std.mem.readInt(u16, payload[6..8], .big);
+        const authorities: usize = std.mem.readInt(u16, payload[8..10], .big);
+        if (offsets.len != answers + authorities or std.mem.readInt(u16, payload[10..12], .big) != 0) break :fast;
+        const framed = client.client_transport == .tcp;
+        if (payload.len > wire.max_message_len or (!framed and payload.len > client.udp_budget)) break :fast;
+        for (offsets) |offset| {
+            if (offset < 4 or @as(usize, offset) + 4 > payload.len) break :fast;
         }
+        const prefix: usize = if (framed) wire.tcp_length_prefix_len else 0;
+        const len = prefix + payload.len;
+        var stack: [4096]u8 = undefined;
+        const out = if (len <= stack.len) stack[0..len] else self.allocator.alloc(u8, len) catch break :fast;
+        defer if (len > stack.len) self.allocator.free(out);
+        if (framed) std.mem.writeInt(u16, out[0..2], @intCast(payload.len), .big);
+        @memcpy(out[prefix..], payload);
+        patchWireResponse(out[prefix..], client, offsets, render.elapsed_sec, render.negative_ttl_sec);
+        deliverEncodedReply(self, stats_ticket, client, out, terminal, explanation);
+        return;
     }
-    if (cached.exact_question and client.client_transport == .tcp and !client.edns_present) {
-        const total = wire.tcp_length_prefix_len + cached.payload.len;
-        if (self.allocator.alloc(u8, total)) |heap_buf| {
-            defer self.allocator.free(heap_buf);
-            if (writeFastCachedResponse(heap_buf, client, cached)) |len| {
-                deliverEncodedReply(self, stats_ticket, client, heap_buf[0..len], terminal, explanation);
-                return;
-            }
-        } else |_| {}
-    }
-    finishAndDeliver(self, stats_ticket, client, null, cached.payload, .{
-        .elapsed_sec = cached.elapsed_sec,
-        .negative_ttl_sec = if (cached.kind == .positive) null else cached.remaining_ttl_sec,
-    }, terminal, explanation);
+    finishAndDeliver(self, stats_ticket, client, null, payload, render, terminal, explanation);
 }
 
 fn startPrefetch(
@@ -2534,7 +2534,7 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
         return;
     };
     defer self.allocator.free(query);
-    const response_buf = self.allocator.alloc(u8, config.limits.max_upstream_response_bytes) catch {
+    const response_buf = self.options.transport.responseBuffer(self.allocator, config.limits.max_upstream_response_bytes) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
         return;
     };
@@ -2558,6 +2558,7 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
         .upstream_id = pending.upstream_id,
         .source_port = pending.source_port,
         .query = query,
+        .response_capacity = config.limits.max_upstream_response_bytes,
         .response_buf = response_buf,
     };
     const result = self.options.transport.exchange(&request);
@@ -2577,12 +2578,12 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
         .response => |response| {
             recordPhysicalSend(self, after_pending);
             if (response.meta.ambiguous) return handleTransportFailure(self, lookup_id, .ambiguous_write);
-            if (response.len == 0 or response.len > response_buf.len) {
+            const bytes = request.synchronousResponse(response.len) orelse {
                 recordHealth(self, .integrity_reject, now_ms);
                 handleAttemptFailure(self, lookup_id, .wrong_source, .integrity_reject);
                 return;
-            }
-            handleAttemptResponse(self, lookup_id, response.meta, response_buf[0..response.len]);
+            };
+            handleAttemptResponse(self, lookup_id, response.meta, bytes);
         },
         .pending => |token| {
             after_pending.waiting = true;
@@ -2682,8 +2683,8 @@ fn rememberTimeout(self: *Service, pending: *const PendingLookup, now_ms: u64) v
 }
 
 const CompletionKind = union(enum) {
-    usable,
-    /// Borrows the offset table for synchronous waiter delivery only.
+    /// Both layouts borrow scratch only during synchronous waiter delivery.
+    usable: []const u16,
     original: wire.ResponseOffsets,
     failed_response,
 };
@@ -2823,6 +2824,11 @@ fn deliverCompletionWaiter(
     explanation.cached = false;
     explanation.coalesced = completion_kind != .failed_response and !is_leader;
     const status: wire.FullRcode = @fromBackingInt(@intCast(owned.rcode));
+    if (completion_kind == .failed_response) {
+        finishAndDeliver(self, stats_ticket, client, null, null, .{ .status = status }, terminal, explanation);
+        return;
+    }
+    explanation.response_code = typeResponseCode(@intCast(owned.rcode));
     if (completion_kind == .original) {
         const encoded = encodeOriginalReply(self.allocator, client, owned, completion_kind.original, negative_ttl_sec) catch {
             deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
@@ -2830,7 +2836,6 @@ fn deliverCompletionWaiter(
         };
         if (encoded) |bytes| {
             defer self.allocator.free(bytes);
-            explanation.response_code = typeResponseCode(@intCast(owned.rcode));
             deliverEncodedReply(self, stats_ticket, client, bytes, terminal, explanation);
         } else {
             var tc = wire.Message{};
@@ -2840,8 +2845,7 @@ fn deliverCompletionWaiter(
         }
         return;
     }
-    const payload = if (completion_kind == .usable) owned.payloadSlice() else null;
-    finishAndDeliver(self, stats_ticket, client, null, payload, .{
+    deliverSharedReply(self, stats_ticket, client, owned.payloadSlice(), completion_kind.usable, .{
         .status = status,
         .elapsed_sec = owned.age_sec,
         .negative_ttl_sec = negative_ttl_sec,
@@ -2990,7 +2994,9 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     message.additionals = &.{};
     message.edns = null;
     message.header.setAd(false);
-    const payload = wire.encodeMessageAlloc(self.allocator, &message, wire.max_message_len) catch {
+    var offsets: [wire.max_total_records]u16 = undefined;
+    const ttls = offsets[0..spec.ttl_values_sec.len];
+    const payload = wire.encodeMessageAllocOptions(self.allocator, &message, wire.max_message_len, .{ .ttl_offsets = ttls }) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
         return;
     };
@@ -3001,16 +3007,16 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     if (proof.cacheable and pending.cache_key.shareable() and pending.cache_key.route_generation == config_ref.ptr.generation and
         pending.cache_key.policy.eql(policy_context) and !policy_context.bypassExpiredAt(now_ms))
     {
-        var offsets: [wire.max_total_records]u16 = undefined;
         var cache_spec = spec;
-        const offset_count = wire.collectTtlOffsets(payload, &offsets) catch 0;
-        cache_spec.ttl_offsets = offsets[0..offset_count];
+        cache_spec.ttl_offsets = ttls;
         if (self.cache_store.put(&pending.cache_key, cache_spec, now_ms)) |result| {
             stored = result == .inserted or result == .replaced;
         } else |_| {}
     }
     if (pending.refresh and !stored) self.cache_store.noteRefreshFailure(&pending.cache_key, now_ms);
-    completePendingWithReply(self, lookup_id, spec, .usable, recheck.decision, pending.explanation);
+    // The coalescer copies the packet for reentrant delivery. Its TTL layout
+    // remains live on this stack, so it need not allocate a second index.
+    completePendingWithReply(self, lookup_id, spec, .{ .usable = ttls }, recheck.decision, pending.explanation);
 }
 
 fn attachWaiter(
@@ -3277,7 +3283,10 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         explanation.coalesced = false;
         explanation.response_code = typeResponseCode(@intCast(cached.rcode));
         const prefetch = cached.prefetch_due;
-        deliverCachedView(self, stats_ticket, &client, cached, .{ .lookup = .cached }, explanation);
+        deliverSharedReply(self, stats_ticket, &client, cached.payload, if (cached.exact_question) cached.ttl_offsets else null, .{
+            .elapsed_sec = cached.elapsed_sec,
+            .negative_ttl_sec = if (cached.kind == .positive) null else cached.remaining_ttl_sec,
+        }, .{ .lookup = .cached }, explanation);
         if (prefetch) {
             startPrefetch(self, &key, &client, decision, explanation, config);
         }
@@ -3842,7 +3851,7 @@ fn processEnrichment(self: *Service, now_ms: u64) void {
         return;
     };
     defer self.allocator.free(query);
-    const response_buf = self.allocator.alloc(u8, config.limits.max_upstream_response_bytes) catch {
+    const response_buf = self.options.transport.responseBuffer(self.allocator, config.limits.max_upstream_response_bytes) catch {
         self.enrichment_counters.failed +|= 1;
         scheduleEnrichmentBackoff(self, entry, now_ms);
         return;
@@ -3869,6 +3878,7 @@ fn processEnrichment(self: *Service, now_ms: u64) void {
         .upstream_id = upstream_id,
         .source_port = entry.source_port,
         .query = query,
+        .response_capacity = config.limits.max_upstream_response_bytes,
         .response_buf = response_buf,
     };
     const result = self.options.transport.exchange(&request);
@@ -3895,24 +3905,23 @@ fn processEnrichment(self: *Service, now_ms: u64) void {
         .response => |response| {
             recordEnrichmentSend(self, entry);
             if (response.meta.ambiguous) return failEnrichment(self, entry, .ambiguous_write, self.options.clock.now());
-            if (response.len == 0 or response.len > response_buf.len)
+            const bytes = request.synchronousResponse(response.len) orelse
                 return failEnrichment(self, entry, .malformed_response, self.options.clock.now());
-            handleEnrichmentResponse(self, entry, response.meta, response_buf[0..response.len]);
+            handleEnrichmentResponse(self, entry, response.meta, bytes);
         },
     }
 }
 
-fn flushStatsBatch(self: *Service) !void {
-    var batch = try self.worker.flush(self.allocator);
-    defer batch.deinit(self.allocator);
-    _ = self.aggregator.mergeBatch(&batch);
-}
-
-fn serviceStatsSnapshot(self: *Service, allocator: std.mem.Allocator, now_ms: u64) !stats.Snapshot {
-    try flushStatsBatch(self);
+fn advanceStatsWindow(self: *Service, now_ms: u64) !stats.SnapshotMeta {
+    try self.worker.flushInto(&self.aggregator);
     const window_start = @min(self.last_stats_window_end_ms, now_ms);
     const meta = try self.snapshot_tracker.publish(now_ms, window_start, now_ms);
     self.last_stats_window_end_ms = now_ms;
+    return meta;
+}
+
+fn serviceStatsSnapshot(self: *Service, allocator: std.mem.Allocator, now_ms: u64) !stats.Snapshot {
+    const meta = try advanceStatsWindow(self, now_ms);
     const snapshot = try self.aggregator.snapshot(allocator, meta);
     notifyHook(self, .{ .stats_published = meta });
     return snapshot;

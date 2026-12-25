@@ -602,7 +602,10 @@ const Entry = struct {
     key: Key = undefined,
     kind: EntryKind = .positive,
     cut_bucket: u32 = empty_slot,
+    prev_cut: u32 = empty_slot,
     next_cut: u32 = empty_slot,
+    lru_prev: u32 = empty_slot,
+    lru_next: u32 = empty_slot,
     reply: OwnedReply = undefined,
     inserted_at_ms: u64 = 0,
     expires_at_ms: u64 = 0,
@@ -614,6 +617,92 @@ const Entry = struct {
 };
 
 const empty_slot: u32 = std.math.maxInt(u32);
+
+// Ordered free list: a bit per free entry and a bit per nonempty group.
+// Two first-set operations preserve the old lowest-slot allocation order,
+// which is observable when several entries have expired under pressure.
+const FreeList = struct {
+    const width = @bitSizeOf(u128);
+    const all: u128 = std.math.maxInt(u128);
+
+    nonempty: u128 = 0,
+    groups: []u128,
+
+    fn init(allocator: std.mem.Allocator, capacity: usize) error{OutOfMemory}!FreeList {
+        comptime std.debug.assert(hard_max_entries <= width * width);
+        var list = FreeList{ .groups = try allocator.alloc(u128, (capacity + width - 1) / width) };
+        list.reset(capacity);
+        return list;
+    }
+
+    fn reset(self: *FreeList, capacity: usize) void {
+        self.nonempty = all >> @intCast(width - self.groups.len);
+        @memset(self.groups, all);
+        self.groups[self.groups.len - 1] >>= @intCast(self.groups.len * width - capacity);
+    }
+
+    fn take(self: *FreeList) ?usize {
+        if (self.nonempty == 0) return null;
+        const group: usize = @ctz(self.nonempty);
+        const bits = &self.groups[group];
+        const offset: usize = @ctz(bits.*);
+        bits.* &= bits.* - 1;
+        if (bits.* == 0) self.nonempty &= self.nonempty - 1;
+        return group * width + offset;
+    }
+
+    fn release(self: *FreeList, idx: usize) void {
+        const group = idx / width;
+        self.groups[group] |= @as(u128, 1) << @intCast(idx % width);
+        self.nonempty |= @as(u128, 1) << @intCast(group);
+    }
+};
+
+// Each occupied slot belongs to exactly one list. The earlier of the two
+// heads is the global LRU; failure-only admission uses just the failure head.
+const Lru = struct {
+    oldest: u32 = empty_slot,
+    newest: u32 = empty_slot,
+
+    fn older(entries: []const Entry, a: u32, b: u32) bool {
+        const left = &entries[a];
+        const right = &entries[b];
+        if (left.last_used_seq != right.last_used_seq) return left.last_used_seq < right.last_used_seq;
+        if (left.stored_seq != right.stored_seq) return left.stored_seq < right.stored_seq;
+        return a < b;
+    }
+
+    fn insert(self: *Lru, entries: []Entry, idx: u32) void {
+        // Normally append in O(1). Only sequence wrap can leave numerically
+        // newer entries ahead of this use; preserve the scan's exact ties.
+        var prev = self.newest;
+        while (prev != empty_slot and older(entries, idx, prev)) prev = entries[prev].lru_prev;
+        const next = if (prev == empty_slot) self.oldest else entries[prev].lru_next;
+        entries[idx].lru_prev = prev;
+        entries[idx].lru_next = next;
+        if (prev == empty_slot) self.oldest = idx else entries[prev].lru_next = idx;
+        if (next == empty_slot) self.newest = idx else entries[next].lru_prev = idx;
+    }
+
+    fn unlink(self: *Lru, entries: []Entry, idx: usize) void {
+        const prev = entries[idx].lru_prev;
+        const next = entries[idx].lru_next;
+        if (prev == empty_slot) self.oldest = next else entries[prev].lru_next = next;
+        if (next == empty_slot) self.newest = prev else entries[next].lru_prev = prev;
+    }
+};
+
+// The prefix before `next` has no eligible expiry before `earliest_ms`.
+// Removing an entry can only make this lower bound conservative. Reusing
+// a slot in the prefix must lower the bound to include its new deadline.
+const ExpiryScan = struct {
+    next: usize = hard_max_entries,
+    earliest_ms: ?u64 = null,
+
+    fn include(self: *ExpiryScan, idx: usize, deadline_ms: u64) void {
+        if (idx < self.next) self.earliest_ms = @min(self.earliest_ms orelse max_u64, deadline_ms);
+    }
+};
 
 const Slot = struct {
     hash: u64 = 0,
@@ -671,10 +760,16 @@ pub const Cache = struct {
     entries: []Entry,
     slots: []Slot,
     slot_mask: usize,
+    free: FreeList,
+    answer_lru: Lru = .{},
+    failure_lru: Lru = .{},
+    expiry: ExpiryScan = .{},
+    failure_expiry: ExpiryScan = .{},
     entry_count: usize = 0,
     failure_count: usize = 0,
     negative_subtree_count: usize = 0,
     cut_probes: u64 = 0,
+    expiry_probes: u64 = 0,
     used_bytes: usize = 0,
     sequence: u64 = 0,
 
@@ -706,6 +801,7 @@ pub const Cache = struct {
         var table_len: usize = 2;
         while (table_len < effective_config.max_entries * 2) table_len <<= 1;
         const slots = try allocator.alloc(Slot, table_len);
+        errdefer allocator.free(slots);
         @memset(slots, Slot{});
         return .{
             .allocator = allocator,
@@ -713,6 +809,7 @@ pub const Cache = struct {
             .entries = entries,
             .slots = slots,
             .slot_mask = table_len - 1,
+            .free = try FreeList.init(allocator, entries.len),
         };
     }
 
@@ -720,8 +817,11 @@ pub const Cache = struct {
         self.clear();
         const entries = self.entries;
         const slots = self.slots;
+        const groups = self.free.groups;
         self.entries = entries[0..0];
         self.slots = slots[0..0];
+        self.free.groups = groups[0..0];
+        self.allocator.free(groups);
         self.allocator.free(slots);
         self.allocator.free(entries);
     }
@@ -738,9 +838,19 @@ pub const Cache = struct {
         return self.used_bytes;
     }
 
+    /// Resident indexed NXDOMAIN cuts, including any not yet lazily expired.
+    pub fn negativeCutCount(self: *const Cache) usize {
+        return self.negative_subtree_count;
+    }
+
     /// Cumulative suffix buckets and candidate entries examined on exact misses.
     pub fn cutProbeCount(self: *const Cache) u64 {
         return self.cut_probes;
+    }
+
+    /// Cumulative slots examined for expiry under pressure or explicit purge.
+    pub fn expiryProbeCount(self: *const Cache) u64 {
+        return self.expiry_probes;
     }
 
     pub fn clear(self: *Cache) void {
@@ -749,6 +859,11 @@ pub const Cache = struct {
             entry.* = .{};
         }
         @memset(self.slots, Slot{});
+        self.free.reset(self.entries.len);
+        self.answer_lru = .{};
+        self.failure_lru = .{};
+        self.expiry = .{};
+        self.failure_expiry = .{};
         self.entry_count = 0;
         self.failure_count = 0;
         self.negative_subtree_count = 0;
@@ -757,13 +872,9 @@ pub const Cache = struct {
 
     pub fn purgeExpired(self: *Cache, now_ms: u64) usize {
         var removed: usize = 0;
-        var i: usize = 0;
-        while (i < self.entries.len) : (i += 1) {
-            const entry = &self.entries[i];
-            if (entry.occupied and entry.expires_at_ms <= now_ms) {
-                self.removeEntry(i);
-                removed += 1;
-            }
+        while (self.takeExpired(false, now_ms)) |idx| {
+            self.removeEntry(idx);
+            removed += 1;
         }
         return removed;
     }
@@ -860,7 +971,7 @@ pub const Cache = struct {
             } else if (!self.evictOne(false, now_ms)) return error.CacheFull;
         }
 
-        const slot = self.findFreeSlot() orelse return error.CacheFull;
+        const slot = self.free.take() orelse return error.CacheFull;
         const seq = self.bumpSeq();
         const entry = &self.entries[slot];
         entry.occupied = true;
@@ -876,13 +987,19 @@ pub const Cache = struct {
         entry.last_used_seq = seq;
         entry.byte_cost = byte_cost;
         self.insertSlot(hashes.exact, slot);
+        self.lruFor(cls.kind).insert(self.entries, @intCast(slot));
+        self.expiry.include(slot, expires_at_ms);
 
         self.entry_count += 1;
-        if (cls.kind == .failure) self.failure_count += 1;
+        if (cls.kind == .failure) {
+            self.failure_count += 1;
+            self.failure_expiry.include(slot, expires_at_ms);
+        }
         if (subtree) {
             entry.cut_bucket = @intCast(hashes.owner & self.slot_mask);
             const head = &self.slots[entry.cut_bucket].cut_head;
             entry.next_cut = head.*;
+            if (head.* != empty_slot) self.entries[head.*].prev_cut = @intCast(slot);
             head.* = @intCast(slot);
             self.negative_subtree_count += 1;
         }
@@ -934,7 +1051,13 @@ pub const Cache = struct {
 
     fn viewAt(self: *Cache, idx: usize, key: *const Key, now_ms: u64) CachedView {
         const entry = &self.entries[idx];
+        const lru = self.lruFor(entry.kind);
+        const previous_use = entry.last_used_seq;
         entry.last_used_seq = self.bumpSeq();
+        if (lru.newest != idx or entry.last_used_seq < previous_use) {
+            lru.unlink(self.entries, idx);
+            lru.insert(self.entries, @intCast(idx));
+        }
         const exact = key.qtype == entry.key.qtype and key.qclass == entry.key.qclass and Name.eql(&key.name, &entry.key.name);
         return .{
             .payload = entry.reply.payloadSlice(),
@@ -1046,10 +1169,14 @@ pub const Cache = struct {
         if (!entry.occupied) return;
         const hash = entry.hash;
         const is_failure = entry.kind == .failure;
+        self.lruFor(entry.kind).unlink(self.entries, idx);
         if (entry.cut_bucket != empty_slot) {
-            var link = &self.slots[entry.cut_bucket].cut_head;
-            while (link.* != idx) link = &self.entries[link.*].next_cut;
-            link.* = entry.next_cut;
+            if (entry.prev_cut == empty_slot) {
+                self.slots[entry.cut_bucket].cut_head = entry.next_cut;
+            } else {
+                self.entries[entry.prev_cut].next_cut = entry.next_cut;
+            }
+            if (entry.next_cut != empty_slot) self.entries[entry.next_cut].prev_cut = entry.prev_cut;
             self.negative_subtree_count -= 1;
         }
         entry.reply.deinit();
@@ -1062,6 +1189,7 @@ pub const Cache = struct {
             self.used_bytes = 0;
         }
         entry.* = .{};
+        self.free.release(idx);
     }
 
     fn findExactOccupied(self: *const Cache, key: *const Key, hash: u64) ?usize {
@@ -1076,44 +1204,40 @@ pub const Cache = struct {
         return null;
     }
 
-    fn findFreeSlot(self: *const Cache) ?usize {
-        var i: usize = 0;
-        while (i < self.entries.len) : (i += 1) {
-            if (!self.entries[i].occupied) return i;
+    fn lruFor(self: *Cache, kind: EntryKind) *Lru {
+        return if (kind == .failure) &self.failure_lru else &self.answer_lru;
+    }
+
+    // Keep the original first-expired-by-slot rule. Skip the whole array on
+    // live pressure, and resume after the last victim for a batch of expiries.
+    fn takeExpired(self: *Cache, comptime only_failure: bool, now_ms: u64) ?usize {
+        const scan = if (only_failure) &self.failure_expiry else &self.expiry;
+        if (scan.earliest_ms) |deadline| {
+            if (deadline <= now_ms) scan.* = .{ .next = 0 };
+        }
+        while (scan.next < self.entries.len) {
+            const idx = scan.next;
+            scan.next += 1;
+            self.expiry_probes +|= 1;
+            const entry = &self.entries[idx];
+            if (!entry.occupied or (only_failure and entry.kind != .failure)) continue;
+            if (entry.expires_at_ms <= now_ms) return idx;
+            scan.include(idx, entry.expires_at_ms);
         }
         return null;
     }
 
-    fn evictOne(self: *Cache, only_failure: bool, now_ms: u64) bool {
-        // Lazy expiration: reclaim an expired entry first, but only scan on
-        // cache pressure rather than on every put or periodic timer tick.
-        var i: usize = 0;
-        while (i < self.entries.len) : (i += 1) {
-            const entry = &self.entries[i];
-            if (!entry.occupied or entry.expires_at_ms > now_ms) continue;
-            if (only_failure and entry.kind != .failure) continue;
-            self.removeEntry(i);
-            return true;
-        }
-
-        var best_idx: ?usize = null;
-        i = 0;
-        while (i < self.entries.len) : (i += 1) {
-            const entry = &self.entries[i];
-            if (!entry.occupied) continue;
-            if (only_failure and entry.kind != .failure) continue;
-            if (best_idx) |current_best| {
-                const best = &self.entries[current_best];
-                const older_use = entry.last_used_seq < best.last_used_seq;
-                const same_use = entry.last_used_seq == best.last_used_seq;
-                const older_store = entry.stored_seq < best.stored_seq;
-                if (older_use or (same_use and older_store)) best_idx = i;
-            } else {
-                best_idx = i;
-            }
-        }
-        const idx = best_idx orelse return false;
-        self.removeEntry(idx);
+    fn evictOne(self: *Cache, comptime only_failure: bool, now_ms: u64) bool {
+        const answer = self.answer_lru.oldest;
+        const failure = self.failure_lru.oldest;
+        const oldest = if (only_failure or answer == empty_slot)
+            failure
+        else if (failure == empty_slot or Lru.older(self.entries, answer, failure))
+            answer
+        else
+            failure;
+        if (oldest == empty_slot) return false;
+        self.removeEntry(self.takeExpired(only_failure, now_ms) orelse oldest);
         return true;
     }
 

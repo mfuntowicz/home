@@ -1185,6 +1185,9 @@ fn skipEncodedName(message: []const u8, start: usize) !usize {
 pub const EncodeOptions = struct {
     /// Enable deterministic backwards name compression where permitted.
     compress: bool = true,
+    /// Optional output for ordinary RR TTL positions in wire order. Supply
+    /// one slot per record (excluding OPT); use only on successful encoding.
+    ttl_offsets: ?[]u16 = null,
 };
 
 const SliceWriter = struct {
@@ -1462,6 +1465,15 @@ fn Encoder(comptime WriterType: type) type {
             try self.writeName(&record.name, true);
             try self.writeU16(record.rtype);
             try self.writeU16(record.class);
+            // Record the final compressed layout, not the input packet's
+            // offsets. The sizing pass must not write caller storage.
+            if (WriterType == SliceWriter) {
+                if (self.options.ttl_offsets) |offsets| {
+                    if (offsets.len == 0) return error.NoSpace;
+                    offsets[0] = @intCast(self.written);
+                    self.options.ttl_offsets = offsets[1..];
+                }
+            }
             try self.writeU32(effectiveTtl(record.ttl));
 
             const rdlen_offset = self.written;
