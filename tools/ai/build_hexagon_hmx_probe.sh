@@ -24,6 +24,7 @@ for src in hmx_probe hmx_gemm; do
     "$clang" --target=hexagon -mcpu=hexagonv75 -mhvx=v75 -mhvx-length=128b -mhmx \
         -std=c11 -ffreestanding -O3 -fPIC -G0 -fno-fast-math -ffp-contract=off \
         -fno-vectorize -fno-slp-vectorize -fvisibility=hidden ${context:+-DHOME_HMX_CONTEXT} \
+        ${H5_MAPPING:+-DHOME_HMX_MAPPING} \
         -c "$root/dsp/hexagon/hmx/$src.c" -o "$tmp/$src.o"
 done
 "$zig" ld.lld -shared -Bsymbolic --hash-style=sysv -z max-page-size=4096 \
