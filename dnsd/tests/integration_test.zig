@@ -1233,6 +1233,145 @@ test "N08 mismatched responses are rejected without cache pollution" {
     }
 }
 
+test "N08 legacy RP retains a moving target for every waiter and never enters cache" {
+    const Fixture = struct {
+        // QNAME x.info. ends at 20. The literal answer owner puts mail.info.
+        // at 42; compressing just that owner would move it to 36. Both the RP
+        // text domain and the additional owner refer to that original offset.
+        const answer = "\x01x\x04info\x00\x00\x11\x00\x01\x00\x00\x00\x3c\x00\x0d" ++
+            "\x04mail\x04info\x00\xc0\x2a";
+        const extra = "\xc0\x2a\x00\x10\x00\x01\x00\x00\x00\x28\x00\x03\x02ok";
+        const opt = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00";
+        const Opt = enum { empty, absent, cookie };
+        const cookie = "\x00\x00\x29\x10\x00\x00\x00\x80\x00\x00\x0c\x00\x0a\x00\x08abcdefgh";
+        const padding = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x0c\x00\x0c\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00";
+
+        fn respond(ctx: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
+            const mode: *const Opt = @ptrCast(@alignCast(ctx.?));
+            const started = try startResponse(req.query, out, .noerror, 1, 0);
+            put16(out, 2, 0x84f0); // AA, AD, CD and Z; RD not echoed by upstream
+            put16(out, 10, if (mode.* == .absent) 1 else 2);
+            const records: []const u8 = switch (mode.*) {
+                .empty => answer ++ opt ++ extra,
+                .absent => answer ++ extra,
+                .cookie => answer ++ cookie ++ extra,
+            };
+            @memcpy(out[started.pos..][0..records.len], records);
+            return started.pos + records.len;
+        }
+
+        fn submit(env: *TestEnv, id: u16, name: []const u8, transport: types.Transport) !server.SubmitStatus {
+            var query: [64]u8 = undefined;
+            const len = try buildEdnsAQuery(&query, id, name, &.{});
+            put16(&query, 20, 17); // RP
+            return env.driver.submit(.{
+                .listener_id = 1,
+                .source = viewSource(harness.view_home),
+                .source_port = 53000 + id,
+                .transport = transport,
+                .udp_budget = 1232,
+                .wire = query[0..len],
+                .client_tag = id,
+            });
+        }
+    };
+
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    env.transport.custom_fn = Fixture.respond;
+    var mode: Fixture.Opt = .empty;
+    env.transport.custom_ctx = &mode;
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try Fixture.submit(env, 1, "x.info.", .udp));
+    try testing.expectEqual(server.SubmitStatus.pending, try Fixture.submit(env, 2, "X.Info.", .tcp));
+    try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    try env.deliverPending();
+    for (0..2) |_| {
+        var reply = try env.pop();
+        defer reply.deinit();
+        const tcp = reply.meta.transport == .tcp;
+        const packet = if (tcp) reply.bytes[2..] else reply.bytes;
+        if (tcp) try testing.expectEqual(packet.len, get16(reply.bytes, 0));
+        try testing.expectEqual(@as(u16, if (tcp) 2 else 1), responseId(&reply));
+        try testing.expectEqual(@as(u16, 0x8580), responseFlags(&reply));
+        try testing.expectEqual(if (tcp) types.Outcome.coalesced else .forwarded, reply.meta.outcome);
+        try testing.expectEqualSlices(u8, if (tcp) "\x01X\x04Info\x00" else "\x01x\x04info\x00", packet[12..20]);
+        try testing.expectEqualSlices(u8, Fixture.answer ++ Fixture.opt ++ Fixture.extra, packet[24..]);
+        var name: [types.max_wire_name]u8 = undefined;
+        const target = try harness.decodeName(packet, get16(packet, 53) & 0x3fff, &name);
+        try testing.expectEqualStrings("mail.info.", name[0..target.len]);
+    }
+    // Missing OPT can be appended without relocating any records. Existing
+    // upstream cookies must not leak or move a following additional record.
+    mode = .absent;
+    try testing.expectEqual(server.SubmitStatus.replied, try Fixture.submit(env, 3, "x.info.", .udp));
+    var next = try env.pop();
+    defer next.deinit();
+    try testing.expectEqual(types.Outcome.forwarded, next.meta.outcome);
+    try testing.expectEqual(@as(usize, 2), env.cluster.public.packetCount());
+    try testing.expectEqual(@as(u16, 2), get16(next.bytes, 10));
+    try testing.expectEqualSlices(u8, Fixture.answer ++ Fixture.extra ++ Fixture.opt, next.bytes[24..]);
+    mode = .cookie;
+    try testing.expectEqual(server.SubmitStatus.replied, try Fixture.submit(env, 4, "x.info.", .udp));
+    var redacted = try env.pop();
+    defer redacted.deinit();
+    try testing.expectEqualSlices(u8, Fixture.answer ++ Fixture.padding ++ Fixture.extra, redacted.bytes[24..]);
+    var snapshot = try env.driver.statsSnapshot(testing.allocator, env.clock.nowBoottime());
+    defer snapshot.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), snapshot.global.cached);
+    try testing.expectEqual(@as(u64, 1), snapshot.global.coalesced);
+    try testing.expect(snapshot.reconcilesExact());
+}
+
+test "N08 legacy additional keeps original offsets, ages in place and respects UDP budget" {
+    const Fixture = struct {
+        fn respond(_: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
+            const started = try startResponse(req.query, out, .noerror, 1, 0);
+            put16(out, 10, 2);
+            const records = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01" ++
+                "\xc0\x0c\x00\x11\x00\x01\x00\x00\x00\x28\x00\x04\xc0\x0c\xc0\x0c" ++
+                "\xc0\x0c\xff\x00\x00\x01\x00\x00\x00\x04\x02\x00";
+            @memcpy(out[started.pos..][0..records.len], records);
+            const end = started.pos + records.len;
+            @memset(out[end..][0..512], 0);
+            return end + 512;
+        }
+    };
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    env.transport.custom_fn = Fixture.respond;
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, "x.info."));
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submitWith("x.info.", .a, .{
+        .listener_id = 1,
+        .source = viewSource(harness.view_home),
+        .source_port = 53002,
+        .transport = .tcp,
+    }, 2));
+    env.transport.pending.meta.http_age_sec = 5;
+    try env.deliverPending();
+    for (0..2) |_| {
+        var reply = try env.pop();
+        defer reply.deinit();
+        if (reply.meta.transport == .udp) {
+            try testing.expect(reply.meta.truncated);
+            try testing.expectEqual(@as(u16, 0x8380), responseFlags(&reply));
+            try testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x00\x01x\x04info\x00\x00\x01\x00\x01", reply.bytes[6..]);
+        } else {
+            const packet = reply.bytes[2..];
+            try testing.expectEqual(@as(u16, 2), get16(packet, 10));
+            try testing.expectEqual(@as(u32, 55), get32(packet, 30));
+            try testing.expectEqual(@as(u32, 35), get32(packet, 46));
+            try testing.expectEqualSlices(u8, "\xc0\x0c\xc0\x0c", packet[52..56]);
+            try testing.expectEqual(@as(u32, 0), get32(packet, 62));
+        }
+    }
+    var next = try expectSingle(env, harness.view_home, .a, "x.info.", .noerror);
+    defer next.deinit();
+    try testing.expectEqual(types.Outcome.forwarded, next.meta.outcome);
+    try testing.expectEqual(@as(usize, 2), env.cluster.public.packetCount());
+}
+
 test "N08 stale replies TLS failures truncation and CNAME boundaries" {
     const stale_env = try TestEnv.create(testing.allocator, &.{});
     defer stale_env.destroy();

@@ -352,6 +352,7 @@ test "W01 relocates NS MX and both SOA names across sections without rewriting o
     try testing.expectEqual(@as(u32, 86400), soa.expire);
     try testing.expectEqual(@as(u32, 60), soa.minimum);
     try testing.expectEqualSlices(u8, "\xc0\x0c", msg.additionals[0].data.unknown);
+    try testing.expect(!msg.needsOriginalWire());
 
     var out: [512]u8 = undefined;
     const len = try wire.encodeMessageInto(&msg, &out);
@@ -392,6 +393,29 @@ test "W01 SOA accepts a compressed RNAME after a literal multi-label MNAME and c
     // The encoder must not copy a pointer even when compression is disabled.
     const expanded = try wire.encodeMessageIntoOptions(&msg, &buf, .{ .compress = false });
     try testing.expectEqualSlices(u8, "\x00\x22\x02ns\x01z\x00\x04host\x01z\x00" ++ soa_timers, buf[26..expanded]);
+}
+
+test "W01 legacy opaque name records need their original packet, not pointer-like binary fields" {
+    var buf: [128]u8 = undefined;
+    const signed = "\x00\x01\x08\x01\x00\x00\x00\x3c\x00\x00\x00\x04\x00\x00\x00\x02\x00\x01";
+    for ([_]struct { rtype: u16, raw: []const u8, original: bool = true }{
+        .{ .rtype = 17, .raw = "\x00\xc0\x0c" }, // RP
+        .{ .rtype = 18, .raw = "\x00\x01\xc0\x0c" }, // AFSDB
+        .{ .rtype = 21, .raw = "\x00\x01\xc0\x0c" }, // RT
+        .{ .rtype = 23, .raw = "\xc0\x0c" }, // NSAP-PTR
+        .{ .rtype = 24, .raw = signed ++ "\xc0\x0c\xff" }, // SIG
+        .{ .rtype = 26, .raw = "\x00\x01\x00\xc0\x0c" }, // PX
+        .{ .rtype = 30, .raw = "\xc0\x0c\x40" }, // NXT
+        .{ .rtype = 35, .raw = "\x00\x01\x00\x02\x00\x00\x00\xc0\x0c" }, // NAPTR
+        .{ .rtype = 36, .raw = "\xc0\x0c\x01x\x00", .original = false }, // KX preference
+        .{ .rtype = 46, .raw = signed ++ "\x00\xc0\x0c", .original = false }, // RRSIG signature
+        .{ .rtype = 0xff00, .raw = "\xc0\x0c", .original = false },
+    }) |case| {
+        const len = makeOneAnswerMessage(&buf, case.rtype, case.raw, null);
+        var msg = try wire.decodeMessage(testing.allocator, buf[0..len]);
+        defer msg.deinit(testing.allocator);
+        try testing.expectEqual(case.original, msg.needsOriginalWire());
+    }
 }
 
 test "W01 legacy mail names expand while DNAME and DNSSEC stay literal" {
@@ -663,6 +687,7 @@ test "W02 rejects malformed NS MX SOA and names crossing RDLENGTH" {
         .{ .rtype = 6, .raw = "\x00\x00" ++ soa_timers, .length = 23, .expected = error.TruncatedMessage },
         .{ .rtype = 14, .raw = "\x00", .expected = error.TruncatedName },
         .{ .rtype = 33, .raw = "\x00\x00\x00\x00\x00\x35\xc0\x0c", .expected = error.CompressionNotAllowed },
+        .{ .rtype = 36, .raw = "\x00\x01\xc0\x0c", .expected = error.CompressionNotAllowed },
         .{ .rtype = 39, .raw = "\x01x\xc0\x0c", .expected = error.CompressionNotAllowed },
         .{ .rtype = 46, .raw = soa_timers[0..18] ++ "\xc0\x0c\xff", .expected = error.CompressionNotAllowed },
         .{ .rtype = 47, .raw = "\xc0\x0c\x00\x01\x40", .expected = error.CompressionNotAllowed },

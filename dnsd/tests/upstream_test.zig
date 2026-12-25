@@ -764,6 +764,22 @@ test "N08 audit-F06 cacheable relocation rewrites moved targets but preserves op
     try testing.expectError(error.MalformedResponse, invalid.encodeCacheable(testing.allocator, &out));
 }
 
+test "N08 legacy RP pointer prevents cache encoding in every section" {
+    // In this ANY response the literal owner puts ns.x. at 32. Re-encoding
+    // it as c00c moves ns.x. to 31, so c020 would land on the 'n' instead.
+    var packet = ("\x20\x01\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" ++
+        "\x01x\x00\x00\xff\x00\x01" ++
+        "\x01x\x00\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x06\x02ns\x01x\x00" ++
+        "\xc0\x0c\x00\x11\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x20\xc0\x0c").*;
+    var out: [128]u8 = undefined;
+    for ([_]usize{ 7, 9, 11 }) |count| {
+        packet[count] += 1;
+        const response = upstream.ValidatedResponse{ .wire = &packet };
+        try testing.expectError(error.UncacheableResponse, response.encodeCacheable(testing.allocator, &out));
+        packet[count] -= 1;
+    }
+}
+
 test "N08 audit-F09 full extended status survives validation but never becomes cacheable base status" {
     for ([_]types.Transport{ .udp, .tcp, .doh }) |transport| {
         var rig = TestRig{};

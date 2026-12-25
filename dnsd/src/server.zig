@@ -1962,6 +1962,17 @@ fn writeFastCachedResponse(
     @memcpy(out[prefix..total_len], payload);
 
     const hdr = out[prefix..total_len];
+    patchWireResponse(hdr, client, ttl_offsets, cached.elapsed_sec, if (cached.kind == .positive) null else cached.remaining_ttl_sec);
+    return total_len;
+}
+
+fn patchWireResponse(
+    hdr: []u8,
+    client: *const ClientQuestion,
+    ttl_offsets: []const u16,
+    elapsed_sec: u64,
+    negative_ttl_sec: ?u32,
+) void {
     hdr[0] = @truncate(client.client_id >> 8);
     hdr[1] = @truncate(client.client_id);
     var flags: u16 = (@as(u16, hdr[2]) << 8) | hdr[3];
@@ -1972,16 +1983,72 @@ fn writeFastCachedResponse(
     hdr[2] = @truncate(flags >> 8);
     hdr[3] = @truncate(flags);
 
+    const ancount: usize = std.mem.readInt(u16, hdr[6..8], .big);
+    const nscount: usize = std.mem.readInt(u16, hdr[8..10], .big);
     for (ttl_offsets, 0..) |offset, i| {
-        var ttl = wire.remainingTtl(readU32(hdr, offset), cached.elapsed_sec);
-        if (cached.kind != .positive and i >= ancount and i < ancount + nscount and
+        var ttl = wire.remainingTtl(readU32(hdr, offset), elapsed_sec);
+        if (negative_ttl_sec != null and i >= ancount and i < ancount + nscount and
             std.mem.readInt(u16, hdr[offset - 4 ..][0..2], .big) == wire.type_soa)
         {
-            ttl = @min(ttl, cached.remaining_ttl_sec);
+            ttl = @min(ttl, negative_ttl_sec.?);
         }
         putU32(hdr, offset, ttl);
     }
-    return total_len;
+}
+
+/// The coalescer owns an immutable, validated packet. Change only fixed-width
+/// fields in a client copy so even pointers inside opaque RDATA remain valid.
+/// A null result requests a question-only TC response, never a partial packet.
+fn encodeOriginalReply(
+    allocator: std.mem.Allocator,
+    client: *const ClientQuestion,
+    owned: *const cache.OwnedReply,
+    offsets: wire.ResponseOffsets,
+    negative_ttl_sec: ?u32,
+) !?[]u8 {
+    const payload = owned.payloadSlice();
+    const arcount = std.mem.readInt(u16, payload[10..12], .big);
+    const add_opt = client.edns_present and offsets.opt == null and
+        payload.len <= wire.max_message_len - wire.min_record_wire_len and
+        arcount < wire.max_records_per_section and offsets.ttls.len < wire.max_total_records;
+    const len = payload.len + @as(usize, if (add_opt) wire.min_record_wire_len else 0);
+    const framed = client.client_transport == .tcp;
+    if (!framed and len > client.udp_budget) return null;
+    const prefix: usize = if (framed) wire.tcp_length_prefix_len else 0;
+    const out = try allocator.alloc(u8, prefix + len);
+    if (framed) std.mem.writeInt(u16, out[0..2], @intCast(len), .big);
+    const packet = out[prefix..];
+    @memcpy(packet[0..payload.len], payload);
+    patchWireResponse(packet, client, offsets.ttls, owned.age_sec, negative_ttl_sec);
+
+    // The sole question cannot point backwards to another name. Its canonical
+    // form was matched on admission; waiters may differ only in letter case.
+    var pos: usize = wire.header_len;
+    while (packet[pos] != 0) {
+        const n = packet[pos];
+        @memcpy(packet[pos + 1 ..][0..n], client.original_name.asSlice()[pos - wire.header_len ..][0..n]);
+        pos += 1 + n;
+    }
+
+    if (add_opt) {
+        std.mem.writeInt(u16, packet[10..12], arcount + 1, .big);
+        @memset(packet[payload.len..], 0);
+        std.mem.writeInt(u16, packet[payload.len + 1 ..][0..2], wire.type_opt, .big);
+    }
+    if (offsets.opt orelse if (add_opt) payload.len + 1 else null) |opt| {
+        std.mem.writeInt(u16, packet[opt + 2 ..][0..2], client.udp_budget, .big);
+        putU32(packet, opt + 4, if (client.edns_do) wire.edns_flag_do else 0);
+        // Never leak upstream cookies/options. A nonempty, validated TLV list
+        // can always be replaced by one equally sized zero-padding option.
+        const size: usize = std.mem.readInt(u16, packet[opt + 8 ..][0..2], .big);
+        if (size != 0) {
+            const options = packet[opt + 10 ..][0..size];
+            std.mem.writeInt(u16, options[0..2], edns_option_padding, .big);
+            std.mem.writeInt(u16, options[2..4], @intCast(size - 4), .big);
+            @memset(options[4..], 0);
+        }
+    }
+    return out;
 }
 
 fn deliverEncodedReply(
@@ -2614,7 +2681,12 @@ fn rememberTimeout(self: *Service, pending: *const PendingLookup, now_ms: u64) v
     }, now_ms) catch {};
 }
 
-const CompletionKind = enum { usable, failed_response };
+const CompletionKind = union(enum) {
+    usable,
+    /// Borrows the offset table for synchronous waiter delivery only.
+    original: wire.ResponseOffsets,
+    failed_response,
+};
 
 fn completePendingWithReply(
     self: *Service,
@@ -2745,12 +2817,29 @@ fn deliverCompletionWaiter(
     }
 
     const terminal: stats.Terminal = switch (completion_kind) {
-        .usable => .{ .lookup = if (is_leader) .forwarded else .coalesced },
+        .usable, .original => .{ .lookup = if (is_leader) .forwarded else .coalesced },
         .failed_response => .{ .lookup = .failed, .follower_failed = !is_leader },
     };
     explanation.cached = false;
-    explanation.coalesced = completion_kind == .usable and !is_leader;
+    explanation.coalesced = completion_kind != .failed_response and !is_leader;
     const status: wire.FullRcode = @fromBackingInt(@intCast(owned.rcode));
+    if (completion_kind == .original) {
+        const encoded = encodeOriginalReply(self.allocator, client, owned, completion_kind.original, negative_ttl_sec) catch {
+            deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+            return;
+        };
+        if (encoded) |bytes| {
+            defer self.allocator.free(bytes);
+            explanation.response_code = typeResponseCode(@intCast(owned.rcode));
+            deliverEncodedReply(self, stats_ticket, client, bytes, terminal, explanation);
+        } else {
+            var tc = wire.Message{};
+            tc.header.setAa(owned.flags.authoritative);
+            tc.header.setTc(true);
+            finishAndDeliver(self, stats_ticket, client, &tc, null, .{ .status = status }, terminal, explanation);
+        }
+        return;
+    }
     const payload = if (completion_kind == .usable) owned.payloadSlice() else null;
     finishAndDeliver(self, stats_ticket, client, null, payload, .{
         .status = status,
@@ -2868,21 +2957,11 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         return;
     }
 
-    // Only validated, relocatable answers and authorities belong to the
-    // shared packet. Keep all ordinary TTLs unaged until client rendering.
-    message.additionals = &.{};
-    message.edns = null;
-    message.header.setAd(false);
-    const payload = wire.encodeMessageAlloc(self.allocator, &message, wire.max_message_len) catch {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
-        return;
-    };
-    defer self.allocator.free(payload);
     var ttl_values: [wire.max_total_records]u32 = undefined;
     for (message.answers, 0..) |*record, i| ttl_values[i] = record.ttl;
     for (message.authorities, message.answers.len..) |*record, i| ttl_values[i] = record.ttl;
-    const spec = cache.ReplySpec{
-        .payload = payload,
+    var spec = cache.ReplySpec{
+        .payload = bytes,
         .rcode = status.toU12(),
         .age_sec = meta.http_age_sec orelse 0,
         .flags = .{
@@ -2897,6 +2976,26 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         .nodata = status == .noerror and !proof.has_data_answer,
         .cname_chain = proof.cname_chain,
     };
+
+    if (message.needsOriginalWire()) {
+        var offsets: [wire.max_total_records]u16 = undefined;
+        const layout = wire.collectResponseOffsets(bytes, &offsets) catch unreachable; // Fully decoded above.
+        if (pending.refresh) self.cache_store.noteRefreshFailure(&pending.cache_key, now_ms);
+        completePendingWithReply(self, lookup_id, spec, .{ .original = layout }, recheck.decision, pending.explanation);
+        return;
+    }
+
+    // Only validated, relocatable answers and authorities belong to the
+    // shared packet. Keep all ordinary TTLs unaged until client rendering.
+    message.additionals = &.{};
+    message.edns = null;
+    message.header.setAd(false);
+    const payload = wire.encodeMessageAlloc(self.allocator, &message, wire.max_message_len) catch {
+        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        return;
+    };
+    defer self.allocator.free(payload);
+    spec.payload = payload;
 
     var stored = false;
     if (proof.cacheable and pending.cache_key.shareable() and pending.cache_key.route_generation == config_ref.ptr.generation and

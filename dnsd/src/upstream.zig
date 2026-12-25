@@ -525,6 +525,7 @@ pub const ValidatedResponse = struct {
 
     /// Re-encode standalone cache material, dropping AD, additional records
     /// and OPT. An extended error cannot be represented without that OPT.
+    /// Opaque legacy names may point into the original packet, not this copy.
     /// Apply HTTP Age only here, after selecting the negative SOA lifetime.
     pub fn encodeCacheable(self: *const ValidatedResponse, allocator: std.mem.Allocator, out: []u8) Error!usize {
         if (out.len == 0) return error.OutputTooSmall;
@@ -534,7 +535,7 @@ pub const ValidatedResponse = struct {
         };
         defer decoded.deinit(allocator);
         const code = decoded.fullRcode();
-        if (code.toU12() > 15 or !decoded.supportsEdnsVersion()) return error.UncacheableResponse;
+        if (code.toU12() > 15 or !decoded.supportsEdnsVersion() or decoded.needsOriginalWire()) return error.UncacheableResponse;
         decoded.header.setAd(false);
         // decodeMessage owns these mutable records; the original wire is untouched.
         var negative = code.isAnswerStatus();

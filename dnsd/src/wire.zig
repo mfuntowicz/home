@@ -48,8 +48,17 @@ pub const type_ptr: u16 = 12;
 pub const type_minfo: u16 = 14;
 pub const type_mx: u16 = 15;
 pub const type_txt: u16 = 16;
+pub const type_rp: u16 = 17;
+pub const type_afsdb: u16 = 18;
+pub const type_rt: u16 = 21;
+pub const type_nsap_ptr: u16 = 23;
+pub const type_sig: u16 = 24;
+pub const type_px: u16 = 26;
 pub const type_aaaa: u16 = 28;
+pub const type_nxt: u16 = 30;
 pub const type_srv: u16 = 33;
+pub const type_naptr: u16 = 35;
+pub const type_kx: u16 = 36;
 pub const type_dname: u16 = 39;
 pub const type_opt: u16 = 41;
 pub const type_rrsig: u16 = 46;
@@ -607,6 +616,24 @@ pub const Message = struct {
         return if (self.edns) |opt| opt.version == 0 else true;
     }
 
+    /// Check the entire decoded response before dropping any records. RFC 3597
+    /// §4 calls out legacy senders that compress these names; also treat the
+    /// historical PTR-like NSAP-PTR conservatively. SRV is already decoded.
+    /// Other unknown types must not use compression: apparent pointers in
+    /// arbitrary binary fields are just data, not a reason to bypass caching.
+    pub fn needsOriginalWire(self: *const Message) bool {
+        for ([_][]const Record{ self.answers, self.authorities, self.additionals }) |section| {
+            for (section) |*record| {
+                if (record.data != .unknown) continue;
+                switch (record.rtype) {
+                    type_rp, type_afsdb, type_rt, type_nsap_ptr, type_sig, type_px, type_nxt, type_naptr => return true,
+                    else => {},
+                }
+            }
+        }
+        return false;
+    }
+
     /// For an admitted, decoded query only. Negotiate version 0 locally, echo
     /// the question, RD, CD and DO, never AD, options or upstream metadata.
     pub fn badversResponse(self: *const Message, udp_limit: u16) ?Message {
@@ -790,7 +817,7 @@ fn validateOpaqueRdata(rtype: u16, raw: []const u8) DecodeError!void {
     const start: usize = switch (rtype) {
         type_dname, type_nsec => 0,
         type_rrsig => 18,
-        type_svcb => 2,
+        type_kx, type_svcb => 2, // RFC 2230 §3.1 explicitly forbids KX compression.
         type_soa => {
             _ = try parseSoa(raw, 0, false);
             return;
@@ -799,7 +826,7 @@ fn validateOpaqueRdata(rtype: u16, raw: []const u8) DecodeError!void {
     };
     const name = try decodeNameAt(raw, start, .{ .allow_compression = false });
     const end = start + name.consumed;
-    if (rtype == type_dname and end != raw.len) return error.InvalidRdataLength;
+    if ((rtype == type_dname or rtype == type_kx) and end != raw.len) return error.InvalidRdataLength;
     if (rtype == type_svcb and !tlvsValid(raw[end..])) return error.InvalidHttps;
 }
 
@@ -1079,6 +1106,18 @@ pub fn decodeQuery(allocator: Allocator, wire: []const u8) DecodeError!Message {
 /// order. Excludes OPT pseudo-records (which have no cacheable TTL). Callers
 /// can then age cached responses in place without decoding or re-encoding.
 pub fn collectTtlOffsets(message: []const u8, out: []u16) !usize {
+    return (try collectResponseOffsets(message, out)).ttls.len;
+}
+
+pub const ResponseOffsets = struct {
+    /// Ordinary TTL offsets, borrowing the caller's scratch space.
+    ttls: []const u16,
+    /// Offset of the OPT TYPE field, even when OPT is not the final RR.
+    opt: ?usize,
+};
+
+/// Locate the fixed-width metadata that can be patched without moving RDATA.
+pub fn collectResponseOffsets(message: []const u8, out: []u16) !ResponseOffsets {
     if (message.len < header_len) return error.TruncatedMessage;
     const qdcount = readU16(message, 4);
     const ancount = readU16(message, 6);
@@ -1098,13 +1137,16 @@ pub fn collectTtlOffsets(message: []const u8, out: []u16) !usize {
         pos += 4;
     }
     var count: usize = 0;
+    var opt: ?usize = null;
     for (0..total) |_| {
         pos = try skipEncodedName(message, pos);
         if (message.len - pos < 10) return error.TruncatedMessage;
         const rtype = readU16(message, pos);
         const rdlen: usize = readU16(message, pos + 8);
         const ttl_offset = pos + 4;
-        if (rtype != type_opt) {
+        if (rtype == type_opt) {
+            opt = pos;
+        } else {
             if (count >= out.len) return error.TooManyRecords;
             if (ttl_offset > std.math.maxInt(u16)) return error.MessageTooLarge;
             out[count] = @intCast(ttl_offset);
@@ -1115,7 +1157,7 @@ pub fn collectTtlOffsets(message: []const u8, out: []u16) !usize {
         pos += rdlen;
     }
     if (pos != message.len) return error.TrailingBytes;
-    return count;
+    return .{ .ttls = out[0..count], .opt = opt };
 }
 
 fn skipEncodedName(message: []const u8, start: usize) !usize {
