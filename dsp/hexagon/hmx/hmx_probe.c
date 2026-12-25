@@ -7,6 +7,9 @@
 #include "hvx_attention.h"
 #include "hmx_attention.h"
 #include "hap_runtime.h"
+#ifdef HOME_V75_S1
+#include "v75_s1.h"
+#endif
 
 #if defined(__HMX__) && defined(__HMX_ARCH__) && __HMX_ARCH__ >= 68
 #include <hmx_hexagon_protos.h>
@@ -2332,6 +2335,13 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
 #endif
             case HOME_HMX_INT_ATTENTION: rc = probe_int_attention(a); break;
             case HOME_HMX_FP16_ATTENTION: rc = probe_fp16_attention(a); break;
+#ifdef HOME_V75_S1
+            case HOME_V75_S1_SC:
+                if (valid_buffer(a[0], HOME_V75_S1_REQUEST_BYTES, 128) &&
+                    valid_buffer(a[1], HOME_V75_S1_REPLY_BYTES, 128) && disjoint_buffers(a, 2))
+                    rc = home_v75_s1(a[0].buf.pv, a[1].buf.pv);
+                break;
+#endif
             }
         }
     }
