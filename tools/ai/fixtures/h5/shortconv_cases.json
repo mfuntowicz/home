@@ -1,0 +1,286 @@
+{
+  "description":"H5.2H base synchronous FP32 only. Synthetic offline records, never model bytes, board captures, measured speedup, gate approval or promotion. Real GGUF/trace inspection, pinned CPU and method-6 captures, shared primitive verification and matched repeated device measurements remain BLOCKED. Metadata pins: src/engine/lfm3_omni_config.zig, lfm3_text.zig and tools/ai/generate_lfm3_omni_config.py. Order and storage: kernels.zig CausalBatch.runLayer and ops.zig ShortConv. Historical counts: docs/h5-performance-investigation.md, H5.1 r1.",
+  "inventory":{
+    "description":"Three independent representations: pinned text_config, normalized GGUF header fields plus the operator tensor subset (contiguous dimension first), and a synthetic ordered expansion of the historical projection shapes. The tentative 10 in the H5.2 prompt is a hypothesis, not authority. Neither schema 1 nor its totals identify full versus sliding. Derive those from KV counts and SWA flags; check against config, plan and the pinned order. In each block up/gate/down follow the operator. The square projections split into 22 attention Q/O and 13 convolution outputs, not 35 convolutions.",
+    "record":{
+      "config":{"sha256":"17e3792551ef56b37e85bbd1e6e968f70dc5b4b14c96f1339d0be85e0ba46875", "num_hidden_layers":24, "hidden_size":2048, "num_key_value_heads":4, "conv_L_cache":7, "norm_eps":0.00001, "use_sandwich_norm":true,
+        "layer_types":["conv","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv"]},
+      "gguf":{"general":{"architecture":"lfm3","file_type":7,"quantization_version":2},
+        "lfm3":{"block_count":24,"embedding_length":2048,"shortconv":{"l_cache":7},
+          "attention":{"layer_norm_rms_epsilon":0.00001,"sliding_window":256,
+            "head_count_kv":[0,0,4,0,4,0,4,0,4,0,4,0,4,0,4,0,4,0,4,0,4,0,4,0],
+            "sliding_window_pattern":[false,false,false,false,true,false,false,false,true,false,false,false,true,false,false,false,true,false,false,false,true,false,false,false]}}},
+      "plan":["conv","conv","full","conv","sliding","conv","full","conv","sliding","conv","full","conv","sliding","conv","full","conv","sliding","conv","full","conv","sliding","conv","full","conv"],
+      "historical":{"tentative_conv_layers":10,"body_projections":153,"input_shape_mkn":[6144,2048,256],"input_calls":13,"square_calls":35,"gate_calls":11}
+    },
+    "conv_tensors":[["shortconv.in_proj",[2048,6144],"Q8_0"],["shortconv.conv",[7,2048],"F32"],["shortconv.out_proj",[2048,2048],"Q8_0"],["attn_norm",[2048],"F32"],["post_attention_norm",[2048],"F32"]],
+    "attention_tensors":[["attn_q",[2048,2048],"Q8_0"],["attn_k",[2048,512],"Q8_0"],["attn_v",[2048,512],"Q8_0"],["attn_gate",[2048,16],"Q8_0"],["attn_output",[2048,2048],"Q8_0"],["attn_norm",[2048],"F32"],["post_attention_norm",[2048],"F32"]],
+    "trace_blocks":[5,5,8,5,8,5,8,5,8,5,8,5,8,5,8,5,8,5,8,5,8,5,8,5],
+    "trace_shapes":{"5":[3,2,0,0,1],"8":[2,4,4,5,2,0,0,1]},
+    "valid":[
+      {"case":"tentative_ten_refuted_by_independent_sources", "expect":{"conv_layers":[0,1,3,5,7,9,11,13,15,17,19,21,23],"full_layers":[2,6,10,14,18,22],"sliding_layers":[4,8,12,16,20],"tentative_count_matches":false,"body_projections":153,"conv_inputs":13,"conv_outputs":13,"attention_square_projections":22,"head_count":1,"filter_taps":7,"history_rows":6,"decision":"BLOCKED"}}
+    ],
+    "invalid":[
+      {"case":"different_backbone", "set":{"inventory.gguf.sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ModelMismatch"},
+      {"case":"q4_preset_on_q8_trace", "set":{"inventory.gguf.general.file_type":2}, "error":"ModelMismatch"},
+      {"case":"changed_configuration_digest", "set":{"inventory.config.sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ConfigMismatch"},
+      {"case":"config_swaps_two_types_preserving_counts", "set":{"inventory.config.layer_types.1":"full_attention","inventory.config.layer_types.2":"conv"}, "error":"ConfigMismatch"},
+      {"case":"config_cache_field_misread_as_history_rows", "set":{"inventory.config.conv_L_cache":6}, "error":"ConfigMismatch"},
+
+      {"case":"truncated_kv_pattern", "drop":["inventory.gguf.lfm3.attention.head_count_kv.23"], "error":"LayerPattern"},
+      {"case":"conv_reports_kv_heads", "set":{"inventory.gguf.lfm3.attention.head_count_kv.0":4}, "error":"LayerPattern"},
+      {"case":"sliding_flag_on_conv", "set":{"inventory.gguf.lfm3.attention.sliding_window_pattern.1":true}, "error":"LayerPattern"},
+      {"case":"full_and_sliding_swapped_same_projection_histogram", "set":{"inventory.gguf.lfm3.attention.sliding_window_pattern.2":true,"inventory.gguf.lfm3.attention.sliding_window_pattern.4":false}, "error":"LayerPattern"},
+      {"case":"wrong_gguf_taps", "set":{"inventory.gguf.lfm3.shortconv.l_cache":6}, "error":"FilterContract"},
+
+      {"case":"gguf_filter_channel_first_as_contiguous", "set":{"inventory.gguf.blocks.23.1.dims":[2048,7]}, "error":"TensorMismatch"},
+      {"case":"quantized_fixed_filter", "set":{"inventory.gguf.blocks.1.1.dtype":"Q8_0"}, "error":"TensorMismatch"},
+      {"case":"input_projection_bound_to_neighboring_layer", "set":{"inventory.gguf.blocks.0.0.name":"blk.1.shortconv.in_proj.weight"}, "error":"TensorMismatch"},
+      {"case":"missing_post_operator_weight", "drop":["inventory.gguf.blocks.3.4"], "error":"TensorMismatch"},
+      {"case":"attention_executes_shortconv_and_vice_versa", "set":{"inventory.plan.2":"conv","inventory.plan.3":"full"}, "error":"BranchOrder"},
+
+      {"case":"replace_observations_with_tentative_count", "set":{"inventory.historical.input_calls":10}, "error":"HistoricalInventory"},
+      {"case":"thirteen_inputs_but_one_in_wrong_block", "set":{"inventory.trace.events.5.m":2048,"inventory.trace.events.10.m":6144}, "error":"ProjectionOrder"},
+      {"case":"conv_output_replaced_by_attention_gate", "set":{"inventory.trace.events.149.m":16}, "error":"ProjectionOrder"},
+      {"case":"swap_token_count_and_rows", "set":{"inventory.trace.events.148.m":256,"inventory.trace.events.148.n":6144}, "error":"ProjectionOrder"},
+      {"case":"missing_last_input", "drop":["inventory.trace.events.148"], "error":"ProjectionCoverage"}
+    ]
+  },
+  "parameters":{
+    "operator_rms":{"name":"attn_norm.weight","epsilon":0.00001,"weight":[1,[[0,127]]]},
+    "in_proj":{"name":"shortconv.in_proj.weight","shape":[6144,2048],"rows":[
+      [0,1,[[3,2]]],[1,0.5,[[5,-3]]],[31,1,[[3,1]]],[32,0.25,[[4,-3],[6,1]]],[2047,0.5,[[2047,1]]],
+      [2048,1.5,[[4,1],[7,1]]],[2049,1,[[4,-2]]],[2079,1,[[7,1]]],[2080,0.5,[[3,1],[5,1]]],[4095,1,[[2047,3]]],
+      [4096,0.5,[[1,1],[2,-1]]],[4097,0.25,[[5,1],[6,-1]]],[4127,0.5,[[5,1],[6,-1]]],[4128,1,[[5,-1],[6,1]]],[6143,0.5,[[5,3],[6,-3]]]
+    ]},
+    "filter":{"name":"shortconv.conv.weight","shape":[2048,7],"strides":[28,4],"dtype":"fp32","order":"oldest_to_current","bytes":57344,"rows":[
+      [0,[1,-2,3,-4,5,-6,7]], [1,[-0.5,2,0,1,4,3,-1]], [31,[1,5.960464477539063e-8,-1,0,0,0,5.960464477539063e-8]],
+      [32,[2,-1,0.5,0.125,-4,3,0.25]], [2047,[-3,0.5,-1,4,0.25,-2,1]]
+    ]},
+    "out_proj":{"name":"shortconv.out_proj.weight","shape":[2048,2048],"rows":[
+      [0,1,[[0,1],[1,-1],[2047,2]]],[1,0.25,[[0,-2],[31,1]]],[31,0.5,[[32,3],[2047,-1]]],[32,0.5,[[0,1],[1,2]]],[2047,1,[[1,-2],[31,3],[2047,1]]]
+    ]},
+    "post_rms":{"name":"post_attention_norm.weight","epsilon":0.00001,"weight":[1,[[0,1.25],[1,-0.75],[31,0.5],[32,1.5],[2047,1.125]]]}
+  },
+  "samples":{
+    "impulse":[32,[[2,-32]]], "quiet":[32,[[3,-32]]], "closed":[32,[[2,-32],[4,-32]]],
+    "mixed":[32,[[2,-32],[3,-32],[6,-32]]], "round":[32,[[6,-32]]],
+    "tiny":[0.0009765625,[[2,-0.0009765625],[6,-0.0009765625],[2047,0.001953125]]],
+    "inverse":[32,[[1,-32],[4,-32],[5,-32],[2047,-32]]], "zero":[0,[]], "poison":[18446744073709551616,[]]
+  },
+  "streams":{
+    "I":["impulse","quiet","quiet","quiet","quiet","quiet","quiet","quiet","quiet"], "C":["closed","quiet"],
+    "A":["impulse","mixed","quiet","closed","tiny","inverse","zero","round","mixed"],
+    "B":["inverse","round","mixed","tiny","closed","zero","quiet","impulse","inverse"],
+    "R":["round","round","round","round","round","round","round","round"], "Z":["zero"], "N":["tiny"]
+  },
+  "steps":{"run":["stage","drain","commit"], "cancel":["stage","cancel","drain","discard"], "abort":["stage","cancel","drain","discard","reset"], "reset":["drain","reset"]},
+  "boundary":{
+    "description":"Exact little-endian FP32 bytes as hex per dense token or chronological history row. Sparse parameter rows: [output channel, dw, [[k, signed W8 code], ...]] or [channel, seven taps]; missing codes/rows are zero. Affine parameters and source sample recipes: [default, [[channel, value], ...]]. Corrected integer dots follow explicit weight row order. Partial processing stops after interrupt_after private rows. Discard a drained staged cancellation without publishing; abort models the separate CPU Session.abortPrefill policy (wipe state and restart). Advance generation on cancel, abort or reset. Only contiguous valid rows count; physical tail poison is NOT a live token or a vocabulary-pad rule. Unpublished output bytes retain a55aa55a. All successful outputs in turn order excluding padding feed output_sha256; final full histories per sequence feed history_sha256. Check structure and finite status, then replay each stage in order before comparing repeat hashes. Mismatch indices are zero-based within the turn, token first then channel. No nonzero tolerance for same-order remapping, including zero and near-zero results or any state word.",
+    "record":{
+      "schema":"h5.2h.case.v1", "kind":"synthetic", "decision":"BLOCKED", "promoted":false, "comparison":"fp32-bitwise",
+      "route":{"device":"cdsp","variant":"shortconv-sync-fp32","epilogue":"fp32","intermediate":"fp32","accumulation":"fp32","explicit_dma":false,"debug_timed":false},
+      "packing":{"dtype":"Q8_0","revision":1,"scale_group":2048,"zero_point":128,"transform":0,"scaling":"absmax/127","rounding":"nearest_even"},
+      "history":{"rows":6,"shape":[6,2048],"strides":[8192,4],"bytes":49152,"dtype":"fp32","order":"oldest_first","source":"bx"},
+      "ops":[
+        {"op":"operator_rms","inputs":["hidden"],"output":"normalized","primitive":"rms.strict.f32.v1","width":2048},
+        {"op":"in_proj","inputs":["normalized"],"output":"bcx","offsets_words":[0,2048,4096],"row_stride_bytes":24576},
+        {"op":"multiply","inputs":["bcx.B","bcx.x"],"output":"bx"},
+        {"op":"depthwise","inputs":["before","bx","filter"],"output":"convolution","taps":7,"causal":true},
+        {"op":"gate","inputs":["convolution","bcx.C"],"output":"gated"},
+        {"op":"out_proj","inputs":["gated"],"output":"projected"},
+        {"op":"post_rms","inputs":["projected"],"output":"post","primitive":"rms.strict.f32.v1","width":2048},
+        {"op":"add","inputs":["hidden","post"],"output":"output","primitive":"add.strict.f32.v1"}
+      ]
+    },
+    "schedules":{
+      "impulse":[{"seq":"I","n":9}], "single":[{"seq":"I","n":1}], "closed":[{"seq":"C","n":2}],
+      "A":[{"seq":"A","n":9}], "B":[{"seq":"B","n":9}], "rounding":[{"seq":"R","n":8}], "zero":[{"seq":"Z","n":1}], "tiny":[{"seq":"N","n":1}],
+      "steps":[{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1},{"seq":"A","n":1}],
+      "interleaved":[{"seq":"A","n":3},{"seq":"B","n":3},{"seq":"A","n":6},{"seq":"B","n":6}],
+      "padded":[{"seq":"A","n":3,"pad":5},{"seq":"A","n":6,"pad":2}],
+      "cancel":[{"seq":"A","n":3},{"seq":"A","op":"cancel","n":4,"interrupt_after":2},{"seq":"A","n":4},{"seq":"A","n":2}],
+      "abort":[{"seq":"A","n":3},{"seq":"A","op":"abort","n":4,"interrupt_after":2},{"seq":"A","n":9}],
+      "reset":[{"seq":"A","n":3},{"seq":"A","op":"reset"},{"seq":"A","n":9}]
+    },
+    "valid":[
+      {"case":"impulse_seven_live_taps_then_two_empty", "expect":{"kind":"synthetic","decision":"BLOCKED","promoted":false,"commits":1,"positions":{"I":9},"compared_words":18432,"first_divergence":null,"max_abs_error":0}},
+      {"case":"single_current_with_six_zero_rows", "input":"single", "expect":{"positions":{"I":1},"compared_words":2048,"history_rows":6,"history_bytes":49152}},
+      {"case":"zero_rows_no_divide_by_zero", "input":"zero", "expect":{"positions":{"Z":1},"max_abs_error":0}},
+      {"case":"near_zero_rms_epsilon_dominates", "input":"tiny", "expect":{"positions":{"N":1},"compared_words":2048,"max_abs_error":0}},
+      {"case":"closed_C_still_stores_Bx", "input":"closed", "expect":{"positions":{"C":2},"compared_words":4096}},
+      {"case":"nonassociative_seven_tap_dot", "input":"rounding", "expect":{"positions":{"R":8},"compared_words":16384}},
+      {"case":"last_convolution_layer_with_distinct_weight", "layer":23,"input":"A", "expect":{"layer":23,"positions":{"A":9},"compared_words":18432}},
+      {"case":"decode_one_row_at_a_time", "input":"steps", "expect":{"commits":9,"positions":{"A":9}}},
+      {"case":"two_sessions_same_positions_independent_suffixes", "input":"interleaved", "expect":{"commits":4,"positions":{"A":9,"B":9},"compared_words":36864}},
+      {"case":"two_poisoned_physical_tails", "input":"padded", "expect":{"commits":2,"positions":{"A":9},"padded_rows":7,"compared_words":18432}},
+      {"case":"cancel_mid_chunk_then_reissue_from_committed_prefix", "input":"cancel", "expect":{"commits":3,"cancelled":1,"positions":{"A":9},"compared_words":18432}},
+      {"case":"execution_abort_wipes_then_restart", "input":"abort", "expect":{"commits":2,"resets":1,"cancelled":1,"positions":{"A":9},"compared_words":24576}},
+      {"case":"reset_then_replay_from_zero", "input":"reset", "expect":{"commits":2,"resets":1,"positions":{"A":9},"compared_words":24576}},
+      {"case":"continue_at_1", "split":1,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_2", "split":2,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_3", "split":3,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_4", "split":4,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_5", "split":5,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_6_history_full", "split":6,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_7_filter_length", "split":7,"expect":{"commits":2,"positions":{"A":9}}},
+      {"case":"continue_at_8_first_eviction_then_decode", "split":8,"expect":{"commits":2,"positions":{"A":9}}}
+    ],
+    "invalid":[
+      {"case":"attention_layer_routed_to_convolution", "set":{"layer":2}, "error":"NotShortConvLayer"},
+      {"case":"operator_weight_from_next_layer", "set":{"parameters.operator_rms.name":"blk.1.attn_norm.weight"}, "error":"NormBinding"},
+      {"case":"wrong_operator_epsilon", "input":"tiny", "set":{"parameters.operator_rms.epsilon":0.000001}, "error":"NormContract"},
+      {"case":"wrong_post_epsilon", "set":{"parameters.post_rms.epsilon":0.0001}, "error":"NormContract"},
+      {"case":"partial_width_normalization", "set":{"ops.6.width":32}, "error":"NormContract"},
+
+      {"case":"current_sample_excluded_from_taps", "set":{"ops.3.taps":6}, "error":"FilterContract"},
+      {"case":"filter_order_newest_first", "set":{"parameters.filter.order":"current_to_oldest"}, "error":"FilterContract"},
+      {"case":"filter_stride_crosses_channels", "set":{"parameters.filter.strides":[4,8192]}, "error":"FilterContract"},
+      {"case":"short_filter_on_last_channel", "drop":["parameters.filter.rows.4.1.6"], "error":"FilterContract"},
+      {"case":"filter_from_a_different_layer", "set":{"parameters.filter.name":"blk.3.shortconv.conv.weight"}, "error":"FilterBinding"},
+
+      {"case":"seven_old_samples_instead_of_six", "set":{"history.rows":7,"history.shape.0":7,"history.bytes":57344}, "error":"HistoryContract"},
+      {"case":"history_channel_major", "set":{"history.strides":[4,24]}, "error":"HistoryContract"},
+      {"case":"history_most_recent_first", "set":{"history.order":"newest_first"}, "error":"HistoryContract"},
+      {"case":"history_contains_C_times_convolution", "set":{"history.source":"gated"}, "error":"HistoryContract"},
+      {"case":"history_last_word_outside_mapping", "set":{"history.bytes":49148}, "error":"HistoryContract"},
+
+      {"case":"cross_B_C_at_consumer_not_weight", "fault":"cross", "error":"BxMismatch token=0 channel=0"},
+      {"case":"reverse_each_channel_filter_not_input", "fault":"reverse", "error":"ConvolutionMismatch token=0 channel=0"},
+      {"case":"reassociate_accumulate_in_double", "input":"rounding", "fault":"wide_sum", "error":"ConvolutionMismatch token=6 channel=31"},
+      {"case":"run_operator_norm_twice", "fault":"double_pre", "error":"NormalizedMismatch token=0 channel=0"},
+      {"case":"omit_post_norm_arithmetic", "fault":"omit_post", "error":"PostNormMismatch token=0 channel=0"},
+
+      {"case":"run_post_norm_twice", "fault":"double_post", "error":"PostNormMismatch token=0 channel=0"},
+      {"case":"normalize_after_add", "fault":"early_add", "error":"PostNormMismatch token=0 channel=0"},
+      {"case":"add_normalized_instead_of_original_hidden", "fault":"wrong_skip", "error":"OutputMismatch token=0 channel=0"},
+      {"case":"apply_update_twice", "fault":"double_add", "error":"OutputMismatch token=0 channel=0"},
+      {"case":"metadata_omits_post_even_with_correct_words", "drop":["ops.6"], "error":"BoundaryOrder"},
+
+      {"case":"B_and_C_views_alias", "set":{"ops.1.offsets_words.1":0}, "error":"BranchLayout"},
+      {"case":"BCx_row_missing_one_channel", "set":{"ops.1.row_stride_bytes":24572}, "error":"BranchLayout"},
+      {"case":"C_used_before_filter", "set":{"ops.2.inputs.0":"bcx.C","ops.4.inputs.1":"bcx.B"}, "error":"BoundaryOrder"},
+      {"case":"noncausal_window", "set":{"ops.3.causal":false}, "error":"BoundaryOrder"},
+      {"case":"project_ungated_convolution", "set":{"ops.5.inputs.0":"convolution"}, "error":"BoundaryOrder"},
+
+      {"case":"diagnostic_method_as_control", "set":{"turns.0.method6.in_proj.method":"0x0e030200","turns.0.method6.in_proj.reply_bytes":272}, "error":"ReferenceRoute"},
+      {"case":"missing_last_checked_output", "set":{"turns.0.method6.out_proj.checked":18431}, "error":"ReferenceCoverage"},
+      {"case":"wrong_normalized_input_binding", "set":{"turns.0.method6.in_proj.input_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ReferenceBinding"},
+      {"case":"wrong_corrected_B_dot", "set":{"turns.0.in_dots.0.0":258}, "error":"IntegerPartialMismatch"},
+      {"case":"wrong_output_dot", "set":{"turns.0.out_dots.0.0":126}, "error":"IntegerPartialMismatch"},
+
+      {"case":"corrupt_last_x_channel", "poke":[[0,"bcx",0,6143,"3f800000"]], "error":"InputProjectionMismatch token=0 channel=6143"},
+      {"case":"future_sample_in_current_dot", "poke":[[0,"convolution",0,0,"41400000"]], "error":"ConvolutionMismatch token=0 channel=0"},
+      {"case":"drop_delayed_output_gate", "poke":[[0,"gated",1,0,"c1400000"]], "error":"GateMismatch token=1 channel=0"},
+      {"case":"projected_value_outside_sparse_support", "poke":[[0,"projected",4,1500,"00000001"]], "error":"OutputProjectionMismatch token=4 channel=1500"},
+      {"case":"earliest_not_largest_residual_error", "poke":[[0,"output",4,0,"47800000"],[0,"output",0,1023,"42000001"]], "error":"OutputMismatch token=0 channel=1023"},
+
+      {"case":"signed_zero_is_not_bitwise_equal", "input":"zero", "poke":[[0,"output",0,2047,"80000000"]], "error":"OutputMismatch token=0 channel=2047"},
+      {"case":"source_changed_after_last_read", "poke":[[0,"hidden_after",0,2047,"42000001"]], "error":"InputMutation"},
+      {"case":"nan_hidden_input", "poke":[[0,"hidden",3,1,"7fc00000"]], "error":"NonFiniteInput"},
+      {"case":"infinite_gate_in_dead_lane", "poke":[[0,"bcx",2,3072,"7f800000"]], "error":"NonFiniteIntermediate bcx token=2 channel=3072"},
+      {"case":"nan_post_norm", "poke":[[0,"post",1,2047,"7fc00000"]], "error":"NonFiniteIntermediate post token=1 channel=2047"},
+
+      {"case":"invalid_final_lane_despite_success", "poke":[[0,"output",8,2047,"ff800000"]], "error":"NonFiniteOutput token=8 channel=2047"},
+      {"case":"invalid_state_after_success", "poke":[[0,"after",0,2047,"7fc00000"]], "error":"NonFiniteHistory"},
+      {"case":"finite_failure_still_published", "set":{"turns.0.completion.finite":false}, "error":"InvalidPublication"},
+      {"case":"unfenced_success", "set":{"turns.0.completion.fenced":false}, "error":"InvalidPublication"},
+      {"case":"second_run_output_differs", "set":{"turns.0.repeat_output_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"NondeterministicOutput"},
+
+      {"case":"tail_read_into_history", "input":"padded", "set":{"turns.0.read_rows":[0,1,2,3]}, "error":"PaddingRead"},
+      {"case":"tail_output_write", "input":"padded", "poke":[[0,"output",7,2047,"00000000"]], "error":"PaddingWrite"},
+      {"case":"interior_hole_count_still_matches", "input":"padded", "set":{"turns.0.request.mask.2":false,"turns.0.request.mask.3":true}, "error":"InvalidMask"},
+      {"case":"physical_padding_advances_position", "input":"padded", "set":{"turns.0.completion.end":8}, "error":"PositionConflict"},
+      {"case":"missing_live_output_at_split", "split":6,"drop":["turns.1.output.2"], "error":"OutputCoverage"},
+
+      {"case":"nonzero_initial_cache", "poke":[[0,"before",5,0,"3f800000"]], "error":"HistoryMismatch"},
+      {"case":"x_instead_of_Bx", "input":"single", "poke":[[0,"staged",5,0,"3f800000"]], "error":"StagedHistoryMismatch"},
+      {"case":"closed_gate_loses_live_Bx", "input":"closed", "poke":[[0,"after",4,0,"00000000"]], "error":"HistoryMismatch"},
+      {"case":"oldest_survivor_wrong_across_boundary", "split":6,"poke":[[1,"before",0,0,"00000000"]], "error":"HistoryMismatch"},
+      {"case":"cache_truncated_while_outputs_match", "split":7,"drop":["turns.1.after.5"], "error":"HistoryCoverage"},
+
+      {"case":"other_sequence_at_same_prefix_length", "input":"interleaved", "poke":[[2,"before",3,0,"c0000000"]], "error":"HistoryMismatch"},
+      {"case":"other_sequence_completion", "input":"interleaved", "set":{"turns.2.completion.seq":"B"}, "error":"StaleCompletion"},
+      {"case":"reuse_pre_reset_generation", "input":"reset", "set":{"turns.2.request.generation":1}, "error":"StaleGeneration"},
+      {"case":"reset_retains_last_lane", "input":"reset", "poke":[[1,"after",5,2047,"3f800000"]], "error":"ResetStateNotCleared"},
+      {"case":"fresh_generation_with_pre_reset_bytes", "input":"reset", "poke":[[2,"before",3,0,"40000000"]], "error":"HistoryMismatch"},
+
+      {"case":"interrupt_publishes_one_row", "input":"cancel", "set":{"turns.1.completion.published_bytes":8192}, "error":"CancelledPublication"},
+      {"case":"interrupt_writes_output_but_denies_commit", "input":"cancel", "poke":[[1,"output",0,0,"00000000"]], "error":"CancelledPublication"},
+      {"case":"private_partial_suffix_leaks", "input":"cancel", "poke":[[1,"after",5,0,"40000000"]], "error":"CancelledStateMutation"},
+      {"case":"discard_without_drain", "input":"cancel", "drop":["turns.1.steps.2"], "error":"UndrainedCancellation"},
+      {"case":"abort_does_not_wipe_execution_state", "input":"abort", "poke":[[1,"after",3,0,"40000000"]], "error":"ResetStateNotCleared"},
+
+      {"case":"retry_skips_partial_rows", "input":"cancel", "set":{"turns.2.request.start":5}, "error":"PositionConflict"},
+      {"case":"stale_completion_after_interruption", "input":"cancel", "set":{"turns.2.completion.generation":1}, "error":"StaleCompletion"},
+      {"case":"prior_epoch_after_reset", "input":"reset", "set":{"turns.2.completion.epoch":10}, "error":"StaleCompletion"},
+      {"case":"double_publish_same_request", "split":4,"set":{"turns.1.steps":["stage","drain","commit","commit"]}, "error":"DuplicateCommit"},
+      {"case":"nondeterministic_cache_only", "set":{"turns.0.repeat_history_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"NondeterministicHistory"}
+    ]
+  },
+  "evidence":{
+    "description":"Per-layer paired, separate half-open synthetic host windows from hidden ready through residual and history fence. Control is CPU primitives plus plain method-6 projections; candidate is synchronous cDSP FP32 only. Intervals deliberately contain both signs of delta. State bytes are committed chronological FP32 Bx only, not filter coefficients, scratch, traffic or measured memory. The F/G/H references describe shared primitive contracts, NOT approval receipts or a dependency on an experimental variant. Synthetic evidence cannot unlock the shared-primitive prerequisite or the hardware gate.",
+    "record":{
+      "schema":"h5.2h.executor.v1", "kind":"synthetic", "source":"offline_fixture", "decision":"BLOCKED", "promoted":false, "board_traffic":null, "measured_speedup":null, "dropped_events":0,
+      "clock":{"source":"CLOCK_MONOTONIC","unit":"ns"},
+      "route":{"transport":"bounded_rpc","epilogue":"fp32","intermediate":"fp32","accumulation":"fp32","explicit_dma":false,"debug_timed":false},
+      "shared":{
+        "rms":{"id":"rms.strict.f32.v1","epsilon":0.00001,"width":2048,"reduction":"left_to_right","accumulation":"fp32"},
+        "add":{"id":"add.strict.f32.v1","width":2048,"accumulation":"fp32"},
+        "F":{"ffn_norm":"rms.strict.f32.v1","post_ffn_norm":"rms.strict.f32.v1","residual_add":"add.strict.f32.v1","input":"operator_residual"},
+        "G":{"operator_rms":"rms.strict.f32.v1","post_rms":"rms.strict.f32.v1","add":"add.strict.f32.v1","output":"operator_residual"},
+        "H":{"operator_rms":"rms.strict.f32.v1","post_rms":"rms.strict.f32.v1","add":"add.strict.f32.v1","output":"operator_residual"},
+        "approved_digest":null
+      }
+    },
+    "layers":[0,1,3,5,7,9,11,13,15,17,19,21,23],
+    "settings":{"cpu":"cortex_a78c","threads":4,"affinity":[0,1,2,3],"placement":false,"schedule":[256],"sequences":1,"cached_tokens":0,"phase":"hidden_to_fenced_residual_and_history"},
+    "valid":[
+      {"case":"all_thirteen_paired_layers_fixed_affinity_schedule", "expect":{"kind":"synthetic","decision":"BLOCKED","promoted":false,"board_traffic":null,"measured_speedup":null,"shared_primitives":["rms.strict.f32.v1","add.strict.f32.v1"],"history_bytes_per_layer":49152,"state_bytes":{"control":638976,"candidate":638976},"control_ns":[10000000,10100000,10200000,10300000,10400000,10500000,10600000,10700000,10800000,10900000,11000000,11100000,11200000],"candidate_ns":[11200000,11100000,11000000,10900000,10800000,10700000,10600000,10500000,10400000,10300000,10200000,10100000,10000000]}},
+      {"case":"last_layer_regression_visible_not_promoted", "set":{"layers.12.candidate.window_ns.1":1341500000}, "expect":{"candidate_ns":[11200000,11100000,11000000,10900000,10800000,10700000,10600000,10500000,10400000,10300000,10200000,10100000,11500000],"decision":"BLOCKED","promoted":false}}
+    ],
+    "invalid":[
+      {"case":"offline_mislabeled_as_measured", "set":{"kind":"measured"}, "error":"SyntheticEvidence"},
+      {"case":"fabricated_device_traffic", "set":{"board_traffic":13}, "error":"SyntheticEvidence"},
+      {"case":"unverified_hardware_green", "set":{"decision":"GREEN"}, "error":"SyntheticEvidence"},
+      {"case":"synthetic_performance_claim", "set":{"measured_speedup":1.25}, "error":"PerformanceClaim"},
+      {"case":"synthetic_promotion", "set":{"promoted":true}, "error":"PromotionForbidden"},
+
+      {"case":"ten_layers_only", "drop":["layers.12","layers.11","layers.10"], "error":"LayerCoverage"},
+      {"case":"duplicate_layer_replaces_last", "set":{"layers.12.layer":21}, "error":"LayerCoverage"},
+      {"case":"last_layer_missing_paired_control", "drop":["layers.12.control"], "error":"ControlCoverage"},
+      {"case":"layer_binding_points_at_another_layer", "set":{"layers.3.candidate.binding.layer":7}, "error":"ControlBinding"},
+      {"case":"candidate_uses_different_input", "set":{"layers.0.candidate.binding.input_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ControlBinding"},
+
+      {"case":"changed_affinity", "set":{"layers.12.candidate.settings.affinity":[4,5,6,7]}, "error":"AffinityMismatch"},
+      {"case":"both_routes_unpinned", "set":{"layers.0.control.settings.affinity":[],"layers.0.candidate.settings.affinity":[]}, "error":"AffinityMismatch"},
+      {"case":"different_worker_count", "set":{"layers.2.control.settings.threads":2}, "error":"ScheduleMismatch"},
+      {"case":"same_tokens_different_chunks", "set":{"layers.1.candidate.settings.schedule":[128,128]}, "error":"ScheduleMismatch"},
+      {"case":"unreported_prefix_in_control", "set":{"layers.2.control.settings.cached_tokens":6}, "error":"ScheduleMismatch"},
+
+      {"case":"time_unit_mismatch", "set":{"clock.unit":"us"}, "error":"ClockMismatch"},
+      {"case":"nonpositive_layer_duration", "set":{"layers.0.control.window_ns.1":100000000}, "error":"InvalidInterval"},
+      {"case":"overlapping_control_and_candidate", "set":{"layers.0.candidate.window_ns.0":109999999}, "error":"OverlappingControls"},
+      {"case":"missing_history_completion_fence", "set":{"layers.8.candidate.fenced":false}, "error":"InvalidPublication"},
+      {"case":"skipped_stage_record", "set":{"dropped_events":1}, "error":"DroppedEvents"},
+
+      {"case":"wrong_control_state_bytes", "set":{"layers.0.control.history.bytes":57344}, "error":"HistoryContract"},
+      {"case":"wrong_candidate_history_stride", "set":{"layers.12.candidate.history.strides.0":4}, "error":"HistoryContract"},
+      {"case":"same_size_wrong_history", "set":{"layers.8.candidate.binding.history_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"HistoryMismatch"},
+      {"case":"wrong_residual_despite_valid_state", "set":{"layers.5.control.binding.output_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"OutputMismatch"},
+      {"case":"cpu_fallback_hidden_inside_graph", "set":{"layers.7.candidate.ops.3.device":"cpu"}, "error":"RouteMismatch"},
+
+      {"case":"F_uses_different_post_primitive", "set":{"shared.F.post_ffn_norm":"rms.local.v1"}, "error":"SharedPrimitiveMismatch"},
+      {"case":"G_uses_different_residual_add", "set":{"shared.G.add":"add.f16.v1"}, "error":"SharedPrimitiveMismatch"},
+      {"case":"H_declares_shared_rms_but_executes_another", "set":{"layers.11.candidate.ops.0.primitive":"rms.local.v1"}, "error":"SharedPrimitiveMismatch"},
+      {"case":"shared_contract_agrees_on_wrong_epsilon", "set":{"shared.rms.epsilon":0.000001}, "error":"NormContract"},
+      {"case":"FFN_consumes_update_instead_of_residual", "set":{"shared.F.input":"post"}, "error":"ResidualHandoff"},
+
+      {"case":"missing_G_contract", "drop":["shared.G"], "error":"MissingSharedPrimitive"},
+      {"case":"count_correct_but_two_post_norms", "set":{"layers.0.candidate.ops.0.op":"post_rms"}, "error":"BoundaryOrder"},
+      {"case":"candidate_skips_residual_add", "drop":["layers.5.candidate.ops.7"], "error":"BoundaryOrder"},
+      {"case":"base_route_switches_to_half", "set":{"route.intermediate":"fp16"}, "error":"RouteMismatch"},
+      {"case":"projection_control_profiled_not_plain", "set":{"layers.3.control.ops.1.method":"0x0e030200"}, "error":"ReferenceRoute"}
+    ]
+  }
+}
