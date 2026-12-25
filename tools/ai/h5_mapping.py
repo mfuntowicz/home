@@ -1,11 +1,14 @@
 """Offline H5.2B ledgers. Synthetic observations never establish driver support."""
 
+import hashlib
+import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 
-__all__ = ["validate_mapping", "validate_ownership"]
+__all__ = ["validate_mapping", "validate_ownership", "validate_measured_candidate", "validate_measured_capture"]
 
 _MODEL = {"model_sha256": "59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4",
           "model_bytes": 1_846_240_768}
@@ -583,3 +586,578 @@ def validate_ownership(record):
     _require(result == outcome, "FailureMasked")
     return {**result, "generation": generation, "completed": completed, "releases": releases,
             "quarantined": sorted(live), "retained_bytes": _checked(sum(a.granted for a in live.values()))}
+
+
+# The v1 observation format is deliberately narrower than the portable
+# simulator: one forced pilot, one inventory preflight and four real controls.
+CONTROLS = ("echo", "short_alloc", "bad_map", "bad_unmap")
+DENIALS = {"short_alloc": "PartialAllocation", "bad_map": "MapFailed", "bad_unmap": "UnmapFailed"}
+_SCOPES = ("projection", "inventory")
+_MODES = (*_SCOPES, *CONTROLS)
+_PAGE = 4096
+_SEGMENT_LIMIT = 256 << 20
+_ATTENTION = range(2, 24, 2)
+TENSORS = (
+    [f"blk.{i}.ffn_{part}.weight" for i in range(24) for part in ("gate", "up")]
+    + [f"blk.{i}.ffn_down.weight" for i in range(24)]
+    + [f"blk.{i}.{part}.weight" for i in range(24)
+       for part in (("attn_q", "attn_output") if i in _ATTENTION else ("shortconv.out_proj",))]
+    + [f"blk.{i}.shortconv.in_proj.weight" for i in range(24) if i not in _ATTENTION]
+    + [f"blk.{i}.attn_{part}.weight" for i in _ATTENTION for part in ("k", "v")]
+    + [f"blk.{i}.attn_gate.weight" for i in _ATTENTION]
+)
+
+
+def _identical(a, b):
+    """JSON equality without allowing true == 1 or 0.0 == 0."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_identical(v, b[k]) for k, v in a.items())
+    if type(a) is list:
+        return len(a) == len(b) and all(_identical(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _text(value):
+    return type(value) is str and bool(value.strip())
+
+
+def scripts():
+    # Only the installed capture code is read. In particular no recorded
+    # artifact, command or sensor path is ever dereferenced during replay.
+    names = ("h5_mapping_runner.py", "h5_mapping.py", "h5_timer_runner.py", "h5_timer_gate.py", "h5_profile_analyze.py")
+    return {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in names}
+
+
+_PROVENANCE = "InvalidProvenance"
+_CPUS = {"0", "1", "2", "3"}
+_META = {"started_unix_ns", "argv", "board", "files", "scripts", "build_info", "dsp_lib",
+         "timeout_s", "budget_bytes", "commands"}
+
+
+def _artifact(item, reason=_PROVENANCE):
+    _record(item, reason, {"path", "bytes", "sha256"})
+    _require(_text(item["path"]) and item["path"].startswith("/") and type(item["sha256"]) is str
+             and re.fullmatch("[0-9a-f]{64}", item["sha256"]), reason)
+    _uint(item["bytes"], positive=True, reason=reason)
+
+
+def check_provenance(meta):
+    """Check capture identity before launching any probe, and again offline."""
+    _record(meta, _PROVENANCE)
+    _require(_META <= meta.keys() <= _META | {"blocked"}, _PROVENANCE)
+    _uint(meta["started_unix_ns"], positive=True, reason=_PROVENANCE)
+    _uint(meta["timeout_s"], positive=True, reason=_PROVENANCE)
+    budget = _uint(meta["budget_bytes"], positive=True, reason=_PROVENANCE)
+    _require(budget <= 1536 << 20 and budget % (1 << 20) == 0, _PROVENANCE)
+    lib = meta["dsp_lib"]
+    _require(_text(lib) and lib.startswith("/") and not set(";:").intersection(lib), _PROVENANCE)
+    argv = _array(meta["argv"], _PROVENANCE)
+    _require(argv and all(map(_text, argv)) and Path(argv[0]).name == "h5_mapping_runner.py"
+             and any(arg.split("=", 1)[0] == "--run" for arg in argv), _PROVENANCE)
+    board = _record(meta["board"], _PROVENANCE, {"hostname", "machine", "kernel", "model", "cpus", "fastrpc",
+                                                  "cdsp_images", "sdk", "host_clock_resolution_ns"})
+    _require(board["machine"] == "aarch64" and all(_text(board[k]) for k in ("hostname", "kernel", "model"))
+             and board["sdk"] is None, _PROVENANCE)
+    resolution = board["host_clock_resolution_ns"]
+    _require(type(resolution) in (int, float) and 0 < resolution <= 1e9 and math.isfinite(resolution), _PROVENANCE)
+    for cpu in _record(board["cpus"], _PROVENANCE, _CPUS).values():
+        _record(cpu, _PROVENANCE, {"CPU implementer", "CPU part", "Features"})
+        _require(cpu["CPU implementer"] == "0x41" and cpu["CPU part"] == "0xd4b"
+                 and _text(cpu["Features"]) and "asimddp" in cpu["Features"].split(), _PROVENANCE)
+    _artifact(board["fastrpc"])
+    if board["cdsp_images"] is not None:
+        for image in _array(board["cdsp_images"], _PROVENANCE):
+            _record(image, _PROVENANCE, {"name", "firmware", "state", "file"})
+            _require(_text(image["name"]) and "cdsp" in image["name"].lower(), _PROVENANCE)
+            if image["file"] is not None:
+                _artifact(image["file"])
+
+    files = _record(meta["files"], _PROVENANCE)
+    _artifact(files.get("model"), "ModelMismatch")
+    _expect(files["model"], {"sha256": _MODEL["model_sha256"], "bytes": _MODEL["model_bytes"]}, "ModelMismatch")
+    binaries = {"probe": "hmx_mapping", "skeleton": "libhome_hmx_probe.so", "stock": "omni-bench"}
+    _require(files.keys() == binaries.keys() | {"model"}, _PROVENANCE)
+    _require(_text(meta["build_info"]) and meta["scripts"] == scripts(), _PROVENANCE)
+    build = meta["build_info"].splitlines()
+    _require(build[0] == "0.17.1" and any("443d69222de81c39c48b8167acb5fafb6f9affdd" in line for line in build)
+             and "aarch64-linux-gnu cortex_a78c ReleaseFast / hexagonv75 +hvx128 +hmx HOME_HMX_MAPPING" in build,
+             _PROVENANCE)
+    for key, name in binaries.items():
+        _artifact(files[key])
+        _require(files[key]["sha256"] + "  " + name in build, _PROVENANCE)
+    _require(files["skeleton"]["path"] == str(Path(lib) / binaries["skeleton"]), _PROVENANCE)
+    for name, digest in meta["scripts"].items():
+        _require(digest + "  tools/ai/" + name in build, _PROVENANCE)
+
+
+def _command(meta, mode, generation, previous):
+    keys = {"argv", "env", "exit", "timed_out", "timeout_s", "before_khz", "after_khz", "before", "after"}
+    if mode in _SCOPES:
+        keys.update(("failure", "missing_export"))
+    cmd = _record(meta["commands"][mode], _PROVENANCE, keys)
+    _expect(cmd, {"exit": 0, "timed_out": False, "timeout_s": meta["timeout_s"]}, _PROVENANCE)
+    _require(cmd["argv"] == ["taskset", "-c", "0-3", meta["files"]["probe"]["path"], mode, str(meta["budget_bytes"])],
+             _PROVENANCE)
+    env = _record(cmd["env"], _PROVENANCE, {"DSP_LIBRARY_PATH", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ",
+                                            "HOME_LFM3_TOKENIZER", "LD_LIBRARY_PATH"})
+    _expect(env, {"DSP_LIBRARY_PATH": meta["dsp_lib"], "HOME_LFM3_BACKBONE": meta["files"]["model"]["path"],
+                  "HOME_LFM3_MMPROJ": None, "HOME_LFM3_TOKENIZER": None}, _PROVENANCE)
+    _require(env["LD_LIBRARY_PATH"] is None or type(env["LD_LIBRARY_PATH"]) is str, _PROVENANCE)
+    for phase in ("before", "after"):
+        snap = _record(cmd[phase], _PROVENANCE, {"affinity", "at_ns", "policy", "temperatures_mc", "hotspot_mc", "fans"})
+        _expect(snap, {"affinity": [0, 1, 2, 3]}, _PROVENANCE)
+        _uint(snap["at_ns"], reason=_PROVENANCE)
+        temps = snap["temperatures_mc"]
+        if temps is None:
+            _require(snap["hotspot_mc"] is None, _PROVENANCE)
+        else:
+            _require(_record(temps, _PROVENANCE) and all(type(t) is int for t in temps.values())
+                     and _same(snap["hotspot_mc"], max(temps.values())), _PROVENANCE)
+        if snap["policy"] is not None:
+            for policy in _record(snap["policy"], _PROVENANCE, _CPUS).values():
+                _record(policy, _PROVENANCE, {"scaling_governor", "scaling_max_freq", "scaling_min_freq"})
+                _require(all(v is None or _text(v) for v in policy.values()), _PROVENANCE)
+        if snap["fans"] is not None:
+            _require(all(v is None or _text(v) for v in _record(snap["fans"], _PROVENANCE).values()), _PROVENANCE)
+        for freq in _record(cmd[phase + "_khz"], _PROVENANCE, _CPUS).values():
+            _require(freq is None or (_text(freq) and freq.isdecimal()), _PROVENANCE)
+    _require(previous <= cmd["before"]["at_ns"] <= _uint(generation, positive=True, reason=_PROVENANCE)
+             < cmd["after"]["at_ns"], _PROVENANCE)
+    return cmd["after"]["at_ns"]
+
+
+_REQUEST_FIELDS = ("seq", "slot_generation", "weight", "activation", "name_id", "offset", "extent",
+                   "m", "k", "x_offset", "y_offset", "fd")
+_ECHOED = ("version", "op", "generation", "seq", "slot_generation", "weight", "activation")
+_KERNEL = {"kernel", "checked", "staged_w_bytes", "grant", "bias_skip", "panels", "x_packs", "kernel_status",
+           "reused", "lock_rc", "unlock_rc", "power_rc", "clock_hz", "dcvs"}
+_IO = {"input_word", "output_word", "cache_x_us", "cache_y_us"}
+_PAYLOAD = _KERNEL | _IO | {"samples", "cache_w_us"}
+_REPLY = set(_ECHOED) | _PAYLOAD | {"status", "arch", "input_bytes", "mapped", "relative_pages"}
+
+
+def check_rpc(row, op, current_generation, mapped, *, status=0, **fields):
+    """The same method-16 wire contract applies to retained stale denials."""
+    reason = "StaleGeneration" if status == 4 else "InvalidRPC"
+    _record(row, reason, {"scalar", "input_bytes", "reply_bytes", "request", "reply", "rc", "submit", "returned"})
+    _expect(row, {"scalar": 0x10010100, "input_bytes": [64], "reply_bytes": 160, "rc": 0}, reason)
+    expected = dict.fromkeys(_REQUEST_FIELDS, 0)
+    expected.update(version=1, generation=current_generation, op=op)
+    expected.update(fields)
+    _expect(_record(row["request"], reason, expected.keys()), expected, reason)
+    p = _record(row["reply"], reason, _REPLY)
+    _expect(p, {"status": status, "arch": 75, "input_bytes": 64, "mapped": mapped}, reason)
+    for key in _ECHOED:
+        _require(_same(p[key], expected[key]), reason)
+    pages = _array(p["relative_pages"], reason)
+    _require(len(pages) == 8 and all(type(v) is int and 0 <= v < 1 << 20 for v in pages), reason)
+    _require((op == 2 and expected["activation"]) or not any(pages), reason)
+    for key in _PAYLOAD:
+        _uint(p[key], 32, reason=reason)
+    if status or op not in (3, 4, 5):
+        _require(not any(p[k] for k in _PAYLOAD), reason)
+    elif op == 3:
+        _require(not any(p[k] for k in _KERNEL | _IO), reason)
+    elif op == 5:
+        _require(not any(p[k] for k in _KERNEL) and not p["samples"] and not p["cache_w_us"], reason)
+    duration = _uint(row["returned"]) - _uint(row["submit"])
+    _require(duration > 0 and (p["cache_w_us"] + p["cache_x_us"] + p["cache_y_us"]) * 1000 <= duration, reason)
+
+
+def scratch_bytes(stride, k):
+    # One panel, four activation packs, before the observed alignment skip.
+    fixed = 2048 + 4 * 2048 * 4 + ((stride + 2047) & ~2047)
+    slot = ((k + 2047) // 2048) * 8192
+    sx = (k // 32) * 2048 + 2048
+    return fixed + 4 * slot + 4 * sx
+
+
+class _Layout:
+    """Rebuild the greedy W8 cuts and the guarded, reusable activation pair."""
+
+    def __init__(self, shapes):
+        used = [0]
+        self.placements = []
+        self.scratch = 0
+        self.oracle = 0
+        for m, k in shapes:
+            _, stride, extent = _w8(m, k)
+            if used[-1] + extent > _SEGMENT_LIMIT:
+                used.append(0)
+            self.placements.append((len(used) - 1, used[-1]))
+            used[-1] += extent
+            self.scratch = max(self.scratch, scratch_bytes(stride, k))
+            self.oracle += 2 * m * 4
+        self.y_offset = 128 + max(k for _, k in shapes) * _TOKENS * 4 + 256
+        used.append(self.y_offset + max(m for m, _ in shapes) * _TOKENS * 4 + 128)
+        self.capacities = [(size + _PAGE - 1) // _PAGE * _PAGE for size in used]
+
+
+_LAYOUTS = {"projection": _Layout(_INVENTORY[:1]), "inventory": _Layout(_INVENTORY)}
+
+
+def _sync_costs(records, capacities, calls, *, stale=False):
+    """Whole-FD brackets: publish each W, then publish X and acquire Y per call."""
+    reason = "MissingCoherence"
+    io = len(capacities) - 1
+    cold_count = 2 * io
+    warm_end = cold_count + 4 * calls
+    _require(len(_array(records, reason)) == warm_end + (2 if stale else 0), reason)
+    cold = warm = 0
+    for pos, event in enumerate(records):
+        _record(event, reason, {"id", "flags", "rc", "bytes", "ns"})
+        if pos < cold_count:
+            index, flags = pos // 2, (3, 7)[pos % 2]
+            cold += _uint(event["ns"])
+        else:
+            index = io
+            flags = (3, 7, 1, 5)[(pos - cold_count) % 4] if pos < warm_end else (1, 5)[pos - warm_end]
+            warm += _uint(event["ns"])
+        _expect(event, {"id": index + 1, "flags": flags, "rc": 0, "bytes": capacities[index]}, reason)
+    return _checked(cold), _checked(warm)
+
+
+def _trial_evidence(trial, detail, cmd, budget):
+    scope = trial["scope"]
+    layout = _LAYOUTS[scope]
+    caps = layout.capacities
+    count = len(layout.placements)
+    session = _record(trial["session"], "MeasuredSchema", _SESSION | {"mapped_budget_bytes"})
+    _require(session["iova_bytes"] is None, "UnavailableMetric")
+    _expect(session, {"mapped_budget_bytes": budget, "max_mappings": 8, "max_map_bytes": _SEGMENT_LIMIT,
+                      "persistent": True, "device_id": 75}, "CapacityMismatch")
+    route = _record(trial["route"], "UntraceableRoute", {"requested", "selected", "reported", "status", "reason"})
+    _require(route["requested"] == "mapped", "UntraceableRoute")
+    denied = route["status"] != "ok"
+    if denied:
+        _require(route["reason"] == "InsufficientCapacity", "UntraceableRoute")
+        _require(scope == "inventory" and sum(caps) > budget, "FalseLimitation")
+        _require(route["selected"] is None and route["reported"] is None, "ForcedFallback")
+        _record(trial, "FailureMasked", _TRIAL)
+        _require(trial["mappings"] == trial["weights"] == trial["calls"] == [], "FailureMasked")
+    else:
+        _require(sum(caps) <= budget, "CapacityMismatch")
+        _record(trial, "MeasuredSchema", _EXECUTED | {"maximum_sampled_pss_bytes", "derived_vtcm_reservation_bytes"})
+        _require(trial["peak_pss_bytes"] is None and trial["vtcm_scratch_peak_bytes"] is None, "UnavailableMetric")
+        maps = _array(trial["mappings"], "CapacityMismatch")
+        _require(len(maps) == len(caps), "CapacityMismatch")
+        for i, mapping in enumerate(maps):
+            _record(mapping, "MeasuredSchema", _MAPPING | {"dsp_relative_bytes"})
+            _require(mapping["iova"] is None, "UnavailableMetric")
+            _expect(mapping, {"capacity": caps[i]}, "CapacityMismatch")
+            _expect(mapping, {"handle": i + 1, "alignment": 128,
+                              "arena": "activation" if i == len(caps) - 1 else "weight"}, "InvalidMapping")
+        _require(any(_same(m["dsp_relative_bytes"], 0) for m in maps), "InvalidMapping")
+    _require(cmd["failure"] == route["reason"] and cmd["missing_export"] is False, "RouteMismatch")
+
+    fields = {"model", "pss_samples", "rss_high_water_samples", "pack", "clocks", "dma_buf_sync", "project_rpc_ns"}
+    if not denied:
+        fields.add("oracle_bytes")
+    _record(detail, "MissingDiagnostics", fields)
+    model = _record(detail["model"], "CapacityMismatch",
+                    {"bytes", "sha256", "count", "load_ns", "source", "mapped_bytes", "capacities"})
+    _expect(model, {"sha256": _MODEL["model_sha256"], "bytes": _MODEL["model_bytes"]}, "ModelMismatch")
+    _expect(model, {"count": count}, "InventoryMismatch")
+    _expect(model, {"capacities": caps, "mapped_bytes": sum(caps)}, "CapacityMismatch")
+    _uint(model["source"])
+    loaded = _uint(session["generation"]) + _uint(model["load_ns"])
+    _require(loaded <= cmd["after"]["at_ns"], "RawInterval")
+    samples = 1 if denied else 4
+    pss = _array(detail["pss_samples"], "MissingMemory")
+    rss = _array(detail["rss_high_water_samples"], "MissingMemory")
+    _require(len(pss) == len(rss) == samples, "MissingMemory")
+    for i in range(samples):
+        _uint(pss[i], positive=True)
+        _uint(rss[i], positive=True)
+        _require(not i or rss[i - 1] <= rss[i], "MissingMemory")
+    if denied:
+        _require(all(detail[k] == [] for k in ("pack", "clocks", "dma_buf_sync", "project_rpc_ns")), "FailureMasked")
+        return
+    _expect(trial, {"maximum_sampled_pss_bytes": max(pss)}, "SummaryMismatch")
+    _expect(detail, {"oracle_bytes": layout.oracle}, "DecodeUnavailable")
+    reserve = _uint(trial["derived_vtcm_reservation_bytes"])
+    _require(layout.scratch <= reserve < layout.scratch + 2048
+             and reserve <= _uint(trial["vtcm_granted_bytes"]) <= 8 << 20, "ScratchExhausted")
+    pack = _array(detail["pack"], "InventoryMismatch")
+    _require(len(pack) == count, "InventoryMismatch")
+    for i, row in enumerate(pack):
+        _record(row, "InventoryMismatch", {"tensor", "name_id", "pack_and_oracle_ns"})
+        _expect(row, {"name_id": i + 1, "tensor": TENSORS[i]}, "InventoryMismatch")
+        _uint(row["pack_and_oracle_ns"])
+    times = _array(detail["project_rpc_ns"], "MissingDiagnostics")
+    clocks = _array(detail["clocks"], "MissingDiagnostics")
+    _require(len(times) == len(clocks) == 2 * count, "MissingDiagnostics")
+    for ns, clock in zip(times, clocks):
+        _uint(ns, positive=True)
+        _record(clock, "MissingDiagnostics", {"power_get_rc", "hz", "dcvs"})
+        if _uint(clock["power_get_rc"], 32):
+            _require(clock["hz"] is None and clock["dcvs"] is None, "UnavailableMetric")
+        else:
+            _uint(clock["hz"], 32, positive=True)
+            _uint(clock["dcvs"], 1)
+
+
+def _execution_evidence(trial, detail, cmd):
+    # Called after common range, binding, readback and invocation validation.
+    layout = _LAYOUTS[trial["scope"]]
+    _require(trial["cold"]["mode"] == "direct", "UnexpectedWeightCopy")
+    _require(trial["session"]["generation"] + detail["model"]["load_ns"] <= trial["cold"]["start"]
+             and trial["warm"]["end"] <= cmd["after"]["at_ns"], "RawInterval")
+    for weight, placement in zip(trial["weights"], layout.placements, strict=True):
+        view = weight["view"]
+        _require((view["mapping"], view["offset"]) == placement, "BindingMismatch")
+        _require(weight["publish"]["ns"] % 1000 == 0 and weight["publish"]["ns"] < (1 << 32) * 1000,
+                 "CounterRange")
+    for call, rpc in zip(trial["calls"], detail["project_rpc_ns"], strict=True):
+        _require(call["input"]["offset"] == 128 and call["result"]["offset"] == layout.y_offset, "BindingMismatch")
+        cache = call["cache"]
+        _require(cache["w"]["bytes"] == cache["w"]["ns"] == 0, "MissingCoherence")
+        x, y = cache["x"]["ns"], cache["y"]["ns"]
+        _require(x % 1000 == y % 1000 == 0 and max(x, y) < (1 << 32) * 1000, "CounterRange")
+        _require(x + y <= rpc, "WarmCost")
+
+
+def _control_evidence(mode, record, detail, until):
+    generation = record["generation"]
+    echo = mode in ("echo", "bad_unmap")
+    events = _array(record.get("events"), "MissingControl")
+    for event in events:
+        _record(event, "MissingControl")
+        op = event.get("op")
+        if "rc" in event:
+            forced = (event.get("id") == 2 and
+                      ((mode == "bad_map" and op == "map") or (mode == "bad_unmap" and op == "unmap")))
+            rc = _uint(event["rc"], 31, reason="FailureMasked")
+            _require((rc != 0) == forced, "FailureMasked")
+        if op == "allocate":
+            short = mode == "short_alloc" and event.get("id") == 2
+            _expect(event, {"requested": 2 * _PAGE if short else _PAGE, "granted": _PAGE}, "FailureMasked")
+        elif op == "map" and event.get("rc") == 0:
+            _require(event.get("handle") == event.get("id"), "InvalidMapping")
+        elif op == "reset":
+            raise ValueError("Quarantined")
+
+    _record(detail, "MissingDiagnostics", {"dma_buf_sync", "stale_denials"})
+    _sync_costs(detail["dma_buf_sync"], (_PAGE, _PAGE), 2 if echo else 0, stale=echo)
+    stale = _array(detail["stale_denials"], "MissingControl")
+    _require(len(stale) == (2 if echo else 0), "MissingControl")
+    last = generation
+    for i, row in enumerate(stale):
+        check_rpc(row, 5, generation - 1 if i == 0 else generation, 2, status=4,
+                  weight=1, activation=2, seq=1, slot_generation=2 - i, x_offset=128, y_offset=256)
+        _require(last <= row["submit"] < row["returned"] <= until, "StaleGeneration")
+        last = row["returned"]
+
+
+def _control_outcome(mode, record, result):
+    echo = mode in ("echo", "bad_unmap")
+    retained = mode == "bad_unmap"
+    _require(result["reason"] == DENIALS.get(mode) and result["completed"] == (2 if echo else 0), "FailureMasked")
+    _require(result["quarantined"] == ([2] if retained else []) and result["retained_bytes"] == (_PAGE if retained else 0)
+             and result["releases"] == (1 if retained else 2), "IncompleteCleanup")
+    events = record["events"]
+    order = [(e["op"], e["id"]) for e in events if "id" in e]
+    expected = [("allocate", 1), ("map", 1), ("seal", 1), ("allocate", 2)]
+    if mode != "short_alloc":
+        expected.append(("map", 2))
+    if echo:
+        expected.extend((("produce", 2), ("produce", 2), ("unmap", 2)))
+        challenges = [(e["slot_generation"], e["value"]) for e in events if e["op"] == "produce"]
+        _require(challenges == [(1, "11335577"), (2, "22446688")], "DataCorruption")
+    if not retained:
+        expected.append(("release", 2))
+    expected.extend((("unmap", 1), ("release", 1)))
+    _require(order == expected, "IncompleteCleanup")
+
+
+def portable_projection(mapping, controls):
+    """Derive, never trust, the substitutions allowed by the synthetic model."""
+    projected = dict(mapping, kind="synthetic", trials=[])
+    for t in mapping["trials"]:
+        session = t["session"].copy()
+        session["iova_bytes"] = session.pop("mapped_budget_bytes")
+        if session["device_id"] is None:
+            session["device_id"] = 75  # Synthetic target, not a measured reply.
+        maps = [m.copy() for m in t["mappings"]]
+        for m in maps:
+            m["iova"] = m.pop("dsp_relative_bytes")
+        trial = dict(t, session=session, mappings=maps)
+        if trial["route"]["status"] == "ok":
+            trial["peak_pss_bytes"] = trial.pop("maximum_sampled_pss_bytes")
+            trial["vtcm_scratch_peak_bytes"] = trial.pop("derived_vtcm_reservation_bytes")
+        projected["trials"].append(trial)
+    normalized = {}
+    for mode, record in controls.items():
+        events = [dict(e, rc=-5) if e.get("rc") else e for e in record["events"]]
+        normalized[mode] = dict(record, events=events)
+    return {"kind": "synthetic", "promoted": False, "mapping": projected, "ownership": normalized}
+
+
+def measured_summary(mapping, diagnostics):
+    summary = {}
+    for item in mapping["trials"]:
+        scope, route = item["scope"], item["route"]
+        if route["status"] != "ok":
+            summary[scope] = {"route": route}
+            continue
+        detail = diagnostics[scope]
+        weights, calls = item["weights"], item["calls"]
+        caps = _LAYOUTS[scope].capacities
+        cold_sync, warm_sync = _sync_costs(detail["dma_buf_sync"], caps, len(calls))
+        summary[scope] = dict(route=route, tensors=len(weights), mapped_segments=len(item["mappings"]),
+            mapped_bytes=sum(m["capacity"] for m in item["mappings"]), packed_w_bytes=sum(w["view"]["extent"] for w in weights),
+            cold_ns=item["cold"]["end"] - item["cold"]["start"], map_and_bind_ns=sum(m["map_ns"] for m in item["mappings"]),
+            pack_and_oracle_ns=_checked(sum(p["pack_and_oracle_ns"] for p in detail["pack"])), cold_host_sync_ns=cold_sync,
+            cold_dsp_invalidate_ns=sum(w["publish"]["ns"] for w in weights),
+            cold_packed_w_copy_bytes=sum(c["bytes"] for w in weights for c in w["copies"]),
+            warm_calls=len(calls), warm_ns=item["warm"]["end"] - item["warm"]["start"],
+            warm_rpc_ns=_checked(sum(detail["project_rpc_ns"])),
+            warm_application_packed_w_copy_bytes=sum(c["bytes"] for call in calls for c in call["copies"]),
+            warm_stub_input_bytes=sum(sum(c["stub"]["input_bytes"]) for c in calls),
+            warm_host_sync_ns=warm_sync, warm_dsp_cache_ns=sum(d["ns"] for c in calls for d in c["cache"].values()),
+            warm_logical_w_staging_bytes=sum(c["staged_w_bytes"] for c in calls),
+            vtcm_granted_bytes=item["vtcm_granted_bytes"], derived_vtcm_reservation_bytes=item["derived_vtcm_reservation_bytes"],
+            maximum_sampled_pss_bytes=max(detail["pss_samples"]), rss_high_water_bytes=detail["rss_high_water_samples"][-1],
+            continuous_peak_pss_bytes=None, kernel_smmu_iovas=None, driver_capacity_bytes=None, physical_dram_bytes=None)
+    return summary
+
+
+def _check_summary(observed, expected):
+    _record(observed, "SummaryMismatch", expected.keys())
+    for scope, totals in expected.items():
+        denied = totals["route"]["status"] != "ok"
+        row = _record(observed[scope], "FailureMasked" if denied else "SummaryMismatch", totals.keys())
+        _require(_identical(row["route"], totals["route"]), "RouteMismatch")
+        if denied:
+            continue
+        for name, value in totals.items():
+            if name == "route":
+                continue
+            if value is None:
+                _require(row[name] is None, "UnavailableMetric")
+                continue
+            actual = _uint(row[name])
+            if name == "warm_application_packed_w_copy_bytes":
+                _require(not actual, "WarmWeightCopy")
+            if name == "cold_packed_w_copy_bytes":
+                _require(not actual, "UnexpectedWeightCopy")
+            _require(actual == value, "SummaryMismatch")
+        cold = sum(totals[k] for k in ("map_and_bind_ns", "pack_and_oracle_ns", "cold_host_sync_ns", "cold_dsp_invalidate_ns"))
+        _require(_checked(cold) <= totals["cold_ns"], "ColdCost")
+        # DSP cache operations are nested in the RPC, not additional host time.
+        _require(_checked(totals["warm_rpc_ns"] + totals["warm_host_sync_ns"]) <= totals["warm_ns"], "WarmCost")
+
+
+def validate_measured_candidate(candidate: dict) -> dict:
+    """Validate v1 observations and accounting, not device authenticity or promotion."""
+    _record(candidate, "MeasuredSchema")
+    _expect(candidate, {"schema": "h5.2b.candidate.v1", "kind": "measured"}, "MeasuredSchema")
+    _require(candidate.get("promoted") is False, "PromotionForbidden")
+    meta = _record(candidate.get("provenance"), _PROVENANCE, _META)
+    check_provenance(meta)
+    _record(meta["commands"], _PROVENANCE, set(_MODES))
+    limits = _record(candidate.get("limitations"), "MissingLimitations",
+                     {"gate", "work", "memory", "copies", "timing", "ownership", "fallback", "unavailable"})
+    _require(all(map(_text, limits.values())) and not limits["gate"].upper().startswith("BLOCKED"), "MissingLimitations")
+    diagnostics = _record(candidate.get("diagnostics"), "MissingDiagnostics", set(_MODES))
+    controls = _record(candidate.get("ownership"), "MissingControl", set(CONTROLS))
+    mapping = _record(candidate.get("mapping"), "MeasuredSchema")
+    _expect(mapping, {"kind": "measured"}, "MeasuredSchema")
+    _require(mapping.get("promoted") is False, "PromotionForbidden")
+    trials = _array(mapping.get("trials"), "MissingControl")
+    _require(len(trials) == 2, "MissingControl")
+    previous = 0
+    for scope, trial in zip(_SCOPES, trials):
+        _require(_TRIAL <= _record(trial, "MeasuredSchema").keys() and trial["scope"] == scope, "MissingControl")
+        session = _record(trial["session"], "MeasuredSchema")
+        previous = _command(meta, scope, session.get("generation"), previous)
+        _trial_evidence(trial, diagnostics[scope], meta["commands"][scope], meta["budget_bytes"])
+    for mode in CONTROLS:
+        record = _record(controls[mode], "MissingControl")
+        previous = _command(meta, mode, record.get("generation"), previous)
+        _control_evidence(mode, record, diagnostics[mode], previous)
+
+    # Validate common ledger invariants on a projection freshly derived from
+    # the measured fields. No submitted synthetic value enters this replay.
+    projected = portable_projection(mapping, controls)
+    arithmetic = validate_mapping(projected["mapping"])
+    for trial in trials:
+        if trial["route"]["status"] == "ok":
+            scope = trial["scope"]
+            _execution_evidence(trial, diagnostics[scope], meta["commands"][scope])
+    if trials[1]["weights"]:
+        _require(trials[0]["weights"][0]["samples"] == trials[1]["weights"][0]["samples"], "ReadbackMismatch")
+    ownership = {}
+    for mode, record in projected["ownership"].items():
+        result = validate_ownership(record)
+        _control_outcome(mode, record, result)
+        ownership[mode] = result
+    summary = measured_summary(mapping, diagnostics)
+    _check_summary(candidate.get("measured_summary"), summary)
+
+    supplied = _record(candidate.get("portable_projection"), "ProjectionMismatch")
+    ledger = _record(supplied.get("mapping"), "ProjectionMismatch")
+    _require(supplied.get("promoted") is False and ledger.get("promoted") is False, "PromotionForbidden")
+    scope = supplied.get("scope")
+    _require(_text(scope) and "synthetic" in scope.lower(), "ProjectionMismatch")
+    projected["scope"] = scope
+    _require(_identical(supplied, projected), "ProjectionMismatch")
+    _record(candidate, "MeasuredSchema", {"schema", "kind", "promoted", "provenance", "mapping", "ownership",
+                                          "diagnostics", "measured_summary", "portable_projection", "limitations"})
+    return {"measured_schema": "PASS", "promoted": False, "measured_summary": summary,
+            "portable_projection": {"mapping": arithmetic, "ownership": ownership}}
+
+
+def validate_measured_capture(capture_dir: Path) -> dict:
+    """Verify a sealed directory, replaying only the recorded transport files."""
+    # The runner owns the raw codec and imports this module for the ledger.
+    if __package__:
+        from . import h5_mapping_runner as runner, h5_timer_runner as capture
+    else:
+        import h5_mapping_runner as runner
+        import h5_timer_runner as capture
+
+    def load(name, reason):
+        try:
+            return capture.load(capture_dir / name)
+        except (OSError, ValueError) as error:
+            raise ValueError(reason) from error
+
+    _require(capture_dir.is_dir(), "CaptureIncomplete")
+    files = {path.name: path for path in capture_dir.iterdir()}
+    seal = {"metadata.json", "manifest.json", "manifest.sha256"}
+    expected = seal | {"candidate.json", "analysis.json"} | {mode + ext for mode in _MODES for ext in (".out", ".err")}
+    _require(seal <= files.keys(), "CaptureIncomplete")
+    _require(files.keys() <= expected and all(not p.is_symlink() and p.is_file() for p in files.values()), "ManifestMismatch")
+    digest = capture.digest(files["manifest.json"])
+    _require(files["manifest.sha256"].read_bytes() == (digest + "\n").encode()
+             and _identical(capture.manifest(capture_dir), load("manifest.json", "ManifestMismatch")), "ManifestMismatch")
+    meta = _record(load("metadata.json", "ProvenanceMismatch"), "ProvenanceMismatch")
+    if "blocked" in meta:
+        check_provenance(meta)
+        blocked = _record(meta["blocked"], _PROVENANCE, {"mode", "reason", "driver_capacity_bytes"})
+        mode = blocked["mode"]
+        _require(mode in _MODES and blocked["driver_capacity_bytes"] is None and _text(blocked["reason"]), _PROVENANCE)
+        cmd = _record(_record(meta["commands"], _PROVENANCE).get(mode), _PROVENANCE)
+        _require(cmd.get("timed_out") is True or (type(cmd.get("exit")) is int and cmd["exit"] != 0), _PROVENANCE)
+        raise ValueError(f"{mode}: {blocked['reason']}; driver capacity unknown, no fallback")
+    _require(files.keys() == expected, "CaptureIncomplete")
+    candidate = _record(load("candidate.json", "MeasuredSchema"), "MeasuredSchema")
+    _require(_identical(candidate.get("provenance"), meta), "ProvenanceMismatch")
+    report = validate_measured_candidate(candidate)
+    try:
+        # Narrative annotations are checked above, not inferred from RPCs.
+        rebuilt = runner.candidate(capture_dir, meta, limitations=candidate["limitations"],
+                                   scope=candidate["portable_projection"]["scope"])
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, StopIteration, OverflowError) as error:
+        raise ValueError("ReplayMismatch") from error
+    _require(_identical(rebuilt, candidate), "ReplayMismatch")
+    analysis = _record(load("analysis.json", "AnalysisMismatch"), "AnalysisMismatch")
+    _require(analysis.get("measured_schema") == "PASS", "MeasuredSchemaBlocked")
+    _require(analysis.get("promoted") is False, "PromotionForbidden")
+    _require(_identical(report, analysis), "AnalysisMismatch")
+    return report

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Capture H5.2B on Ventuno or reconstruct a capture offline with --replay.
 
-The frozen mapping checker accepts synthetic ledgers only. The measured
-record, raw status codes and unavailable fields are kept separate from that
-explicitly non-promoting projection. Neither is a measured-schema approval.
+The measured gate checks schema, protocol and accounting, not hardware
+authenticity. Its separate synthetic projection cannot promote a route.
 """
 
 import argparse
@@ -21,52 +20,14 @@ else:
 
 require = capture.require
 MODEL_BYTES = 1_846_240_768
-SCALAR = 0x10010100
 PAGESIZE = 4096
-CONTROLS = ("echo", "short_alloc", "bad_map", "bad_unmap")
-DENIALS = {"short_alloc": "PartialAllocation", "bad_map": "MapFailed", "bad_unmap": "UnmapFailed"}
-REQUEST_FIELDS = ("seq", "slot_generation", "weight", "activation", "name_id", "offset", "extent",
-                  "m", "k", "x_offset", "y_offset", "fd")
 SHAPES = [(m, k) for m, k, n in ((7680, 2048, 48), (2048, 7680, 24), (2048, 2048, 35),
                                  (6144, 2048, 13), (512, 2048, 22), (16, 2048, 11)) for _ in range(n)]
-ATTENTION = range(2, 24, 2)
-TENSORS = (
-    [f"blk.{i}.ffn_{part}.weight" for i in range(24) for part in ("gate", "up")]
-    + [f"blk.{i}.ffn_down.weight" for i in range(24)]
-    + [f"blk.{i}.{part}.weight" for i in range(24)
-       for part in (("attn_q", "attn_output") if i in ATTENTION else ("shortconv.out_proj",))]
-    + [f"blk.{i}.shortconv.in_proj.weight" for i in range(24) if i not in ATTENTION]
-    + [f"blk.{i}.attn_{part}.weight" for i in ATTENTION for part in ("k", "v")]
-    + [f"blk.{i}.attn_gate.weight" for i in ATTENTION]
-)
 
 
 def uint(value, bits=64):
     require(type(value) is int and 0 <= value < 1 << bits, "invalid unsigned observation")
     return value
-
-
-def scripts():
-    return {p.name: capture.digest(p) for p in map(Path, (__file__, gate.__file__, capture.__file__,
-                                                         capture.gate.__file__, capture.profiles.__file__))}
-
-
-def check_provenance(meta):
-    board = meta["board"]
-    require(board["machine"] == "aarch64" and board["kernel"] and board["fastrpc"] and
-            set(board["cpus"]) == set(map(str, capture.AFFINITY)) and
-            all(cpu["CPU implementer"] == "0x41" and cpu["CPU part"] == "0xd4b" and "asimddp" in cpu["Features"].split()
-                for cpu in board["cpus"].values()) and meta["scripts"] == scripts(), "unverified board, runtime or script revision")
-    require(1 << 20 <= uint(meta["budget_bytes"]) <= 1536 << 20 and meta["budget_bytes"] % (1 << 20) == 0
-            and uint(meta["timeout_s"]) > 0, "invalid mapping policy")
-    files = meta["files"]
-    require(files["model"]["sha256"] == capture.MODEL and files["model"]["bytes"] == MODEL_BYTES, "wrong Q8_0 backbone")
-    build = meta["build_info"].splitlines()
-    require(build[0] == "0.17.1" and any("443d69222de81c39c48b8167acb5fafb6f9affdd" in line for line in build), "wrong toolchain")
-    for key, name in (("stock", "omni-bench"), ("probe", "hmx_mapping"), ("skeleton", "libhome_hmx_probe.so")):
-        require(files[key]["sha256"] + "  " + name in build, f"unmatched build: {key}")
-    for name, digest in meta["scripts"].items():
-        require(digest + "  tools/ai/" + name in build, f"unmatched capture code: {name}")
 
 
 def freq():
@@ -77,7 +38,7 @@ def freq():
 def collect(args, run, meta):
     lib = args.dsp_lib.resolve(strict=True)
     require(not set(";:").intersection(str(lib)), "need one trusted DSP_LIBRARY_PATH")
-    meta.update(board=capture.board(), commands={}, dsp_lib=str(lib), scripts=scripts(),
+    meta.update(board=capture.board(), commands={}, dsp_lib=str(lib), scripts=gate.scripts(),
                 budget_bytes=args.budget_mib << 20, timeout_s=args.timeout, files={},
                 build_info=(args.build_info or args.probe.parent / "h5-mapping-build.txt").read_text())
     originals = {}
@@ -86,9 +47,9 @@ def collect(args, run, meta):
         path = path.resolve(strict=True)
         originals[path] = path.stat()
         meta["files"][name] = capture.artifact(path)
-    check_provenance(meta)
+    gate.check_provenance(meta)
     skip_inventory = False
-    for mode in ("projection", "inventory", *CONTROLS):
+    for mode in ("projection", "inventory", *gate.CONTROLS):
         if mode == "inventory" and skip_inventory:
             continue
         before = freq()
@@ -116,13 +77,26 @@ def collect(args, run, meta):
                 f"changed during capture: {path.name}")
 
 
+_RAW_FIELDS = {
+    "open": {"schema", "mode", "generation", "budget", "page", "max_maps", "segment_limit", "domain"},
+    "allocate": {"id", "arena", "requested", "granted", "fd", "ns"},
+    "map": {"id", "fd", "flags", "rc", "ns"}, "unmap": {"id", "fd", "rc", "ns"},
+    "pack": {"tensor", "mapping", "offset", "extent", "ns", "samples", "key"},
+    "consume": {"seq", "observed"}, "decode": {"source", "oracle_bytes"},
+}
+_PHASE_FIELDS = {"at_ns", "pss_bytes", "rss_high_water_bytes"}
+
+
 class Trace:
     """Consume the complete ordered transport log, including setup and teardown."""
 
     def __init__(self, run, meta, mode):
         self.mode = mode
         cmd = meta["commands"][mode]
-        require((run / (mode + ".err")).is_file(), "missing stderr")
+        if mode in gate.CONTROLS or not cmd["missing_export"]:
+            with (run / (mode + ".err")).open("rb") as err:
+                require([line.strip() for line in err if line.startswith(b"cdsp UNSIGNED_PD_SUPPORT")] ==
+                        [b"cdsp UNSIGNED_PD_SUPPORT id=1 rc=0 value=1"], "unconfirmed unsigned PD support")
         self.budget = meta["budget_bytes"]
         require(cmd["exit"] == 0 and not cmd["timed_out"] and cmd["timeout_s"] == meta["timeout_s"] and
                 cmd["argv"] == ["taskset", "-c", "0-3", meta["files"]["probe"]["path"], mode, str(self.budget)] and
@@ -157,10 +131,19 @@ class Trace:
         require(row.keys() == {"index", "event", "data"} and uint(row["index"]) == self.index and
                 row["event"] == kind and isinstance(row["data"], dict), f"{self.mode} #{self.index}: expected {kind}")
         self.index += 1
-        return row["data"]
+        data = row["data"]
+        if kind in _RAW_FIELDS:
+            require(data.keys() == _RAW_FIELDS[kind], f"wrong {kind} fields")
+        require(not any(type(value) in (float, bool) for value in data.values()), "invalid raw counter")
+        if "ns" in data:
+            # These synchronous host operations must fit between timestamped
+            # phases/RPCs. They cannot overlap a call or each other.
+            self.clock(self.last + uint(data["ns"]))
+        return data
 
     def phase(self, name):
         row = self.take(name)
+        require(row.keys() == _PHASE_FIELDS, "wrong phase fields")
         self.pss.append(row["pss_bytes"])
         self.rss.append(row["rss_high_water_bytes"])
         return self.clock(row["at_ns"])
@@ -169,20 +152,11 @@ class Trace:
         r = self.take("rpc")
         self.clock(r["submit"])
         self.clock(r["returned"])
-        q, p = r["request"], r["reply"]
-        expected = dict.fromkeys(REQUEST_FIELDS, 0)
-        expected.update(version=1, generation=self.generation, op=op)
-        expected.update(fields)
-        require(q == expected and all(type(v) is int for v in q.values()), "wrong command/binding")
-        require(r["scalar"] == SCALAR and r["input_bytes"] == [64] and r["reply_bytes"] == 160 and
-                r["rc"] == 0 and p["input_bytes"] == 64 and p["arch"] == 75 and p["status"] == status and
-                all(uint(p[k]) == q[k] for k in ("version", "op", "generation", "seq", "slot_generation", "weight", "activation")),
-                "unverified method, payload, device or completion")
         if op == 2:
             self.mapped += 1
         elif op == 6:
             self.mapped = 0
-        require(p["mapped"] == self.mapped, "map count changed during dispatch")
+        gate.check_rpc(r, op, self.generation, self.mapped, status=status, **fields)
         return r
 
     def sync(self, ident, flags):
@@ -216,7 +190,8 @@ class Trace:
         r = self.rpc(2, **{arena: ident}, extent=size, fd=a["fd"])
         if arena == "activation":
             self.pages = r["reply"]["relative_pages"]
-            require(len(self.pages) == 8 and min(self.pages[:ident]) == 0 and not any(self.pages[ident:]), "invalid page offsets")
+            require(min(self.pages[:ident]) == 0 and not any(self.pages[ident:]), "invalid page offsets")
+            require(len(set(self.pages[:ident])) == ident, "aliased mappings")
         self.maps.append(dict(arena=arena, handle=ident, generation=self.generation, capacity=size, alignment=128,
                               rights="r" if arena == "weight" else "rw", owner="session", cache_policy="explicit",
                               domain="shared_ddr", iova=None, map_rc=raw["rc"], map_ns=uint(raw["ns"]) + r["returned"] - r["submit"]))
@@ -284,7 +259,7 @@ def ownership(t):
             require(consumed["seq"] == seq and p["output_word"] == consumed["observed"] == expected, "bad echo")
             t.events.append(dict(op="consume", observed=word(consumed["observed"])))
             t.sync(2, 5)
-    reason = DENIALS.get(t.mode)
+    reason = gate.DENIALS.get(t.mode)
     t.close(reason)
     return dict(generation=t.generation, requested="mapped", events=t.events,
                 outcome=dict(status="failed" if reason else "ok", route=None if reason else "mapped", reason=reason))
@@ -300,10 +275,7 @@ def scratch(p, stride, k):
     # Derived occupied VTCM reservation from prefill_panels' actual bias
     # alignment, W8 slot geometry and one confirmed panel of four X packs.
     require(p["panels"] == 1 and p["x_packs"] == 4 and uint(p["bias_skip"]) < 2048, "wrong scratch geometry")
-    fixed = 2048 + 4 * 2048 * 4 + ((stride + 2047) & ~2047)
-    slot = ((k + 2047) // 2048) * 8192
-    sx = (k // 32) * 2048 + 2048
-    peak = p["bias_skip"] + fixed + 4 * slot + p["x_packs"] * sx
+    peak = p["bias_skip"] + gate.scratch_bytes(stride, k)
     require(peak <= uint(p["grant"]) <= 8 << 20, "scratch beyond actual grant")
     return peak
 
@@ -362,7 +334,7 @@ def trial(t, failure, missing_export):
                 break
             row = t.take("pack")
             require(row["mapping"] == segment and row["offset"] == used and row["extent"] == extent and
-                    row["key"]["name_id"] == idx + 1 and row["tensor"] == TENSORS[idx],
+                    row["key"]["name_id"] == idx + 1 and row["tensor"] == gate.TENSORS[idx],
                     "bad GGUF tensor/pack order")
             detail["pack"].append(dict(name_id=idx + 1, tensor=row["tensor"], pack_and_oracle_ns=uint(row["ns"])))
             view = dict(name_id=idx + 1, role="weight", mapping=segment, generation=t.generation, offset=used,
@@ -405,6 +377,7 @@ def trial(t, failure, missing_export):
         t.sync(io + 1, 5)
         checked = t.take("checked")
         require(checked == dict(seq=seq, input_word=p["input_word"], output_word=p["output_word"], words=256 * m, guards=4)
+                and uint(p["output_word"], 32) & 0x7f800000 != 0x7f800000
                 and p["input_word"] == (0xc2fe0000 if seq & 1 else 0x42fe0000), "stale input/output or missing host comparison")
         for item, observed in zip(weight["samples"], bytes.fromhex(word(p["samples"])), strict=True):
             require(observed == item["packed"], "changed W on warm sweep")
@@ -431,49 +404,27 @@ def trial(t, failure, missing_export):
     return record, detail
 
 
-def portable_projection(mapping, controls):
-    # The synthetic model has one aggregate aperture and accepts errno-like
-    # controls. These substitutions MUST NOT escape into the measured record.
-    projected = dict(mapping, kind="synthetic", trials=[])
-    for t in mapping["trials"]:
-        session = t["session"].copy()
-        session["iova_bytes"] = session.pop("mapped_budget_bytes")
-        if session["device_id"] is None:
-            session["device_id"] = 75  # Synthetic target, not a measured reply.
-        maps = [m.copy() for m in t["mappings"]]
-        for m in maps:
-            m["iova"] = m.pop("dsp_relative_bytes")
-        trial = dict(t, session=session, mappings=maps)
-        if trial["route"]["status"] == "ok":
-            trial["peak_pss_bytes"] = trial.pop("maximum_sampled_pss_bytes")
-            trial["vtcm_scratch_peak_bytes"] = trial.pop("derived_vtcm_reservation_bytes")
-        projected["trials"].append(trial)
-    normalized = {}
-    for mode, record in controls.items():
-        events = [dict(e, rc=-5) if e.get("rc") else e for e in record["events"]]
-        normalized[mode] = dict(record, events=events)
-    return {"kind": "synthetic", "promoted": False, "mapping": projected, "ownership": normalized,
-            "scope": ("Offline arithmetic/state-machine projection only. The synthetic v75 address space uses relative "
-                      "DSP page displacements and the session budget, NOT kernel IOVAs. Peak inputs use sampled PSS "
-                      "and derived VTCM reservation, not continuous high-water measurements. Injected descriptor errors "
-                      "normalize to -5. No measured-schema gate or promotion.")}
+PROJECTION_SCOPE = (
+    "Offline arithmetic/state-machine projection only. The synthetic v75 address space uses relative "
+    "DSP page displacements and the session budget, NOT kernel IOVAs. Peak inputs use sampled PSS "
+    "and derived VTCM reservation, not continuous high-water measurements. Injected descriptor errors "
+    "normalize to -5. No hardware approval or promotion.")
 
 
-def candidate(run, meta):
-    check_provenance(meta)
+def candidate(run, meta, *, limitations=None, scope=PROJECTION_SCOPE):
     mapping = dict(kind="measured", promoted=False, model_sha256=capture.MODEL, model_bytes=MODEL_BYTES,
                    packing_revision=1, transform=0, tokens=256, clock=dict(source="CLOCK_MONOTONIC", unit="ns"),
                    driver_dma_bytes=None, physical_dram_bytes=None, dropped_events=0, trials=[])
     diagnostics, controls = {}, {}
     skip_inventory = False
     previous_exit = 0
-    for mode in ("projection", "inventory", *CONTROLS):
+    for mode in ("projection", "inventory", *gate.CONTROLS):
         if mode == "inventory" and skip_inventory:
             continue
         t = Trace(run, meta, mode)
         require(previous_exit < t.generation, "reused generation or overlapping commands")
         previous_exit = t.until
-        if mode in CONTROLS:
+        if mode in gate.CONTROLS:
             controls[mode] = ownership(t)
             diagnostics[mode] = dict(stale_denials=t.rejected, dma_buf_sync=t.raw_sync)
         else:
@@ -485,36 +436,12 @@ def candidate(run, meta):
             if failure == "MappingUnsupported":
                 break
     require(meta["commands"].keys() == diagnostics.keys(), "missing or unexpected command")
-    summary = {}
-    for item in mapping["trials"]:
-        scope, route = item["scope"], item["route"]
-        if route["status"] != "ok":
-            summary[scope] = {"route": route}
-            continue
-        detail = diagnostics[scope]
-        weights, calls = item["weights"], item["calls"]
-        cold_sync, warm_sync = [], []
-        for event in detail["dma_buf_sync"]:
-            (warm_sync if event["id"] == len(item["mappings"]) else cold_sync).append(event["ns"])
-        summary[scope] = dict(route=route, tensors=len(weights), mapped_segments=len(item["mappings"]),
-            mapped_bytes=sum(m["capacity"] for m in item["mappings"]), packed_w_bytes=sum(w["view"]["extent"] for w in weights),
-            cold_ns=item["cold"]["end"] - item["cold"]["start"], map_and_bind_ns=sum(m["map_ns"] for m in item["mappings"]),
-            pack_and_oracle_ns=sum(p["pack_and_oracle_ns"] for p in detail["pack"]), cold_host_sync_ns=sum(cold_sync),
-            cold_dsp_invalidate_ns=sum(w["publish"]["ns"] for w in weights), cold_packed_w_copy_bytes=0,
-            warm_calls=len(calls), warm_ns=item["warm"]["end"] - item["warm"]["start"],
-            warm_rpc_ns=sum(detail["project_rpc_ns"]), warm_application_packed_w_copy_bytes=0,
-            warm_stub_input_bytes=sum(sum(c["stub"]["input_bytes"]) for c in calls),
-            warm_host_sync_ns=sum(warm_sync), warm_dsp_cache_ns=sum(d["ns"] for c in calls for d in c["cache"].values()),
-            warm_logical_w_staging_bytes=sum(c["staged_w_bytes"] for c in calls),
-            vtcm_granted_bytes=item["vtcm_granted_bytes"], derived_vtcm_reservation_bytes=item["derived_vtcm_reservation_bytes"],
-            maximum_sampled_pss_bytes=item["maximum_sampled_pss_bytes"], rss_high_water_bytes=detail["rss_high_water_samples"][-1],
-            continuous_peak_pss_bytes=None, kernel_smmu_iovas=None, driver_capacity_bytes=None, physical_dram_bytes=None)
     return {"schema": "h5.2b.candidate.v1", "kind": "measured", "promoted": False, "provenance": meta,
-            "measured_summary": summary,
+            "measured_summary": gate.measured_summary(mapping, diagnostics),
             "mapping": mapping, "ownership": controls, "diagnostics": diagnostics,
-            "portable_projection": portable_projection(mapping, controls),
-            "limitations": {
-                "gate": "BLOCKED: measured-schema tests and checker revision required. h5_mapping.py only validates a synthetic projection.",
+            "portable_projection": dict(gate.portable_projection(mapping, controls), scope=scope),
+            "limitations": limitations if limitations is not None else {
+                "gate": "Schema and accounting validation only; not hardware approval or promotion.",
                 "work": "Actual pinned GGUF body weights, deterministic alternating +/-127 activation rows and full packed-oracle comparison. Diagnostic projections, not a backbone run or decode parity.",
                 "memory": "Page differences are relative to the lowest live HAP mapping. Kernel SMMU IOVAs and driver maximum capacity are unavailable. Limits are application policy. PSS is the maximum of four smaps_rollup samples, not a continuous peak. VTCM reservation derived from prefill_panels geometry and measured alignment, panel count and actual grant.",
                 "copies": "Application packed-W copies are absent by construction (direct pack, sealed read-only pages, no copy step); no inference about driver internals. Replay rejects extra maps, packs, RPC arguments or trace events.",
@@ -526,11 +453,7 @@ def candidate(run, meta):
 
 
 def validate(data):
-    projection = data["portable_projection"]
-    return {"measured_schema": data["limitations"]["gate"], "promoted": False,
-            "measured_summary": data["measured_summary"],
-            "portable_projection": {"mapping": gate.validate_mapping(projection["mapping"]),
-                                    "ownership": {k: gate.validate_ownership(v) for k, v in projection["ownership"].items()}}}
+    return gate.validate_measured_candidate(data)
 
 
 def main():
@@ -544,20 +467,7 @@ def main():
     parser.add_argument("--budget-mib", type=int, default=1536, help="aggregate mapping policy; e.g. 128 for an inventory capacity denial")
     args = parser.parse_args()
     if args.replay:
-        run = args.replay
-        require(capture.digest(run / "manifest.json") == (run / "manifest.sha256").read_text().strip() and
-                capture.manifest(run) == capture.load(run / "manifest.json"), "capture manifest mismatch")
-        meta = capture.load(run / "metadata.json")
-        if "blocked" in meta:
-            check_provenance(meta)
-            mode = meta["blocked"]["mode"]
-            command = meta["commands"][mode]
-            require(command["timed_out"] or command["exit"] != 0, "inconsistent blocked disposition")
-            raise ValueError(f"{mode}: {meta['blocked']['reason']}; driver capacity unknown, no fallback")
-        data = candidate(run, meta)
-        require(data == capture.load(run / "candidate.json"), "candidate disagrees with raw capture")
-        report = validate(data)
-        require(report == capture.load(run / "analysis.json"), "analysis disagrees with replay")
+        report = gate.validate_measured_capture(args.replay)
     else:
         if not (args.model and args.probe and args.dsp_lib and 1 <= args.budget_mib <= 1536 and args.timeout > 0):
             parser.error("--run requires --model --probe --dsp-lib, 1..1536 MiB and a positive timeout")
@@ -574,6 +484,7 @@ def main():
             capture.save(run / "metadata.json", meta)
             capture.save(run / "manifest.json", capture.manifest(run))
             (run / "manifest.sha256").write_text(capture.digest(run / "manifest.json") + "\n")
+        report = gate.validate_measured_capture(run)
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
