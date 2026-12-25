@@ -1,0 +1,108 @@
+{
+  "description": "H5.2F.NUM RED. Synthetic vectors supplement ffn_cases.json, not model bytes, device measurements or approval. Keep the existing method-6 and H5.2F bitwise controls. These inclusive budgets apply to dense FP32 tensors versus the strict CPU oracle, not to integer packing, publication, or repeated device bytes.",
+  "comparison": "For each complete tensor in token-major order use binary64 sums: max |dsp-cpu|, ||dsp-cpu||2/||cpu||2, dot(cpu,dsp)/(||cpu||2 ||dsp||2). No epsilon or division by the candidate norm for relative L2. Each all-zero reference row must remain numerically zero; for an entirely zero tensor use relative_l2=0 and cosine=1. Reject nonfinite operands before thresholds. Record the first unequal binary32 word (including signed zero) as {token,channel}, or null. A finite max-abs violation precedes a relative L2 violation. Bounds are fixed, not caller-provided.",
+  "limits": {
+    "ffn_norm":      {"max_abs_error":0.001953125, "relative_l2":0.0001},
+    "W1":            {"max_abs_error":0.03125,     "relative_l2":0.005},
+    "W3":            {"max_abs_error":0.03125,     "relative_l2":0.005},
+    "swiglu":        {"max_abs_error":0.0625,      "relative_l2":0.01},
+    "W2":            {"max_abs_error":0.0625,      "relative_l2":0.015},
+    "post_ffn_norm": {"max_abs_error":0.125,       "relative_l2":0.02},
+    "residual_add":  {"max_abs_error":0.125,       "relative_l2":0.02, "min_cosine":0.999}
+  },
+  "source": {
+    "description": "Start with all three pilot tokens and the layer-dependent signed W8 matrices in ffn_cases.json. Override these affine lanes (token 0 normalizes to exactly +/-1). Add two residual rows [default, [[channel,word],...]] with zero operator update, and a gate row using both signed W8 endpoints. All hex words are IEEE binary32 bits. The shared peak is +/-127 exactly; the shifted peak is one ULP larger, in the final live lane. Repack complete live groups with binary32 absmax/127, reciprocal and product, ties-to-even, bias 128.",
+    "gamma": [[7,"3effffff"],[8,"3f000001"],[9,"beffffff"],[10,"bf000001"],[11,"3fbfffff"],[12,"3fc00001"],[13,"bfbfffff"],[14,"bfc00001"],[15,"42fdffff"],[16,"c2fdffff"],[17,"c2fe0000"]],
+    "rows": [
+      ["35800000", [[1,"b5800000"],[2047,"b5800000"]]],
+      ["b4800000", [[0,"45800000"],[1,"c5800000"],[3,"3f800000"],[17,"44800000"],[2047,"c4000000"]]]
+    ],
+    "signed_gate": {"channel":63,"group":0,"dw":"39800000","codes":[[0,-128],[17,127]],"sum_w":-1},
+    "shared": {"dx":"3f800000","codes":[255,127,128,130,130,128,126,128,129,128,127,129,130,127,126,255,1,1]},
+    "shifted_peak": {"channel":2047,"word":"c2fe0001","dx":"3f800001","codes":[[3,129],[8,128],[10,128],[14,127],[2047,1]]},
+    "group_widths": [2048,2048,2048,1536],
+    "tail": {"k0":6144,"width":1536,"dx":"40010204","first_code":128,"last_code":1,"last_word":"c3800000"}
+  },
+  "vectors": {
+    "description": "Dense rows are positive zero except for the given [token,channel,word] triples. Apply changes to a copy of the CPU words. Never collapse repetitions, sample lanes or compare only the largest difference.",
+    "valid": [
+      {"case":"first_not_largest_or_lowest_channel", "stage":"residual_add", "tokens":2, "cpu":[[0,2046,"3f800000"],[1,0,"40000000"]], "changes":[[1,0,"40010000"],[0,2046,"3f800001"]], "first":{"token":0,"channel":2046}, "max_abs_error":0.015625},
+      {"case":"signed_zero_is_a_byte_difference_not_drift", "stage":"residual_add", "tokens":1, "changes":[[0,2047,"80000000"]], "first":{"token":0,"channel":2047}, "max_abs_error":0},
+      {"case":"subnormal_delta_no_denominator_floor", "stage":"ffn_norm", "tokens":1, "cpu":[[0,31,"00800000"]], "changes":[[0,31,"00800001"]], "first":{"token":0,"channel":31}, "max_abs_error":1.401298464324817e-45},
+      {"case":"last_hidden_word_is_live", "stage":"swiglu", "tokens":2, "cpu":[[1,7679,"bf800000"]], "changes":[[1,7679,"bf810000"]], "first":{"token":1,"channel":7679}, "max_abs_error":0.0078125},
+      {"case":"all_zero_no_division", "stage":"W2", "tokens":1, "first":null, "max_abs_error":0}
+    ],
+    "invalid": [
+      {"case":"zero_token_hidden_by_wide_token", "stage":"residual_add", "tokens":2, "cpu":[[0,1,"45800000"]], "changes":[[1,2047,"00000001"]], "error":"ZeroReference residual_add token=1"},
+      {"case":"tiny_100_percent_error", "stage":"ffn_norm", "tokens":1, "cpu":[[0,1,"00000001"]], "changes":[[0,1,"00000002"]], "error":"RelativeL2 ffn_norm"},
+      {"case":"cosine_one_but_relative_error_too_large", "stage":"residual_add", "tokens":1, "cpu":[[0,1,"3f800000"]], "changes":[[0,1,"3f840000"]], "error":"RelativeL2 residual_add"},
+      {"case":"early_nan_sticky_across_finite_tiles_and_later_inf", "stage":"swiglu", "tokens":3, "changes":[[2,0,"7f800000"],[0,7678,"ffc00001"],[0,7679,"ff800000"]], "error":"NonFinite swiglu dsp token=0 channel=7678"},
+      {"case":"infinite_gate_before_finite_output", "stage":"W1", "tokens":2, "changes":[[0,31,"ff800000"]], "error":"NonFinite W1 dsp token=0 channel=31"},
+      {"case":"nan_reference_not_a_match", "stage":"W3", "tokens":1, "cpu":[[0,7679,"7fc00000"]], "error":"NonFinite W3 cpu token=0 channel=7679"},
+      {"case":"reference_last_channel_omitted", "stage":"W2", "tokens":1, "drop":["cpu.0.2047"], "error":"Coverage W2"},
+      {"case":"hidden_last_channel_omitted", "stage":"W3", "tokens":2, "drop":["dsp.1.7679"], "error":"Coverage W3"},
+      {"case":"identically_short_rows", "stage":"W1", "tokens":1, "drop":["dsp.0.7679","cpu.0.7679"], "error":"Coverage W1"},
+      {"case":"short_token_count", "stage":"post_ffn_norm", "tokens":2, "drop":["dsp.1"], "error":"Coverage post_ffn_norm"}
+    ]
+  },
+  "faults": [
+    {"fault":"double_norm", "stage":"ffn_norm"},
+    {"fault":"swap", "stage":"W1"},
+    {"fault":"requantize_up", "stage":"W3"},
+    {"fault":"swap", "stage":"swiglu"},
+    {"fault":"slab_first", "stage":"W2"},
+    {"fault":"slab_tail", "stage":"W2"},
+    {"fault":"local_post", "stage":"post_ffn_norm"},
+    {"fault":"lost_residual", "stage":"residual_add"}
+  ],
+  "evidence": {
+    "description": "Primary and repeat are distinct executions of the same artifact: each list is layer 8 then 0..23, at 256 tokens and one unchanged residual. Compare exact dense little-endian output SHA-256 per corresponding turn and across the pilot rotation. The CPU hash is an independent reference, NOT a determinism check. Diagnostic rows are a separate untimed pass in the same order, bound by layer, input and actual output digest, with all seven dense stage metrics. Require compared_words, finite, max_abs_error, relative_l2, cosine and first_divergence on every metric, including both timed final observations. Reject non-finite, negative or boolean errors, invalid indices and inconsistent identity. Synthetic records are never promotion evidence.",
+    "record": {"schema":"h5.2f.numeric.v1","kind":"synthetic","tokens":256},
+    "valid": [
+      {"case":"small_nonbitwise_drift_repeats_byte_for_byte", "expect":{"kind":"synthetic","promoted":false,"pilot_layer":8,"weight_sets":24,"compared_words":13107200,"repeat_verified":true}}
+    ],
+    "invalid": [
+      {"case":"no_repeat", "drop":["repeat"], "error":"MissingRepeat"},
+      {"case":"no_stage_capture", "drop":["diagnostic"], "error":"MissingDiagnostic"},
+      {"case":"legacy_bitwise_event_has_no_error_metrics", "drop":["primary.0.max_abs_error","primary.0.relative_l2","primary.0.cosine","primary.0.first_divergence","primary.0.finite"], "error":"MissingMetric residual_add"},
+      {"case":"wrong_model", "set":{"model_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ModelMismatch"},
+      {"case":"short_panel", "set":{"tokens":255}, "error":"OutputCoverage"},
+      {"case":"pilot_missing", "drop":["primary.0"], "error":"WeightCoverage"},
+      {"case":"pilot_not_first", "set":{"primary.0.layer":0,"primary.1.layer":8}, "error":"WeightCoverage"},
+      {"case":"missing_last_layer", "drop":["repeat.24"], "error":"WeightCoverage"},
+      {"case":"duplicate_layer", "set":{"diagnostic.24.layer":22}, "error":"WeightCoverage"},
+      {"case":"pilot_rotated_to_different_result", "set":{"primary.9.output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repeat.9.output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","diagnostic.9.output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"PilotMismatch"},
+      {"case":"single_repeat_changed_even_with_same_metrics", "set":{"repeat.24.output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"RepeatMismatch"},
+      {"case":"repeat_compared_against_other_reference", "set":{"repeat.14.cpu_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"ReferenceMismatch"},
+      {"case":"same_output_different_input", "set":{"repeat.13.input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"InputMismatch"},
+      {"case":"diagnostic_not_bound_to_timed_result", "set":{"diagnostic.11.output_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"DiagnosticMismatch"},
+      {"case":"timed_intermediate_readback", "set":{"diagnostic.8.timed":true}, "error":"TimedCapture"},
+      {"case":"no_w3_evidence", "drop":["diagnostic.2.stages.W3"], "error":"MissingStage W3"},
+      {"case":"unchecked_hidden_tail", "set":{"diagnostic.2.stages.swiglu.compared_words":1966079}, "error":"Coverage swiglu"},
+      {"case":"unchecked_last_output", "set":{"primary.24.compared_words":524287}, "error":"Coverage residual_add"},
+      {"case":"finite_final_masks_bad_down", "set":{"diagnostic.2.stages.W2.finite":false}, "error":"NonFinite W2"},
+      {"case":"boolean_metric_is_not_zero", "set":{"diagnostic.3.stages.W1.max_abs_error":false}, "error":"InvalidMetric W1"},
+      {"case":"negative_error", "set":{"diagnostic.4.stages.post_ffn_norm.relative_l2":-0.1}, "error":"InvalidMetric post_ffn_norm"},
+      {"case":"cosine_cannot_exceed_one", "set":{"repeat.2.cosine":1.1}, "error":"InvalidMetric residual_add"},
+      {"case":"cosine_below_floor_despite_small_claimed_l2", "set":{"primary.1.cosine":0.9989999999999999}, "error":"Cosine residual_add"},
+      {"case":"missing_first_difference_on_nonidentical_output", "set":{"primary.2.first_divergence":null}, "error":"FirstDivergence residual_add"},
+      {"case":"wrong_first_token", "set":{"repeat.2.first_divergence.token":256}, "error":"FirstDivergence residual_add"},
+      {"case":"wrong_first_channel", "set":{"diagnostic.22.stages.swiglu.first_divergence":{"token":0,"channel":7680}}, "error":"FirstDivergence swiglu"},
+      {"case":"repeat_metrics_disagree_despite_same_digest", "set":{"repeat.4.first_divergence.channel":8}, "error":"RepeatMismatch"},
+      {"case":"final_diagnostic_mismatch", "set":{"diagnostic.4.stages.residual_add.first_divergence.channel":8}, "error":"DiagnosticMismatch"}
+    ]
+  },
+  "cancellation": {
+    "description":"Synthetic method-17 completion probes. Release before each of seven stages, or at a SwiGLU row checkpoint after that stage issued its accesses. First failed_op is sticky; no next stage, published result or committed position. Every stage boundary plus the final drain counts once in safe_points; the internal per-row acquire loads do not increment the public counter. The wire exposes in-flight vs pre-stage cancellation, not individual row IDs.",
+    "status":8, "release_bound_us":100000,
+    "invalid":[
+      {"case":"late_release", "set":{"release_us":100001}, "error":"ReleaseDeadline"},
+      {"case":"lost_first_failed_op", "set":{"failed_op":5}, "error":"FirstFailure"},
+      {"case":"skip_checkpoint", "set":{"safe_points":4}, "error":"CheckpointCoverage"},
+      {"case":"w2_still_issued", "set":{"issued":[10,5,0],"completed":[10,5,0]}, "error":"CheckpointCoverage"},
+      {"case":"outstanding_read", "set":{"completed":[7,4,0]}, "error":"DrainRequired"},
+      {"case":"published_after_revoke", "set":{"output_bytes":2097152}, "error":"InvalidPublication"},
+      {"case":"commit_after_revoke", "set":{"end_position":256}, "error":"InvalidPublication"}
+    ]
+  }
+}
