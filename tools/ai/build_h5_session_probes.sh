@@ -30,6 +30,7 @@ cp -- "$@" "$out/"
     echo 'aarch64-linux-gnu cortex_a78c ReleaseFast / hexagonv75 +hvx128 +hmx HOME_HMX_MAPPING HOME_HMX_SESSION'
     sha256sum "$zig" "$clang" tools/ai/build_h5_session_probes.sh tools/ai/build_hexagon_hmx_probe.sh \
         tools/ai/hmx_session.zig tools/ai/hmx_session_wire.zig tools/ai/hmx_session_plan.zig tools/ai/hmx_probe.zig "$@" \
+        tools/ai/v75_s0_silu.py tools/ai/fixtures/v75/s0_silu.json tools/ai/fixtures/v75/mnn/LICENSE.txt \
         tools/ai/hmx_ffn.zig tools/ai/h5_ffn_numeric.py tools/ai/test_h5_ffn_device.py src/engine/ops.zig \
         src/engine/plan.zig src/engine/hmx_mapping.zig src/engine/hmx_prefill.zig src/engine/gguf.zig \
         src/engine/lfm3_omni_config.zig dsp/hexagon/hmx/hmx_probe.c dsp/hexagon/hmx/hmx_gemm.c dsp/hexagon/hmx/*.h

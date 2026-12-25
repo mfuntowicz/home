@@ -18,6 +18,7 @@
 #define HS_TRAFFIC 2u
 #define HS_FFN 3u
 #define HS_FFN_DIAGNOSTIC 4u /* separate, untimed session with dense stage snapshots */
+#define HS_FFN_LEARNED8 5u /* isolated S2 diagnostic; no change to the strict FFN */
 #define HS_FFN_PLAN 0x4600u /* + zero-based layer */
 #define HS_FFN_LAYERS 24u
 #define HS_FFN_TOKENS 256u
@@ -131,9 +132,15 @@ typedef struct {
     hs_resources resources;
 } hs_execution;
 typedef struct { uint32_t code, elapsed_us; } hs_ffn_stage;
+/* The isolated diagnostic does not launch W2. Reuse its reply slot rather
+ * than changing the method-17 wire layout for existing sessions. */
+typedef struct {
+    uint32_t requested, selected, strict, fallback, nonce, hvx_bytes, bytes, observations;
+    uint32_t acquired, released, table_mod[3], reserved[7];
+} hs_s2_report;
 typedef struct {
     hs_execution run;
-    hs_product down;
+    union { hs_product down; hs_s2_report s2; };
     hs_ffn_stage stages[7];
 } hs_ffn_execution;
 

@@ -10,7 +10,7 @@ const ffn = pair.Ffn;
 const FfnOracle = @import("hmx_ffn.zig").Oracle;
 const Io = std.Io;
 const allocator = std.heap.smp_allocator;
-const Mode = enum { primary, tail, minimum, traffic, controls, ffn, ffn_diagnostic };
+const Mode = enum { primary, tail, minimum, traffic, controls, ffn, ffn_diagnostic, @"ffn-learned8" };
 const Memory = struct {
     rpcmem_alloc2: *const fn (c_int, u32, usize) callconv(.c) ?*anyopaque,
     rpcmem_to_fd: *const fn (*anyopaque) callconv(.c) c_int,
@@ -153,7 +153,7 @@ const Session = struct {
     }
 
     fn isFfn(s: *const Session) bool {
-        return s.mode == wire.ffn_mode or s.mode == wire.ffn_diagnostic_mode;
+        return s.mode == wire.ffn_mode or s.mode == wire.ffn_diagnostic_mode or s.mode == wire.ffn_learned8_mode;
     }
 
     fn accept(s: *Session, id: u64, n: u32, timeout_ns: u64, plan_id: u64) !plan.Request {
@@ -671,7 +671,43 @@ fn ffnTurn(s: *Session, inv: *const model.Inventory, image: *const ffn.Inventory
     s.resolve("ok");
 }
 
-fn ffnTrial(link: *Link, path: []const u8, diagnostic: bool) !void {
+fn learned8Turn(s: *Session, image: *const ffn.Inventory) !void {
+    const io = s.link.io();
+    s.owner.lockUncancelable(io);
+    defer s.owner.unlock(io);
+    const arena = s.regions[pair.activation].bytes;
+    s.sync(pair.activation, 3);
+    @memset(arena, 0xa5);
+    const capture = arena[ffn.capture_offset..][0..ffn.capture_bytes];
+    const packet = try Io.Dir.cwd().readFile(io, "request.bin", capture);
+    if (packet.len < 512 or std.mem.readInt(u32, packet[8..12], .little) != packet.len) return error.BadChallenge;
+    const nonce = std.mem.readInt(u32, packet[12..16], .little);
+    const requested = std.mem.readInt(u32, packet[28..32], .little);
+    if (requested != wire.ffn_mode and requested != wire.ffn_learned8_mode) return error.Unsupported;
+    const header = packet[0..128].*;
+    const request_hash = hash(packet);
+    s.sync(pair.activation, 7);
+    const ticket = try s.accept(100, ffn.tokens, 5_000_000_000, ffn.base_id);
+    const reply = try s.call(wire.FfnExecution, wire.Call{ .h = s.header(wire.execute), .request = ticket }, 0);
+    reply.validateLearned8(image, ticket, packet.len, nonce, requested) catch |err| s.fail(@errorName(err));
+    s.sync(pair.activation, 1);
+    if (!std.mem.allEqual(u8, arena[0..ffn.capture_offset], 0xa5) or
+        !std.mem.allEqual(u8, arena[ffn.capture_offset + packet.len ..], 0xa5) or
+        !std.mem.eql(u8, &header, packet[0..128])) s.fail("GuardChanged");
+    const reply_hash = hash(packet);
+    const file = Io.Dir.cwd().createFile(io, "reply.bin", .{ .exclusive = true }) catch s.fail("NoDiagnosticFile");
+    defer file.close(io);
+    file.writeStreamingAll(io, packet) catch s.fail("LostDiagnostic");
+    s.link.trace.event("learned8", .{ .request_sha256 = @as([]const u8, &request_hash),
+        .reply_sha256 = @as([]const u8, &reply_hash), .bytes = packet.len });
+    s.sync(pair.activation, 5);
+    _ = try s.call(wire.Reply, wire.Call{ .h = s.header(wire.ack), .request = ticket }, 0);
+    s.resolve("ok");
+}
+
+fn ffnTrial(link: *Link, path: []const u8, mode: Mode) !void {
+    const diagnostic = mode == .ffn_diagnostic;
+    const learned = mode == .@"ffn-learned8";
     const epoch = now(link.io());
     var file = try model.load(link.io(), path);
     defer file.deinit();
@@ -679,19 +715,24 @@ fn ffnTrial(link: *Link, path: []const u8, diagnostic: bool) !void {
     const source = try inv.sourceWitness();
     link.trace.event("model", .{ .epoch = epoch, .sha256 = model.sha256, .bytes = file.fileSize(),
         .source = source, .count = 3 * ffn.layers, .tokens = ffn.tokens, .transform = 0 });
-    var s = try Session.open(link, if (diagnostic) wire.ffn_diagnostic_mode else wire.ffn_mode, epoch, epoch + 1);
+    const variant: u32 = if (learned) wire.ffn_learned8_mode else if (diagnostic) wire.ffn_diagnostic_mode else wire.ffn_mode;
+    var s = try Session.open(link, variant, epoch, epoch + 1);
     defer s.close();
     const caps = try s.negotiate();
     if (caps.max_ops < 7 or caps.max_tokens != ffn.tokens or caps.max_tensors < 5 * ffn.layers + 8) return error.CapabilityMismatch;
     var reg = wire.FfnRegistration{ .h = s.header(wire.register), .image = ffn.image() };
-    for (0..ffn.sizes.len) |i| try s.map(&reg, ffn.capacity(i, diagnostic), i >= ffn.scratch);
+    for (0..ffn.sizes.len) |i| try s.map(&reg, ffn.capacity(i, diagnostic or learned), i >= ffn.scratch);
     const ref = try allocator.create(FfnOracle);
     defer allocator.destroy(ref);
     ref.taps = if (diagnostic) try allocator.alloc(FfnOracle.Taps, ffn.layers) else &.{};
     defer allocator.free(ref.taps);
     try registerFfn(&s, &reg, &inv, ref);
-    try ffnTurn(&s, &inv, &reg.image, ref, 8);
-    for (0..ffn.layers) |layer| try ffnTurn(&s, &inv, &reg.image, ref, @intCast(layer));
+    if (learned) {
+        try learned8Turn(&s, &reg.image);
+    } else {
+        try ffnTurn(&s, &inv, &reg.image, ref, 8);
+        for (0..ffn.layers) |layer| try ffnTurn(&s, &inv, &reg.image, ref, @intCast(layer));
+    }
     if (try inv.sourceWitness() != source) return error.SourceMutation;
 }
 
@@ -856,6 +897,8 @@ pub fn main(init: std.process.Init) !void {
         @field(mem, name) = lib.lookup(@TypeOf(@field(mem, name)), name) orelse return error.MissingMemoryApi;
     }
     if (!api.enableUnsigned() or (api.query(.UNSIGNED_PD_SUPPORT) orelse 0) != 1) return error.UnsignedDenied;
+    if (mode == .@"ffn-learned8" and ((api.query(.ARCH_VER) orelse 0) != 0x8d75 or
+        (api.query(.HVX_SUPPORT_128B) orelse 0) == 0)) return error.Unsupported;
     var buffer: [8192]u8 = undefined;
     var stdout = Io.File.stdout().writer(init.io, &buffer);
     var link = Link{ .trace = .{ .out = &stdout.interface }, .api = api, .mem = mem, .worker = .{ .invoke = api.remote_handle64_invoke } };
@@ -865,14 +908,14 @@ pub fn main(init: std.process.Init) !void {
         link.worker.ready.set(link.io());
         thread.join();
     }
-    const schema: []const u8 = if (mode == .ffn or mode == .ffn_diagnostic) "h5.2f.raw.v1" else "h5.2c.raw.v1";
+    const schema: []const u8 = if (mode == .@"ffn-learned8") "v75.s2.raw.v1" else if (mode == .ffn or mode == .ffn_diagnostic) "h5.2f.raw.v1" else "h5.2c.raw.v1";
     link.trace.event("start", .{ .schema = schema, .mode = @tagName(mode), .owner = std.Thread.getCurrentId(),
         .at_ns = now(link.io()), .domain = 3, .map_flags = 3, .budget = model.budget_limit });
     switch (mode) {
         .primary, .tail, .minimum => try pairTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel,
             requested_tokens orelse if (mode == .primary) 256 else if (mode == .tail) 513 else 640),
-        .ffn, .ffn_diagnostic => try ffnTrial(&link, init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel,
-            mode == .ffn_diagnostic),
+        .ffn, .ffn_diagnostic, .@"ffn-learned8" => try ffnTrial(&link,
+            init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingModel, mode),
         .traffic => try traffic(&link),
         .controls => try controls(&link),
     }

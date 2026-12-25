@@ -35,7 +35,7 @@
 --- a/dsp/hexagon/hmx/hmx_session_impl.h
 +++ b/dsp/hexagon/hmx/hmx_session_impl.h
 @@ -263,2 +263,21 @@
-     status = ffn ? hs_ffn(s, q, reply, vtcm) : hs_pair(s, q, p, vtcm);
+     status = learned ? hs_s2(s, reply, &serial) : ffn ? hs_ffn(s, q, reply, vtcm) : hs_pair(s, q, p, vtcm);
 +    /* K1 diagnostic only. W2 is the last GEMM and the full panel is
 +     * still resident under this grant/lock. Skip the unused 1024 bytes
 +     * at the end of each pack. Never copy unused VTCM or private pages. */

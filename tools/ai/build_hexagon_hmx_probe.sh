@@ -25,11 +25,22 @@ if [ -n "$s1" ] && { [ "${s1#/}" = "$s1" ] || [ ! -f "$s1" ] || [ ! -r "$s1" ]; 
 fi
 mkdir -p -- "$out"
 tmp=$(mktemp -d -- "$out/home_hmx_probe.XXXXXX")
-trap 'rm -f -- "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o" "$tmp/session_plan.bc" "$tmp/session_plan.o"; rmdir -- "$tmp"' EXIT
+trap 'rm -f -- "$tmp/hmx_probe.o" "$tmp/hmx_gemm.o" "$tmp/session_plan.bc" "$tmp/session_plan.o" "$tmp/v75_s2_tables.inc"; rmdir -- "$tmp"' EXIT
 session_plan=
 if [ -n "${H5_SESSION:-}" ]; then
     H5_MAPPING=1
     session_plan="$tmp/session_plan.o"
+    # One canonical learned8 table source. No Python or MNN on the target.
+    python3 -B - "$root/tools/ai" > "$tmp/v75_s2_tables.inc" <<'PY'
+import json, struct, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import v75_s0_silu as s0
+fixture = Path(s0.__file__).resolve().parent / "fixtures/v75/s0_silu.json"
+images = s0.validate_provenance(json.loads(fixture.read_bytes())["mnn"])
+for name in ("index_lut", "slope", "bias"):
+    print("{" + ",".join(map(hex, struct.unpack("<32I", images[name]))) + "},")
+PY
     # Zig 0.17.1's Hexagon machine pipeliner loads SHA-256 schedule words
     # before the preceding iteration stores them. Lower the optimized IR
     # with that pass disabled for the registration verifier alone.
@@ -46,7 +57,7 @@ for src in hmx_probe hmx_gemm; do
         -std=c11 -ffreestanding -O3 -fPIC -G0 -fno-fast-math -ffp-contract=off \
         -fno-vectorize -fno-slp-vectorize -fvisibility=hidden ${context:+-DHOME_HMX_CONTEXT} \
         ${H5_MAPPING:+-DHOME_HMX_MAPPING} ${H5_SESSION:+-DHOME_HMX_SESSION} \
-        ${s1:+-DHOME_V75_S1} \
+        ${s1:+-DHOME_V75_S1} -I"$tmp" \
         -c "$root/dsp/hexagon/hmx/$src.c" -o "$tmp/$src.o"
 done
 "$zig" ld.lld -shared -Bsymbolic --hash-style=sysv -z max-page-size=4096 \

@@ -8,7 +8,7 @@ extern uint32_t home_session_verify(const hs_image *, const hs_mapping *, uint64
 extern uint32_t home_ffn_verify(const hs_ffn_image *, const hs_mapping *, uint64_t, uint32_t);
 
 static int hs_is_ffn(uint32_t mode) {
-    return mode == HS_FFN || mode == HS_FFN_DIAGNOSTIC;
+    return mode == HS_FFN || mode == HS_FFN_DIAGNOSTIC || mode == HS_FFN_LEARNED8;
 }
 
 typedef struct {
@@ -87,7 +87,7 @@ static uint32_t hs_register(hs_state *s, const hs_registration *q, hs_seal *p, c
          * image, mapping rights, lifetimes and SHA-256 for this epoch. */
         if (home_session_verify(&q->image, q->mappings, q->h.epoch)) return HS_INVALID;
     } else if (ffn) {
-        if (home_ffn_verify(&q->ffn, q->mappings, q->h.epoch, q->h.mode == HS_FFN_DIAGNOSTIC)) return HS_INVALID;
+        if (home_ffn_verify(&q->ffn, q->mappings, q->h.epoch, q->h.mode != HS_FFN)) return HS_INVALID;
     } else {
         const hs_mapping page = {1, q->h.epoch, 4096, 3, 128, 2, 1};
         if (!hs_equal(q->mappings, &page, sizeof(page)) || !hs_empty(q->mappings + 1, (HS_MAPS - 1) * sizeof(page)) ||
@@ -197,9 +197,12 @@ static uint32_t hs_pair(hs_state *s, const hs_request *q, hs_execution *p, void 
 }
 
 #include "hmx_ffn_impl.h"
+#include "v75_s2_diagnostic.h"
 
 static uint32_t hs_run(hs_state *s, const hs_request *q, hs_ffn_execution *reply) {
     const int ffn = hs_is_ffn(s->owner.mode);
+    const int learned = s->owner.mode == HS_FFN_LEARNED8;
+    volatile uint32_t serial = 0;
     hs_execution *p = &reply->run;
     hs_resources *r = &p->resources;
     hs_steps *steps = &r->steps;
@@ -245,6 +248,7 @@ static uint32_t hs_run(hs_state *s, const hs_request *q, hs_ffn_execution *reply
     r->callback_rc = compute_resource_attr_set_release_callback(&attr, hs_release_request, s);
     if (r->callback_rc || hs_step_done(&steps->hvx_lock, qurt_hvx_lock(1))) goto out;
     hvx_locked = 1;
+    if (learned) reply->s2.acquired = ++serial;
     r->context = compute_resource_acquire(&attr, 100000u);
     if (hs_step_done(&steps->crm_acquire, r->context ? 0 : -1)) goto out;
     if (hs_step_done(&steps->vtcm_query, compute_resource_attr_get_vtcm_ptr_v2(&attr, &vtcm, &r->granted_bytes))) goto out;
@@ -260,7 +264,7 @@ static uint32_t hs_run(hs_state *s, const hs_request *q, hs_ffn_execution *reply
     if (__atomic_load_n(&s->release_tick, __ATOMIC_ACQUIRE) != marker) { status = HS_REVOKED; goto out; }
     if (hs_step_done(&steps->hmx_lock, compute_resource_hmx_lock(r->context))) goto out;
     hmx_locked = 1;
-    status = ffn ? hs_ffn(s, q, reply, vtcm) : hs_pair(s, q, p, vtcm);
+    status = learned ? hs_s2(s, reply, &serial) : ffn ? hs_ffn(s, q, reply, vtcm) : hs_pair(s, q, p, vtcm);
     hs_step_done(&steps->execute, (int)status);
     ++r->safe_points;
     hs_step_done(&steps->safe_point, 0);
@@ -273,6 +277,7 @@ out:
     if (hmx_locked && hs_step_done(&steps->hmx_unlock, compute_resource_hmx_unlock(r->context))) status = HS_RELEASE;
     if (r->context && hs_step_done(&steps->crm_release, compute_resource_release(r->context))) status = HS_RELEASE;
     if (hvx_locked && hs_step_done(&steps->hvx_unlock, qurt_hvx_unlock())) status = HS_RELEASE;
+    if (learned && hvx_locked) reply->s2.released = ++serial;
     if (hmx_on) {
         power = (HAP_power_request_t){.type = HAP_power_set_HMX};
         if (hs_step_done(&steps->hmx_down, HAP_power_set(&client, &power))) status = HS_RELEASE;
@@ -295,8 +300,8 @@ out:
         c->end_position = q->start_position + q->valid_tokens;
         if (ffn) {
             c->mapping = HS_ACTIVATION;
-            c->output_offset = FFN_OUT;
-            c->output_bytes = FFN_WORDS * 4;
+            c->output_offset = learned ? FFN_CAPTURE : FFN_OUT;
+            c->output_bytes = learned ? reply->s2.bytes : FFN_WORDS * 4;
         } else {
             const hs_view *y1 = &s->image.tensors[3], *y3 = &s->image.tensors[4];
             c->mapping = y1->mapping;
@@ -314,6 +319,7 @@ static uint32_t hs_submit(hs_state *s, const hs_call *cmd, hs_ffn_execution *p) 
         cmd->h.op != (compute ? HS_EXECUTE : HS_ECHO)) return HS_INVALID;
     if (ffn ? q->plan_id < HS_FFN_PLAN || q->plan_id >= HS_FFN_PLAN + HS_FFN_LAYERS
             : q->plan_id != (compute ? s->image.plan_id : 0)) return HS_STALE;
+    if (cmd->h.mode == HS_FFN_LEARNED8 && (q->plan_id != HS_FFN_PLAN || q->sequence_no != 1)) return HS_INVALID;
     if (q->session_id != s->owner.session_id || q->epoch != s->owner.epoch ||
         !q->sequence_id ||
         (s->last.sequence_id && q->sequence_id != s->last.sequence_id) ||

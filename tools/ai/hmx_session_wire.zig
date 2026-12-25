@@ -17,6 +17,7 @@ pub const graph_mode = 1;
 pub const traffic_mode = 2;
 pub const ffn_mode = 3;
 pub const ffn_diagnostic_mode = 4;
+pub const ffn_learned8_mode = 5;
 pub const Header = extern struct {
     version: u32 = 1,
     op: u32,
@@ -166,6 +167,21 @@ pub const Execution = extern struct {
     }
 };
 
+const S2Report = extern struct {
+    requested: u32,
+    selected: u32,
+    strict: u32,
+    fallback: u32,
+    nonce: u32,
+    hvx_bytes: u32,
+    bytes: u32,
+    observations: u32,
+    acquired: u32,
+    released: u32,
+    table_mod: [3]u32,
+    reserved: [7]u32,
+};
+
 pub const FfnExecution = extern struct {
     base: Result,
     completion: plan.Completion,
@@ -204,6 +220,25 @@ pub const FfnExecution = extern struct {
         for (p.stages, 1..) |stage, code| if (stage.code != code) return error.WrongFfnOrder;
         try p.resources.validate(req.sequence_no, 413696 + 493568 * (f.tokens / 64), 7,
             if (p.base.h.mode == ffn_diagnostic_mode) 6 else 0);
+    }
+
+    pub fn validateLearned8(p: *const FfnExecution, image: *const pair.Ffn.Inventory, req: plan.Request,
+        bytes: usize, nonce: u32, requested: u32) !void {
+        const c = try plan.decode(plan.Completion, std.mem.asBytes(&p.completion));
+        if (p.base.h.mode != ffn_learned8_mode or !std.meta.eql(p.digest, image.digest) or
+            c.plan_id != req.plan_id or c.epoch != req.epoch or c.session_id != req.session_id or
+            c.sequence_no != req.sequence_no or c.sequence_id != req.sequence_id or
+            c.request_id != req.request_id or c.generation != req.generation) return error.StaleCompletion;
+        if (c.status != 0 or c.finite != 1 or c.end_position != req.start_position + pair.Ffn.tokens or
+            c.mapping != pair.activation or c.macs != 0 or c.elapsed_ticks == 0 or
+            c.output_offset != pair.Ffn.capture_offset or c.output_bytes != bytes) return error.CompletionMismatch;
+        // hs_s2_report occupies the unused W2 product slot only in mode 5.
+        const report: *const S2Report = @ptrCast(&p.down);
+        if (report.requested != requested or report.selected != requested or report.strict != ffn_mode or
+            report.fallback != 0 or report.nonce != nonce or report.hvx_bytes != 128 or report.bytes != bytes or
+            report.observations == 0 or report.acquired != 1 or report.released != report.observations + 2 or
+            !std.mem.allEqual(u32, &report.table_mod, 0)) return error.InvalidDiagnostic;
+        try p.resources.validate(req.sequence_no, 413696 + 493568 * (pair.Ffn.tokens / 64), report.observations, 0);
     }
 };
 

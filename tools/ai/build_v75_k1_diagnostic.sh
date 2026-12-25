@@ -11,6 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/tools/ai" "$work/dsp/hexagon/hmx"
 ln -s "$root/src" "$work/src"
+ln -s "$root/tools/ai/fixtures" "$work/tools/ai/fixtures"
 ln -s "$root/tools/ai/"*.py "$root/tools/ai/"build_h5_session_probes.sh \
     "$root/tools/ai/"build_hexagon_hmx_probe.sh "$work/tools/ai/"
 cp "$root/tools/ai/"hmx_session*.zig "$root/tools/ai/hmx_ffn.zig" "$root/tools/ai/hmx_probe.zig" \
