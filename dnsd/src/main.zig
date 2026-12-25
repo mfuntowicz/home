@@ -509,7 +509,8 @@ fn usage(io: std.Io) !void {
     try writeOut(io, "dnsd - bounded DNS caching/filtering forwarder\n" ++
         "  dnsd validate-config --config FILE\n" ++
         "  dnsd explain-route --config FILE --source IP --qname NAME [--qtype TYPE] [--listener-id ID] [--lease-epoch N]\n" ++
-        "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...]\n" ++
+        "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...] [--latency-report PATH]\n" ++
+        "    --latency-report PATH writes aggregate stage timings as JSON on graceful shutdown.\n" ++
         "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits, blocklist_path.\n" ++
         "public_upstream requires address (IP), port and tls_server_name; optional transport: tls/dot (default) or doh; optional path: /dns-query (default).\n" ++
         "No listener is created unless serve names configured listener ids explicitly.\n");
@@ -631,6 +632,12 @@ fn receiverClockNow(_: *anyopaque) u64 {
 fn realClockNow(ptr: ?*anyopaque) u64 {
     const state: *RuntimeState = @ptrCast(@alignCast(ptr.?));
     return state.receiver.clock.nowMs();
+}
+
+fn realNowNs(ptr: ?*anyopaque) u64 {
+    const state: *RuntimeState = @ptrCast(@alignCast(ptr.?));
+    // CLOCK_MONOTONIC, independent of the suspend-aware DNS deadline clock.
+    return std.math.lossyCast(u64, std.Io.Clock.awake.now(state.io).nanoseconds);
 }
 
 fn realRandomFill(ptr: ?*anyopaque, out: []u8) void {
@@ -1488,6 +1495,20 @@ fn upstreamWorkerMain(pool: *UpstreamPool, worker: usize) void {
     }
 }
 
+const LatencyReport = struct {
+    output: std.Io.File.Atomic,
+    recorder: server.timing.Recorder = .{},
+
+    fn publish(self: *LatencyReport, io: std.Io) !void {
+        var buffer: [2048]u8 = undefined;
+        var out = self.output.file.writer(io, &buffer);
+        try self.recorder.writeJson(&out.interface);
+        try out.interface.flush();
+        try self.output.file.sync(io);
+        try self.output.replace(io);
+    }
+};
+
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1504,6 +1525,7 @@ const RuntimeState = struct {
     config: server.Config,
     service: server.Service = undefined,
     service_ready: bool = false,
+    latency_report: ?*LatencyReport = null,
     listeners: [max_listener_specs]Listener = @splat(Listener{}),
     listener_count: usize = 0,
     connections: []TcpConnection = &.{},
@@ -1595,6 +1617,31 @@ const RuntimeState = struct {
         return self;
     }
 
+    fn enableLatencyReport(self: *RuntimeState, path: []const u8, config_path: []const u8, blocklist_path: ?[]const u8) !void {
+        // Stage in the destination directory before binding. Do not truncate
+        // a previous report, follow output symlinks or replace a startup input.
+        const dir = std.Io.Dir.cwd();
+        if (dir.statFile(self.io, path, .{ .follow_symlinks = false })) |existing| {
+            if (existing.kind != .file or existing.inode == (try dir.statFile(self.io, config_path, .{})).inode)
+                return error.InvalidLatencyReportPath;
+            if (blocklist_path) |block_path| {
+                if (existing.inode == (try dir.statFile(self.io, block_path, .{})).inode)
+                    return error.InvalidLatencyReportPath;
+            }
+            try dir.access(self.io, path, .{ .write = true });
+        } else |err| if (err != error.FileNotFound) return err;
+
+        const report = try self.allocator.create(LatencyReport);
+        errdefer self.allocator.destroy(report);
+        report.* = .{ .output = try dir.createFileAtomic(self.io, path, .{
+            .replace = true,
+            .permissions = .fromMode(0o600),
+        }) };
+        self.latency_report = report;
+        self.service.options.latency = &report.recorder;
+        self.service.options.latency_clock = .{ .ptr = self, .now_fn = realNowNs };
+    }
+
     fn deinit(self: *RuntimeState) void {
         if (self.service_ready) self.service.shutdown();
         // Stop and join blocking-upstream workers before tearing down the
@@ -1629,6 +1676,10 @@ const RuntimeState = struct {
         self.udp_buffer = &.{};
         if (self.service_ready) self.service.deinit();
         self.service_ready = false;
+        if (self.latency_report) |report| {
+            report.output.deinit(self.io);
+            self.allocator.destroy(report);
+        }
         self.ca_loaded = false;
         self.ca_bundle.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -2060,7 +2111,14 @@ fn serveRuntime(self: *RuntimeState) !void {
     }
 }
 
-fn runServe(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, path: []const u8, selected_ids: []const u16) !u8 {
+fn runServe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    path: []const u8,
+    selected_ids: []const u16,
+    latency_report_path: ?[]const u8,
+) !u8 {
     if (selected_ids.len == 0) {
         try errorText(io, "dnsd: serve requires at least one explicit --listen LISTENER_ID\n", .{});
         return 2;
@@ -2083,6 +2141,12 @@ fn runServe(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.pr
     if (document.blocklist_path) |block_path| {
         if (!try checkBlocklistInstall(io, state.service.installBlocklistFile(io, block_path))) return 1;
     }
+    if (latency_report_path) |report_path| {
+        state.enableLatencyReport(report_path, path, document.blocklist_path) catch |err| {
+            try errorText(io, "dnsd: cannot open latency report: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
     state.bindListeners() catch |err| {
         try errorText(io, "dnsd: listener startup failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -2099,6 +2163,12 @@ fn runServe(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.pr
         try errorText(io, "dnsd: listener stopped: {s}\n", .{@errorName(err)});
         return 1;
     };
+    if (state.latency_report) |report| {
+        report.publish(io) catch |err| {
+            try errorText(io, "dnsd: cannot write latency report: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
     return 0;
 }
 
@@ -2201,10 +2271,22 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const st
     };
     var selected: [max_listener_specs]u16 = undefined;
     var selected_count: usize = 0;
+    var latency_report_path: ?[]const u8 = null;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--config")) {
             index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[index], "--latency-report")) {
+            if (latency_report_path != null or index + 1 >= args.len or args[index + 1].len == 0 or
+                std.mem.startsWith(u8, args[index + 1], "--") or std.mem.endsWith(u8, args[index + 1], "/"))
+            {
+                try errorText(io, "dnsd: --latency-report requires one file path and may be specified only once\n", .{});
+                return 2;
+            }
+            index += 1;
+            latency_report_path = args[index];
             continue;
         }
         if (std.mem.eql(u8, args[index], "--listen")) {
@@ -2227,7 +2309,7 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const st
         try errorText(io, "dnsd: unexpected argument '{s}'\n", .{args[index]});
         return 2;
     }
-    return runServe(allocator, io, environ_map, path, selected[0..selected_count]);
+    return runServe(allocator, io, environ_map, path, selected[0..selected_count], latency_report_path);
 }
 
 fn run(init: std.process.Init) !u8 {
@@ -2347,6 +2429,41 @@ fn testLocalAddress(fd: i32) !linux.sockaddr.in {
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(fd, @ptrCast(&local), &len)));
     return local;
+}
+
+test "latency report rejects input paths and publishes only on successful shutdown" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var config_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var report_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buf, "{s}/config.json", .{dir});
+    const report_path = try std.fmt.bufPrint(&report_buf, "{s}/latency.json", .{dir});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "latency.json", .data = "previous" });
+
+    var config = server.Config.init();
+    config.limits = .{ .udp_batch_limit = 1, .max_connections = 1, .max_connections_per_peer = 1 };
+    try config.routes.addListener(1, loopback, 53);
+    const state = try RuntimeState.create(testing.allocator, testing.io, config, &.{}, &.{1});
+    defer state.deinit();
+    try testing.expectError(error.InvalidLatencyReportPath, state.enableLatencyReport(config_path, config_path, null));
+    try testing.expectError(error.InvalidLatencyReportPath, state.enableLatencyReport(report_path, config_path, report_path));
+    try state.enableLatencyReport(report_path, config_path, null);
+    const old = try tmp.dir.readFileAlloc(testing.io, "latency.json", testing.allocator, .limited(2048));
+    defer testing.allocator.free(old);
+    try testing.expectEqualStrings("previous", old);
+    try testing.expectEqual(server.SubmitStatus.malformed, state.service.submit(.{ .source = loopback }));
+    state.service.shutdown();
+    try state.latency_report.?.publish(testing.io);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "latency.json", testing.allocator, .limited(2048));
+    defer testing.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const stages = parsed.value.object.get("stages").?.object;
+    try testing.expectEqual(1, stages.get("total").?.object.get("count").?.integer);
+    try testing.expectEqual(0, stages.get("decode").?.object.get("count").?.integer);
 }
 
 test "runtime accepts explicit global unicast listeners and rejects unspecified, multicast and broadcast addresses" {

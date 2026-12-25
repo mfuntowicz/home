@@ -7,6 +7,7 @@ const blocklist = @import("blocklist");
 const stats = @import("stats");
 const server = @import("server");
 const harness = @import("harness.zig");
+const timing = server.timing;
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -2229,6 +2230,161 @@ fn responseAnswerTtl(reply: *const server.OwnedReply) !u32 {
     pos = try skipQueryName(reply.bytes, pos);
     if (reply.bytes.len - pos < 10) return error.TruncatedResponse;
     return get32(reply.bytes, pos + 4);
+}
+
+test "latency histograms use nearest ranks, preserve extremes and cannot wrap" {
+    var histogram: timing.Histogram = .{};
+    try testing.expectEqualDeep(timing.Summary{}, histogram.summary());
+    for (0..51) |ns| histogram.record(ns);
+    try testing.expectEqualDeep(timing.Summary{
+        .count = 51,
+        .min_ns = 0,
+        .p50_ns = 25,
+        .p95_ns = 48,
+        .p99_ns = 50,
+        .max_ns = 50,
+    }, histogram.summary());
+
+    // At 64 ns the bucket width doubles. Quantiles are bounded above
+    // by the observed maximum even when it falls inside the last bucket.
+    histogram = .{};
+    histogram.record(64);
+    histogram.record(66);
+    try testing.expectEqual(@as(u64, 65), histogram.summary().p50_ns);
+    try testing.expectEqual(@as(u64, 66), histogram.summary().p99_ns);
+
+    const largest = std.math.maxInt(u64);
+    histogram = .{};
+    histogram.record(largest);
+    try testing.expectEqual(largest, histogram.summary().p50_ns);
+    // Model a nearly saturated run without iterating 2^64 times.
+    histogram.count = largest - 1;
+    histogram.buckets[histogram.buckets.len - 1] = largest - 1;
+    histogram.record(largest);
+    histogram.record(0);
+    const saturated = histogram.summary();
+    try testing.expectEqual(largest, saturated.count);
+    try testing.expectEqual(largest, saturated.min_ns);
+    try testing.expectEqual(largest, saturated.p99_ns);
+    try testing.expectEqual(largest, saturated.max_ns);
+}
+
+test "latency JSON includes every stage and each empty or populated summary" {
+    const Fields = struct {
+        count: u64,
+        min_ns: u64,
+        p50_ns: u64,
+        p95_ns: u64,
+        p99_ns: u64,
+        max_ns: u64,
+    };
+    const Report = struct {
+        schema_version: u32,
+        clock: []const u8,
+        stages: struct {
+            decode: Fields,
+            policy: Fields,
+            cache_lookup: Fields,
+            render_encode: Fields,
+            sink: Fields,
+            total: Fields,
+        },
+        cached_total: Fields,
+    };
+    var recorder: timing.Recorder = .{};
+    recorder.total.record(1234);
+    recorder.cached_total.record(1234);
+    var buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try recorder.writeJson(&writer);
+    const report = try std.json.parseFromSlice(Report, testing.allocator, writer.buffered(), .{});
+    defer report.deinit();
+    try testing.expectEqual(1, report.value.schema_version);
+    try testing.expectEqualStrings("monotonic_ns", report.value.clock);
+    const stages = report.value.stages;
+    for ([_]Fields{ stages.decode, stages.policy, stages.cache_lookup, stages.render_encode, stages.sink }) |empty| {
+        try testing.expectEqualDeep(std.mem.zeroes(Fields), empty);
+    }
+    try testing.expectEqual(1, stages.total.count);
+    try testing.expectEqual(1234, stages.total.p95_ns);
+    try testing.expectEqualDeep(stages.total, report.value.cached_total);
+}
+
+test "latency is opt-in and separates cached rendering, sink work and upstream waits" {
+    const Probe = struct {
+        ns: u64 = 0,
+        sink: server.OutputSink,
+
+        fn now(ptr: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ns += 10;
+            return self.ns;
+        }
+
+        fn deliver(ptr: ?*anyopaque, reply: *const server.ClientReply) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ns += 1000;
+            self.sink.deliver(reply);
+        }
+
+        fn slowRefresh(ptr: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ns += std.time.ns_per_s;
+            return customNxdomain(null, req, out);
+        }
+    };
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    const options = &env.driver.service.options;
+    var probe = Probe{ .sink = options.sink };
+    options.latency_clock = .{ .ptr = &probe, .now_fn = Probe.now };
+    var cold = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
+    defer cold.deinit();
+    var disabled = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
+    defer disabled.deinit();
+    try testing.expectEqual(types.Outcome.cached, disabled.meta.outcome);
+    try testing.expectEqual(0, probe.ns);
+
+    var recorder: timing.Recorder = .{};
+    options.latency = &recorder;
+    options.sink = .{ .ptr = &probe, .deliver_fn = Probe.deliver };
+    // Identical spelling uses the patcher; changed spelling needs full encoding.
+    for ([_][]const u8{ "www.example.com.", "Www.Example.Com." }) |name| {
+        var reply = try expectSingle(env, harness.view_home, .a, name, .noerror);
+        defer reply.deinit();
+        try testing.expectEqual(types.Outcome.cached, reply.meta.outcome);
+    }
+    for ([_]*const timing.Histogram{ &recorder.decode, &recorder.policy, &recorder.cache_lookup, &recorder.render_encode }) |stage| {
+        const summary = stage.summary();
+        try testing.expectEqual(2, summary.count);
+        try testing.expectEqual(10, summary.min_ns);
+        try testing.expectEqual(10, summary.max_ns);
+    }
+    try testing.expectEqual(2, recorder.sink.count);
+    try testing.expectEqual(1010, recorder.sink.summary().max_ns);
+    try testing.expectEqual(2, recorder.cached_total.count);
+    try testing.expect(recorder.cached_total.summary().min_ns >= 1050);
+    try testing.expectEqualDeep(recorder.total.summary(), recorder.cached_total.summary());
+
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 99, .a, "tv.iot.home.arpa."));
+    const before_wait = recorder.total.summary();
+    probe.ns += std.time.ns_per_s;
+    try env.deliverPending();
+    env.drain();
+    try testing.expectEqualDeep(before_wait, recorder.total.summary());
+    try testing.expectEqual(2, recorder.cached_total.count);
+
+    // The response is already delivered when a due refresh is dispatched.
+    env.clock.elapse(54_001);
+    env.transport.custom_fn = Probe.slowRefresh;
+    env.transport.custom_ctx = &probe;
+    var refreshed = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
+    defer refreshed.deinit();
+    try testing.expectEqual(types.Outcome.cached, refreshed.meta.outcome);
+    try testing.expectEqual(3, recorder.cached_total.count);
+    try testing.expect(recorder.total.summary().max_ns >= std.time.ns_per_s);
+    try testing.expect(recorder.cached_total.summary().max_ns < std.time.ns_per_s);
 }
 
 test "C01 cache hit TTL prefetch returns cached wire reply and refreshes before expiry" {

@@ -16,6 +16,7 @@ const policy = @import("policy");
 const cache = @import("cache");
 const blocklist = @import("blocklist");
 const stats = @import("stats");
+pub const timing = @import("timing.zig");
 
 pub const server_version: u16 = 1;
 
@@ -731,6 +732,10 @@ pub const ServiceOptions = struct {
     sink: OutputSink = .{ .deliver_fn = discardOutput },
     random: ?RandomSource = null,
     hooks: ControlHooks = .{},
+    /// Borrowed, single-owner recorder. With no recorder the service never
+    /// samples the latency clock. Tests may omit it to use boottime in ns.
+    latency: ?*timing.Recorder = null,
+    latency_clock: ?Clock = null,
     /// Borrowed for the service lifetime; runtime installs replace only the active view.
     embedded_baseline: ?blocklist.EmbeddedAsset = null,
 };
@@ -917,6 +922,56 @@ const ClientQuestion = struct {
     deadline_ms: u64 = 0,
     ingress: routes.Ingress = .{ .source = .{ .v4 = .{ 0, 0, 0, 0 } } },
     view_id: types.ViewId = 0,
+};
+
+// Each submission owns its timestamps, including across reentrant transport
+// and sink calls. Update the histograms after sampling the return boundary.
+const SubmitTiming = struct {
+    started_ns: u64,
+    decode_ns: ?u64 = null,
+    policy_ns: ?u64 = null,
+    lookup_ns: ?u64 = null,
+    lookup_end_ns: ?u64 = null,
+    render_ns: ?u64 = null,
+    sink_ns: ?u64 = null,
+    prefetch_ns: ?u64 = null,
+    cached: bool = false,
+
+    fn finish(self: *const SubmitTiming, recorder: *timing.Recorder, end_ns: u64) void {
+        const before_render = self.render_ns orelse end_ns;
+        if (self.decode_ns) |start| recorder.decode.record((self.policy_ns orelse end_ns) -| start);
+        if (self.policy_ns) |start| recorder.policy.record((self.lookup_ns orelse before_render) -| start);
+        if (self.lookup_ns) |start| recorder.cache_lookup.record((self.lookup_end_ns orelse before_render) -| start);
+        if (self.render_ns) |start| recorder.render_encode.record((self.sink_ns orelse end_ns) -| start);
+        recorder.total.record(end_ns -| self.started_ns);
+        // A refresh may use a synchronous upstream transport after delivery.
+        if (self.cached) recorder.cached_total.record((self.prefetch_ns orelse end_ns) -| self.started_ns);
+    }
+};
+
+// Only the stats ticket is retained by pending lookups. A subsequent delivery
+// still measures the sink call, never the time spent waiting for upstream.
+const DeliveryTicket = struct {
+    stats_ticket: stats.Ticket,
+    latency: ?*SubmitTiming = null,
+
+    fn beginRender(self: DeliveryTicket, service: *const Service) void {
+        const sample = self.latency orelse return;
+        // The general renderer can follow an attempted fast-path patch.
+        if (sample.render_ns == null) sample.render_ns = service.latencyNow();
+    }
+
+    fn deliver(self: DeliveryTicket, service: *Service, reply: *const ClientReply) void {
+        const recorder = service.options.latency orelse return service.options.sink.deliver(reply);
+        const start = service.latencyNow();
+        service.options.sink.deliver(reply);
+        const end = service.latencyNow();
+        if (self.latency) |sample| {
+            sample.sink_ns = start;
+            sample.cached = reply.outcome == .cached;
+        }
+        recorder.sink.record(end -| start);
+    }
 };
 
 const WaiterContext = struct {
@@ -1161,8 +1216,17 @@ pub const Service = struct {
         return ref.ptr.generation;
     }
 
+    fn latencyNow(self: *const Service) u64 {
+        if (self.options.latency_clock) |clock| return clock.now();
+        return self.options.clock.now() *| std.time.ns_per_ms;
+    }
+
     pub fn submit(self: *Service, input: QueryInput) SubmitStatus {
-        return serviceSubmit(self, input);
+        const recorder = self.options.latency orelse return serviceSubmit(self, input, null);
+        var sample = SubmitTiming{ .started_ns = self.latencyNow() };
+        const result = serviceSubmit(self, input, &sample);
+        sample.finish(recorder, self.latencyNow());
+        return result;
     }
 
     pub fn deliverUpstream(self: *Service, token: u64, meta: ResponseMeta, bytes: []const u8) bool {
@@ -1744,7 +1808,7 @@ fn ageRecordTtls(records: []const wire.Record, elapsed_sec: u64, negative_ttl_se
 
 fn finishAndDeliver(
     self: *Service,
-    stats_ticket: stats.Ticket,
+    ticket: DeliveryTicket,
     client: *const ClientQuestion,
     template: ?*const wire.Message,
     payload: ?[]const u8,
@@ -1752,7 +1816,8 @@ fn finishAndDeliver(
     terminal: stats.Terminal,
     initial_explanation: DecisionExplanation,
 ) void {
-    const outcome = self.worker.complete(stats_ticket, terminal) catch {
+    ticket.beginRender(self);
+    const outcome = self.worker.complete(ticket.stats_ticket, terminal) catch {
         self.output_drops +|= 1;
         return;
     };
@@ -1845,7 +1910,7 @@ fn finishAndDeliver(
         .outcome = outcome,
         .explanation = explanation,
     };
-    self.options.sink.deliver(&reply);
+    ticket.deliver(self, &reply);
 }
 
 // home.arpa is protected local namespace, not a public DNSSEC delegation.
@@ -1854,13 +1919,14 @@ fn finishAndDeliver(
 // visibility decision.
 fn deliverSynthetic(
     self: *Service,
-    stats_ticket: stats.Ticket,
+    ticket: DeliveryTicket,
     client: *const ClientQuestion,
     rcode: types.ResponseCode,
     terminal: stats.Terminal,
     explanation: DecisionExplanation,
     include_soa: bool,
 ) void {
+    ticket.beginRender(self);
     var template = wire.Message{};
     template.header.setRcode(rcode.toU4());
     const soa = wire.Soa{
@@ -1883,18 +1949,19 @@ fn deliverSynthetic(
         };
         template.authorities = authorities[0..];
     }
-    finishAndDeliver(self, stats_ticket, client, &template, null, .{}, terminal, explanation);
+    finishAndDeliver(self, ticket, client, &template, null, .{}, terminal, explanation);
 }
 
 fn deliverLocalRecord(
     self: *Service,
-    stats_ticket: stats.Ticket,
+    ticket: DeliveryTicket,
     client: *const ClientQuestion,
     record: *const LocalRecord,
     explanation: DecisionExplanation,
 ) void {
+    ticket.beginRender(self);
     const owner = wire.Name.parse(record.name.slice()) catch {
-        deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+        deliverSynthetic(self, ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
         return;
     };
     var answer: [1]wire.Record = undefined;
@@ -1904,11 +1971,11 @@ fn deliverLocalRecord(
         .a => |address| data = .{ .a = address },
         .aaaa => |address| data = .{ .aaaa = address },
         .ptr => |target| data = .{ .ptr = wire.Name.parse(target.slice()) catch {
-            deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+            deliverSynthetic(self, ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
             return;
         } },
         .cname => |target| data = .{ .cname = wire.Name.parse(target.slice()) catch {
-            deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+            deliverSynthetic(self, ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
             return;
         } },
         .txt => |txt| {
@@ -1933,7 +2000,7 @@ fn deliverLocalRecord(
         .qclass = client.qclass,
     };
     template.header.setAa(true);
-    finishAndDeliver(self, stats_ticket, client, &template, null, .{}, .{ .lookup = .local }, explanation);
+    finishAndDeliver(self, ticket, client, &template, null, .{}, .{ .lookup = .local }, explanation);
 }
 
 fn sharedQuestionMatches(payload: []const u8, client: *const ClientQuestion) bool {
@@ -2049,19 +2116,19 @@ fn encodeOriginalReply(
 
 fn deliverEncodedReply(
     self: *Service,
-    stats_ticket: stats.Ticket,
+    ticket: DeliveryTicket,
     client: *const ClientQuestion,
     bytes: []const u8,
     terminal: stats.Terminal,
     explanation: DecisionExplanation,
 ) void {
-    const outcome = self.worker.complete(stats_ticket, terminal) catch {
+    const outcome = self.worker.complete(ticket.stats_ticket, terminal) catch {
         self.output_drops +|= 1;
         return;
     };
     var final_explanation = explanation;
     final_explanation.outcome = outcome;
-    self.options.sink.deliver(&.{
+    ticket.deliver(self, &.{
         .client_tag = client.client_tag,
         .listener_id = client.listener_id,
         .source = client.source,
@@ -2079,7 +2146,7 @@ fn deliverEncodedReply(
 /// removed. Never patch the transport's original packet through this path.
 fn deliverSharedReply(
     self: *Service,
-    stats_ticket: stats.Ticket,
+    ticket: DeliveryTicket,
     client: *const ClientQuestion,
     payload: []const u8,
     ttl_offsets: ?[]const u16,
@@ -2087,6 +2154,7 @@ fn deliverSharedReply(
     terminal: stats.Terminal,
     explanation: DecisionExplanation,
 ) void {
+    ticket.beginRender(self);
     fast: {
         // Cuts, changed spelling, client OPT and truncation all need the
         // general renderer. Never change the shared bytes between waiters.
@@ -2108,10 +2176,10 @@ fn deliverSharedReply(
         if (framed) std.mem.writeInt(u16, out[0..2], @intCast(payload.len), .big);
         @memcpy(out[prefix..], payload);
         patchWireResponse(out[prefix..], client, offsets, render.elapsed_sec, render.negative_ttl_sec);
-        deliverEncodedReply(self, stats_ticket, client, out, terminal, explanation);
+        deliverEncodedReply(self, ticket, client, out, terminal, explanation);
         return;
     }
-    finishAndDeliver(self, stats_ticket, client, null, payload, render, terminal, explanation);
+    finishAndDeliver(self, ticket, client, null, payload, render, terminal, explanation);
 }
 
 fn startPrefetch(
@@ -2317,7 +2385,7 @@ fn abortPendingLookup(
             .denied => .{ .access_denied = true, .lookup = .failed },
             .blocked => .{ .filter_blocked = true, .lookup = .failed },
         };
-        deliverSynthetic(self, stats_ticket, &client, rcode, terminal, final_explanation, false);
+        deliverSynthetic(self, .{ .stats_ticket = stats_ticket }, &client, rcode, terminal, final_explanation, false);
     }
     _ = explanation;
 }
@@ -2743,7 +2811,7 @@ fn completePendingWithReply(
 
 fn deliverCompletionWaiter(
     self: *Service,
-    stats_ticket: stats.Ticket,
+    waiter_ticket: stats.Ticket,
     client: *const ClientQuestion,
     owned: *const cache.OwnedReply,
     aliases: []const []const u8,
@@ -2754,6 +2822,7 @@ fn deliverCompletionWaiter(
     initial_explanation: DecisionExplanation,
     is_leader: bool,
 ) void {
+    const stats_ticket = DeliveryTicket{ .stats_ticket = waiter_ticket };
     var explanation = initial_explanation;
     const now_ms = self.options.clock.now();
     if (now_ms >= client.deadline_ms) {
@@ -3060,7 +3129,7 @@ fn malformedQuery(input: QueryInput, table: *const routes.RouteTable) ?wire.Mess
     return .{ .header = header, .question = question };
 }
 
-fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
+fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) SubmitStatus {
     if (self.shutting_down) {
         self.worker.recordDropped();
         return .shutting_down;
@@ -3080,6 +3149,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
     }
 
     var malformed = false;
+    if (latency) |sample| sample.decode_ns = self.latencyNow();
     var message = wire.decodeQuery(self.allocator, input.wire) catch |err| blk: {
         if (err == error.OutOfMemory) {
             self.worker.recordDropped();
@@ -3092,6 +3162,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         };
     };
     defer message.deinit(self.allocator);
+    if (latency) |sample| sample.policy_ns = self.latencyNow();
     if (message.question == null or message.header.opcode() != 0) {
         self.worker.recordMalformed();
         return .malformed;
@@ -3101,7 +3172,10 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
     const decision = config_ref.ptr.table.decide(client.ingress, routeQuestionFromClient(&client));
     client.view_id = if (decision.view) |view| config.viewIdForName(view.slice()) orelse 0 else 0;
     const identity = resolveIdentity(self, config, &config_ref.ptr.table, client.ingress, now_ms);
-    const stats_ticket = self.worker.admit(identity.host_key, client.view_id, now_ms) catch return .dropped;
+    const stats_ticket = DeliveryTicket{
+        .stats_ticket = self.worker.admit(identity.host_key, client.view_id, now_ms) catch return .dropped,
+        .latency = latency,
+    };
     var explanation = explanationForDecision(config, decision, identity);
 
     if (client.deadline_ms <= now_ms) {
@@ -3240,10 +3314,12 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
+    if (latency) |sample| sample.lookup_ns = self.latencyNow();
     const maybe_cached = self.cache_store.lookupView(&key, now_ms) catch {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
+    if (latency) |sample| sample.lookup_end_ns = self.latencyNow();
     if (maybe_cached) |*cached| {
         const peer = decision.destination.?.endpoint;
         const recheck = config_ref.ptr.table.recheckAttempt(client.ingress, routeQuestionFromClient(&client), decision, peer);
@@ -3288,6 +3364,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
             .negative_ttl_sec = if (cached.kind == .positive) null else cached.remaining_ttl_sec,
         }, .{ .lookup = .cached }, explanation);
         if (prefetch) {
+            if (latency) |sample| sample.prefetch_ns = self.latencyNow();
             startPrefetch(self, &key, &client, decision, explanation, config);
         }
         return .replied;
@@ -3315,7 +3392,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         .leader => |value| value,
         .follower => |value| value,
     };
-    const waiter_index = attachWaiter(self, handle, client, stats_ticket, explanation) orelse {
+    const waiter_index = attachWaiter(self, handle, client, stats_ticket.stats_ticket, explanation) orelse {
         _ = self.coalescer.cancel(handle);
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
@@ -3432,7 +3509,7 @@ fn cancelWaiterIndex(self: *Service, index: usize, deliver_timeout: bool) void {
     }
     if (deliver_timeout) {
         explanation.response_code = .servfail;
-        deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
+        deliverSynthetic(self, .{ .stats_ticket = stats_ticket }, &client, .servfail, .{ .lookup = .failed }, explanation, false);
     } else {
         _ = self.worker.complete(stats_ticket, .{ .lookup = .failed }) catch {};
     }
