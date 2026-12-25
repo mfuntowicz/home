@@ -1,0 +1,55 @@
+{
+  "description": "K1.RED only. Two independent layer-8 pilot EXECUTEs, not a 24-layer sweep or a device measurement. The code at b166c29784beba7c47ee61c6c693bd3b45043586 (hmx_ffn_impl.h SHA-256 9759f960f947d8cc008c71e141797b5b4d462086cd95b5ff60c3736806e1a386) runs H5.2F.NUM central/general per-row dispatch. It is not the historical bitwise kernel. These invented binary IDs, clocks and payloads are not Ventuno evidence. No dispatch or promotion.",
+  "oracle": "Use the layer-8 ffn_cases.json signed CPU control, cycling its three rows to N=256. Synthetic NUM observation: add 2^-18 at token 0 channel 7 of the compact post and out panels, as in test_h5_ffn_numeric. SHA-256 covers dense token-major little-endian FP32. W2 pack hash covers each group's little-endian FP32 dx then its live unsigned codes, in token/group order. Keep diagnostics off both clocks. A real device control would need separately pinned observed bytes and loaded artifact proof, not CPU-equality or this synthetic oracle.",
+  "reference": {
+    "input_sha256": "64aaed896b91a778c2a94a62117aca1e18dc92f953728c283fdeac0da8219109",
+    "gate_sha256": "39a7e9a62ef5a827223708854936193bb6e265c10c95ca25a95aed4c724eb2eb",
+    "up_sha256": "35b72da36956a30f9144711e59645d1ca8749e65e15fb6d03995bda937b6a665",
+    "product_sha256": "509acdffeaca1cf060e223b2ca78c4471994885e6822c136345017dc3745e1a2",
+    "w2_pack_sha256": "a29d1c3f814bfe7b99a382dc28cebd14bf3d1b7a1c74ce2d15a04d37201591d0",
+    "down_sha256": "bfd30745d096beefe3862ffffdd9fb677d599b81e8ac0533ec9ce93593808642",
+    "cpu_sha256": "175e6293c648822d01eca71176cb3ca53db96fc6bdd4c1764371179d7c4f8bc3",
+    "output_sha256": "865634262dfb7df65001687874df6d903a3191807243c9ec8bc55c04919135da"
+  },
+  "record": {
+    "schema": "v75.k1.strict.v1", "kind": "synthetic", "promoted": false,
+    "model_sha256": "59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4",
+    "requested": "h5.2f-num-fp32", "host_clock": "CLOCK_MONOTONIC", "dsp_clock": "HAP_perf_get_time_us",
+    "runs": [
+      {
+        "loaded_host_sha256": "ca0e935d63ec381eea1e86070f9152308a63a366f12513970bb7aba06928a102",
+        "loaded_skeleton_sha256": "e52d7833eacd9c4b4cdf7c59ce2202128bc09693172947446bd9fce0033f0822",
+        "selected": "h5.2f-num-fp32", "device": "cdsp", "fallback": null,
+        "rpc": {"scalar": 285278464, "sizes": [112,936], "worker_ns": 101000000, "completed_ns": 127000000, "rc": 0},
+        "wire": {
+          "epoch": 99000000, "elapsed_ticks": 25000, "idle_us": 125000,
+          "steps_us": [100100,100101,100102,100103,100104,100105,100106,100107,100110,100800,100810,100820,101000,123000,123010,123400,123410,123420,123430,123440,123450,124000],
+          "stages_us": [450,5300,4900,3200,7400,470,180]
+        },
+        "exclusive": {"rpc_outside_dsp_ns": 1000000, "dsp_outside_execute_us": 3000, "execute_outside_stages_us": 100}
+      },
+      {
+        "loaded_host_sha256": "ca0e935d63ec381eea1e86070f9152308a63a366f12513970bb7aba06928a102",
+        "loaded_skeleton_sha256": "e52d7833eacd9c4b4cdf7c59ce2202128bc09693172947446bd9fce0033f0822",
+        "selected": "h5.2f-num-fp32", "device": "cdsp", "fallback": null,
+        "rpc": {"scalar": 285278464, "sizes": [112,936], "worker_ns": 201000000, "completed_ns": 228500000, "rc": 0},
+        "wire": {
+          "epoch": 199000000, "elapsed_ticks": 25500, "idle_us": 225500,
+          "steps_us": [200100,200101,200102,200103,200104,200105,200106,200107,200110,200800,200810,200820,201000,223200,223210,223800,223810,223820,223830,223840,223850,224000],
+          "stages_us": [460,5350,4990,3180,7420,480,185]
+        },
+        "exclusive": {"rpc_outside_dsp_ns": 2000000, "dsp_outside_execute_us": 3300, "execute_outside_stages_us": 135}
+      }
+    ]
+  },
+  "expected": {
+    "kind": "synthetic", "promoted": false, "layer": 8, "tokens": 256, "activations_per_call": 1966080,
+    "w2_group_widths": [2048,2048,2048,1536], "compared_words_per_call": 524288,
+    "rpc_ns": [26000000,27500000], "dsp_elapsed_us": [25000,25500], "execute_us": [22000,22200],
+    "stage_us": [
+      {"ffn_norm":450,"W1":5300,"W3":4900,"swiglu":3200,"W2":7400,"post_ffn_norm":470,"residual_add":180},
+      {"ffn_norm":460,"W1":5350,"W3":4990,"swiglu":3180,"W2":7420,"post_ffn_norm":480,"residual_add":185}
+    ],
+    "isolated_activation_us": null, "w2_pack_only_us": null
+  }
+}
