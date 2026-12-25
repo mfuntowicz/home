@@ -379,9 +379,10 @@ promoted.
 | H5.2A | RED/GREEN PASS | `b9b3f951ed45` | Ventuno paired m6/m14/cpu capture; timer calibration (30.056 ns/read, 2.672 ns/empty loop); transport controls; calibration/evidence gate PASS; `17.96 TMAC/s` remains unverified |
 | H5.2C0 | RED/GREEN PASS | `61d93db644a5` | Portable plan/ABI/compiler/scheduler; 27 named tests + root, 28/28 Debug & ReleaseSafe; static 153-op LFM3 plan |
 | H5.2B | RED/GREEN PASS | `03667346b2a6` | Method-16 persistent rpcmem/FastRPC mapping route; Ventuno 1-tensor and 153-tensor inventory captures (`measured_schema PASS`); zero application packed-W copies/stub weight bytes on warm path; 612 readbacks; 128 MiB capacity denial `InsufficientCapacity`; ownership rollback/quarantine controls |
+| H5.2C | RED/GREEN PASS | `638b3a7e7b24` | Method-17 session-resident W1/W3 executor; shared-input pair parity vs method 6; Ventuno capture: 10,000 board-traffic submissions + 100 cancellations across 100 sessions, 0 hangs/duplicates/leaks/guard failures; `measured_schema PASS`; verifier pipeliner miscompile fixed with full allowlist/SHA-256 retained |
 
-Remaining H5.2 gates (`C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`) and the final
-handoff ledger are open. They require session-resident multi-op execution,
-per-route correctness/performance evidence, ablations and acceptance review;
-none is claimed complete. H5.2A/B/C0 evidence packets are review artifacts, not
+Remaining H5.2 gates (`D`, `E`, `F`, `G`, `H`, `I`, `J`) and the final
+handoff ledger are open. They require epilogue/precision, DMA/overlap, fused
+FFN, attention, ShortConv/residual, full-backbone evidence and ablations;
+none is claimed complete. H5.2A/B/C0/C evidence packets are review artifacts, not
 production defaults.

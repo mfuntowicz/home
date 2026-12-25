@@ -20,6 +20,46 @@ Final reviewed revision `b08e2d6ebd5cd2f9fcacc84654fbd67cb088a487`:
 - `~/.zig/latest/zig build -Doptimize=ReleaseSafe test gate-check test-integration test-security fuzz-smoke test-recovery test-home test-deploy --summary all` — **PASS** (ReleaseSafe: 114/114 steps).
 - Two independent final reviews (DeepSeek-1214 and Kimi-K3.1) approved revision `b08e2d6ebd5cd2f9fcacc84654fbd67cb088a487` after fixing the listener LAN-guard blocker (`a6fad65186`) and the legacy opaque RDATA relocation/cache blocker (`b08e2d6ebd`).
 
+## DNS performance findings (audit PERF-01/02/03, NET-05, F24/G6)
+
+Implemented in `49438ff448` (base `638b3a7e7b`, independent DeepSeek-1214 +
+Kimi-K3.1 PASS; packet `96fc7e5b...`):
+
+- **PERF-01 indexed negative cuts + O(1) allocation/eviction:** `cache.zig`
+  keeps context-aware ancestor hash buckets with longest-live selection and
+  lazy expiry; added `negativeCutCount()`/`expiryProbeCount()`, a two-level
+  bitmap free-slot allocator, intrusive answer/failure LRUs and resumable
+  deadline-gated expiry scans; cut unlinking is constant-time. Oracle tests at
+  16/256/16,384 slots cover full capacity, expiry, replacement and wraparound.
+- **PERF-02 ownership and copies:** `ResponseMode`/`response_capacity` lets
+  runtime UDP/stream exchanges pass an empty caller buffer and use their own
+  capacity; fresh sanitized replies use a TTL-position patch fast path with the
+  existing renderer as fallback (mixed case, EDNS, cuts, truncation remain on
+  the fallback path); `advanceStatsWindowIfDue` flushes worker batches/window
+  metadata without allocating/sorting an unused snapshot.
+- **NET-05 completion wake / nearest deadline:** worker completion queues signal
+  a nonblocking pipe on empty-to-nonempty transitions; the receiver keeps a
+  borrowed `home_io` read armed, drains before rearming (lost-wakeup-safe), and
+  polls to the nearest service/UDP/TCP-state/stats deadline instead of fixed
+  2 ms/100 ms polling. Signal shutdown wakes the receiver; worker descriptors
+  outlive joins.
+- **PERF-03 encrypted connection telemetry:** `upstream.zig` records optional
+  per-attempt setup/exchange ns, fresh stream connection count and a bounded
+  16-entry attempt history (no addresses, queries, secrets or absolute clock);
+  pre-send/DoQ failures emit none. Authenticated pooling remains deferred until
+  identity, cancellation, demultiplexing and resource budgets are designed.
+- **F24/G6 benchmark:** `bench.zig` adds 12 deterministic negative-cut cases at
+  16/256/16,384 entries with zero/one-live/one-expired/many cuts, probe/cut/
+  allocation/copy counters and JSONL samples, preserving the original eight
+  cases and host BLOCKED semantics. Host runs show zero correctness failures,
+  label-depth-bounded probes (`max_cut_probes` 4-8; zero cuts = 0 probes) and
+  zero warm allocations/copies; target Ventuno G6 was not run in this pass.
+- **Verification:** Debug and ReleaseSafe combined dnsd gates green
+  (`114/114` steps; `18/18` tests), bench build 20 PASS cases, bench inline tests
+  `2/2`, original-case baseline comparison without regression or correctness
+  changes. Host timings are noisy; no target/live-network performance claim is
+  made.
+
 ## Residual risks and boundaries
 
 - Opaque legacy compressible-name responses conservatively bypass caching even when a particular response uses literal names; their RDATA is not newly decoded.
