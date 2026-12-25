@@ -87,7 +87,7 @@ pub const Limits = struct {
     max_health_events: usize = 64,
     max_connections: usize = 64,
     max_connections_per_peer: usize = 8,
-    max_tcp_output_bytes: usize = 64 * 1024,
+    max_tcp_output_bytes: usize = wire.max_message_len + wire.tcp_length_prefix_len,
     tcp_idle_timeout_ms: u64 = 5_000,
     tcp_write_timeout_ms: u64 = 5_000,
     udp_batch_limit: usize = 8,
@@ -172,32 +172,26 @@ pub const Config = struct {
         return error.TooManyViews;
     }
 
+    fn effectiveViewId(self: *const Config, index: usize) types.ViewId {
+        const name = &self.routes.views[index].name;
+        for (&self.view_ids) |*slot| {
+            if (slot.used and slot.name.eql(name)) return slot.id;
+        }
+        return @intCast(index + 1);
+    }
+
     pub fn viewIdForName(self: *const Config, view_name: []const u8) ?types.ViewId {
         const name = routes.ShortName.init(view_name) catch return null;
-        var index: usize = 0;
-        while (index < self.view_ids.len) : (index += 1) {
-            const slot = &self.view_ids[index];
-            if (slot.used and slot.name.eql(&name)) return slot.id;
-        }
-        // Deterministic fallback for configurations that do not assign an
-        // explicit VLAN id. The fixture/template assigns 10/20/30 explicitly.
-        index = 0;
-        while (index < self.routes.views.len) : (index += 1) {
-            const view = &self.routes.views[index];
-            if (view.used and view.name.eql(&name)) return @intCast(index + 1);
+        for (&self.routes.views, 0..) |*view, i| {
+            if (view.used and view.name.eql(&name)) return self.effectiveViewId(i);
         }
         return null;
     }
 
     pub fn viewNameForId(self: *const Config, id: types.ViewId) ?routes.ShortName {
         if (id == 0) return null;
-        for (self.view_ids) |slot| {
-            if (slot.used and slot.id == id) return slot.name;
-        }
-        var index: usize = 0;
-        while (index < self.routes.views.len) : (index += 1) {
-            const view = &self.routes.views[index];
-            if (view.used and @as(types.ViewId, @intCast(index + 1)) == id) return view.name;
+        for (&self.routes.views, 0..) |*view, i| {
+            if (view.used and self.effectiveViewId(i) == id) return view.name;
         }
         return null;
     }
@@ -293,11 +287,71 @@ pub const Config = struct {
         } };
     }
 
-    fn findViewName(self: *const Config, name: routes.ShortName) ?routes.ShortName {
-        for (self.routes.views) |slot| {
-            if (slot.used and slot.name.eql(&name)) return slot.name;
+    // Keep retired IDs reserved for the service lifetime. A removed view may
+    // still have live leases, statistics and policy under its numeric ID.
+    fn stageViews(self: *const Config, history: *[max_view_ids]ViewIdSlot) !void {
+        for (&self.view_ids) |*slot| {
+            if (!slot.used) continue;
+            const id = self.viewIdForName(slot.name.slice()) orelse return error.UnknownView;
+            if (id == 0 or id != slot.id) return error.InvalidConfiguration;
         }
-        return null;
+        for (&self.routes.views, 0..) |*view, i| {
+            if (!view.used) continue;
+            const id = self.effectiveViewId(i);
+            for (history) |*slot| {
+                if (!slot.used) {
+                    slot.* = .{ .used = true, .name = view.name, .id = id };
+                    break;
+                }
+                if (slot.name.eql(&view.name)) {
+                    if (slot.id != id) return error.InvalidConfiguration;
+                    break;
+                }
+                if (slot.id == id) return error.InvalidConfiguration;
+            } else return error.TooManyViews;
+        }
+    }
+
+    fn validateEndpoints(self: *const Config) !void {
+        var listeners: [routes.max_listeners]upstream.LocalListener = undefined;
+        var listener_count: usize = 0;
+        for (&self.routes.listeners) |*slot| {
+            if (!slot.used) continue;
+            listeners[listener_count] = .{ .address = toTypesIp(slot.address), .port = slot.port };
+            listener_count += 1;
+        }
+        var local: [routes.max_local_addresses]types.IpAddress = undefined;
+        var local_count: usize = 0;
+        for (&self.routes.local_addresses) |*slot| {
+            if (!slot.used) continue;
+            local[local_count] = toTypesIp(slot.address);
+            local_count += 1;
+        }
+        const exclusions = upstream.SelfExclusions{
+            .listeners = listeners[0..listener_count],
+            .local_addresses = local[0..local_count],
+        };
+        // Includes imported routes, backups and reverse-only destinations.
+        for (&self.routes.destinations, 0..) |*slot, i| {
+            if (!slot.used) continue;
+            try upstream.validateEndpoint(&.{
+                .id = @intCast(i + 1),
+                .scope = .lan_router,
+                .transport = .udp,
+                .bootstrap = .{ .address = toTypesIp(slot.endpoint.address), .port = slot.endpoint.port },
+            }, exclusions);
+        }
+        if (self.routes.public_upstream_set) {
+            const endpoint = self.routes.public_upstream;
+            try upstream.validateEndpoint(&.{
+                .id = @intCast(routes.max_destinations + 1),
+                .scope = .public_recursive,
+                .transport = self.public_transport,
+                .bootstrap = .{ .address = toTypesIp(endpoint.address), .port = endpoint.port },
+                .tls = .{ .server_name = self.publicTlsName(), .trust_anchor_id = upstream.system_trust_anchor_id },
+                .http_path = self.publicHttpPath(),
+            }, exclusions);
+        }
     }
 
     fn listenerExists(self: *const Config, id: u16) bool {
@@ -318,6 +372,16 @@ pub const Config = struct {
     }
 
     pub fn validate(self: *const Config) !void {
+        var history: [max_view_ids]ViewIdSlot = @splat(ViewIdSlot{});
+        _ = try self.compilePlan(1, null, &history);
+    }
+
+    fn compilePlan(
+        self: *const Config,
+        generation: u64,
+        previous: ?*const routes.RouteTable,
+        history: *[max_view_ids]ViewIdSlot,
+    ) !routes.RouteTable {
         const l = self.limits;
         if (l.max_query_bytes < wire.header_len or l.max_query_bytes > wire.max_message_len) return error.InvalidLimits;
         if (l.max_udp_response_bytes < wire.min_udp_payload_size or l.max_udp_response_bytes > wire.max_message_len) return error.InvalidLimits;
@@ -331,7 +395,8 @@ pub const Config = struct {
         if (l.max_total_sends < l.max_sends_per_endpoint or l.max_total_sends > 64) return error.InvalidLimits;
         if (l.max_health_events == 0 or l.max_health_events > 1024) return error.InvalidLimits;
         if (l.max_connections == 0 or l.max_connections_per_peer == 0 or l.max_connections_per_peer > l.max_connections) return error.InvalidLimits;
-        if (l.max_tcp_output_bytes == 0 or l.max_tcp_output_bytes > 16 * 1024 * 1024) return error.InvalidLimits;
+        if (l.max_tcp_output_bytes < wire.max_message_len + wire.tcp_length_prefix_len or
+            l.max_tcp_output_bytes > 16 * 1024 * 1024) return error.InvalidLimits;
         if (l.tcp_idle_timeout_ms == 0 or l.tcp_write_timeout_ms == 0) return error.InvalidLimits;
         if (l.udp_batch_limit == 0 or l.udp_batch_limit > 256) return error.InvalidLimits;
         if (l.enrichment_min_interval_ms == 0 or l.enrichment_backoff_base_ms == 0 or l.enrichment_timeout_ms == 0) return error.InvalidLimits;
@@ -347,24 +412,15 @@ pub const Config = struct {
             self.coalescer.max_waiters_per_lookup == 0 or self.coalescer.max_waiters_per_lookup > cache.hard_max_waiters_per_lookup or
             self.coalescer.max_pending > cache.hard_max_total_waiters / self.coalescer.max_waiters_per_lookup) return error.InvalidCoalescerConfig;
 
-        _ = try self.routes.compile(1);
+        const table = if (previous) |old|
+            try self.routes.compileWithPrevious(generation, old)
+        else
+            try self.routes.compile(generation);
         self.policy_limits.validate() catch return error.InvalidPolicyLimits;
         self.stats.validate() catch return error.InvalidStatsConfig;
         self.stats_snapshot.validate() catch return error.InvalidStatsConfig;
 
-        var seen_ids: [max_view_ids]types.ViewId = @splat(0);
-        var seen_count: usize = 0;
-        for (self.view_ids) |slot| {
-            if (!slot.used) continue;
-            if (slot.id == 0) return error.InvalidConfiguration;
-            if (self.findViewName(slot.name) == null) return error.UnknownView;
-            var i: usize = 0;
-            while (i < seen_count) : (i += 1) {
-                if (seen_ids[i] == slot.id) return error.InvalidConfiguration;
-            }
-            seen_ids[seen_count] = slot.id;
-            seen_count += 1;
-        }
+        try self.stageViews(history);
 
         for (self.proxy_sources) |slot| {
             if (!slot.used) continue;
@@ -389,6 +445,8 @@ pub const Config = struct {
             if (!upstream.validServerName(self.publicTlsName()) or
                 !upstream.validDohPath(self.publicHttpPath())) return error.InvalidConfiguration;
         }
+        try self.validateEndpoints();
+        return table;
     }
 };
 
@@ -416,8 +474,8 @@ pub const RouteExplanation = struct {
 };
 
 pub fn explainRoute(config: *const Config, input: RouteExplainInput) !RouteExplanation {
-    try config.validate();
-    const table = try config.routes.compile(0);
+    var history: [max_view_ids]ViewIdSlot = @splat(ViewIdSlot{});
+    const table = try config.compilePlan(0, null, &history);
     const ingress = routes.Ingress{
         .listener_id = input.listener_id,
         .source = input.source,
@@ -494,6 +552,7 @@ pub const TransportFailure = enum {
     loop_detected,
     unsupported_transport,
     canceled,
+    ambiguous_write,
     io_error,
 };
 
@@ -503,6 +562,10 @@ pub const ResponseMeta = struct {
     transport: types.Transport = .udp,
     tls_authenticated: bool = false,
     tls_server_name: []const u8 = "",
+    http_age_sec: ?u32 = null,
+    source_port: u16 = 0,
+    received_at_ms: ?u64 = null,
+    ambiguous: bool = false,
 };
 
 pub const ExchangeResult = union(enum) {
@@ -512,6 +575,12 @@ pub const ExchangeResult = union(enum) {
     },
     pending: struct {
         token: u64 = 0,
+        /// A UDP pool may reserve a different port from the requested one.
+        source_port: ?u16 = null,
+        /// Defaults to an already submitted request. Deferred adapters must
+        /// set this false and call Service.noteUpstreamSent(token) when
+        /// submission is confirmed or a write becomes ambiguous.
+        sent: bool = true,
     },
     failure: TransportFailure,
 };
@@ -784,9 +853,10 @@ const ConfigRef = struct {
 
 const IdentityBinding = struct {
     used: bool = false,
-    space: u32 = 0,
+    view_id: types.ViewId = 0,
     ip: routes.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
     lease_epoch: u32 = 0,
+    observed_at_ms: u64 = 0,
     valid_until_ms: u64 = 0,
     device_id: ?u32 = null,
     registry_id: ?u64 = null,
@@ -801,6 +871,8 @@ const ResolvedIdentity = struct {
     registry_id: ?u64 = null,
     groups: []const u32 = &.{},
     scope_id: u64 = 0,
+    lease_epoch: u32 = 0,
+    valid_until_ms: u64 = std.math.maxInt(u64),
 };
 
 const ClientQuestion = struct {
@@ -821,7 +893,6 @@ const ClientQuestion = struct {
     listener_id: ?u16 = null,
     source: routes.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
     source_port: u16 = 0,
-    lease_epoch: u32 = 0,
     deadline_ms: u64 = 0,
     ingress: routes.Ingress = .{ .source = .{ .v4 = .{ 0, 0, 0, 0 } } },
     view_id: types.ViewId = 0,
@@ -841,15 +912,10 @@ const PendingLookup = struct {
     refresh: bool = false,
     lookup_id: cache.LookupId = 0,
     leader_ticket: cache.TicketId = 0,
-    coalesce_key: cache.Key = undefined,
     cache_key: cache.Key = undefined,
-    cache_key_valid: bool = false,
     question: ClientQuestion = .{},
     decision: routes.Decision = .{},
-    route_generation: u64 = 0,
-    policy_context: cache.PolicyContext = .{},
     explanation: DecisionExplanation = .{},
-    created_at_ms: u64 = 0,
     deadline_ms: u64 = 0,
     current_endpoint: routes.Endpoint = .{},
     current_kind: routes.DestinationKind = .local_router,
@@ -863,6 +929,9 @@ const PendingLookup = struct {
     failover_attempted: bool = false,
     waiting: bool = false,
     pending_token: u64 = 0,
+    attempt_started_ms: u64 = 0,
+    source_port: u16 = 0,
+    sent: bool = false,
     attempt_deadline_ms: u64 = 0,
     attempt_id: u64 = 0,
     upstream_id: u16 = 0,
@@ -871,28 +940,39 @@ const PendingLookup = struct {
 const EnrichmentEntry = struct {
     active: bool = false,
     view_id: types.ViewId = 0,
-    listener_id: ?u16 = null,
-    source: routes.IpAddress = .{ .v4 = .{ 0, 0, 0, 0 } },
-    lease_epoch: u32 = 0,
+    ingress: routes.Ingress = .{ .source = .{ .v4 = .{ 0, 0, 0, 0 } } },
+    valid_until_ms: u64 = 0,
+    deadline_ms: u64 = 0,
     due_at_ms: u64 = 0,
     next_backoff_ms: u64 = 0,
     attempts: u32 = 0,
     upstream_id: u16 = 0,
     waiting: bool = false,
     pending_token: u64 = 0,
+    attempt_id: u64 = 0,
+    attempt_started_ms: u64 = 0,
+    source_port: u16 = 0,
+    sent: bool = false,
     attempt_deadline_ms: u64 = 0,
-    current_endpoint: routes.Endpoint = .{},
+    decision: routes.Decision = .{},
     complete: bool = false,
 };
 
 // ---------------------------------------------------------------------------
 // Service.
 
+const CanceledToken = struct {
+    token: u64 = 0,
+    sent: bool = false,
+    enrichment: bool = false,
+};
+
 pub const Service = struct {
     allocator: std.mem.Allocator,
     options: ServiceOptions,
     gate: SnapshotGate = .{},
     current: *ConfigSnapshot,
+    view_history: [max_view_ids]ViewIdSlot,
     policy_engine: policy.PolicyEngine,
     blocklist_manager: blocklist.Manager,
     cache_store: cache.Cache,
@@ -906,6 +986,8 @@ pub const Service = struct {
     waiters: []WaiterContext,
     bindings: []IdentityBinding,
     enrichment: []EnrichmentEntry,
+    canceled_tokens: []CanceledToken,
+    canceled_cursor: usize = 0,
     health_events: []HealthEvent,
     health_head: usize = 0,
     health_count: usize = 0,
@@ -935,9 +1017,9 @@ pub const Service = struct {
         initial_policy_rules: []const policy.RuleSpec,
         options: ServiceOptions,
     ) !Service {
-        try config.validate();
         const initial_generation: u64 = 1;
-        const table = try config.routes.compile(initial_generation);
+        var view_history: [max_view_ids]ViewIdSlot = @splat(ViewIdSlot{});
+        const table = try config.compilePlan(initial_generation, null, &view_history);
 
         const snapshot = try allocator.create(ConfigSnapshot);
         errdefer allocator.destroy(snapshot);
@@ -983,6 +1065,9 @@ pub const Service = struct {
         const enrichment = try allocator.alloc(EnrichmentEntry, config.limits.max_enrichment_queue);
         errdefer allocator.free(enrichment);
         for (enrichment) |*slot| slot.* = .{};
+        const canceled_tokens = try allocator.alloc(CanceledToken, pending.len + enrichment.len);
+        errdefer allocator.free(canceled_tokens);
+        @memset(canceled_tokens, CanceledToken{});
         const health_events = try allocator.alloc(HealthEvent, config.limits.max_health_events);
         errdefer allocator.free(health_events);
         for (health_events) |*slot| slot.* = .{};
@@ -991,6 +1076,7 @@ pub const Service = struct {
             .allocator = allocator,
             .options = options,
             .current = snapshot,
+            .view_history = view_history,
             .policy_engine = policy_engine,
             .blocklist_manager = blocklist_manager,
             .cache_store = cache_store,
@@ -1003,13 +1089,23 @@ pub const Service = struct {
             .waiters = waiters,
             .bindings = bindings,
             .enrichment = enrichment,
+            .canceled_tokens = canceled_tokens,
             .health_events = health_events,
         };
     }
 
     pub fn deinit(self: *Service) void {
         self.shutting_down = true;
-        for (self.pending) |*slot| slot.active = false;
+        for (self.pending) |*slot| {
+            if (!slot.active) continue;
+            slot.active = false;
+            cancelPendingAttempt(self, slot);
+        }
+        for (self.enrichment) |*entry| {
+            if (entry.active) retireEnrichment(self, entry);
+        }
+        self.allocator.free(self.canceled_tokens);
+        self.canceled_tokens = &.{};
         for (self.waiters) |*slot| slot.active = false;
         self.coalescer.deinit();
         self.cache_store.deinit();
@@ -1054,6 +1150,60 @@ pub const Service = struct {
 
     pub fn deliverUpstreamFailure(self: *Service, token: u64, failure: TransportFailure) bool {
         return serviceDeliverUpstreamFailure(self, token, failure);
+    }
+
+    /// Called by deferred transports on the service thread, before completion.
+    pub fn noteUpstreamSent(self: *Service, token: u64) void {
+        if (token == 0) return;
+        for (self.pending) |*slot| {
+            if (!slot.active or !slot.waiting or slot.pending_token != token) continue;
+            recordPhysicalSend(self, slot);
+            return;
+        }
+        for (self.enrichment) |*entry| {
+            if (!entry.active or !entry.waiting or entry.pending_token != token) continue;
+            recordEnrichmentSend(self, entry);
+            return;
+        }
+        // A canceled waiter no longer has a statistics ticket. A racing
+        // transport submission still belongs in the physical send counters.
+        for (self.canceled_tokens) |*canceled| {
+            if (canceled.token != token) continue;
+            if (canceled.sent) return;
+            canceled.sent = true;
+            if (canceled.enrichment) {
+                self.internal_enrichment_sends +|= 1;
+                self.enrichment_counters.physical_sends +|= 1;
+            } else {
+                self.physical_upstream_sends +|= 1;
+            }
+            return;
+        }
+    }
+
+    /// Absolute boot-clock deadline. The receiver must not poll past it.
+    pub fn nextDeadlineMs(self: *const Service) ?u64 {
+        if (self.shutting_down) return null;
+        var nearest: ?u64 = null;
+        for (self.waiters) |*slot| {
+            if (slot.active) nearest = @min(nearest orelse slot.question.deadline_ms, slot.question.deadline_ms);
+        }
+        for (self.pending) |*slot| {
+            if (!slot.active) continue;
+            const due = if (slot.waiting) slot.attempt_deadline_ms else slot.deadline_ms;
+            nearest = @min(nearest orelse due, due);
+        }
+        for (self.enrichment) |*entry| {
+            if (!entry.active) continue;
+            var due = @min(entry.deadline_ms, entry.valid_until_ms);
+            if (entry.waiting) {
+                due = @min(due, entry.attempt_deadline_ms);
+            } else if (!entry.complete) {
+                due = @min(due, @max(entry.due_at_ms, self.next_enrichment_ms));
+            }
+            nearest = @min(nearest orelse due, due);
+        }
+        return nearest;
     }
 
     pub fn tick(self: *Service) void {
@@ -1221,7 +1371,7 @@ fn resolveIdentity(
                 if (lid != proxy.listener_id) continue;
             }
             if (!proxy.prefix.contains(ingress.source)) continue;
-            const proxy_space: u32 = 0x8000_0000 | @as(u32, view_id);
+            const proxy_space = stats.proxySpace(view_id);
             const ip = toTypesIp(ingress.source);
             identity.mode = .proxy_aggregate;
             identity.host_key = if (proxy.aggregate_registry_id) |id|
@@ -1236,9 +1386,9 @@ fn resolveIdentity(
     var binding: ?*const IdentityBinding = null;
     for (self.bindings) |*candidate| {
         if (!candidate.used) continue;
-        if (candidate.space != view_id or !candidate.ip.eql(ingress.source)) continue;
-        if (now_ms >= candidate.valid_until_ms) continue;
-        if (ingress.lease_epoch != 0 and candidate.lease_epoch != ingress.lease_epoch) continue;
+        if (candidate.view_id != view_id or !candidate.ip.eql(ingress.source)) continue;
+        if (now_ms < candidate.observed_at_ms or now_ms >= candidate.valid_until_ms) continue;
+        if (ingress.lease_epoch != 0 and candidate.lease_epoch != ingress.lease_epoch) break;
         binding = candidate;
         break;
     }
@@ -1248,18 +1398,9 @@ fn resolveIdentity(
         identity.device_id = lease.device_id;
         identity.registry_id = lease.registry_id;
         identity.groups = lease.groups[0..@as(usize, lease.group_count)];
-        identity.host_key = if (lease.registry_id) |id|
-            .{ .registered = id }
-        else blk: {
-            var key = self.host_dir.resolve(view_id, toTypesIp(ingress.source), now_ms);
-            switch (key) {
-                .registered => {},
-                .provisional => |*provisional| {
-                    if (provisional.epoch == 0) provisional.epoch = lease.lease_epoch;
-                },
-            }
-            break :blk key;
-        };
+        identity.lease_epoch = lease.lease_epoch;
+        identity.valid_until_ms = lease.valid_until_ms;
+        identity.host_key = self.host_dir.resolve(view_id, toTypesIp(ingress.source), now_ms);
         identity.scope_id = if (lease.device_id) |device|
             0x1000_0000 | @as(u64, device)
         else if (lease.registry_id) |registry|
@@ -1272,11 +1413,14 @@ fn resolveIdentity(
     }
 
     identity.mode = .direct_provisional;
-    identity.host_key = .{ .provisional = .{
-        .space = view_id,
-        .epoch = ingress.lease_epoch,
-        .ip = toTypesIp(ingress.source),
-    } };
+    // A caller-supplied epoch cannot resurrect a predecessor or borrow the
+    // identity of a new lease. Unversioned socket ingress uses the directory's
+    // retained post-expiry incarnation, including after capacity reclamation.
+    const ip = toTypesIp(ingress.source);
+    identity.host_key = if (ingress.lease_epoch != 0)
+        .{ .provisional = .{ .space = view_id, .epoch = 0, .ip = ip } }
+    else
+        self.host_dir.resolve(view_id, ip, now_ms);
     identity.scope_id = if (view_id != 0)
         0x3000_0000 | @as(u64, view_id)
     else
@@ -1308,7 +1452,6 @@ fn clientQuestionFromMessage(
         .listener_id = input.listener_id,
         .source = input.source,
         .source_port = input.source_port,
-        .lease_epoch = input.lease_epoch,
         .ingress = .{
             .listener_id = input.listener_id,
             .source = input.source,
@@ -1332,7 +1475,8 @@ fn clientQuestionFromMessage(
     if (budget < wire.min_udp_payload_size) budget = wire.min_udp_payload_size;
     if (budget > config.limits.max_udp_response_bytes) budget = config.limits.max_udp_response_bytes;
     client.udp_budget = @intCast(budget);
-    client.deadline_ms = input.deadline_ms orelse clampAdd(now_ms, config.limits.max_total_lifetime_ms);
+    const deadline = clampAdd(now_ms, config.limits.max_total_lifetime_ms);
+    client.deadline_ms = @min(input.deadline_ms orelse deadline, deadline);
     return client;
 }
 
@@ -1484,20 +1628,18 @@ fn cacheOptionsFromMessage(msg: *const wire.Message) cache.Options {
 }
 
 fn makeCacheKey(
-    self: *Service,
     client: *const ClientQuestion,
     msg: *const wire.Message,
-    view_id: types.ViewId,
-    generation: u64,
+    decision: routes.Decision,
     policy_context: cache.PolicyContext,
 ) !cache.Key {
-    _ = self;
     return .{
         .name = try cache.Name.init(client.canonical_name.asSlice()),
         .qtype = client.qtype,
         .qclass = client.qclass,
-        .view = view_id,
-        .route_generation = generation,
+        .view = client.view_id,
+        .route_generation = decision.generation,
+        .route_namespace = decision.namespace.tag(),
         .policy = policy_context,
         .flags = .{
             .recursion_desired = client.rd,
@@ -1542,39 +1684,28 @@ fn putU32(out: []u8, pos: usize, value: u32) void {
     out[pos + 3] = @truncate(value);
 }
 
-fn makeLocalSoa() [22]u8 {
-    var bytes: [22]u8 = @splat(0);
-    bytes[0] = 0; // root MNAME
-    bytes[1] = 0; // root RNAME
-    putU32(&bytes, 2, 1); // serial
-    putU32(&bytes, 6, 3_600); // refresh
-    putU32(&bytes, 10, 600); // retry
-    putU32(&bytes, 14, 86_400); // expire
-    putU32(&bytes, 18, 60); // minimum
-    return bytes;
-}
-
 fn localSoaOwner(question: *const ClientQuestion) wire.Name {
     const canonical = question.canonical_name.asSlice();
-    if (std.mem.endsWith(u8, canonical, "home.arpa.")) {
-        return wire.Name.parse("home.arpa.") catch wire.Name.initRoot();
-    }
-    if (std.mem.endsWith(u8, canonical, "in-addr.arpa.")) {
-        return wire.Name.parse("in-addr.arpa.") catch wire.Name.initRoot();
-    }
-    if (std.mem.endsWith(u8, canonical, "ip6.arpa.")) {
-        return wire.Name.parse("ip6.arpa.") catch wire.Name.initRoot();
+    for ([_][]const u8{ "home.arpa.", "in-addr.arpa.", "ip6.arpa." }) |zone| {
+        if (!std.mem.endsWith(u8, canonical, zone)) continue;
+        const start = canonical.len - zone.len;
+        if (start == 0 or canonical[start - 1] == '.') return wire.Name.parse(zone) catch unreachable;
     }
     return wire.Name.initRoot();
 }
 
-fn ageRecordTtls(records: []const wire.Record, elapsed_sec: u64) void {
-    if (elapsed_sec == 0) return;
+const Render = struct {
+    status: ?wire.FullRcode = null,
+    elapsed_sec: u64 = 0,
+    negative_ttl_sec: ?u32 = null,
+};
+
+fn ageRecordTtls(records: []const wire.Record, elapsed_sec: u64, negative_ttl_sec: ?u32) void {
+    if (elapsed_sec == 0 and negative_ttl_sec == null) return;
     for (@constCast(records)) |*record| {
-        if (elapsed_sec >= record.ttl) {
-            record.ttl = 0;
-        } else {
-            record.ttl -= @intCast(elapsed_sec);
+        record.ttl = wire.remainingTtl(record.ttl, elapsed_sec);
+        if (record.rtype == wire.type_soa) {
+            if (negative_ttl_sec) |ttl| record.ttl = @min(record.ttl, ttl);
         }
     }
 }
@@ -1585,8 +1716,7 @@ fn finishAndDeliver(
     client: *const ClientQuestion,
     template: ?*const wire.Message,
     payload: ?[]const u8,
-    rcode_override: ?types.ResponseCode,
-    elapsed_sec: u64,
+    render: Render,
     terminal: stats.Terminal,
     initial_explanation: DecisionExplanation,
 ) void {
@@ -1618,7 +1748,8 @@ fn finishAndDeliver(
     msg.header.setAd(false);
     msg.header.setRa(true);
     msg.header.setZ(false);
-    if (rcode_override) |rcode| msg.header.setRcode(rcode.toU4());
+    const status = (render.status orelse msg.fullRcode()).forClient(client.edns_present);
+    explanation.response_code = typeResponseCode(@intCast(status.forClient(false).toU12()));
     msg.question = .{
         .name = client.canonical_name,
         .original_name = client.original_name,
@@ -1636,10 +1767,10 @@ fn finishAndDeliver(
     } else {
         msg.edns = null;
     }
-    if (elapsed_sec != 0) {
-        ageRecordTtls(msg.answers, elapsed_sec);
-        ageRecordTtls(msg.authorities, elapsed_sec);
-        ageRecordTtls(msg.additionals, elapsed_sec);
+    msg.setFullRcode(status) catch unreachable;
+    if (decoded != null) {
+        ageRecordTtls(msg.answers, render.elapsed_sec, null);
+        ageRecordTtls(msg.authorities, render.elapsed_sec, render.negative_ttl_sec);
     }
 
     var encoded: ?[]u8 = null;
@@ -1699,26 +1830,28 @@ fn deliverSynthetic(
     include_soa: bool,
 ) void {
     var template = wire.Message{};
-    template.question = .{
-        .name = client.canonical_name,
-        .original_name = client.original_name,
-        .qtype = client.qtype,
-        .qclass = client.qclass,
+    template.header.setRcode(rcode.toU4());
+    const soa = wire.Soa{
+        .mname = wire.Name.initRoot(),
+        .rname = wire.Name.initRoot(),
+        .serial = 1,
+        .refresh = 3_600,
+        .retry = 600,
+        .expire = 86_400,
+        .minimum = 60,
     };
-    var soa_bytes: [22]u8 = undefined;
     var authorities: [1]wire.Record = undefined;
     if (include_soa) {
-        soa_bytes = makeLocalSoa();
         authorities[0] = .{
             .name = localSoaOwner(client),
-            .rtype = 6, // SOA
+            .rtype = wire.type_soa,
             .class = client.qclass,
             .ttl = 60,
-            .data = .{ .unknown = soa_bytes[0..] },
+            .data = .{ .soa = &soa },
         };
         template.authorities = authorities[0..];
     }
-    finishAndDeliver(self, stats_ticket, client, &template, null, rcode, 0, terminal, explanation);
+    finishAndDeliver(self, stats_ticket, client, &template, null, .{}, terminal, explanation);
 }
 
 fn deliverLocalRecord(
@@ -1768,36 +1901,30 @@ fn deliverLocalRecord(
         .qclass = client.qclass,
     };
     template.header.setAa(true);
-    finishAndDeliver(self, stats_ticket, client, &template, null, .noerror, 0, .{ .lookup = .local }, explanation);
+    finishAndDeliver(self, stats_ticket, client, &template, null, .{}, .{ .lookup = .local }, explanation);
 }
 
-fn deliverPayload(
-    self: *Service,
-    stats_ticket: stats.Ticket,
-    client: *const ClientQuestion,
-    payload: []const u8,
-    elapsed_sec: u64,
-    terminal: stats.Terminal,
-    explanation: DecisionExplanation,
-) void {
-    finishAndDeliver(self, stats_ticket, client, null, payload, null, elapsed_sec, terminal, explanation);
-}
-
-fn cachedQuestionMatches(payload: []const u8, canonical: []const u8) bool {
+fn cachedQuestionMatches(payload: []const u8, client: *const ClientQuestion) bool {
+    const spelling = client.original_name.asSlice();
     if (payload.len < 12 or payload[4] != 0 or payload[5] != 1) return false;
     var pos: usize = 12;
     var name_pos: usize = 0;
     while (pos < payload.len) {
         const label_len = payload[pos];
         pos += 1;
-        if (label_len == 0) return name_pos == canonical.len;
+        if (label_len == 0) {
+            if (name_pos == 0 and std.mem.eql(u8, spelling, ".")) name_pos = 1;
+            return name_pos == spelling.len and payload.len - pos >= 4 and
+                std.mem.readInt(u16, payload[pos..][0..2], .big) == client.qtype and
+                std.mem.readInt(u16, payload[pos + 2 ..][0..2], .big) == client.qclass;
+        }
         if (label_len & 0xc0 != 0) return false;
         if (label_len > payload.len - pos) return false;
-        if (name_pos + label_len > canonical.len) return false;
-        if (!std.mem.eql(u8, payload[pos .. pos + label_len], canonical[name_pos .. name_pos + label_len])) return false;
+        if (name_pos + label_len > spelling.len) return false;
+        if (!std.mem.eql(u8, payload[pos .. pos + label_len], spelling[name_pos .. name_pos + label_len])) return false;
         pos += label_len;
         name_pos += label_len;
-        if (name_pos >= canonical.len or canonical[name_pos] != '.') return false;
+        if (name_pos >= spelling.len or spelling[name_pos] != '.') return false;
         name_pos += 1;
     }
     return false;
@@ -1810,13 +1937,11 @@ fn cachedQuestionMatches(payload: []const u8, canonical: []const u8) bool {
 fn writeFastCachedResponse(
     out: []u8,
     client: *const ClientQuestion,
-    payload: []const u8,
-    ttl_offsets: []const u16,
-    elapsed_sec: u64,
+    cached: *const cache.CachedView,
 ) ?usize {
-    if (client.edns_present or payload.len < 12) return null;
-    if (!std.mem.eql(u8, client.original_name.asSlice(), client.canonical_name.asSlice())) return null;
-    if (!cachedQuestionMatches(payload, client.canonical_name.asSlice())) return null;
+    const payload = cached.payload;
+    const ttl_offsets = cached.ttl_offsets;
+    if (!cached.exact_question or client.edns_present or !cachedQuestionMatches(payload, client)) return null;
     const ancount: usize = (@as(usize, payload[6]) << 8) | payload[7];
     const nscount: usize = (@as(usize, payload[8]) << 8) | payload[9];
     const arcount: usize = (@as(usize, payload[10]) << 8) | payload[11];
@@ -1828,7 +1953,7 @@ fn writeFastCachedResponse(
     const total_len = prefix + payload.len;
     if (out.len < total_len) return null;
     for (ttl_offsets) |offset| {
-        if (@as(usize, offset) + 4 > payload.len) return null;
+        if (offset < 4 or @as(usize, offset) + 4 > payload.len) return null;
     }
     if (framed) {
         out[0] = @truncate(payload.len >> 8);
@@ -1847,15 +1972,14 @@ fn writeFastCachedResponse(
     hdr[2] = @truncate(flags >> 8);
     hdr[3] = @truncate(flags);
 
-    for (ttl_offsets) |offset| {
-        const pos = prefix + @as(usize, offset);
-        var ttl = readU32(out, pos);
-        if (elapsed_sec >= @as(u64, ttl)) {
-            ttl = 0;
-        } else {
-            ttl -= @intCast(elapsed_sec);
+    for (ttl_offsets, 0..) |offset, i| {
+        var ttl = wire.remainingTtl(readU32(hdr, offset), cached.elapsed_sec);
+        if (cached.kind != .positive and i >= ancount and i < ancount + nscount and
+            std.mem.readInt(u16, hdr[offset - 4 ..][0..2], .big) == wire.type_soa)
+        {
+            ttl = @min(ttl, cached.remaining_ttl_sec);
         }
-        putU32(out, pos, ttl);
+        putU32(hdr, offset, ttl);
     }
     return total_len;
 }
@@ -1898,26 +2022,29 @@ fn deliverCachedView(
 ) void {
     // Common UDP/no-EDNS cache hit: patching into stack storage performs no
     // heap allocation, parsing or re-serialization.
-    if (client.client_transport == .udp and !client.edns_present and
+    if (cached.exact_question and client.client_transport == .udp and !client.edns_present and
         cached.payload.len <= client.udp_budget and cached.payload.len <= 4096)
     {
         var stack_buf: [4096]u8 = undefined;
-        if (writeFastCachedResponse(&stack_buf, client, cached.payload, cached.ttl_offsets, cached.elapsed_sec)) |len| {
+        if (writeFastCachedResponse(&stack_buf, client, cached)) |len| {
             deliverEncodedReply(self, stats_ticket, client, stack_buf[0..len], terminal, explanation);
             return;
         }
     }
-    if (client.client_transport == .tcp and !client.edns_present and cached.payload.len + 2 <= wire.max_message_len + 2) {
+    if (cached.exact_question and client.client_transport == .tcp and !client.edns_present) {
         const total = wire.tcp_length_prefix_len + cached.payload.len;
         if (self.allocator.alloc(u8, total)) |heap_buf| {
             defer self.allocator.free(heap_buf);
-            if (writeFastCachedResponse(heap_buf, client, cached.payload, cached.ttl_offsets, cached.elapsed_sec)) |len| {
+            if (writeFastCachedResponse(heap_buf, client, cached)) |len| {
                 deliverEncodedReply(self, stats_ticket, client, heap_buf[0..len], terminal, explanation);
                 return;
             }
         } else |_| {}
     }
-    deliverPayload(self, stats_ticket, client, cached.payload, cached.elapsed_sec, terminal, explanation);
+    finishAndDeliver(self, stats_ticket, client, null, cached.payload, .{
+        .elapsed_sec = cached.elapsed_sec,
+        .negative_ttl_sec = if (cached.kind == .positive) null else cached.remaining_ttl_sec,
+    }, terminal, explanation);
 }
 
 fn startPrefetch(
@@ -1925,26 +2052,16 @@ fn startPrefetch(
     key: *const cache.Key,
     client: *const ClientQuestion,
     decision: routes.Decision,
-    policy_context: cache.PolicyContext,
     explanation: DecisionExplanation,
     config: *const Config,
 ) void {
     if (self.shutting_down) return;
     const destination = decision.destination orelse return;
     const now_ms = self.options.clock.now();
-    const join_result = self.coalescer.join(.{
-        .key = key,
-        .client = .{ .id = 0, .transport = client.client_transport, .udp_budget = client.udp_budget },
-        .now_ms = now_ms,
-        .origin = .client,
-    }) catch return;
-    const handle = switch (join_result) {
-        .leader => |value| value,
-        .follower => |value| {
-            _ = self.coalescer.cancel(value);
-            return;
-        },
-    };
+    if (now_ms >= client.deadline_ms or self.current.generation != key.route_generation or
+        key.policy.pause_generation != self.control_generation or key.policy.revision != self.policy_engine.currentRevision()) return;
+    if (countPendingForPeer(self, client) + 1 >= config.limits.max_pending_per_peer) return;
+    const handle = self.coalescer.beginRefresh(key, now_ms) orelse return;
     const pending_index = findFreePending(self) orelse {
         _ = self.coalescer.cancel(handle);
         return;
@@ -1954,15 +2071,10 @@ fn startPrefetch(
         .refresh = true,
         .lookup_id = handle.lookup_id,
         .leader_ticket = handle.ticket,
-        .coalesce_key = key.*,
         .cache_key = key.*,
-        .cache_key_valid = true,
         .question = client.*,
         .decision = decision,
-        .route_generation = decision.generation,
-        .policy_context = policy_context,
         .explanation = explanation,
-        .created_at_ms = now_ms,
         .deadline_ms = clampAdd(now_ms, config.limits.max_total_lifetime_ms),
         .current_endpoint = destination.endpoint,
         .current_kind = destination.kind,
@@ -2035,8 +2147,13 @@ fn findWaiter(self: *Service, lookup_id: cache.LookupId, ticket: cache.TicketId)
 
 fn countPendingForPeer(self: *Service, client: *const ClientQuestion) usize {
     var count: usize = 0;
-    for (self.waiters) |slot| {
+    for (self.waiters) |*slot| {
         if (!slot.active) continue;
+        const other = &slot.question;
+        if (other.listener_id == client.listener_id and other.source.eql(client.source)) count += 1;
+    }
+    for (self.pending) |*slot| {
+        if (!slot.active or !slot.refresh) continue;
         const other = &slot.question;
         if (other.listener_id == client.listener_id and other.source.eql(client.source)) count += 1;
     }
@@ -2060,11 +2177,43 @@ fn findReentry(self: *Service, client: *const ClientQuestion, decision: routes.D
     return null;
 }
 
-fn recordPhysicalSend(self: *Service, pending: *const PendingLookup) void {
+fn recordPhysicalSend(self: *Service, pending: *PendingLookup) void {
+    if (pending.sent) return;
+    pending.sent = true;
     if (findWaiterByTicket(self, pending.leader_ticket)) |index| {
         self.worker.recordUpstreamSend(self.waiters[index].stats_ticket) catch {};
     }
     self.physical_upstream_sends +|= 1;
+}
+
+fn recordEnrichmentSend(self: *Service, entry: *EnrichmentEntry) void {
+    if (entry.sent) return;
+    entry.sent = true;
+    self.internal_enrichment_sends +|= 1;
+    self.enrichment_counters.physical_sends +|= 1;
+}
+
+fn failureImpliesSubmission(failure: TransportFailure) bool {
+    return switch (failure) {
+        .timeout, .malformed_response, .wrong_peer, .wrong_family, .ambiguous_write => true,
+        else => false,
+    };
+}
+
+fn cancelToken(self: *Service, endpoint: routes.Endpoint, canceled: CanceledToken) void {
+    // A canceled job can still race its retirement notification. Distinguish
+    // its late packet from an unsolicited token without keeping a job alive.
+    self.canceled_tokens[self.canceled_cursor] = canceled;
+    self.canceled_cursor = (self.canceled_cursor + 1) % self.canceled_tokens.len;
+    self.options.transport.cancel(endpoint, canceled.token);
+}
+
+fn cancelPendingAttempt(self: *Service, pending: *PendingLookup) void {
+    if (!pending.waiting) return;
+    const token = pending.pending_token;
+    pending.waiting = false;
+    pending.pending_token = 0;
+    cancelToken(self, pending.current_endpoint, .{ .token = token, .sent = pending.sent });
 }
 
 const AbortKind = enum { failed, denied, blocked };
@@ -2078,16 +2227,12 @@ fn abortPendingLookup(
 ) void {
     const index = findPending(self, lookup_id) orelse return;
     const pending = &self.pending[index];
-    const endpoint = pending.current_endpoint;
-    const waiting = pending.waiting;
-    const token = pending.pending_token;
-    const refresh = pending.refresh;
-    const leader_ticket = pending.leader_ticket;
     pending.active = false;
-    pending.waiting = false;
-    pending.pending_token = 0;
-    if (waiting and token != 0) self.options.transport.cancel(endpoint, token);
-    if (refresh) _ = self.coalescer.cancel(.{ .lookup_id = lookup_id, .ticket = leader_ticket });
+    if (pending.refresh) {
+        self.cache_store.noteRefreshFailure(&pending.cache_key, self.options.clock.now());
+        _ = self.coalescer.cancel(.{ .lookup_id = lookup_id, .ticket = pending.leader_ticket });
+    }
+    cancelPendingAttempt(self, pending);
 
     for (self.waiters) |*waiter| {
         if (!waiter.active or waiter.lookup_id != lookup_id) continue;
@@ -2144,7 +2289,16 @@ fn verifyResponseMeta(
     endpoint: routes.Endpoint,
     transport: types.Transport,
     tls_name: []const u8,
+    source_port: u16,
+    started_ms: u64,
+    deadline_ms: u64,
+    now_ms: u64,
 ) ?TransportFailure {
+    if (meta.ambiguous) return .ambiguous_write;
+    const received = meta.received_at_ms orelse now_ms;
+    if (received < started_ms or received > now_ms) return .malformed_response;
+    if (now_ms >= deadline_ms) return .timeout;
+    if (transport == .udp and meta.source_port != 0 and meta.source_port != source_port) return .wrong_peer;
     if (meta.peer_address.family() != endpoint.address.family()) return .wrong_family;
     if (!meta.peer_address.eql(endpoint.address)) return .wrong_peer;
     if (meta.peer_port != endpoint.port) return .wrong_peer;
@@ -2168,49 +2322,93 @@ fn validateUpstreamMessage(
     if (!message.header.qr()) return error.InvalidResponse;
     if (message.header.id != upstream_id) return error.InvalidResponse;
     if (message.header.opcode() != 0) return error.InvalidResponse;
+    if (!message.supportsEdnsVersion()) return error.InvalidResponse;
+    if (message.edns) |*edns| {
+        if (!edns.optionsValid()) return error.InvalidResponse;
+    }
     const question = message.question orelse return error.InvalidResponse;
     if (!question.name.eql(&client.canonical_name)) return error.InvalidResponse;
     if (question.qtype != client.qtype or question.qclass != client.qclass) return error.InvalidResponse;
     return message;
 }
 
-fn collectCnameTargets(message: *const wire.Message, out: *[cache.hard_max_cname_names][]const u8) !usize {
-    var count: usize = 0;
-    for (message.answers) |*record| {
-        if (record.rtype != wire.type_cname) continue;
-        if (count >= out.len) return error.TooManyCnames;
-        // Keep slices into the message's record storage, not a payload copy
-        // whose backing array would go out of scope at the end of the loop.
-        out[count] = record.data.cname.asSlice();
-        count += 1;
+// The wire decoder has already checked DNAME's sole, uncompressed target.
+// Only the answer proof needs its dotted spelling; no DNAME scratch escapes.
+fn dnameTarget(raw: []const u8, out: *[wire.max_name_text_len]u8) []const u8 {
+    if (raw.len == 1) return ".";
+    var pos: usize = 0;
+    while (raw[pos] != 0) {
+        const len: usize = raw[pos];
+        @memcpy(out[pos..][0..len], raw[pos + 1 ..][0..len]);
+        out[pos + len] = '.';
+        pos += len + 1;
     }
-    return count;
+    return out[0..pos];
+}
+
+fn proveMessage(
+    message: *const wire.Message,
+    key: *const cache.Key,
+    status: wire.FullRcode,
+    scratch: *[cache.hard_max_cname_names][]const u8,
+    soa: *?cache.Soa,
+) !cache.AnswerProof {
+    var answers: [wire.max_records_per_section]cache.AnswerRecord = undefined;
+    var targets: [cache.hard_max_cname_names][wire.max_name_text_len]u8 = undefined;
+    var dnames: usize = 0;
+    for (message.answers, 0..) |*record, i| {
+        answers[i] = .{
+            .owner = record.name.asSlice(),
+            .rtype = record.rtype,
+            .class = record.class,
+            .target = switch (record.rtype) {
+                wire.type_cname => record.data.cname.asSlice(),
+                wire.type_dname => blk: {
+                    if (dnames == targets.len) return error.TooManyCnames;
+                    dnames += 1;
+                    break :blk dnameTarget(record.data.unknown, &targets[dnames - 1]);
+                },
+                else => null,
+            },
+        };
+    }
+    soa.* = null;
+    for (message.authorities) |*record| {
+        if (record.class != key.qclass) return error.InvalidAnswer;
+        if (record.rtype != wire.type_soa) continue;
+        if (soa.* != null) return error.InvalidAnswer;
+        const value = try record.soa();
+        soa.* = .{
+            .owner = record.name.asSlice(),
+            .class = record.class,
+            .ttl_sec = record.ttl,
+            .minimum_sec = value.minimum,
+        };
+    }
+    return cache.proveAnswer(key, status.toU12(), answers[0..message.answers.len], soa.*, scratch);
 }
 
 fn aliasesWithinRoute(
     table: *const routes.RouteTable,
     client: *const ClientQuestion,
     planned: routes.Decision,
+    peer: routes.Endpoint,
     aliases: []const []const u8,
 ) bool {
-    const original_destination = planned.destination orelse return aliases.len == 0;
     for (aliases) |alias| {
-        const decision = table.decide(client.ingress, .{
+        const checked = table.recheckAttempt(client.ingress, .{
             .name = alias,
             .qtype = routeQType(client.qtype),
-        });
-        if (decision.result != .noerror) return false;
-        const destination = decision.destination orelse return false;
-        if (destination.kind != original_destination.kind) return false;
-        if (!destination.endpoint.eql(original_destination.endpoint)) return false;
+        }, planned, peer);
+        if (!checked.valid) return false;
     }
     return true;
 }
 
 fn failureRouteOutcome(failure: TransportFailure) routes.UpstreamOutcome {
     return switch (failure) {
-        .timeout, .canceled => .timeout,
-        .@"unreachable", .connection_refused, .io_error, .unsupported_transport => .upstream_unreachable,
+        .timeout => .timeout,
+        .@"unreachable", .connection_refused, .io_error => .upstream_unreachable,
         else => .wrong_source,
     };
 }
@@ -2237,6 +2435,13 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     var config_ref = self.acquireConfig();
     defer config_ref.release();
     const config = &config_ref.ptr.config;
+    const table = &config_ref.ptr.table;
+    if (!table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint).valid or
+        (pending.current_kind == .local_router and !upstream.isLanAddress(toTypesIp(pending.current_endpoint.address))))
+    {
+        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+        return;
+    }
     if (pending.current_kind == .public_upstream and pending.current_sends == 0) {
         const name = config.publicTlsName();
         const path = config.publicHttpPath();
@@ -2255,7 +2460,7 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     pending.upstream_id = nextRandomU16(self);
     pending.waiting = false;
     pending.pending_token = 0;
-    recordPhysicalSend(self, pending);
+    pending.sent = false;
 
     const query = encodeUpstreamQuery(self, config, &pending.question, pending.upstream_id) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
@@ -2268,6 +2473,10 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     };
     defer self.allocator.free(response_buf);
 
+    const timeout_ms = @min(config.limits.upstream_timeout_ms, pending.deadline_ms - now_ms);
+    pending.attempt_started_ms = now_ms;
+    pending.attempt_deadline_ms = now_ms + timeout_ms;
+    pending.source_port = nextSourcePort(self);
     const request = ExchangeRequest{
         .service = self,
         .attempt_id = pending.attempt_id,
@@ -2276,11 +2485,11 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
         .transport = transport,
         .view_id = pending.question.view_id,
         .now_ms = now_ms,
-        .timeout_ms = config.limits.upstream_timeout_ms,
+        .timeout_ms = timeout_ms,
         .tls_server_name = pending.tls_server_name[0..@as(usize, pending.tls_server_name_len)],
         .http_path = if (pending.http_path_len == 0) upstream.default_doh_path else pending.http_path[0..pending.http_path_len],
         .upstream_id = pending.upstream_id,
-        .source_port = nextSourcePort(self),
+        .source_port = pending.source_port,
         .query = query,
         .response_buf = response_buf,
     };
@@ -2288,10 +2497,19 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
 
     // A transport callback is allowed to re-enter the in-process driver. The
     // re-entrant path may have completed or cancelled this lookup already.
-    const after = findPending(self, lookup_id) orelse return;
+    const after = findPending(self, lookup_id) orelse {
+        if (result == .pending) {
+            const token = result.pending.token;
+            cancelToken(self, request.endpoint, .{ .token = if (token == 0) request.attempt_id else token, .sent = result.pending.sent });
+            if (result.pending.sent) self.physical_upstream_sends +|= 1;
+        }
+        return;
+    };
     const after_pending = &self.pending[after];
     switch (result) {
         .response => |response| {
+            recordPhysicalSend(self, after_pending);
+            if (response.meta.ambiguous) return handleTransportFailure(self, lookup_id, .ambiguous_write);
             if (response.len == 0 or response.len > response_buf.len) {
                 recordHealth(self, .integrity_reject, now_ms);
                 handleAttemptFailure(self, lookup_id, .wrong_source, .integrity_reject);
@@ -2302,10 +2520,13 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
         .pending => |token| {
             after_pending.waiting = true;
             after_pending.pending_token = if (token.token == 0) after_pending.attempt_id else token.token;
-            const timeout_at = clampAdd(now_ms, config.limits.upstream_timeout_ms);
-            after_pending.attempt_deadline_ms = @min(timeout_at, after_pending.deadline_ms);
+            after_pending.source_port = token.source_port orelse request.source_port;
+            if (token.sent) recordPhysicalSend(self, after_pending);
         },
-        .failure => |failure| handleTransportFailure(self, lookup_id, failure),
+        .failure => |failure| {
+            if (failureImpliesSubmission(failure)) recordPhysicalSend(self, after_pending);
+            handleTransportFailure(self, lookup_id, failure);
+        },
     }
 }
 
@@ -2324,13 +2545,10 @@ fn handleTransportFailure(self: *Service, lookup_id: cache.LookupId, failure: Tr
             abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
             return;
         },
-        .wrong_transport, .unsupported_transport => {
-            // Neither retry an unavailable protocol nor downgrade a public route.
-            if (pending.current_kind == .public_upstream) {
-                recordHealth(self, if (failure == .unsupported_transport) .upstream_failure else .tls_failure, now_ms);
-                abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
-                return;
-            }
+        .ambiguous_write, .canceled, .unsupported_transport, .wrong_transport => {
+            if (failure != .canceled) recordHealth(self, .upstream_failure, now_ms);
+            abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+            return;
         },
         else => {},
     }
@@ -2347,7 +2565,7 @@ fn handleAttemptFailure(self: *Service, lookup_id: cache.LookupId, outcome: rout
     defer config_ref.release();
     const table = &config_ref.ptr.table;
     const pending = &self.pending[index];
-    const recheck = table.recheck(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision);
+    const recheck = table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint);
     if (!recheck.valid) {
         abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
         return;
@@ -2364,8 +2582,8 @@ fn handleAttemptFailure(self: *Service, lookup_id: cache.LookupId, outcome: rout
         return;
     }
     if (disposition.failover_endpoint) |endpoint| {
-        if (!pending.failover_attempted and pending.total_attempts < self.current.config.limits.max_total_sends) {
-            if (table.isEndpointSelfTarget(endpoint)) {
+        if (!pending.failover_attempted and pending.total_attempts < self.current.config.limits.max_total_sends and now_ms < pending.deadline_ms) {
+            if (!table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, endpoint).valid) {
                 recordHealth(self, .integrity_reject, now_ms);
                 abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
                 return;
@@ -2381,7 +2599,19 @@ fn handleAttemptFailure(self: *Service, lookup_id: cache.LookupId, outcome: rout
             return;
         }
     }
+    if (outcome == .timeout) rememberTimeout(self, pending, now_ms);
     abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+}
+
+fn rememberTimeout(self: *Service, pending: *const PendingLookup, now_ms: u64) void {
+    if (pending.refresh or !pending.sent or pending.cache_key.route_generation != self.current.generation or
+        pending.cache_key.policy.revision != self.policy_engine.currentRevision() or
+        pending.cache_key.policy.pause_generation != self.control_generation) return;
+    _ = self.cache_store.putResolutionFailure(&pending.cache_key, .{
+        .code = .timeout,
+        .exhausted = true,
+        .refresh = false,
+    }, now_ms) catch {};
 }
 
 const CompletionKind = enum { usable, failed_response };
@@ -2396,33 +2626,24 @@ fn completePendingWithReply(
 ) void {
     const pending_index = findPending(self, lookup_id) orelse return;
     const leader_ticket = self.pending[pending_index].leader_ticket;
+    const peer = self.pending[pending_index].current_endpoint;
+    const negative_ttl_sec = if ((spec.nodata or spec.rcode == cache.rcode_nxdomain) and
+        (spec.age_sec != 0 or self.pending[pending_index].current_transport == .doh))
+        spec.negativeTtl(self.current.config.cache.max_negative_ttl_sec)
+    else
+        null;
     const now_ms = self.options.clock.now();
     var report = self.coalescer.complete(lookup_id, .{ .reply = spec }, now_ms) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed, explanation);
         return;
     };
     defer report.deinit();
-    const owned = report.reply orelse {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, explanation);
-        return;
-    };
+    // A successful refresh with no foreground joiners has no owned reply.
     self.pending[pending_index].active = false;
 
-    var aliases: [cache.hard_max_cname_names][]const u8 = undefined;
-    var alias_count: usize = 0;
-    for (owned.cnameChain()) |name| {
-        if (alias_count >= aliases.len) break;
-        aliases[alias_count] = name.slice();
-        alias_count += 1;
-    }
-
-    var config_ref = self.acquireConfig();
-    defer config_ref.release();
-    var policy_ref = self.policy_engine.acquire();
-    defer policy_ref.release();
-    var list_reader = self.blocklist_manager.acquire();
-    defer if (list_reader) |*reader| reader.deinit();
-    const list_view = if (list_reader) |*reader| reader.view() else null;
+    const owned = if (report.reply) |*reply| reply else return;
+    var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
+    const aliases = cache.borrowAliases(owned.cnameChain(), &scratch);
 
     for (report.deliveries) |delivery| {
         const waiter_index = findWaiter(self, lookup_id, delivery.ticket) orelse continue;
@@ -2436,15 +2657,12 @@ fn completePendingWithReply(
             stats_ticket,
             &client,
             owned,
-            aliases[0..alias_count],
+            aliases,
             completion_kind,
             planned_decision,
+            peer,
+            negative_ttl_sec,
             waiter_explanation,
-            &config_ref.ptr.config,
-            &config_ref.ptr.table,
-            policy_ref,
-            list_view,
-            now_ms,
             delivery.ticket == leader_ticket,
         );
     }
@@ -2454,26 +2672,51 @@ fn deliverCompletionWaiter(
     self: *Service,
     stats_ticket: stats.Ticket,
     client: *const ClientQuestion,
-    owned: cache.OwnedReply,
+    owned: *const cache.OwnedReply,
     aliases: []const []const u8,
     completion_kind: CompletionKind,
     planned_decision: routes.Decision,
+    peer: routes.Endpoint,
+    negative_ttl_sec: ?u32,
     initial_explanation: DecisionExplanation,
-    config: *const Config,
-    table: *const routes.RouteTable,
-    policy_ref: policy.SnapshotRef,
-    list_view: ?*const blocklist.View,
-    now_ms: u64,
     is_leader: bool,
 ) void {
     var explanation = initial_explanation;
-    const recheck = table.recheck(client.ingress, routeQuestionFromClient(client), planned_decision);
+    const now_ms = self.options.clock.now();
+    if (now_ms >= client.deadline_ms) {
+        deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+        return;
+    }
+    // Output callbacks can re-enter between two deliveries.
+    var config_ref = self.acquireConfig();
+    defer config_ref.release();
+    const config = &config_ref.ptr.config;
+    const table = &config_ref.ptr.table;
+    const recheck = table.recheckAttempt(client.ingress, routeQuestionFromClient(client), planned_decision, peer);
     if (!recheck.valid) {
         explanation.response_code = .refused;
         explanation.allowed = false;
         deliverSynthetic(self, stats_ticket, client, .refused, .{ .access_denied = true, .lookup = .failed }, explanation, false);
         return;
     }
+    if (planned_decision.destination.?.kind == .public_upstream and planned_decision.generation != config_ref.ptr.generation) {
+        deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+        return;
+    }
+    if (!aliasesWithinRoute(table, client, planned_decision, peer, aliases)) {
+        recordHealth(self, .alias_boundary_reject, now_ms);
+        deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
+        return;
+    }
+    if (!planned_decision.destination.?.endpoint.eql(peer)) {
+        explanation.endpoint = peer;
+        explanation.destination_name = planned_decision.failover_name.?;
+    }
+    var policy_ref = self.policy_engine.acquire();
+    defer policy_ref.release();
+    var list_reader = self.blocklist_manager.acquire();
+    defer if (list_reader) |*reader| reader.deinit();
+    const list_view = if (list_reader) |*reader| reader.view() else null;
     const identity = resolveIdentity(self, config, table, client.ingress, now_ms);
     var policy_context = initialPolicyContext(self, identity, policy_ref.revision());
     const filter = evaluateNamesWithSnapshot(
@@ -2507,8 +2750,13 @@ fn deliverCompletionWaiter(
     };
     explanation.cached = false;
     explanation.coalesced = completion_kind == .usable and !is_leader;
-    explanation.response_code = typeResponseCode(@truncate(owned.rcode));
-    deliverPayload(self, stats_ticket, client, owned.payloadSlice(), 0, terminal, explanation);
+    const status: wire.FullRcode = @fromBackingInt(@intCast(owned.rcode));
+    const payload = if (completion_kind == .usable) owned.payloadSlice() else null;
+    finishAndDeliver(self, stats_ticket, client, null, payload, .{
+        .status = status,
+        .elapsed_sec = owned.age_sec,
+        .negative_ttl_sec = negative_ttl_sec,
+    }, terminal, explanation);
 }
 
 fn readU32(bytes: []const u8, pos: usize) u32 {
@@ -2516,91 +2764,6 @@ fn readU32(bytes: []const u8, pos: usize) u32 {
         (@as(u32, bytes[pos + 1]) << 16) |
         (@as(u32, bytes[pos + 2]) << 8) |
         @as(u32, bytes[pos + 3]);
-}
-
-fn responseNeedsOriginal(message: *const wire.Message) bool {
-    const sections = [_][]const wire.Record{ message.answers, message.authorities };
-    for (sections) |records| {
-        for (records) |record| {
-            switch (record.data) {
-                .unknown => |raw| {
-                    if (record.rtype != 6) return true;
-                    if (raw.len == 0) continue;
-                    if ((raw[0] & 0xc0) == 0xc0) return true;
-                    if (raw[0] == 0) {
-                        if (raw.len > 1 and (raw[1] & 0xc0) == 0xc0) return true;
-                    } else if (raw[0] <= 63) {
-                        const next_name = 1 + @as(usize, raw[0]);
-                        if (next_name < raw.len and (raw[next_name] & 0xc0) == 0xc0) return true;
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-    return false;
-}
-
-fn prepareResponsePayload(
-    self: *Service,
-    message: *wire.Message,
-    client: *const ClientQuestion,
-    original_bytes: []const u8,
-    payload_out: *?[]u8,
-    ttl_out: *[wire.max_total_records]u32,
-    ttl_count: *usize,
-    ttl_offsets_out: *[wire.max_total_records]u16,
-    ttl_offsets_count: *usize,
-    soa_out: *?cache.Soa,
-    has_data_answer: *bool,
-    preserve_original: *bool,
-) !void {
-    ttl_count.* = 0;
-    ttl_offsets_count.* = 0;
-    soa_out.* = null;
-    has_data_answer.* = false;
-    for (message.answers) |record| {
-        if (ttl_count.* >= ttl_out.len) return error.TooManyRecords;
-        ttl_out[ttl_count.*] = record.ttl;
-        ttl_count.* += 1;
-        if (client.qtype == 255 or record.rtype == client.qtype) has_data_answer.* = true;
-    }
-    for (message.authorities) |record| {
-        if (ttl_count.* >= ttl_out.len) return error.TooManyRecords;
-        ttl_out[ttl_count.*] = record.ttl;
-        ttl_count.* += 1;
-        if (record.rtype == 6 and soa_out.* == null) {
-            switch (record.data) {
-                .unknown => |raw| {
-                    if (raw.len >= 22) {
-                        soa_out.* = .{
-                            .ttl_sec = record.ttl,
-                            .minimum_sec = readU32(raw, raw.len - 4),
-                        };
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-    preserve_original.* = responseNeedsOriginal(message);
-    if (preserve_original.*) {
-        // Unknown RDATA and compressed SOA names are delivered byte-for-byte
-        // but never cached: re-encoding opaque compressed data could create
-        // dangling compression pointers.
-        payload_out.* = try self.allocator.dupe(u8, original_bytes);
-        return;
-    }
-    // Additional records and upstream OPT options are deliberately excluded
-    // from cache payloads. They are not needed to answer the original
-    // question and must not create unrelated cache state.
-    message.additionals = &.{};
-    message.edns = null;
-    message.header.setAd(false);
-    const encoded = try wire.encodeMessageAlloc(self.allocator, message, wire.max_message_len);
-    errdefer self.allocator.free(encoded);
-    ttl_offsets_count.* = wire.collectTtlOffsets(encoded, ttl_offsets_out) catch 0;
-    payload_out.* = encoded;
 }
 
 fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: ResponseMeta, bytes: []const u8) void {
@@ -2614,8 +2777,9 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     const question = pending.question;
 
     const expected_tls_name = pending.tls_server_name[0..pending.tls_server_name_len];
-    if (verifyResponseMeta(meta, endpoint, transport, expected_tls_name)) |failure| {
-        self.integrity_rejections +|= 1;
+    const now_ms = self.options.clock.now();
+    if (verifyResponseMeta(meta, endpoint, transport, expected_tls_name, pending.source_port, pending.attempt_started_ms, pending.attempt_deadline_ms, now_ms)) |failure| {
+        if (failure != .timeout and failure != .ambiguous_write) self.integrity_rejections +|= 1;
         handleTransportFailure(self, lookup_id, failure);
         return;
     }
@@ -2627,7 +2791,14 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     };
     defer message.deinit(self.allocator);
 
-    const now_ms = self.options.clock.now();
+    var config_ref = self.acquireConfig();
+    defer config_ref.release();
+    const table = &config_ref.ptr.table;
+    const recheck = table.recheckAttempt(question.ingress, routeQuestionFromClient(&question), pending.decision, endpoint);
+    if (!recheck.valid) {
+        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+        return;
+    }
     if (message.header.tc()) {
         if (transport == .udp and pending.current_sends < self.current.config.limits.max_sends_per_endpoint and
             pending.total_attempts < self.current.config.limits.max_total_sends)
@@ -2642,22 +2813,25 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         return;
     }
 
-    var aliases: [cache.hard_max_cname_names][]const u8 = undefined;
-    const alias_count = collectCnameTargets(&message, &aliases) catch {
-        recordHealth(self, .alias_boundary_reject, now_ms);
-        abortPendingLookup(self, lookup_id, .refused, .blocked, pending.explanation);
-        return;
-    };
-
-    var config_ref = self.acquireConfig();
-    defer config_ref.release();
-    const table = &config_ref.ptr.table;
-    const recheck = table.recheck(question.ingress, routeQuestionFromClient(&question), pending.decision);
-    if (!recheck.valid) {
-        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+    // Inspect the complete status before discarding hop-specific OPT state.
+    const status = message.fullRcode();
+    if (!status.isAnswerStatus()) {
+        if (pending.refresh) self.cache_store.noteRefreshFailure(&pending.cache_key, now_ms);
+        completePendingWithReply(self, lookup_id, .{
+            .payload = &.{},
+            .rcode = status.toU12(),
+        }, .failed_response, recheck.decision, pending.explanation);
         return;
     }
-    if (!aliasesWithinRoute(table, &question, recheck.decision, aliases[0..alias_count])) {
+    var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
+    var soa: ?cache.Soa = null;
+    const proof = proveMessage(&message, &pending.cache_key, status, &scratch, &soa) catch {
+        self.integrity_rejections +|= 1;
+        recordHealth(self, .integrity_reject, now_ms);
+        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        return;
+    };
+    if (!aliasesWithinRoute(table, &question, recheck.decision, endpoint, proof.cname_chain)) {
         recordHealth(self, .alias_boundary_reject, now_ms);
         abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
         return;
@@ -2670,7 +2844,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     const list_view = if (list_reader) |*reader| reader.view() else null;
     const identity = resolveIdentity(self, &config_ref.ptr.config, table, question.ingress, now_ms);
     var policy_context = initialPolicyContext(self, identity, policy_ref.revision());
-    if (alias_count >= self.policy_engine.limits.max_aliases) {
+    if (proof.cname_chain.len >= self.policy_engine.limits.max_aliases) {
         abortPendingLookup(self, lookup_id, .refused, .blocked, pending.explanation);
         return;
     }
@@ -2681,7 +2855,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         identity,
         pending.explanation.view_id,
         question.canonical_name.asSlice(),
-        aliases[0..alias_count],
+        proof.cname_chain,
         now_ms,
         &policy_context,
     );
@@ -2694,23 +2868,23 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         return;
     }
 
-    var payload: ?[]u8 = null;
-    defer if (payload) |bytes_to_free| self.allocator.free(bytes_to_free);
-    var ttl_values: [wire.max_total_records]u32 = undefined;
-    var ttl_count: usize = 0;
-    var ttl_offsets: [wire.max_total_records]u16 = undefined;
-    var ttl_offsets_count: usize = 0;
-    var soa: ?cache.Soa = null;
-    var has_data_answer = false;
-    var preserve_original = false;
-    prepareResponsePayload(self, &message, &question, bytes, &payload, &ttl_values, &ttl_count, &ttl_offsets, &ttl_offsets_count, &soa, &has_data_answer, &preserve_original) catch {
+    // Only validated, relocatable answers and authorities belong to the
+    // shared packet. Keep all ordinary TTLs unaged until client rendering.
+    message.additionals = &.{};
+    message.edns = null;
+    message.header.setAd(false);
+    const payload = wire.encodeMessageAlloc(self.allocator, &message, wire.max_message_len) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
         return;
     };
-    const rcode = message.header.rcode();
+    defer self.allocator.free(payload);
+    var ttl_values: [wire.max_total_records]u32 = undefined;
+    for (message.answers, 0..) |*record, i| ttl_values[i] = record.ttl;
+    for (message.authorities, message.answers.len..) |*record, i| ttl_values[i] = record.ttl;
     const spec = cache.ReplySpec{
-        .payload = payload.?,
-        .rcode = @as(u16, rcode),
+        .payload = payload,
+        .rcode = status.toU12(),
+        .age_sec = meta.http_age_sec orelse 0,
         .flags = .{
             .truncated = false,
             .authoritative = message.header.aa(),
@@ -2718,22 +2892,26 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
             .authentic_data = false,
             .checking_disabled = message.header.cd(),
         },
-        .ttl_values_sec = ttl_values[0..ttl_count],
-        .ttl_offsets = ttl_offsets[0..ttl_offsets_count],
+        .ttl_values_sec = ttl_values[0 .. message.answers.len + message.authorities.len],
         .soa = soa,
-        .nodata = rcode == 0 and !has_data_answer,
-        .cname_chain = aliases[0..alias_count],
+        .nodata = status == .noerror and !proof.has_data_answer,
+        .cname_chain = proof.cname_chain,
     };
 
-    const usable = rcode == 0 or rcode == 3;
-    if (usable and !preserve_original and !pending.policy_context.bypassExpiredAt(now_ms) and pending.cache_key_valid and pending.route_generation == config_ref.ptr.generation and
-        pending.policy_context.revision == policy_ref.revision() and
-        pending.policy_context.pause_generation == self.control_generation)
+    var stored = false;
+    if (proof.cacheable and pending.cache_key.shareable() and pending.cache_key.route_generation == config_ref.ptr.generation and
+        pending.cache_key.policy.eql(policy_context) and !policy_context.bypassExpiredAt(now_ms))
     {
-        _ = self.cache_store.put(&pending.cache_key, spec, now_ms) catch {};
+        var offsets: [wire.max_total_records]u16 = undefined;
+        var cache_spec = spec;
+        const offset_count = wire.collectTtlOffsets(payload, &offsets) catch 0;
+        cache_spec.ttl_offsets = offsets[0..offset_count];
+        if (self.cache_store.put(&pending.cache_key, cache_spec, now_ms)) |result| {
+            stored = result == .inserted or result == .replaced;
+        } else |_| {}
     }
-    const completion_kind: CompletionKind = if (usable) .usable else .failed_response;
-    completePendingWithReply(self, lookup_id, spec, completion_kind, recheck.decision, pending.explanation);
+    if (pending.refresh and !stored) self.cache_store.noteRefreshFailure(&pending.cache_key, now_ms);
+    completePendingWithReply(self, lookup_id, spec, .usable, recheck.decision, pending.explanation);
 }
 
 fn attachWaiter(
@@ -2765,6 +2943,18 @@ fn findFreePending(self: *Service) ?usize {
     return null;
 }
 
+// Only recover a question for a bounded FORMERR. Never admit the partial
+// packet to normal resolution or reflect a response or untrusted ingress.
+fn malformedQuery(input: QueryInput, table: *const routes.RouteTable) ?wire.Message {
+    const question = wire.queryQuestion(input.wire) catch return null;
+    const header = wire.Header{
+        .id = std.mem.readInt(u16, input.wire[0..2], .big),
+        .flags = std.mem.readInt(u16, input.wire[2..4], .big),
+    };
+    if (header.opcode() != 0 or table.resolveViewName(.{ .listener_id = input.listener_id, .source = input.source }) == null) return null;
+    return .{ .header = header, .question = question };
+}
+
 fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
     if (self.shutting_down) {
         self.worker.recordDropped();
@@ -2784,9 +2974,17 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         return .dropped;
     }
 
-    var message = wire.decodeQuery(self.allocator, input.wire) catch |err| {
-        if (err == error.OutOfMemory) self.worker.recordDropped() else self.worker.recordMalformed();
-        return if (err == error.OutOfMemory) .dropped else .malformed;
+    var malformed = false;
+    var message = wire.decodeQuery(self.allocator, input.wire) catch |err| blk: {
+        if (err == error.OutOfMemory) {
+            self.worker.recordDropped();
+            return .dropped;
+        }
+        malformed = true;
+        break :blk malformedQuery(input, &config_ref.ptr.table) orelse {
+            self.worker.recordMalformed();
+            return .malformed;
+        };
     };
     defer message.deinit(self.allocator);
     if (message.question == null or message.header.opcode() != 0) {
@@ -2798,20 +2996,35 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
     const decision = config_ref.ptr.table.decide(client.ingress, routeQuestionFromClient(&client));
     client.view_id = if (decision.view) |view| config.viewIdForName(view.slice()) orelse 0 else 0;
     const identity = resolveIdentity(self, config, &config_ref.ptr.table, client.ingress, now_ms);
-    const stats_ticket = self.worker.admit(identity.host_key, client.view_id, now_ms) catch {
-        self.worker.recordDropped();
-        return .dropped;
-    };
+    const stats_ticket = self.worker.admit(identity.host_key, client.view_id, now_ms) catch return .dropped;
     var explanation = explanationForDecision(config, decision, identity);
-
-    if (config.enrichment_enabled and decision.view != null and decision.result == .noerror) {
-        noteObservedClient(self, config, client.ingress, client.view_id, now_ms);
-    }
 
     if (client.deadline_ms <= now_ms) {
         explanation.response_code = .servfail;
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
+    }
+
+    if (decision.view != null) {
+        if (malformed or message.header.tc() or message.header.aa() or message.header.ra() or message.header.z() or message.fullRcode() != .noerror or
+            message.answers.len != 0 or message.authorities.len != 0 or message.additionals.len != 0 or
+            (message.edns != null and !message.edns.?.optionsValid()))
+        {
+            deliverSynthetic(self, stats_ticket, &client, .formerr, .{ .lookup = .failed }, explanation, false);
+            return .replied;
+        }
+        if (message.badversResponse(client.udp_budget)) |badvers| {
+            finishAndDeliver(self, stats_ticket, &client, &badvers, null, .{}, .{ .lookup = .failed }, explanation);
+            return .replied;
+        }
+        const unsupported = switch (client.qtype) {
+            0, wire.type_opt, 249...254, 65535 => true,
+            else => false,
+        };
+        if (client.qclass != wire.class_in or unsupported) {
+            deliverSynthetic(self, stats_ticket, &client, .refused, .{ .lookup = .failed }, explanation, false);
+            return .replied;
+        }
     }
 
     if (decision.destination == null) {
@@ -2832,6 +3045,14 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
             },
         }
         return .replied;
+    }
+
+    if (config.enrichment_enabled and identity.mode != .proxy_aggregate and
+        (input.lease_epoch == 0 or input.lease_epoch == identity.lease_epoch))
+    {
+        var ingress = client.ingress;
+        ingress.lease_epoch = identity.lease_epoch;
+        enqueueEnrichment(self, ingress, client.view_id, identity.valid_until_ms, now_ms);
     }
 
     var policy_ref = self.policy_engine.acquire();
@@ -2881,7 +3102,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         if (record.qtype == .cname) {
             const target = record.data.cname.slice();
             const alias_list = [_][]const u8{target};
-            if (!aliasesWithinRoute(&config_ref.ptr.table, &client, decision, alias_list[0..])) {
+            if (!aliasesWithinRoute(&config_ref.ptr.table, &client, decision, decision.destination.?.endpoint, &alias_list)) {
                 recordHealth(self, .alias_boundary_reject, now_ms);
                 deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
                 return .replied;
@@ -2910,7 +3131,7 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         return .replied;
     }
 
-    const key = makeCacheKey(self, &client, &message, client.view_id, decision.generation, policy_context) catch {
+    const key = makeCacheKey(&client, &message, decision, policy_context) catch {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
@@ -2918,27 +3139,28 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
-    if (maybe_cached) |cached| {
-        const recheck = config_ref.ptr.table.recheck(client.ingress, routeQuestionFromClient(&client), decision);
+    if (maybe_cached) |*cached| {
+        const peer = decision.destination.?.endpoint;
+        const recheck = config_ref.ptr.table.recheckAttempt(client.ingress, routeQuestionFromClient(&client), decision, peer);
         if (!recheck.valid) {
             explanation.response_code = .refused;
             explanation.allowed = false;
             deliverSynthetic(self, stats_ticket, &client, .refused, .{ .access_denied = true, .lookup = .failed }, explanation, false);
             return .replied;
         }
-        var aliases: [cache.hard_max_cname_names][]const u8 = undefined;
-        var alias_count: usize = 0;
-        for (cached.cname_chain) |name| {
-            if (alias_count >= aliases.len) break;
-            aliases[alias_count] = name.slice();
-            alias_count += 1;
+        if (cached.kind == .failure) {
+            explanation.allowed = false;
+            deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
+            return .replied;
         }
-        if (!aliasesWithinRoute(&config_ref.ptr.table, &client, decision, aliases[0..alias_count])) {
+        var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
+        const aliases = cache.borrowAliases(cached.cname_chain, &scratch);
+        if (!aliasesWithinRoute(&config_ref.ptr.table, &client, decision, peer, aliases)) {
             recordHealth(self, .alias_boundary_reject, now_ms);
             deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
             return .replied;
         }
-        filter = evaluateNamesWithSnapshot(self, policy_ref, list_view, identity, client.view_id, client.canonical_name.asSlice(), aliases[0..alias_count], now_ms, &policy_context);
+        filter = evaluateNamesWithSnapshot(self, policy_ref, list_view, identity, client.view_id, client.canonical_name.asSlice(), aliases, now_ms, &policy_context);
         addExplanationPolicy(&explanation, filter, policy_context);
         if (filter.kind == .denied) {
             explanation.response_code = .refused;
@@ -2954,10 +3176,11 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
         }
         explanation.cached = true;
         explanation.coalesced = false;
-        explanation.response_code = typeResponseCode(@truncate(cached.rcode));
-        deliverCachedView(self, stats_ticket, &client, &cached, .{ .lookup = .cached }, explanation);
-        if (cached.prefetch_due) {
-            startPrefetch(self, &key, &client, decision, policy_context, explanation, config);
+        explanation.response_code = typeResponseCode(@intCast(cached.rcode));
+        const prefetch = cached.prefetch_due;
+        deliverCachedView(self, stats_ticket, &client, cached, .{ .lookup = .cached }, explanation);
+        if (prefetch) {
+            startPrefetch(self, &key, &client, decision, explanation, config);
         }
         return .replied;
     }
@@ -3008,15 +3231,10 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
                 .active = true,
                 .lookup_id = handle.lookup_id,
                 .leader_ticket = handle.ticket,
-                .coalesce_key = coalesce_key,
                 .cache_key = key,
-                .cache_key_valid = true,
                 .question = client,
                 .decision = decision,
-                .route_generation = decision.generation,
-                .policy_context = policy_context,
                 .explanation = explanation,
-                .created_at_ms = now_ms,
                 .deadline_ms = client.deadline_ms,
                 .current_endpoint = destination.endpoint,
                 .current_kind = destination.kind,
@@ -3032,27 +3250,23 @@ fn serviceSubmit(self: *Service, input: QueryInput) SubmitStatus {
 fn serviceDeliverUpstreamFailure(self: *Service, token: u64, failure: TransportFailure) bool {
     if (token == 0) return false;
     const now_ms = self.options.clock.now();
-    for (self.pending) |slot| {
-        if (!slot.active or !slot.waiting or slot.pending_token != token) continue;
-        const index = findPending(self, slot.lookup_id) orelse return false;
-        const pending = &self.pending[index];
+    for (self.pending) |*pending| {
+        if (!pending.active or !pending.waiting or pending.pending_token != token) continue;
+        const late = now_ms >= pending.attempt_deadline_ms;
         pending.waiting = false;
         pending.pending_token = 0;
-        if (now_ms >= pending.attempt_deadline_ms) {
-            self.integrity_rejections +|= 1;
-            handleAttemptFailure(self, pending.lookup_id, .timeout, .upstream_failure);
-            return true;
-        }
+        if (failure == .ambiguous_write) recordPhysicalSend(self, pending);
         handleTransportFailure(self, pending.lookup_id, failure);
-        return true;
+        return !late;
     }
     for (self.enrichment) |*entry| {
         if (!entry.active or !entry.waiting or entry.pending_token != token) continue;
+        const late = now_ms >= @min(entry.attempt_deadline_ms, entry.valid_until_ms);
+        if (failure == .ambiguous_write) recordEnrichmentSend(self, entry);
         entry.waiting = false;
         entry.pending_token = 0;
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return true;
+        failEnrichment(self, entry, failure, now_ms);
+        return !late;
     }
     return false;
 }
@@ -3060,28 +3274,21 @@ fn serviceDeliverUpstreamFailure(self: *Service, token: u64, failure: TransportF
 fn serviceDeliverUpstream(self: *Service, token: u64, meta: ResponseMeta, bytes: []const u8) bool {
     if (token == 0) return false;
     const now_ms = self.options.clock.now();
-    for (self.pending) |slot| {
+    for (self.pending) |*slot| {
         if (!slot.active or !slot.waiting or slot.pending_token != token) continue;
-        if (now_ms >= slot.attempt_deadline_ms) {
-            self.integrity_rejections +|= 1;
-            handleAttemptFailure(self, slot.lookup_id, .timeout, .upstream_failure);
-            return false;
-        }
+        const late = now_ms >= slot.attempt_deadline_ms;
+        recordPhysicalSend(self, slot);
         handleAttemptResponse(self, slot.lookup_id, meta, bytes);
-        return true;
+        return !late;
     }
     for (self.enrichment) |*entry| {
         if (!entry.active or !entry.waiting or entry.pending_token != token) continue;
-        if (now_ms >= entry.attempt_deadline_ms) {
-            entry.waiting = false;
-            entry.pending_token = 0;
-            self.enrichment_counters.failed +|= 1;
-            scheduleEnrichmentBackoff(self, entry, now_ms);
-            return false;
-        }
+        const late = now_ms >= @min(entry.attempt_deadline_ms, entry.valid_until_ms);
+        recordEnrichmentSend(self, entry);
         handleEnrichmentResponse(self, entry, meta, bytes);
-        return true;
+        return !late;
     }
+    for (self.canceled_tokens) |canceled| if (canceled.token == token) return false;
     self.integrity_rejections +|= 1;
     return false;
 }
@@ -3098,18 +3305,19 @@ fn cancelWaiterIndex(self: *Service, index: usize, deliver_timeout: bool) void {
     const cancellation = self.coalescer.cancel(.{ .lookup_id = lookup_id, .ticket = ticket });
     switch (cancellation) {
         .leader_promoted => |promoted| {
-            if (findPending(self, lookup_id)) |pending_index| self.pending[pending_index].leader_ticket = promoted.ticket;
+            if (findPending(self, lookup_id)) |pending_index| {
+                const pending = &self.pending[pending_index];
+                pending.leader_ticket = promoted.ticket;
+                const next = &self.waiters[findWaiter(self, lookup_id, promoted.ticket).?];
+                pending.question = next.question;
+                pending.explanation = next.explanation;
+            }
         },
         .lookup_removed => {
             if (findPending(self, lookup_id)) |pending_index| {
                 const pending = &self.pending[pending_index];
-                const endpoint = pending.current_endpoint;
-                const token = pending.pending_token;
-                const waiting = pending.waiting;
                 pending.active = false;
-                pending.waiting = false;
-                pending.pending_token = 0;
-                if (waiting and token != 0) self.options.transport.cancel(endpoint, token);
+                cancelPendingAttempt(self, pending);
             }
         },
         else => {},
@@ -3136,39 +3344,50 @@ fn serviceCancelTag(self: *Service, tag: u64) bool {
 fn serviceTick(self: *Service) void {
     if (self.shutting_down) return;
     const now_ms = self.options.clock.now();
-    for (self.waiters, 0..) |slot, index| {
-        if (slot.active and slot.question.deadline_ms <= now_ms) cancelWaiterIndex(self, index, true);
-    }
+    pruneBindings(self, now_ms);
     for (self.pending) |*slot| {
         if (!slot.active) continue;
-        if (now_ms >= slot.deadline_ms) {
-            abortPendingLookup(self, slot.lookup_id, .servfail, .failed, slot.explanation);
-            continue;
-        }
         if (slot.waiting and now_ms >= slot.attempt_deadline_ms) {
-            slot.waiting = false;
-            slot.pending_token = 0;
-            handleAttemptFailure(self, slot.lookup_id, .timeout, .upstream_failure);
+            const lookup_id = slot.lookup_id;
+            const stream = slot.current_transport != .udp;
+            cancelPendingAttempt(self, slot);
+            if (stream) {
+                // Without a definitive transport failure a stream write may
+                // already have reached its peer. Never replay it on a timer.
+                const index = findPending(self, lookup_id) orelse continue;
+                const pending = &self.pending[index];
+                rememberTimeout(self, pending, now_ms);
+                recordHealth(self, .upstream_failure, now_ms);
+                abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+            } else {
+                handleAttemptFailure(self, lookup_id, .timeout, .upstream_failure);
+            }
+        } else if (now_ms >= slot.deadline_ms) {
+            abortPendingLookup(self, slot.lookup_id, .servfail, .failed, slot.explanation);
         }
     }
+    for (self.waiters, 0..) |*slot, index| {
+        if (slot.active and slot.question.deadline_ms <= now_ms) cancelWaiterIndex(self, index, true);
+    }
     for (self.enrichment) |*entry| {
-        if (entry.active and entry.waiting and now_ms >= entry.attempt_deadline_ms) {
-            entry.waiting = false;
-            entry.pending_token = 0;
-            self.enrichment_counters.failed +|= 1;
-            scheduleEnrichmentBackoff(self, entry, now_ms);
+        if (!entry.active) continue;
+        if (now_ms >= @min(entry.deadline_ms, entry.valid_until_ms)) {
+            retireEnrichment(self, entry);
+        } else if (entry.waiting and now_ms >= entry.attempt_deadline_ms) {
+            cancelEnrichmentAttempt(self, entry);
+            failEnrichment(self, entry, .timeout, now_ms);
         }
     }
     processEnrichment(self, now_ms);
 }
 
 fn serviceSwapConfig(self: *Service, new_config: Config, now_ms: u64) !void {
-    try new_config.validate();
     var old_ref = self.acquireConfig();
     defer old_ref.release();
     if (!Config.sameStatic(&old_ref.ptr.config, &new_config)) return error.InvalidConfig;
     const next_generation = addCheckedU64(old_ref.ptr.generation, 1) orelse return error.Overflow;
-    const new_table = try new_config.routes.compile(next_generation);
+    var history = self.view_history;
+    const new_table = try new_config.compilePlan(next_generation, &old_ref.ptr.table, &history);
     const snapshot = try self.allocator.create(ConfigSnapshot);
     errdefer self.allocator.destroy(snapshot);
     snapshot.* = .{
@@ -3178,9 +3397,20 @@ fn serviceSwapConfig(self: *Service, new_config: Config, now_ms: u64) !void {
         .table = new_table,
     };
 
+    // No fallible work after this point. Invalidate revoked jobs before the
+    // new grants become visible; finish their waiters under the new snapshot.
+    for (self.pending) |*pending| {
+        if (!pending.active or !pending.waiting) continue;
+        if (!snapshot.table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint).valid or
+            !encryptedIdentityMatches(pending, &new_config)) cancelPendingAttempt(self, pending);
+    }
+    for (self.enrichment) |*entry| {
+        if (entry.active and (!new_config.enrichment_enabled or !enrichmentAuthorized(snapshot, entry))) retireEnrichment(self, entry);
+    }
     self.gate.lock();
     const old = self.current;
     self.current = snapshot;
+    self.view_history = history;
     self.gate.unlock();
     old.release();
     self.cache_store.clear();
@@ -3188,19 +3418,22 @@ fn serviceSwapConfig(self: *Service, new_config: Config, now_ms: u64) !void {
 
     for (self.pending) |*pending| {
         if (!pending.active) continue;
-        const recheck = snapshot.table.recheck(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision);
+        const recheck = snapshot.table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint);
         if (!recheck.valid) {
             abortPendingLookup(self, pending.lookup_id, .refused, .denied, pending.explanation);
-        } else if (pending.current_kind == .public_upstream and
-            (pending.current_transport != new_config.public_transport or
-                !std.mem.eql(u8, pending.tls_server_name[0..pending.tls_server_name_len], new_config.publicTlsName()) or
-                !std.mem.eql(u8, pending.http_path[0..pending.http_path_len], new_config.publicHttpPath())))
-        {
+        } else if (!encryptedIdentityMatches(pending, &new_config)) {
             // Route rechecks cover the IP and port, not the encrypted endpoint identity.
             abortPendingLookup(self, pending.lookup_id, .servfail, .failed, pending.explanation);
         }
     }
     recordHealth(self, .config_swapped, now_ms);
+}
+
+fn encryptedIdentityMatches(pending: *const PendingLookup, config: *const Config) bool {
+    return pending.current_kind != .public_upstream or
+        (pending.current_transport == config.public_transport and
+            std.mem.eql(u8, pending.tls_server_name[0..pending.tls_server_name_len], config.publicTlsName()) and
+            std.mem.eql(u8, pending.http_path[0..pending.http_path_len], config.publicHttpPath()));
 }
 
 fn serviceApplyPolicyOperation(self: *Service, operation: policy.Operation, now_ms: u64) !policy.OpResult {
@@ -3234,51 +3467,67 @@ fn finishBlocklistInstall(self: *Service, outcome: blocklist.InstallOutcome) blo
     return outcome;
 }
 
+fn pruneBindings(self: *Service, now_ms: u64) void {
+    if (self.host_dir.pruneExpired(now_ms) == 0) return;
+    for (self.bindings) |*binding| {
+        if (binding.used and now_ms >= binding.valid_until_ms) binding.used = false;
+    }
+}
+
 fn serviceObserveLease(self: *Service, observation: LeaseObservation) !void {
     const now_ms = self.options.clock.now();
-    if (observation.lease_epoch == 0) return error.InvalidLeaseEpoch;
-    const observed_at = if (observation.observed_at_ms == 0) now_ms else observation.observed_at_ms;
-    if (observation.valid_until_ms <= observed_at) return error.InvalidLease;
     if (observation.group_ids.len > max_identity_groups) return error.TooManyGroups;
     var config_ref = self.acquireConfig();
     defer config_ref.release();
-    if (config_ref.ptr.config.viewNameForId(observation.view_id) == null) return error.UnknownView;
-
-    _ = try self.host_dir.observeLease(.{
+    const ingress = routes.Ingress{
+        .listener_id = observation.listener_id,
+        .source = observation.source,
+        .lease_epoch = observation.lease_epoch,
+    };
+    const table = &config_ref.ptr.table;
+    switch (table.resolveView(ingress)) {
+        .found => |index| {
+            if (config_ref.ptr.config.viewIdForName(table.viewName(index)) != observation.view_id) return error.UnknownView;
+        },
+        .unknown_listener => return error.UnknownListener,
+        else => return error.UnknownView,
+    }
+    const evidence = stats.LeaseBinding{
         .space = observation.view_id,
         .ip = toTypesIp(observation.source),
         .epoch = observation.lease_epoch,
         .valid_until_ms = observation.valid_until_ms,
-        .observed_at_ms = observed_at,
+        .observed_at_ms = observation.observed_at_ms,
         .registry_id = observation.registry_id,
-        .ptr_hint = null,
-        .hostname_hint = null,
-    });
+    };
+    try evidence.validateAt(now_ms);
+    pruneBindings(self, now_ms);
 
     var selected: ?*IdentityBinding = null;
     var free: ?*IdentityBinding = null;
     for (self.bindings) |*binding| {
-        if (binding.used and binding.space == observation.view_id and binding.ip.eql(observation.source)) {
+        if (binding.used and binding.view_id == observation.view_id and binding.ip.eql(observation.source)) {
             selected = binding;
             break;
         }
         if (!binding.used and free == null) free = binding;
     }
-    if (selected == null) selected = free;
-    if (selected == null) {
-        for (self.bindings) |*binding| {
-            if (binding.used and now_ms >= binding.valid_until_ms) {
-                selected = binding;
-                break;
-            }
-        }
-    }
-    const binding = selected orelse return error.DirectoryFull;
+    const binding = selected orelse free orelse return error.DirectoryFull;
+    const same_policy = binding.device_id == observation.device_id and
+        std.mem.eql(u32, binding.groups[0..binding.group_count], observation.group_ids);
+    if (binding.used and binding.observed_at_ms == observation.observed_at_ms and
+        binding.lease_epoch == observation.lease_epoch and !same_policy) return error.LeaseConflict;
+
+    // Reserve policy capacity first. The directory owns freshness, replay
+    // fences and incarnation allocation; the remaining commit cannot fail.
+    const result = try self.host_dir.observeLeaseAt(evidence, now_ms);
+    const superseded = result != .renewed or !same_policy or binding.lease_epoch != observation.lease_epoch;
     binding.* = .{
         .used = true,
-        .space = observation.view_id,
+        .view_id = observation.view_id,
         .ip = observation.source,
         .lease_epoch = observation.lease_epoch,
+        .observed_at_ms = observation.observed_at_ms,
         .valid_until_ms = observation.valid_until_ms,
         .device_id = observation.device_id,
         .registry_id = observation.registry_id,
@@ -3286,59 +3535,79 @@ fn serviceObserveLease(self: *Service, observation: LeaseObservation) !void {
     };
     if (observation.group_ids.len > 0) @memcpy(binding.groups[0..observation.group_ids.len], observation.group_ids);
     if (config_ref.ptr.config.enrichment_enabled) {
-        enqueueEnrichment(self, observation.listener_id, observation.view_id, observation.source, observation.lease_epoch, now_ms);
-    }
-}
-
-fn noteObservedClient(self: *Service, config: *const Config, ingress: routes.Ingress, view_id: types.ViewId, now_ms: u64) void {
-    if (!config.enrichment_enabled or view_id == 0) return;
-    enqueueEnrichment(self, ingress.listener_id, view_id, ingress.source, ingress.lease_epoch, now_ms);
-}
-
-fn enqueueEnrichment(self: *Service, listener_id: ?u16, view_id: types.ViewId, source: routes.IpAddress, lease_epoch: u32, now_ms: u64) void {
-    for (self.enrichment) |*entry| {
-        if (!entry.active or entry.view_id != view_id or !entry.source.eql(source)) continue;
-        if (entry.lease_epoch == lease_epoch or lease_epoch == 0) {
-            self.enrichment_counters.deduped +|= 1;
-            return;
+        if (superseded) {
+            for (self.enrichment) |*entry| {
+                if (entry.active and entry.view_id == observation.view_id and entry.ingress.source.eql(observation.source))
+                    retireEnrichment(self, entry);
+            }
         }
-        entry.listener_id = listener_id;
-        entry.lease_epoch = lease_epoch;
-        entry.due_at_ms = now_ms;
-        entry.next_backoff_ms = self.current.config.limits.enrichment_backoff_base_ms;
-        entry.attempts = 0;
-        entry.waiting = false;
-        entry.pending_token = 0;
-        entry.complete = false;
-        self.enrichment_counters.observed +|= 1;
-        self.enrichment_counters.queued +|= 1;
-        return;
+        enqueueEnrichment(self, ingress, observation.view_id, observation.valid_until_ms, now_ms);
     }
+}
+
+fn cancelEnrichmentAttempt(self: *Service, entry: *EnrichmentEntry) void {
+    if (!entry.waiting) return;
+    const token = entry.pending_token;
+    entry.waiting = false;
+    entry.pending_token = 0;
+    cancelToken(self, entry.decision.destination.?.endpoint, .{ .token = token, .sent = entry.sent, .enrichment = true });
+}
+
+fn retireEnrichment(self: *Service, entry: *EnrichmentEntry) void {
+    entry.active = false;
+    cancelEnrichmentAttempt(self, entry);
+}
+
+fn enqueueEnrichment(self: *Service, ingress: routes.Ingress, view_id: types.ViewId, valid_until_ms: u64, now_ms: u64) void {
+    var free: ?*EnrichmentEntry = null;
     for (self.enrichment) |*entry| {
-        if (entry.active) continue;
-        entry.* = .{
-            .active = true,
-            .view_id = view_id,
-            .listener_id = listener_id,
-            .source = source,
-            .lease_epoch = lease_epoch,
-            .due_at_ms = now_ms,
-            .next_backoff_ms = self.current.config.limits.enrichment_backoff_base_ms,
-        };
-        self.enrichment_counters.observed +|= 1;
-        self.enrichment_counters.queued +|= 1;
-        return;
+        if (entry.active and now_ms >= @min(entry.valid_until_ms, entry.deadline_ms)) retireEnrichment(self, entry);
+        if (entry.active and entry.view_id == view_id and entry.ingress.source.eql(ingress.source)) {
+            if (entry.ingress.lease_epoch == ingress.lease_epoch) {
+                entry.valid_until_ms = valid_until_ms;
+                self.enrichment_counters.deduped +|= 1;
+                return;
+            }
+            retireEnrichment(self, entry);
+        }
+        if (!entry.active and free == null) free = entry;
     }
-    self.enrichment_counters.queue_full +|= 1;
+    const entry = free orelse {
+        self.enrichment_counters.queue_full +|= 1;
+        return;
+    };
+    const limits = self.current.config.limits;
+    entry.* = .{
+        .active = true,
+        .view_id = view_id,
+        .ingress = ingress,
+        .valid_until_ms = valid_until_ms,
+        .deadline_ms = clampAdd(now_ms, limits.enrichment_backoff_max_ms),
+        .due_at_ms = now_ms,
+        .next_backoff_ms = limits.enrichment_backoff_base_ms,
+    };
+    self.enrichment_counters.observed +|= 1;
+    self.enrichment_counters.queued +|= 1;
 }
 
 fn scheduleEnrichmentBackoff(self: *Service, entry: *EnrichmentEntry, now_ms: u64) void {
     const limits = self.current.config.limits;
-    var backoff = entry.next_backoff_ms;
-    if (backoff == 0) backoff = limits.enrichment_backoff_base_ms;
+    const backoff = entry.next_backoff_ms;
     entry.due_at_ms = clampAdd(now_ms, backoff);
+    if (entry.attempts >= limits.max_total_sends or entry.due_at_ms >= @min(entry.valid_until_ms, entry.deadline_ms)) {
+        retireEnrichment(self, entry);
+        return;
+    }
     entry.next_backoff_ms = @min(clampAdd(backoff, backoff), limits.enrichment_backoff_max_ms);
-    entry.complete = false;
+}
+
+fn failEnrichment(self: *Service, entry: *EnrichmentEntry, failure: TransportFailure, now_ms: u64) void {
+    self.enrichment_counters.failed +|= 1;
+    if (failure == .ambiguous_write or failure == .canceled) {
+        retireEnrichment(self, entry);
+        return;
+    }
+    scheduleEnrichmentBackoff(self, entry, now_ms);
 }
 
 fn reverseName(out: []u8, address: routes.IpAddress) ![]const u8 {
@@ -3376,51 +3645,57 @@ fn encodeEnrichmentQuery(self: *Service, reverse_text: []const u8, upstream_id: 
     return wire.encodeMessageAlloc(self.allocator, &message, wire.max_message_len);
 }
 
-fn hasPtrAnswer(message: *const wire.Message) bool {
-    for (message.answers) |record| {
-        if (record.rtype == 12) return true;
-    }
-    return false;
+fn enrichmentAuthorized(snapshot: *const ConfigSnapshot, entry: *const EnrichmentEntry) bool {
+    const view = snapshot.table.resolveViewName(entry.ingress) orelse return false;
+    if (snapshot.config.viewIdForName(view) != entry.view_id) return false;
+    const destination = entry.decision.destination orelse return true;
+    var reverse_buf: [128]u8 = undefined;
+    const reverse_text = reverseName(&reverse_buf, entry.ingress.source) catch return false;
+    return snapshot.table.recheckAttempt(entry.ingress, .{ .name = reverse_text, .qtype = .ptr }, entry.decision, destination.endpoint).valid;
 }
 
 fn handleEnrichmentResponse(self: *Service, entry: *EnrichmentEntry, meta: ResponseMeta, bytes: []const u8) void {
     const now_ms = self.options.clock.now();
     entry.waiting = false;
     entry.pending_token = 0;
-    var reverse_buf: [128]u8 = undefined;
-    const reverse_text = reverseName(&reverse_buf, entry.source) catch {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
-    };
+    const peer = entry.decision.destination.?.endpoint;
+    if (verifyResponseMeta(meta, peer, .udp, "", entry.source_port, entry.attempt_started_ms, @min(entry.attempt_deadline_ms, entry.valid_until_ms), now_ms)) |failure| {
+        return failEnrichment(self, entry, failure, now_ms);
+    }
     var config_ref = self.acquireConfig();
     defer config_ref.release();
-    const decision = config_ref.ptr.table.decide(.{ .listener_id = entry.listener_id, .source = entry.source }, .{ .name = reverse_text, .qtype = .ptr });
-    const destination = decision.destination orelse {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
+    if (!enrichmentAuthorized(config_ref.ptr, entry)) return failEnrichment(self, entry, .canceled, now_ms);
+    var reverse_buf: [128]u8 = undefined;
+    const reverse_text = reverseName(&reverse_buf, entry.ingress.source) catch unreachable;
+    const name = wire.Name.parse(reverse_text) catch unreachable;
+    const client = ClientQuestion{
+        .canonical_name = name,
+        .original_name = name,
+        .qtype = wire.type_ptr,
+        .qclass = wire.class_in,
+        .ingress = entry.ingress,
+        .view_id = entry.view_id,
     };
-    if (verifyResponseMeta(meta, destination.endpoint, .udp, "") != null) {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
-    }
-    const name = wire.Name.parse(reverse_text) catch {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
-    };
-    const client = ClientQuestion{ .canonical_name = name, .original_name = name, .qtype = 12, .qclass = 1 };
-    var message = validateUpstreamMessage(self, bytes, &client, entry.upstream_id) catch {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
-    };
+    var message = validateUpstreamMessage(self, bytes, &client, entry.upstream_id) catch
+        return failEnrichment(self, entry, .malformed_response, now_ms);
     defer message.deinit(self.allocator);
-    if (message.header.rcode() == 0 and hasPtrAnswer(&message)) {
+    const status = message.fullRcode();
+    if (message.header.tc() or !status.isAnswerStatus()) return failEnrichment(self, entry, .malformed_response, now_ms);
+    const key = makeCacheKey(&client, &message, entry.decision, .{}) catch unreachable;
+    var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
+    var soa: ?cache.Soa = null;
+    const proof = proveMessage(&message, &key, status, &scratch, &soa) catch
+        return failEnrichment(self, entry, .malformed_response, now_ms);
+    if (!aliasesWithinRoute(&config_ref.ptr.table, &client, entry.decision, peer, proof.cname_chain))
+        return failEnrichment(self, entry, .canceled, now_ms);
+    if (proof.has_data_answer) {
+        var ttl = config_ref.ptr.config.cache.max_positive_ttl_sec;
+        for (message.answers) |*record| ttl = @min(ttl, record.ttl);
+        const lifetime_ms = @min(@as(u64, ttl) * 1_000, config_ref.ptr.config.limits.enrichment_backoff_max_ms);
         entry.complete = true;
+        entry.deadline_ms = clampAdd(now_ms, lifetime_ms);
         self.enrichment_counters.positive +|= 1;
+        if (lifetime_ms == 0) retireEnrichment(self, entry);
     } else {
         self.enrichment_counters.negative +|= 1;
         scheduleEnrichmentBackoff(self, entry, now_ms);
@@ -3446,26 +3721,20 @@ fn processEnrichment(self: *Service, now_ms: u64) void {
     self.enrichment_counters.attempts +|= 1;
     self.worker.recordInternalEnrichment();
 
-    var reverse_buf: [128]u8 = undefined;
-    const reverse_text = reverseName(&reverse_buf, entry.source) catch {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
-    };
     var config_ref = self.acquireConfig();
     defer config_ref.release();
     const config = &config_ref.ptr.config;
-    const decision = config_ref.ptr.table.decide(.{ .listener_id = entry.listener_id, .source = entry.source }, .{ .name = reverse_text, .qtype = .ptr });
-    const destination = decision.destination orelse {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
-    };
-    if (decision.result != .noerror or destination.kind != .local_router) {
-        self.enrichment_counters.failed +|= 1;
-        scheduleEnrichmentBackoff(self, entry, now_ms);
-        return;
+    if (entry.attempts == 1) {
+        entry.deadline_ms = @min(entry.deadline_ms, clampAdd(now_ms, config.limits.max_total_lifetime_ms));
     }
+    if (!enrichmentAuthorized(config_ref.ptr, entry)) return failEnrichment(self, entry, .canceled, now_ms);
+    var reverse_buf: [128]u8 = undefined;
+    const reverse_text = reverseName(&reverse_buf, entry.ingress.source) catch unreachable;
+    const decision = config_ref.ptr.table.decide(entry.ingress, .{ .name = reverse_text, .qtype = .ptr });
+    const destination = decision.destination orelse return failEnrichment(self, entry, .@"unreachable", now_ms);
+    if (decision.result != .noerror or destination.kind != .local_router or !upstream.isLanAddress(toTypesIp(destination.endpoint.address)))
+        return failEnrichment(self, entry, .@"unreachable", now_ms);
+    entry.decision = decision;
     const upstream_id = nextRandomU16(self);
     entry.upstream_id = upstream_id;
     const query = encodeEnrichmentQuery(self, reverse_text, upstream_id) catch {
@@ -3482,41 +3751,53 @@ fn processEnrichment(self: *Service, now_ms: u64) void {
     defer self.allocator.free(response_buf);
     const attempt_id = self.next_attempt_id;
     self.next_attempt_id +%= 1;
-    entry.current_endpoint = destination.endpoint;
-    self.internal_enrichment_sends +|= 1;
-    self.enrichment_counters.physical_sends +|= 1;
+    entry.sent = false;
+    if (self.next_attempt_id == 0) self.next_attempt_id = 1;
+    entry.attempt_id = attempt_id;
+    entry.attempt_started_ms = now_ms;
+    entry.attempt_deadline_ms = @min(entry.deadline_ms, entry.valid_until_ms, clampAdd(now_ms, config.limits.enrichment_timeout_ms));
+    entry.source_port = nextSourcePort(self);
     const request = ExchangeRequest{
         .service = self,
         .attempt_id = attempt_id,
-        .listener_id = entry.listener_id,
+        .listener_id = entry.ingress.listener_id,
         .endpoint = destination.endpoint,
         .transport = .udp,
         .view_id = entry.view_id,
         .now_ms = now_ms,
-        .timeout_ms = config.limits.enrichment_timeout_ms,
+        .timeout_ms = entry.attempt_deadline_ms - now_ms,
         .tls_server_name = "",
         .upstream_id = upstream_id,
-        .source_port = nextSourcePort(self),
+        .source_port = entry.source_port,
         .query = query,
         .response_buf = response_buf,
     };
     const result = self.options.transport.exchange(&request);
+    if (!entry.active or entry.attempt_id != attempt_id) {
+        if (result == .pending) {
+            const token = result.pending.token;
+            const id = if (token == 0) attempt_id else token;
+            cancelToken(self, request.endpoint, .{ .token = id, .enrichment = true });
+            if (result.pending.sent) self.noteUpstreamSent(id);
+        }
+        return;
+    }
     switch (result) {
         .pending => |pending| {
             entry.waiting = true;
             entry.pending_token = if (pending.token == 0) attempt_id else pending.token;
-            entry.attempt_deadline_ms = clampAdd(now_ms, config.limits.enrichment_timeout_ms);
+            entry.source_port = pending.source_port orelse request.source_port;
+            if (pending.sent) recordEnrichmentSend(self, entry);
         },
-        .failure => {
-            self.enrichment_counters.failed +|= 1;
-            scheduleEnrichmentBackoff(self, entry, now_ms);
+        .failure => |failure| {
+            if (failureImpliesSubmission(failure)) recordEnrichmentSend(self, entry);
+            failEnrichment(self, entry, failure, self.options.clock.now());
         },
         .response => |response| {
-            if (response.len == 0 or response.len > response_buf.len) {
-                self.enrichment_counters.failed +|= 1;
-                scheduleEnrichmentBackoff(self, entry, now_ms);
-                return;
-            }
+            recordEnrichmentSend(self, entry);
+            if (response.meta.ambiguous) return failEnrichment(self, entry, .ambiguous_write, self.options.clock.now());
+            if (response.len == 0 or response.len > response_buf.len)
+                return failEnrichment(self, entry, .malformed_response, self.options.clock.now());
             handleEnrichmentResponse(self, entry, response.meta, response_buf[0..response.len]);
         },
     }
@@ -3626,13 +3907,7 @@ fn serviceShutdown(self: *Service) void {
         if (pending.active) abortPendingLookup(self, pending.lookup_id, .servfail, .failed, pending.explanation);
     }
     for (self.enrichment) |*entry| {
-        if (!entry.active) continue;
-        if (entry.waiting and entry.pending_token != 0) {
-            self.options.transport.cancel(entry.current_endpoint, entry.pending_token);
-        }
-        entry.active = false;
-        entry.waiting = false;
-        entry.pending_token = 0;
+        if (entry.active) retireEnrichment(self, entry);
     }
 }
 

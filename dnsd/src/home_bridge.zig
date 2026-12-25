@@ -1371,15 +1371,7 @@ pub const HomeRegistry = struct {
             }
             const overlay_entry = self.findHostOverlay(host_view.key);
             const overlay = if (overlay_entry) |entry| entry.state else CapabilityOverlay{};
-            const host_vlan: ?types.ViewId = blk: {
-                if (overlay_entry) |entry| {
-                    if (entry.vlan != types.view_unknown) break :blk entry.vlan;
-                }
-                switch (host_view.key) {
-                    .provisional => |key| break :blk @as(types.ViewId, @intCast(key.space)),
-                    .registered => break :blk null,
-                }
-            };
+            const host_vlan = host_view.key.viewId(if (overlay_entry) |entry| entry.vlan else null);
             const host_pause = self.activePauseFor(now_ms, host_view.key, host_vlan);
             const state = computeCapability(overlay, freshness, host_pause);
             out.hosts[host_index] = .{

@@ -1248,6 +1248,7 @@ test "N08 stale replies TLS failures truncation and CNAME boundaries" {
     try stale_env.deliverLatePending();
     stale_env.transport.force_timeout = false;
     stale_env.transport.timeout_endpoint = null;
+    stale_env.clock.advanceBoottime(5_000);
     var stale_recovered = try expectSingle(stale_env, harness.view_home, .a, "www.example.com.", .noerror);
     defer stale_recovered.deinit();
 
@@ -1834,6 +1835,14 @@ test "F01 WAN outage leaves router names available and recovery needs no restart
     defer router_ok.deinit();
     env.transport.force_timeout = false;
     env.transport.timeout_endpoint = null;
+    const before_retry = env.cluster.public.packetCount();
+    env.clock.advanceBoottime(4_999);
+    var suppressed = try expectSingle(env, harness.view_home, .a, "www.example.com.", .servfail);
+    defer suppressed.deinit();
+    try testing.expectEqual(types.Outcome.failed, suppressed.meta.outcome);
+    try testing.expect(!suppressed.meta.explanation.cached);
+    try testing.expectEqual(before_retry, env.cluster.public.packetCount());
+    env.clock.advanceBoottime(1);
     var recovered = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
     defer recovered.deinit();
     try testing.expectEqual(types.Outcome.forwarded, recovered.meta.outcome);
