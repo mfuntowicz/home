@@ -1,10 +1,10 @@
 # V75 inference-kernel audit (K0)
 
-**Scope:** [K0 inventory](../tools/ai/fixtures/v75/k0_inventory.json), source revision `caae365`. This is a decision record, not a new benchmark or permission to change a route.
+**Scope:** [K0 inventory](../tools/ai/fixtures/v75/k0_inventory.json), baseline revision `caae365` (rows 1–148) plus the [S1/S2 probe delta](#s1-primitive-probe-method-18) (rows 149–161). This is a decision record, not a new benchmark or permission to change a route.
 
 - **What can go?** No whole family has a removal or replacement proof. The best sharing candidates are the pure 4×4 permutation, aligned host finite scans, HVX word maximum, and identical IEEE splat/mul/add leaves. Share only the common operation, not the surrounding alias, error or scheduling policy. First simplification to test: a typed f32 vector expression for `ffn_add` (row 92).
 - **What must stay?** Keep the strict CPU controls, distinct rounding and packing rules, bounds, ownership checks and drains. The opt-in device FFN at this revision is the **tolerant H5.2F.NUM** implementation. The bitwise transpose and Q31 division chain are historical, not live code to delete or tune.
-- **How much does learned8 save?** Unknown at all boundaries: conversion, activation, W2 packing, complete FFN and committed graph. Neither a conversion-only control nor S2/S3 is evidenced here. The **244.293 ms** often associated with SwiGLU is a **CPU** stage across a profiled text prefill. It is not a V75 activation baseline.
+- **How much does learned8 save?** Unknown here at all boundaries: conversion, activation, W2 packing, complete FFN and committed graph. The delta inventories S2 and its conversion controls, not a speedup or S3. The **244.293 ms** often associated with SwiGLU is a **CPU** stage across a profiled text prefill. It is not a V75 activation baseline.
 
 ## Which code runs where
 
@@ -41,7 +41,9 @@ At `8385504fa4`, `dsp/hexagon/hmx/hmx_ffn_impl.h` used a 32×32 transpose and `f
 
 ## Evidence and coverage
 
-[The declaration check](../tools/ai/test_v75_k0_inventory.py#L65) covers `src/engine` Zig and compute shaders, `dsp/hexagon` C and headers with bodies, and four comparators under `tools/ai`: `hmx_ffn.zig`, `hmx_session_plan.zig`, `quant_oracle.zig`, `attention_reference.zig`. The 148 families own **911 source-qualified names**: 905 current and six historical. Generic and private helpers, generated `DEFINE_HVX_NATIVE(2…16)` expansions, scalar fallbacks and guarded diagnostics count. Individual uses of an intrinsic do not. Constant coefficients, mel/codec tables, RoPE schedules and packed metadata belong to their consuming families; generated SPIR-V is not a second algorithm.
+[The declaration check](../tools/ai/test_v75_k0_inventory.py#L65) covers `src/engine` Zig and compute shaders, `dsp/hexagon` C and headers with bodies, and four comparators under `tools/ai`: `hmx_ffn.zig`, `hmx_session_plan.zig`, `quant_oracle.zig`, `attention_reference.zig`. The 161 families own **941 source-qualified names**: 935 current and six historical. Generic and private helpers, generated `DEFINE_HVX_NATIVE(2…16)` expansions, scalar fallbacks and guarded diagnostics count. Individual uses of an intrinsic do not. Constant coefficients, mel/codec tables, RoPE schedules and packed metadata belong to their consuming families; generated SPIR-V is not a second algorithm.
+
+**K0 delta:** The original 148 families and 911 names retain their row numbers and decisions. S1 adds six families (14 bodies in `v75_s1.c`; [v75_s1.h](../dsp/hexagon/hmx/v75_s1.h) declares the wire contract only). S2 adds seven (nine bodies in `v75_s2.h` and seven in `v75_s2_diagnostic.h`). All 13 additions are **probe-only**. They change neither the engine route nor the historical timing and attribution claims.
 
 The [explicit exclusions](../tools/ai/test_v75_k0_inventory.py#L30) cover GGUF/container and tensor definitions, tokenizer/templates, manifest/config, topology and allocation, root exports, Vulkan ABI, prompt/utterance/endpoint consumers, benchmarks, fixture loaders and test-only helpers. Declaration-only headers, generated binaries, libraries/SDKs, weights, packaging, host diagnostic front ends and synthetic Python validators are not independent math families. Their use as evidence does not make them inference kernels. This is a source inventory, not a preprocessor expansion proof, linked call graph or dead-code certificate.
 
@@ -60,8 +62,8 @@ The CPU and mixed [attribution controls](../tools/ai/test_v75_k0_inventory.py#L1
 
 ### Reading the decisions
 
-- **Source and route:** file links lead to the relevant implementation at the audit line; each section’s symbol index uses the same row numbers. Callers are the inventory’s family entry points and internal dependencies, not all direct call edges. **Production** (59) means engine-callable, not necessarily selected; **opt-in** (32) requires explicit selection or profiling. **Reference** (10) is an oracle/model. **Probe-only** (44) requires an isolated operation/build even when historically measured. **Historical** (3) means the specified old source only.
-- **Evidence:** `portable` (94) is source, test or reference evidence, not a fresh run. `measured` (7) is a specific corrected H5.1 r2 bucket. `probe-only` (44) limits the claim to a diagnostic route. `unknown` (3) lacks a current executable counterpart. Test links identify recorded constraints, not local reruns. Decisions, alternatives and proposed tests are engineering judgments [INFERENCE], not observed speedups or approvals.
+- **Source and route:** file links lead to the relevant implementation at the audit line; each section’s symbol index uses the same row numbers. Callers are the inventory’s family entry points and internal dependencies, not all direct call edges. **Production** (59) means engine-callable, not necessarily selected; **opt-in** (32) requires explicit selection or profiling. **Reference** (10) is an oracle/model. **Probe-only** (57) requires an isolated operation/build even when historically measured. **Historical** (3) means the specified old source only.
+- **Evidence:** `portable` (94) is source, test or reference evidence, not a fresh run. `measured` (7) is a specific corrected H5.1 r2 bucket. `probe-only` (57) limits the claim to a diagnostic route. `unknown` (3) lacks a current executable counterpart. Test links identify recorded constraints, not local reruns. Decisions, alternatives and proposed tests are engineering judgments [INFERENCE], not observed speedups or approvals.
 - **Codegen:** `?` after a source form means **current linked instructions unverified**. This includes inline assembly, target attributes and `Q6_*` intrinsic names. [Historical tile disassembly](hmx-rnd.md#L13) reports `mxclracc`, half activation/weight `mxmem`, `bias = mxmem2`, `cvt.hf = acc` and a store for the FP16 tile only. It does not establish linked W8, FFN, shader or host code. Both DSP C builds request V75, HVX128, freestanding `-O3`, no fast math, contraction, auto-vectorization or SLP. The HMX build uses `-mhmx` and local IEEE attributes; Q8 uses global `-mhvx-ieee-fp`. Zig targeting Hexagon for the registration verifier with [special IR lowering](../tools/ai/build_hexagon_hmx_probe.sh#L24) does not prove a drop-in Zig HVX math ABI.
 - **Cost:** `—` means no attributable timing here, never zero. In `measured` rows, [corrected r2](h5-performance-investigation.md#L60) is one instrumented 256-token [Q8_0](../config/ai/g0-manifest.json#L36) capture with 153 method-14 body projections. The captured 1,750.996 ms differs from its 1,838.116 ms median. Projection wall 1,011.514 ms contains host copies, finite checks, wait and nested DSP times; **do not sum overlapping totals**. The CPU-only control used 2,448 body projections at N=16 and measured SwiGLU 207.874 ms and ShortConv 27.149 ms. Neither is a matched isolated device test. Other labelled figures are historical context, not reclassified leaf costs: [CPU Q8 medians](ai-sprint.md#L374), [Q8 FastRPC](ai-sprint.md#L452), [probe ledger](hexagon-3track-ledger.md#L65), [M5/M6](hmx-rnd.md#L246), [M16/M17](h5.2-hardware-benchmark.md#L40).
 - **Decision:** KEEP protects a required property, not every spelling. SHARE identifies matching semantics at the stated boundary only. SPECIALIZE preserves a named, distinct contract with a reference, not an assertion that it is faster. DEFER leaves the current path in place for lack of the specified fact. No SIMPLIFY or RETIRE is justified without equivalent behavior and codegen/non-regression evidence, or proof across dispatch, builds, tests and rollback respectively. Fixture hypotheses are not votes.
@@ -570,6 +572,58 @@ The CPU and mixed [attribution controls](../tools/ai/test_v75_k0_inventory.py#L1
 - **146** · `memory_barrier`, `claim_pool`, `release_pool`, `init_power_request`, `stop_power`, `start_power`, `run_range`, `worker_main`, `init_worker_attr`, `worker_count`, `tiles_per_worker`, `hvx_parallel`, `dispatch`, `validate_product`
 - **147** · `publish_phase`, `wait_phase`, `peek`, `resident_product`, `read_slot`, `resident_main`, `start_resident`, `stop_resident`, `copy_report`, `drain`, `enqueue`
 - **148** · `product`, `home_q8_skel_handle_invoke`
+
+</details>
+
+### S1 primitive probe (method 18)
+
+The [dedicated build](../tools/ai/build_v75_s1_probe.py#L133) links the V75 IEEE HVX128 probe separately from the session build. The [dispatcher](../dsp/hexagon/hmx/hmx_probe.c#L2338) requires `HOME_V75_S1`, scalar `0x12010100` and two disjoint, 128-byte-aligned buffers. The [primitive challenges](../tools/ai/test_v75_s1_primitives.py#L74) test individual operations, **not** a learned8 activation or a full FFN.
+
+| Family · source · route | Callers | Contract | Simplest alternative | Evidence · codegen · cost | Decision and reason | Decisive test or missing fact |
+|---|---|---|---|---|---|---|
+| **149** `v75-s1-dispatch`<br>[v75_s1.c:263](../dsp/hexagon/hmx/v75_s1.c#L263)<br>probe-only | `home_hmx_probe_handle_invoke`, `home_v75_s1`, `measure_locked`, `transaction` | Require build ID, selector and zero lookup Rt. Under one HVX lock snapshot operands, fence and stamp ten primitive rows, then run eleven trials. Select only after successful release and cleanup. | Lock separately for each challenge. | probe-only<br>QuRT + HVX ?<br>— | **KEEP** · A power vote or matching reply alone does not establish ownership. | Match loaded images, thread and serial order to raw replies; check denial, cleanup and no unlocked HVX. |
+| **150** `v75-s1-lookup`<br>[v75_s1.c:67](../dsp/hexagon/hmx/v75_s1.c#L67)<br>probe-only | `measure_locked` | Report actual table alignment and both result vectors. At Rt=0 each index byte’s low nibble addresses the low half of a word slot. | Scalar two-byte sentinel decoder. | probe-only<br>HVX vlut16:nomatch ?<br>— | **KEEP** · Duplicated bytes alone hide exchanged halves. | Compare split and duplicate indices, upper-nibble noise and every slot in both halves. |
+| **151** `v75-s1-conversion`<br>[v75_s1.c:80](../dsp/hexagon/hmx/v75_s1.c#L80)<br>probe-only | `measure_locked`, `transaction` | Observe raw interleaved and dealt half lanes. Widen independent halves; return even/odd and shuffled FP32 words. | Separate scalar conversions and explicit permutations. | probe-only<br>HVX vcvt/deal/shuffle ?<br>— | **KEEP** · Inverse errors can cancel in a round trip. | Check raw and restored words for lane markers, ties, signed zeros, subnormals and overflow. |
+| **152** `v75-s1-qfloat`<br>[v75_s1.c:96](../dsp/hexagon/hmx/v75_s1.c#L96)<br>probe-only | `measure_locked`, `transaction` | Add a half bias to the raw QF16 multiply. Capture both raw intermediates and both half conversions. The product leaf converts the multiply once. | Replay ordered primitive word vectors. | probe-only<br>HVX QF16 ?<br>— | **KEEP** · Host IEEE FMA is not the QF16 oracle. | Distinguish contraction and early rounding; check standalone QF16 conversion and linked dataflow. |
+| **153** `v75-s1-reflection`<br>[v75_s1.c:109](../dsp/hexagon/hmx/v75_s1.c#L109)<br>probe-only | `measure_locked` | Record raw and ordered half predicates. For finite magnitude below 8 reflect negatives by subtraction; outside select zero or gate. Echo invalid words only as diagnostics. | Scalar ordered masks and subtraction. | probe-only<br>HVX compare/mux ?<br>— | **KEEP** · Negative infinity is ordered; a negative NaN is not. | Check both zeros, neighbours of ±8, nonfinite masks and inactive differences. |
+| **154** `v75-s1-transaction`<br>[v75_s1.c:139](../dsp/hexagon/hmx/v75_s1.c#L139)<br>probe-only | `measure_locked`, `transaction` | Two 64-lane chunks of gate × up. Earliest lane wins, then original → narrow → product → return. Preserve up on denial, failure or cancellation; publish 512 bytes once on success. | Scalar first-error scan and staged product. | probe-only<br>C + HVX ?<br>— | **KEEP** · Failure controls need a live commit witness. | Inject competing phases, late corruption and cancellation after a completed chunk; compare bytes and commits. |
+
+<details>
+<summary>Qualified symbols for rows 149–154</summary>
+
+- **149** · `select_route`, `observed`, `measure_locked`, `home_v75_s1`
+- **150** · `s1_lookup`
+- **151** · `s1_narrow`, `s1_widen`
+- **152** · `s1_affine`, `s1_product`
+- **153** · `s1_reflect`
+- **154** · `reject`, `nonfinite32`, `nonfinite16`, `transaction`
+
+</details>
+
+### S2 isolated learned8 diagnostic (method 17, mode 5)
+
+Under the session locks [hs_run](../dsp/hexagon/hmx/hmx_session_impl.h#L267) calls `hs_s2` **instead of** `hs_ffn`. The diagnostic uses synthetic capture rows and private scratch, not live model tensors, a new activation RPC or a replacement for modes 3/4. The [S0 table pin](v75-s0-provenance.md) supplies coefficients; [ordered S1 words and independent FP64 limits](../tools/ai/test_v75_s2_learned8.py#L175) answer different questions. Matching the primitive words does not establish acceptable activation or product error.
+
+| Family · source · route | Callers | Contract | Simplest alternative | Evidence · codegen · cost | Decision and reason | Decisive test or missing fact |
+|---|---|---|---|---|---|---|
+| **155** `v75-s2-conversion`<br>[v75_s2.h:38](../dsp/hexagon/hmx/v75_s2.h#L38)<br>probe-only | `s2_tile`, `s2_roundtrip` | Mask magnitudes ≥65,520 and nonfinite inputs to zero before narrowing; retain originals for rejection. Deal 64 half lanes and restore widened word order. | Scalar range and rounding checks with S1 layout witnesses. | probe-only<br>HVX vcvt/deal/shuffle ?<br>— | **KEEP** · The mask makes conversion safe, not the input valid. | Check both signs at the overflow midpoint and permuted rounding ties. |
+| **156** `v75-s2-learned8-silu`<br>[v75_s2.h:47](../dsp/hexagon/hmx/v75_s2.h#L47)<br>probe-only | `s2_tile`, `s2_silu` | Below magnitude 8 encode 16 states. Duplicate index bytes for segment, slope and bias lookups. Convert QF16 affine to half before reflection. Both zeros yield +0; outer lanes select zero or magnitude. | Independent intervals and ordered S1 affine words. | probe-only<br>HVX vlut16 + QF16 ?<br>— | **DEFER** · Correct table selection alone cannot establish numerical accuracy. | Check table images, alignment, all finite half gates, segment ties, ignored outer taps and FP64 limits. |
+| **157** `v75-s2-checked-product`<br>[v75_s2.h:111](../dsp/hexagon/hmx/v75_s2.h#L111)<br>probe-only | `s2_learned8`, `s2_tile` | Check exact widened FP32 product before QF16 multiplication. Convert to half, mask invalid results and widen to staging. On error scan by lane, then original → narrow → multiply → return. | Scalar exact-product guard and ordered S1 products. | probe-only<br>HVX IEEE + QF16 ?<br>— | **KEEP** · A saturated product could hide overflow. | Compare raw, half and widened words, competing failures, corrupt returns and independent product budgets. |
+| **158** `v75-s2-learned8-row`<br>[v75_s2.h:152](../dsp/hexagon/hmx/v75_s2.h#L152)<br>probe-only | `hs_s2`, `s2_transaction`, `s2_learned8` | Poll release and diagnostic cancellation before each tile. Zero-pad only a private DSP tail. Stage results and optional taps; count only completed live lanes. | Copy each tile into bounded local storage. | probe-only<br>C + HVX ?<br>— | **KEEP** · Padding must not expand caller reads or publication. | Check 64-lane boundaries, reordered tails, guards and completed counts after interruption; exclude CPU tails. |
+| **159** `v75-s2-controls`<br>[v75_s2_diagnostic.h:28](../dsp/hexagon/hmx/v75_s2_diagnostic.h#L28)<br>probe-only | `s2_transaction`, `s2_control` | Compare 7,680-lane NUM, NUM with half round trips on both inputs and product, and input round trips alone returning widened up. Selectors 6/7 are local, not RPC modes. | Separate runs on identical fresh rows. | probe-only<br>HVX NUM + vcvt ?<br>— | **KEEP** · Conversion alone does not run SiLU. NUM retains the whole-row peak choice. | Match input digests and independent NUM taps before and after rounding, including peaks crossing 4. |
+| **160** `v75-s2-transaction`<br>[v75_s2_diagnostic.h:82](../dsp/hexagon/hmx/v75_s2_diagnostic.h#L82)<br>probe-only | `hs_s2`, `s2_transaction` | Copy live words only. Reject unavailable or misaligned views. Stage the requested arm without fallback; recheck revocation before one 4·n-byte up commit. | Scalar copies with the same staging and checkpoint. | probe-only<br>C + HVX copies ?<br>— | **KEEP** · Failed scratch and taps must not become successful output. | Verify gate, guards, failed up, lane, status and commit count after denial, cancellation and late failure. |
+| **161** `v75-s2-diagnostic`<br>[v75_s2_diagnostic.h:103](../dsp/hexagon/hmx/v75_s2_diagnostic.h#L103)<br>probe-only | `hs_run`, `hs_s2` | Bound rows, faults and capture space. Record table alignment, thread, order and execution. Fence fresh-up restore, untapped transaction and consumption separately. Require requested-arm success. | Untimed correctness rows plus separate isolated timings. | probe-only<br>C clocks + syncht ?<br>— | **DEFER** · No projections run; controls cannot substitute for a forced candidate. | Bind images and lock stamps to fresh inputs and consumed outputs. W2, full FFN and graph benefit remain separate. |
+
+<details>
+<summary>Qualified symbols for rows 155–161</summary>
+
+- **155** · `s2_narrow`, `s2_widen`, `s2_valid`
+- **156** · `s2_lookup`, `s2_silu`
+- **157** · `s2_error`, `s2_tile`
+- **158** · `s2_revoked`, `s2_learned8`
+- **159** · `s2_strict`, `s2_roundtrip`, `s2_control`
+- **160** · `s2_copy`, `s2_transaction`
+- **161** · `s2_clock`, `hs_s2`
 
 </details>
 
