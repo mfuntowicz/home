@@ -1,6 +1,6 @@
 # Ventuno Q three-track Hexagon gate ledger
 
-Status as of 2026-12-24. This ledger records the completed, dual-reviewed gate
+Status as of 2026-12-25. This ledger records the completed, dual-reviewed gate
 packets and the remaining work. Gate packets live outside the measured source
 tree under `/tmp/ventuno-gates/`; every accepted GREEN has two distinct,
 unqualified DeepSeek + Kimi PASS receipts bound to the packet manifest SHA-256.
@@ -25,12 +25,18 @@ this sprint.
 | A3.FP16 | `e6213f1d798e` | `a4be28587bbf` | `A3/A3.FP16.GREEN.r1` |
 | B2.INT | `577c38577016` | `e75dcd924960` | `B2/B2.INT.GREEN.r1` |
 | B2.FP16 | `af9582931733` | `9b78babf5d79` | `B2/B2.FP16.GREEN.r1` |
+| A4 | `56adfdf8e820` | `3df8d7efc9a6` | `A4/A4.GREEN.r2` |
+| C3.HVX | `02c0be434ee6` | `c44d010d9314` | `C3/C3.HVX.GREEN.r1` |
+| C3.FP16 | `2c61b75989ef` | `72f80208e611` | `C3/C3.FP16.GREEN.r1` |
+| C3.INT | `97a9825b351c` | `f6ee1b999ce7` | `C3/C3.INT.GREEN.r2` |
+| B3.INT.G2048.FWHT0 | `3068daf7b029` | `c4c7ab82806d` | `B3/B3.INT.G2048.FWHT0.GREEN.r1` |
 
 Each row's receipts are `<packet>.receipts.json` alongside the packet (or
 `<packet>/…receipts.json` for older packets); receipts contain the exact
 reviewer invocation IDs, packet SHA-256, revision and empty blockers/changes.
-The current repository HEAD is `af9582931733` (B2.FP16 RED harness; measurement
-GREEN has no production delta).
+The latest approved candidate revision in the table is `3068daf7b029` (B3);
+the DNS repair commits after it are separate production work. Production
+defaults remain CPU except for explicit opt-in HMX selection in `omni_bench`.
 
 ## Capability matrix
 
@@ -48,11 +54,12 @@ GREEN has no production delta).
 | B2.FP16 | Verified on Ventuno V75 | Method-6 FP16_FAST comparator against pinned B2.HVX capture; HMF1, guards, denials, lifecycle; measured accuracy/timing. |
 | C1 | Verified, host portable | Dense and tiled FP64 attention references, masks/GQA/ring/tails; hand-checked 128/128.5 sentinel cases. |
 | C2 | Verified on Ventuno V75 | Method 10 (`0x0a050200`) synchronous HVX128 full/sliding attention, masks, GQA reuse, wrapped DMA spans, VTCM scratch plans, head-0 trace, `ATN1` after cleanup. |
-| A4 | RED approved; GREEN blocked | `A4.RED.r1` (`1fd768b5ea`, packet `91f827e1...`): test-only host/loopback worker harness, 10,302 A1 submissions/34 restarts, 10,000 mixed loopback submissions, expected `MissingResidentDispatch`/`MissingReaderFaultInjection`; GREEN requires Ventuno hardware and remains blocked while board is unreachable. |
-| B3 | Not started | Declared tuning experiment on approved B2 variant; conversion loss, startup, scratch, packing cache-key mutation evidence. |
-| C3.HVX | RED approved; GREEN blocked | `C3.HVX.RED.r1` (`37b0090732`, packet `685e6938...`): method-11 PIP1 ABI, independent FP64/stage oracles, overlap/fence/reuse/cancellation/release validators and 1,000-run repeatability frozen; unchanged production fails `C3HvxPipelineMethodUnsupportedOrRejected`; GREEN requires Ventuno hardware and remains blocked. |
-| C3.INT / C3.FP16 | Not started | W8A8 and FP16 HMX attention comparators remain unimplemented and unapproved. |
-| H4.TEXT / H4.VOICE | Not started | No integrated path list, matched text timing, teacher-forced held-out evaluation or Omni voice/controller acceptance claim. |
+| A4 | Verified on Ventuno V75 | Persistent sleeping resident worker, epoch tickets, guarded buffers and confirmed teardown; 6/6 board tests, 10,000 mixed submissions with zero wrong results/guard changes/stale acceptances/leaks; resident p95 2.390 ms, wake 6.014 ms, abort 0.688 ms, reader-loss 500.587 ms. Resident vs batch median gain −0.49% (95% CI −2.20%…+1.25%): **NO PROMOTION**. Deterministic skeleton `c774c776...`. Production defaults unchanged. |
+| B3.INT.G2048.FWHT0 | Verified on Ventuno V75; **NO PROMOTION** | Approved B2.INT method-6 Q8 prepacked cache keyed on nine value fields; 7/7 board tests, 72 ReleaseSafe calls, exact `HMI1` and `Y_sha256=fc52062e...`; conversion W8 rel_l2 0.01022/cos 0.999948, Y rel_l2 0.030346 (> 0.02 bound)/cos 0.999540; paired prepare gain 79.97% (CI95 79.79–80.10%). `PackedCache` remains unwired; no dispatch/default change. |
+| C3.HVX | Verified on Ventuno V75 | Method 11 (`0x0b050200`) PIP1 one-query two-bank pipeline with reader/generation fences, stop/release drain, cancellation and safe reuse; 4/4 board tests, 1,000 jittered calls bitwise trace `86ba80b9...`; C2/B2.HVX/VTCM/DMA regressions; wrong-path/stale-V controls detected. Probe-only; no integration claim. |
+| C3.INT | Verified on Ventuno V75 | Method 12 (`0x0c050300`, HIA1) synchronous W8A8 HMX attention with separate Q/P row and K/V column scales, FP32 accumulation/output, masks/GQA/tails/guards/lifecycle; r2 cleans late nonfinite denials while preserving early K/V counts; fresh green skeleton `91d60c28...`; board C3.INT 5/5 + 40/40 regressions per mode, 60 cases + 1,000 bitwise replays, late-denial harness 10/10 clean, negative controls detected. Probe-only; no integration claim. |
+| C3.FP16 | Verified on Ventuno V75 | Method 13 (`0x0d050200`, HFA1) synchronous FP16 HMX attention with FP32 accumulation/normalization, masks/GQA/tails/guards/lifecycle; board 50/50 regressions per mode, 60 replies + 1,000 bitwise repeats `6bd06668...`; max projected error 0.00000462, worst L2 0.000210, min cosine 0.999999979; skeleton `506f4d86...`; negative controls detected. Probe-only; no integration claim. |
+| H4.TEXT / H4.VOICE | Partially exercised; GREEN blocked/pending | Verified pinned Omni model digests; voice-sim controlled-proposal replay 40/40 (`replay.py score`: pass, 0 unexpected dispatches, 0 false successes) and Omni kit unit tests 8/8. **Blockers:** no locked held-out text perplexity corpus/teacher-force corpus; no locked 500 French recordings or real audio fixtures; no upstream device route or automatic HMX fallback exists; C2/C3/B2/B3 remain probe-only in production; new HMX/C3 attention dispatch and H4 RED/GREEN packets are not implemented. The 40 development cases cannot establish speech accuracy. |
 | DNS | Commit `28fe0ebbf5` | `dnsd` receiver moved to shared `home_io` io_uring with `SINGLE_ISSUER` + `DEFER_TASKRUN`, legacy ring-fd wait fallback, bounded shutdown drain, staged UDP `sendto` through `IoService`, and `home_io`/`dnsd_receiver` tests wired into `zig build test`. Round-2 dual review PASS (`DNS.RECEIVER.r2`); 20/20 io tests, 752/752 full tests, deployment and DNS gate checks green. |
 
 ## Measurements (measured on Ventuno unless stated)
@@ -78,6 +85,35 @@ GREEN has no production delta).
   fences per plane, 16,384 dots, planned 206,336 B; 4/4 tests, 33 calls
   (9 success, 18 invalid, 2 empty, 4 insufficient), recovery seq 33, method-8
   control; VTCM/DMA/B2.HVX regressions passed. No timing/promotion claim.
+- **A4** (ReleaseSafe, Ventuno): 10,000 mixed resident submissions with zero
+  wrong results, guard changes, stale acceptances or leaked slots; resident
+  p95 2.390 ms (batch 2.206), wake 6.014 ms, idle host CPU 0.170 ms over
+  101.602 ms, abort 0.688 ms, reader-loss deadline 500.587 ms. Resident vs
+  batch median gain −0.49% (CI95 −2.20%…+1.25%): **NO PROMOTION**.
+- **C3.HVX** (ReleaseSafe, Ventuno): 4/4 board tests, 1,000 jittered calls
+  bitwise trace `86ba80b9...`, deterministic skeleton `9f8a2bd5...`; C2 4/4,
+  B2.HVX 5/5, VTCM 5/5, DMA 3/3 regressions; wrong-path/stale-V controls
+  detected. Probe-only.
+- **C3.INT** (Debug/ReleaseSafe, Ventuno): 5/5 board tests + 40/40 regressions
+  per mode; 60 corpus cases, seq=1060, `executed_HIA1_no_fallback=15`, 1,000
+  bitwise replays with 64/64 delay bins; late-denial harness 10/10 clean per
+  mode; fresh deterministic green skeleton `91d60c28...`; controls
+  wrong-path `f4f2386a...` and wrong-axis `bb265f08...`. Probe-only.
+- **C3.FP16** (Debug/ReleaseSafe, Ventuno): 6/6 C3.FP16 tests and 50/50
+  regressions per mode; 60 replies, 1,000 bitwise repeats digest
+  `6bd06668...`; max native error 0.0011587, max projected 0.00000462, worst
+  relative L2 0.0002100, min cosine 0.999999979; skeleton `506f4d86...`;
+  controls detected. Probe-only.
+- **B3** (ReleaseSafe, Ventuno, declared B2.INT method-6 Q8): 7/7 tests, 72
+  calls, exact `HMI1` and `Y_sha256=fc52062e...`; W8 rel_l2 0.0102203/cosine
+  0.9999478, Y W8A8 vs native rel_l2 0.0303456/cosine 0.9995402; paired
+  prepare median gain 79.9743% (CI95 79.7903–80.0977%). **NO PROMOTION** due
+  L2 > 0.02; `PackedCache` unwired, production defaults unchanged.
+- **H4 partial**: pinned Q4_0/Q8_0 backbone/mmproj/tokenizer SHA-256 values
+  verified against `config/ai/g0-manifest.json`; Omni kit `unittest` 8/8 and
+  controlled `voice-sim` replay scored 40/40 (0 unexpected dispatches, 0
+  false successes). No speech-accuracy claim; held-out corpus/recordings
+  absent.
 - **H0.BOARD baseline**: random paired Ventuno P=256 panel: prefill 3.465 s vs
   llama.cpp 2.637 s (paired gain −31.04%, 95% CI −31.66% to −30.89%); decode
   128 7.057 s vs 16.248 s (+56.57%, CI +52.90% to +59.49%); **NO PROMOTION**
@@ -86,8 +122,20 @@ GREEN has no production delta).
 
 ## Rejected experiments / explicit limits
 
-- B2.HVX and C2 are synchronous correctness gates; neither was integrated into
-  the production engine or shown to beat llama.cpp in this sprint.
+- B2.HVX, B2.INT, B2.FP16, B3, and C2/C3 are synchronous/probe comparators;
+  they are not wired into the production engine (only the earlier explicit
+  `omni_bench` HMX W8A8 projection path is dispatchable) and they make no
+  end-to-end or llama.cpp promotion claim. B3 and A4 are explicit
+  NO_PROMOTION decisions.
+- H4.TEXT GREEN remains blocked by the missing locked held-out teacher-force /
+  perplexity corpus; H4.VOICE acceptance remains pending because the locked
+  500 French recordings and real audio fixtures are absent. The 40 public
+  development scenarios are controller-contract evidence only. Existing
+  `omni_bench` HMX selection has no CPU retry/automatic fallback and no
+  upstream device route; C2/C3 attention and B2/B3 projections are probe-only.
+- A4 and C3 evidence artifacts are immutable copies; an H0.BOARD dependency
+  symlink to mutable `src/engine/hmx_prefill.zig` was replaced with the
+  original reviewed bytes (`7718e926...`) so historical manifests remain valid.
 - Method 6 has no discrete DMA stage, no separate compute/rescale timer and no
   internal accumulator trace; B2.INT/B2.FP16 use isolated replays and available
   setup/staging/locked timings only. No performance claim is made.
@@ -121,6 +169,20 @@ env -u DSP_LIBRARY_PATH HOME_LFM3_BACKBONE=~/.local/share/home/ai-models/lfm3-om
   ~/.zig/latest/zig test -O ReleaseSafe -lc -dynamic --test-filter B2.INT \
   --dep w8 --dep ops -Mroot=tools/ai/b2_int_probe.zig \
   -Mw8=src/engine/hmx_prefill.zig -Mops=src/engine/ops.zig
+env -u DSP_LIBRARY_PATH HOME_LFM3_BACKBONE=~/.local/share/home/ai-models/lfm3-omni/backbone/LFM3-Omni-2B-Q8_0.gguf \
+  ~/.zig/latest/zig test -O ReleaseSafe -lc -dynamic --test-filter B3.INT \
+  --dep w8 --dep ops -Mroot=tools/ai/b3_probe.zig \
+  -Mw8=src/engine/hmx_prefill.zig -Mops=src/engine/ops.zig
+env -u DSP_LIBRARY_PATH ~/.zig/latest/zig test -O ReleaseSafe -lc -dynamic \
+  --test-filter C3.INT tools/ai/c3_int_probe.zig dsp/hexagon/hmx/hmx_probe.c
+env -u DSP_LIBRARY_PATH ~/.zig/latest/zig test -O ReleaseSafe -lc -dynamic \
+  --test-filter C3.FP16 tools/ai/c3_fp16_probe.zig dsp/hexagon/hmx/hmx_probe.c
+
+# H4 development/controller evidence (no speech-accuracy claim)
+KIT='/mnt/c/Users/momo-/Documents/ChatGPT/Home Assistant Perso/omni-plan'
+(cd "$KIT" && python3 -B -m unittest -v && python3 -B replay.py inputs > /tmp/h4-stimuli.jsonl)
+~/.zig/latest/zig build voice-sim -- --kit-dir "$KIT" --out /tmp/h4-actual.jsonl
+(cd "$KIT" && python3 -B replay.py score /tmp/h4-actual.jsonl)
 
 # Rebuild the deterministic cDSP skeleton (provider-free)
 tools/ai/build_hexagon_hmx_probe.sh /tmp/home-hmx-verify
@@ -135,29 +197,31 @@ defaults remain on CPU; forcing device execution is explicit in the probes.
 
 ## Remaining gates and next executable tests
 
-1. **A4** — build/freeze a bounded persistent-worker RED harness (session,
-   sleeping worker, wake/abort/shutdown, 10,000 mixed submissions, injected
-   transient/consecutive/permanent queue errors, host deadline independent of
-   blocked RPC); then implement and dual-review GREEN.
-2. **B3** — declare one B2 variant (e.g. method-9 HVX or method-6 HMX) and
-   freeze a measurement validator for conversion loss, startup, scratch,
-   model residency, binary size and mutable cache keys; run matched pairs and
-   record NO PROMOTION if criteria miss.
-3. **C3.HVX** — freeze RED for pipelined HVX attention with overlap traces,
-   delayed-reader/late-write/cancellation/release hazards, safe slot reuse and
-   bitwise 1,000-run repeatability before implementing the pipeline.
-4. **C3.INT / C3.FP16** — freeze separate HMX attention comparator contracts
-   (separate row/column scales and FP32 accumulation for INT; FP16 accuracy and
-   timing for FP16) after A3.INT/A3.FP16 and C2; do not share B's K-group
-   geometry.
-5. **H4.TEXT** — freeze path list/candidate packet, run matched text
-   prefill/decode/reset/retry and teacher-forced held-out perplexity; requires
-   the locked evaluation corpus/held-out set before any GREEN claim.
-6. **H4.VOICE** — run Omni pair with controller simulator, raw proposal vs
-   accepted action separation, and locked held-out French recordings; missing
-   simulator/model/corpus evidence blocks acceptance.
-7. **DNS** — close the remaining separate dnsd dual-review-fix ledger item with
+1. **H4.TEXT — blocked at GREEN by missing mandatory assets.** Existing
+   dispatchable candidate is the explicit `omni_bench --hmx-q4/--hmx-q8`
+   method-6 W8A8 projection path (approved B2.INT kernel), compared against
+   CPU and pinned llama.cpp CPU. Before GREEN: freeze the path list and H4
+   RED harness for forced CPU/device, automatic short-shape CPU selection,
+   reset/continuation/leakage, uneven chunks, interrupted prefill/retry and
+   partial-decode recovery; obtain a **locked held-out teacher-force /
+   perplexity corpus** (absent; no teacher-forcing/perplexity code exists);
+   record the fastest correctly matched upstream device route (absent; the
+   current `bench_compare.py record-llama` is CPU-only); and integrate at
+   least one newly approved changed path with per-operator
+   requested/selected/executed evidence. Auto-fallback on HMX error is not
+   implemented: current policy fails closed and resets the whole turn.
+2. **H4.VOICE — controller dev evidence passed; acceptance pending.** The
+   pinned Q4_0/Q8_0 model pair digests verify, the Omni kit `unittest` passes
+   8/8, and controlled `voice-sim` replay scores 40/40 with zero unexpected
+   dispatches or false successes. Remaining: connect real Omni raw proposals
+   (separately from accepted actions) to the controller simulator, prove the
+   intended accelerated paths execute in the Omni workload, and obtain the
+   **locked 500 held-out French recordings** plus real audio fixtures for
+   end-to-end acceptance. The 40 public development cases are not speech
+   accuracy. Missing recordings leave acceptance pending.
+3. **DNS** — close the remaining separate dnsd dual-review-fix ledger item with
    a packet-bound DeepSeek + Kimi review of commit `0b47c73` (and any findings)
    before claiming it complete.
 
-No claim is made for the unstarted gates above.
+No claim is made for the unapproved H4 gates above; no speech-accuracy or
+H4 ranking claim is asserted.
