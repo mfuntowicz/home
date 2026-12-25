@@ -705,6 +705,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = engine_llvm,
         .use_lld = engine_llvm,
     });
+    b.step("build-omni", "Compile omni-bench without running it").dependOn(&omni_bench_exe.step);
     const omni_bench_run = b.addRunArtifact(omni_bench_exe);
     omni_bench_run.addPassthruArgs();
     omni_bench_run.stdio = .inherit;

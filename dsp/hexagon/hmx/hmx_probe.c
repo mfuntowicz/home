@@ -1,5 +1,6 @@
 #include "hmx_gemm.h"
 #include "hmx_profile.h"
+#include "hmx_calibrate.h"
 #include "vtcm_probe.h"
 #include "dma_probe.h"
 #include "hvx_projection.h"
@@ -258,11 +259,41 @@ static void profile_power(void *ctx, home_hmx_profile_stats *stats) {
         stats->max_bus_bw_hi = (uint32_t)(response.max_bus_bw >> 32);
     }
 }
+
+#if HOME_HMX_ARCH >= 73
+/* Always use the production kernel, including its finite checks and all
+ * staging. The timed batch includes the two-word work proof per repeat. */
+static uint32_t calibrate_locked(home_hmx_gemm_job *job, void *vtcm, uint32_t size,
+                                 home_hmx_cal_reply *result) {
+    typedef uint32_t word __attribute__((may_alias));
+    volatile word *y = job->output;
+    const uint32_t count = job->m * job->n;
+    result->start = (uint32_t)HAP_perf_get_time_us();
+    for (uint32_t i = 0; i < result->repeats; ++i) {
+        /* Don't let an old, correct output satisfy the next work proof. */
+        y[0] = y[count - 1] = 0x7fc00000u;
+        hmx_syncht();
+        job->reply.checked = job->reply.hap.sample_bits = 0;
+        const uint32_t status = home_hmx_prefill_locked(job, vtcm, size);
+        hmx_syncht();
+        if (status != HOME_HMX_ISSUED) return status;
+        if (job->reply.checked != count || job->reply.hap.sample_bits != HOME_HMX_W8A8_KERNEL)
+            return HOME_HMX_HAP_TILE_MISMATCH;
+        result->checksum = ((result->checksum ^ y[0]) * 16777619u) ^ y[count - 1];
+        result->completion[i] = (uint32_t)HAP_perf_get_time_us();
+        ++result->completed;
+    }
+    hmx_syncht();
+    result->fence = (uint32_t)HAP_perf_get_time_us();
+    result->end = (uint32_t)HAP_perf_get_time_us();
+    return HOME_HMX_ISSUED;
+}
+#endif
 #endif
 
 static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
                                      home_hmx_gemm_job *job, hap_session *session,
-                                     uint32_t *setup_us) {
+                                     uint32_t *setup_us, home_hmx_cal_reply *cal) {
     if (layout != HOME_HMX_ACC_INT && layout != HOME_HMX_ACC_HF &&
         layout != HOME_HMX_ACC_GEMM)
         return HOME_HMX_BAD_LAYOUT;
@@ -452,11 +483,21 @@ static uint32_t hap_init_accumulator(uint32_t layout, home_hmx_hap_reply *reply,
 lock_hmx:;
 
     int locked = 0;
+#if HOME_HMX_ARCH >= 73
+    if (cal) cal->acquire = (uint32_t)HAP_perf_get_time_us();
+#endif
     reply->lock_rc = compute_resource_hmx_lock(rctx);
     if (reply->lock_rc == 0) {
         if (setup_us && HAP_perf_get_time_us) *setup_us = (uint32_t)HAP_perf_get_time_us() - start;
-        status = hmx_execute_layout(layout, vtcm_ptr, vtcm_size, reply, job);
+#if HOME_HMX_ARCH >= 73
+        if (cal) status = calibrate_locked(job, vtcm_ptr, vtcm_size, cal);
+        else
+#endif
+            status = hmx_execute_layout(layout, vtcm_ptr, vtcm_size, reply, job);
         reply->unlock_rc = compute_resource_hmx_unlock(rctx);
+#if HOME_HMX_ARCH >= 73
+        if (cal) cal->release = (uint32_t)HAP_perf_get_time_us();
+#endif
         locked = 1;
     } else if (!job && compute_resource_hmx_lock2 && compute_resource_hmx_unlock2) {
         reply->lock2_rc = compute_resource_hmx_lock2(
@@ -576,7 +617,7 @@ static int probe_hap(remote_arg *a) {
     } else if (fill != 0.0f) {
         result.status = HOME_HMX_UNSUPPORTED;
     } else {
-        result.status = hap_init_accumulator(layout, &result, NULL, NULL, NULL);
+        result.status = hap_init_accumulator(layout, &result, NULL, NULL, NULL, NULL);
     }
     publish_reply((volatile uint8_t *)reply, &result, sizeof(result));
     return 0;
@@ -648,7 +689,7 @@ static int probe_gemm(remote_arg *a, hap_session *session, uint32_t method) {
             job.profile = &result.stats;
         }
         job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job,
-                                                   fresh ? NULL : session, &result.base.setup_us);
+                                                   fresh ? NULL : session, &result.base.setup_us, NULL);
         if (session->grant.rctx) session->method = method;
         result.base.gemm = job.reply;
         if (profile) {
@@ -658,11 +699,107 @@ static int probe_gemm(remote_arg *a, hap_session *session, uint32_t method) {
         }
         publish_reply(a[report].buf.pv, &result, report_size);
     } else {
-        job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job, NULL, NULL);
+        job.reply.hap.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job, NULL, NULL, NULL);
         publish_reply(a[report].buf.pv, &job.reply, sizeof(job.reply));
     }
     return 0;
 }
+
+#if HOME_HMX_ARCH >= 73
+static int calibration_shape(uint32_t m, uint32_t k, uint32_t n) {
+    return n == 256 && ((k == 2048 && (m == 16 || m == 512 || m == 2048 ||
+                                        m == 6144 || m == 7680)) ||
+                        (k == 7680 && m == 2048));
+}
+
+static void calibration_loop(home_hmx_cal_reply *result) {
+    /* A real loop body even with hardware loops and the optimizer enabled.
+     * The same nop and induction dependency occur in both windows. */
+    result->start = (uint32_t)HAP_perf_get_time_us();
+    if (result->op == HOME_HMX_CAL_READ) {
+        for (uint32_t i = 0; i < result->repeats; ++i) {
+            const uint32_t tick = (uint32_t)HAP_perf_get_time_us();
+            __asm__ volatile("nop" : : "r"(i), "r"(tick) : "memory");
+        }
+    } else {
+        for (uint32_t i = 0; i < result->repeats; ++i)
+            __asm__ volatile("nop" : : "r"(i) : "memory");
+    }
+    result->end = (uint32_t)HAP_perf_get_time_us();
+}
+
+/* Preserve the normal FastRPC coherency path. Touch both ends of each
+ * submitted range; the host checks both output words against its inputs. */
+static void calibration_touch(const remote_arg *a, home_hmx_cal_reply *result) {
+    const volatile uint32_t *w = a[1].buf.pv, *x = a[2].buf.pv;
+    volatile uint32_t *y = a[4].buf.pv;
+    uint32_t check = result->sequence;
+    check = (check ^ w[0]) * 16777619u;
+    check = (check ^ w[a[1].buf.nLen / 4 - 1]) * 16777619u;
+    check = (check ^ x[0]) * 16777619u;
+    check = (check ^ x[a[2].buf.nLen / 4 - 1]) * 16777619u;
+    y[0] = check;
+    y[a[4].buf.nLen / 4 - 1] = ~check;
+    hmx_syncht();
+    result->checksum = check;
+}
+
+static __attribute__((noinline)) int probe_calibrate(const remote_arg *a, hap_session *session,
+                                                      uint32_t sc) {
+    if (!HAP_perf_get_time_us) return 1;
+    const uint32_t entry = (uint32_t)HAP_perf_get_time_us();
+    const int mapped = sc == HOME_HMX_CAL_MAPPED;
+    const unsigned report = mapped ? 3 : 1;
+    if (!valid_buffer(a[0], sizeof(home_hmx_cal_request), 4) ||
+        !valid_buffer(a[report], sizeof(home_hmx_cal_reply), 4)) return 1;
+    const volatile home_hmx_cal_request *wire = a[0].buf.pv;
+    const uint32_t version = wire->version, sequence = wire->sequence, op = wire->op;
+    const uint32_t repeats = wire->repeats, m = wire->m, k = wire->k, n = wire->n;
+    if (version != HOME_HMX_CAL_VERSION || !sequence || !repeats) return 1;
+    uint32_t stride = 0;
+    if (mapped) {
+        if (!calibration_shape(m, k, n) ||
+            !((op == HOME_HMX_CAL_TOUCH && repeats == 1) ||
+              (op == HOME_HMX_CAL_W8 && repeats <= HOME_HMX_CAL_MAX_BATCH))) return 1;
+        /* The six allowlisted shapes bound every product below to <16 MiB. */
+        stride = (k / 32) * 1024 + ((k + 2047) / 2048) * 256;
+        if (!valid_buffer(a[1], ((m + 31) / 32) * stride, 128) ||
+            !valid_buffer(a[2], n * k * 4, 128) || !valid_buffer(a[4], n * m * 4, 128))
+            return 1;
+    } else if (m || k || n ||
+               !((op == HOME_HMX_CAL_NOP && repeats == 1) ||
+                 ((op == HOME_HMX_CAL_EMPTY || op == HOME_HMX_CAL_READ) &&
+                  repeats <= HOME_HMX_CAL_MAX_LOOP))) return 1;
+    if (!disjoint_buffers(a, mapped ? 5 : 2)) return 1;
+    if (session->method != HOME_HMX_CAL_MAPPED && end_session(session)) return 1;
+    home_hmx_cal_reply result = {
+        .version = version, .sequence = sequence, .op = op, .repeats = repeats,
+        .arch = HOME_HMX_ARCH, .entry = entry, .lock_rc = -1, .unlock_rc = -1,
+    };
+    if (op == HOME_HMX_CAL_EMPTY || op == HOME_HMX_CAL_READ) {
+        calibration_loop(&result);
+    } else if (op == HOME_HMX_CAL_TOUCH) {
+        calibration_touch(a, &result);
+    } else if (op == HOME_HMX_CAL_W8) {
+        home_hmx_gemm_job job = {
+            .mode = HOME_HMX_W8A8_Q8, .m = m, .k = k, .n = n, .packed_stride = stride,
+            .weights = a[1].buf.pv, .input = a[2].buf.pv, .output = a[4].buf.pv,
+            .reply = {.hap = hap_reply(sequence)},
+        };
+        result.reused = session->grant.rctx != 0;
+        result.status = hap_init_accumulator(HOME_HMX_ACC_GEMM, &job.reply.hap, &job,
+                                              session, NULL, &result);
+        if (session->grant.rctx) session->method = HOME_HMX_CAL_MAPPED;
+        result.lock_rc = job.reply.hap.lock_rc;
+        result.unlock_rc = job.reply.hap.unlock_rc;
+        result.checked = job.reply.checked;
+        result.tag = job.reply.hap.sample_bits;
+    }
+    result.exit = (uint32_t)HAP_perf_get_time_us();
+    publish_reply(a[report].buf.pv, &result, sizeof(result));
+    return 0;
+}
+#endif
 
 /* A2.VTCM: acquire the supported VTCM grant, exercise guarded read/write,
  * attempt a second context while the first is held, release, reacquire and
@@ -2142,6 +2279,11 @@ int home_hmx_probe_handle_invoke(uint64_t handle, uint32_t sc, remote_arg *a) {
         } else if (sc == HOME_HMX_PREFILL || sc == HOME_HMX_PROFILE) {
             rc = probe_gemm(a, s, sc);
             if (rc) end_session(s);
+#if HOME_HMX_ARCH >= 73
+        } else if (sc == HOME_HMX_CAL_CONTROL || sc == HOME_HMX_CAL_MAPPED) {
+            rc = probe_calibrate(a, s, sc);
+            if (rc) end_session(s);
+#endif
         } else if (!end_session(s)) {
             switch (sc) {
             case HOME_HMX_INIT:
