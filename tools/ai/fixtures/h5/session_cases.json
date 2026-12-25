@@ -1,0 +1,333 @@
+{
+  "description": "H5.2C synthetic controls only. All traces, payloads, resource identities, timings and failures are invented. The Q8_0 pin, 153-op inventory and plain method-6 ABI come from baseline_cases.json. No model bytes, board observation, accepted worker variant, performance result or promotion is implied.",
+  "lifecycle": {
+    "description": "Concatenate event parts in order. One owner, one live request. Times are deterministic monotonic host ns. A queued attempt owns its slot until resolved; an uncertain attempt additionally pins the entire writable arena until confirmed detach/reset. Only a fresh epoch and reconciliation of the committed prefix permit another mutating attempt. A close caller joins the single disposal. The diagnostic reader has a three-retry budget only for failed peeks before dequeue. Raw wait 0x2f is not the encoded AEE_ENOMORE value.",
+    "record": {
+      "schema": "h5.2c.lifecycle.v1", "kind": "synthetic", "promoted": false,
+      "requested": "graph-sync-fp32", "clock": "CLOCK_MONOTONIC", "peek_retries": 3, "mutating": true,
+      "committed_position": 0, "max_in_flight": 1
+    },
+    "parts": {
+      "open": [
+        {"op":"open", "session_id":11, "epoch":7, "rc":0},
+        {"op":"negotiate", "version":1, "capabilities":3, "arch":75, "rc":0}
+      ],
+      "failed_open": [
+        {"op":"open", "session_id":11, "epoch":7, "rc":0},
+        {"op":"negotiate", "version":1, "capabilities":1, "arch":75, "rc":-1},
+        {"op":"deny", "reason":"CapabilityMismatch", "route":null}
+      ],
+      "register": [
+        {"op":"register", "epoch":7, "plan_id":42, "codes":[1,1], "outputs":[3,4], "slot":70, "slot_generation":7, "host_rc":0, "dsp_rc":0, "writes":[]}
+      ],
+      "unsupported": [
+        {"op":"register", "epoch":7, "plan_id":42, "codes":[1,9], "outputs":[3,4], "slot":70, "slot_generation":7, "host_rc":-1, "dsp_rc":null, "writes":[]},
+        {"op":"deny", "reason":"UnsupportedOp", "route":null}
+      ],
+      "bad_receiver_plan": [
+        {"op":"register", "epoch":7, "plan_id":42, "codes":[1,1], "outputs":[3,3], "slot":70, "slot_generation":7, "host_rc":0, "dsp_rc":-1, "writes":[]},
+        {"op":"deny", "reason":"DuplicateWriter", "route":null}
+      ],
+      "accept": [
+        {"op":"accept", "session_id":11, "epoch":7, "plan_id":42, "sequence_id":51, "sequence_no":1, "generation":8, "request_id":100, "slot":70, "slot_generation":7, "cancel_token":88, "start_position":0, "valid_tokens":256, "at_ns":1, "deadline_ns":500000000}
+      ],
+      "invoke": [{"op":"invoke", "request_id":100, "epoch":7, "thread":4, "at_ns":2}],
+      "write": [{"op":"write", "request_id":100, "epoch":7, "slot":70, "generation":8, "outputs":[3,4]}],
+      "reply": [{"op":"reply", "request_id":100, "epoch":7, "generation":8, "rc":0, "disposition":"accept", "at_ns":30}],
+      "success": [{"op":"resolve", "request_id":100, "status":"ok", "published":true, "at_ns":40}],
+      "busy": [
+        {"op":"resource_denied", "context":0, "writes":[]},
+        {"op":"reply", "request_id":100, "epoch":7, "generation":8, "rc":-16, "disposition":"accept", "at_ns":30},
+        {"op":"resolve", "request_id":100, "status":"Busy", "published":false, "at_ns":40}
+      ],
+      "stale": [{"op":"reply", "request_id":100, "epoch":7, "generation":7, "rc":0, "disposition":"reject", "at_ns":20}],
+      "late": [{"op":"reply", "request_id":100, "epoch":7, "generation":8, "rc":0, "disposition":"reject", "at_ns":550000000}],
+      "session_loss": [{"op":"session_lost", "epoch":7}],
+      "lost": [{"op":"resolve", "request_id":100, "status":"SessionLost", "published":false, "at_ns":40}],
+      "timer": [{"op":"watchdog", "request_id":100, "thread":2, "at_ns":500000000}],
+      "quarantine": [{"op":"quarantine", "slot":70, "slot_generation":7}],
+      "invalidate": [{"op":"invalidate", "epoch":7}],
+      "timeout": [{"op":"resolve", "request_id":100, "status":"DeadlineExceeded", "published":false, "at_ns":500000000}],
+      "cancel": [{"op":"cancel", "request_id":100, "cancel_token":88, "thread":2, "at_ns":10}],
+      "cancelled": [{"op":"resolve", "request_id":100, "status":"Cancelled", "published":false, "at_ns":11}],
+      "reset": [{"op":"reset", "epoch":7, "quiesced":true, "rc":0}],
+      "begin_close": [{"op":"close", "caller":1}],
+      "join_close": [{"op":"close", "caller":2}],
+      "detach": [{"op":"detach", "epoch":7, "rc":0}],
+      "dispose": [{"op":"dispose", "slot":70, "slot_generation":7}],
+      "closed": [{"op":"closed", "caller":1, "rc":0}],
+      "joined": [{"op":"closed", "caller":2, "rc":0}],
+      "close": [
+        {"op":"close", "caller":1}, {"op":"detach", "epoch":7, "rc":0},
+        {"op":"dispose", "slot":70, "slot_generation":7}, {"op":"closed", "caller":1, "rc":0}
+      ],
+      "fresh": [
+        {"op":"open", "session_id":12, "epoch":8, "rc":0},
+        {"op":"negotiate", "version":1, "capabilities":3, "arch":75, "rc":0},
+        {"op":"register", "epoch":8, "plan_id":42, "codes":[1,1], "outputs":[3,4], "slot":70, "slot_generation":8, "host_rc":0, "dsp_rc":0, "writes":[]}
+      ],
+      "rebuild": [{"op":"rebuild", "epoch":8, "from_epoch":7, "position":0, "rc":0}],
+      "retry": [
+        {"op":"accept", "session_id":12, "epoch":8, "plan_id":42, "sequence_id":51, "sequence_no":1, "generation":9, "request_id":101, "slot":70, "slot_generation":8, "cancel_token":89, "start_position":0, "valid_tokens":256, "at_ns":600000000, "deadline_ns":1100000000},
+        {"op":"invoke", "request_id":101, "epoch":8, "thread":5, "at_ns":600000010},
+        {"op":"write", "request_id":101, "epoch":8, "slot":70, "generation":9, "outputs":[3,4]},
+        {"op":"reply", "request_id":101, "epoch":8, "generation":9, "rc":0, "disposition":"accept", "at_ns":600000030},
+        {"op":"resolve", "request_id":101, "status":"ok", "published":true, "at_ns":600000040},
+        {"op":"close", "caller":1}, {"op":"detach", "epoch":8, "rc":0},
+        {"op":"dispose", "slot":70, "slot_generation":8}, {"op":"closed", "caller":1, "rc":0}
+      ],
+      "sleep": [{"op":"sleep", "thread":9, "held_resources":0, "polls":0}],
+      "wake": [{"op":"wake", "thread":9}],
+      "enomore": [{"op":"peek", "raw":"0x8000042f", "result":"AEE_ENOMORE", "dequeued":false}],
+      "raw_wait": [{"op":"peek", "raw":"0x0000002f", "result":"raw_wait", "dequeued":false}],
+      "take": [{"op":"peek", "raw":"0x00000000", "result":"ok", "dequeued":true}],
+      "worker_loss": [{"op":"worker_lost", "thread":9}],
+      "worker_failed": [{"op":"resolve", "request_id":100, "status":"WorkerLost", "published":false, "at_ns":40}],
+      "reader_loss": [{"op":"reader_lost", "thread":9}],
+      "peek_failed": [{"op":"resolve", "request_id":100, "status":"ReaderFailed", "published":false, "at_ns":40}]
+    },
+    "valid": [
+      {"case":"one_success_stale_reply_rejected_then_idempotent_close", "order":["open","register","accept","invoke","stale","write","reply","success","close","begin_close","closed"], "expect":{"accepted":1,"resolved":1,"published":1,"rejected_replies":1,"disposed":1,"retained_slots":0}},
+      {"case":"capability_negotiation_denied", "order":["failed_open","begin_close","detach","closed"], "expect":{"denial":"CapabilityMismatch","accepted":0,"invocations":0,"published":0}},
+      {"case":"unsupported_plan_stops_at_host", "order":["open","unsupported","close"], "expect":{"denial":"UnsupportedOp","invocations":0,"writes":0}},
+      {"case":"receiver_rejects_bad_second_destination_before_first_write", "order":["open","bad_receiver_plan","close"], "expect":{"denial":"DuplicateWriter","invocations":0,"writes":0}},
+      {"case":"session_lost_after_registration_before_execution", "order":["open","register","accept","session_loss","invalidate","lost","reset","dispose"], "expect":{"resolutions":["SessionLost"],"invocations":0,"published":0,"retained_slots":0}},
+      {"case":"resource_contention_fails_closed", "order":["open","register","accept","invoke","busy","close"], "expect":{"resolutions":["Busy"],"invocations":1,"writes":0,"published":0}},
+      {"case":"blocked_rpc_deadline_without_transport_return", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout"], "expect":{"resolutions":["DeadlineExceeded"],"published":0,"retained_slots":1,"disposed":0,"invalidated_epochs":[7]}},
+      {"case":"lost_reply_after_writes_late_rejection_reset_rebuild_fresh_attempt", "order":["open","register","accept","invoke","write","timer","quarantine","invalidate","timeout","late","reset","dispose","fresh","rebuild","retry"], "expect":{"resolutions":["DeadlineExceeded","ok"],"rejected_replies":1,"published":1,"committed_position":256,"disposed":2,"retained_slots":0}},
+      {"case":"cancel_before_dispatch_close_and_reacquire_reused_handle", "order":["open","register","accept","cancel","cancelled","close","fresh","retry"], "expect":{"resolutions":["Cancelled","ok"],"invocations":1,"published":1,"disposed":2,"retained_slots":0}},
+      {"case":"simultaneous_close_joins_one_disposal_while_rpc_blocked", "order":["open","register","accept","invoke","begin_close","join_close","cancel","quarantine","invalidate","cancelled","reset","dispose","closed","joined"], "expect":{"resolutions":["Cancelled"],"published":0,"closed_callers":2,"disposed":1,"retained_slots":0}},
+      {"case":"transient_aee_enomore_before_dequeue", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","enomore","take","write","reply","success","sleep","close"], "expect":{"peek_errors":1,"peek_attempts":2,"invocations":1,"published":1,"sleeps":2}},
+      {"case":"three_consecutive_errors_still_dequeue_only_once", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","raw_wait","enomore","enomore","take","stale","write","reply","success","sleep","close"], "expect":{"peek_errors":3,"peek_attempts":4,"invocations":1,"rejected_replies":1,"published":1}},
+      {"case":"fourth_peek_error_exhausts_retry_budget", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","enomore","enomore","enomore","enomore","quarantine","invalidate","peek_failed","reset","dispose"], "expect":{"peek_errors":4,"peek_attempts":4,"resolutions":["ReaderFailed"],"published":0,"retained_slots":0}},
+      {"case":"lost_worker_after_dequeue_and_write", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","take","write","worker_loss","quarantine","invalidate","worker_failed","reset","dispose"], "expect":{"resolutions":["WorkerLost"],"published":0,"retained_slots":0}},
+      {"case":"permanent_reader_loss_independent_deadline", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","reader_loss","timer","quarantine","invalidate","timeout"], "expect":{"resolutions":["DeadlineExceeded"],"writes":0,"retained_slots":1}},
+      {"case":"permanent_reader_loss_independent_cancel", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","reader_loss","cancel","quarantine","invalidate","cancelled","reset","dispose"], "expect":{"resolutions":["Cancelled"],"writes":0,"retained_slots":0}}
+    ],
+    "invalid": [
+      {"case":"register_after_failed_negotiation", "order":["failed_open","register"], "error":"CapabilityMismatch"},
+      {"case":"success_without_sync_fp32_capability", "order":["open","register","close"], "set":{"events.1.capabilities":1}, "error":"CapabilityMismatch"},
+      {"case":"unsupported_second_op_accepted", "order":["open","register","close"], "set":{"events.2.codes.1":9}, "error":"UnsupportedOp"},
+      {"case":"bad_second_op_detected_only_after_gate_written", "order":["open","bad_receiver_plan","close"], "set":{"events.2.writes":[3]}, "error":"WriteBeforeValidation"},
+      {"case":"dispatch_after_failed_plan_validation", "order":["open","bad_receiver_plan","accept","invoke"], "error":"UnregisteredPlan"},
+      {"case":"lost_session_used_after_registration", "order":["open","register","accept","session_loss","invoke"], "error":"SessionLost"},
+      {"case":"forced_route_silently_substituted", "order":["open","unsupported","close"], "set":{"events.3.route":"cpu"}, "error":"ForcedFallback"},
+      {"case":"write_despite_failed_acquire", "order":["open","register","accept","invoke","busy","close"], "set":{"events.5.writes":[3]}, "error":"WriteWithoutGrant"},
+      {"case":"request_bound_to_previous_mapping_generation", "order":["open","register","accept","invoke","write","reply","success","close"], "set":{"events.3.slot_generation":6}, "error":"StaleGeneration"},
+      {"case":"second_in_flight_on_single_slot", "order":["open","register","accept","invoke","accept"], "set":{"events.5.request_id":101,"events.5.generation":9,"events.5.at_ns":3}, "error":"Busy"},
+      {"case":"stale_reply_accepted_while_slot_live", "order":["open","register","accept","invoke","write","reply","success","close"], "set":{"events.6.generation":7}, "error":"StaleCompletion"},
+      {"case":"duplicate_completion_accepted", "order":["open","register","accept","invoke","write","reply","reply","success","close"], "error":"DuplicateCompletion"},
+      {"case":"request_resolved_twice", "order":["open","register","accept","invoke","write","reply","success","success","close"], "error":"DuplicateResolution"},
+      {"case":"accepted_request_disappears", "order":["open","register","accept","invoke","write","reply"], "error":"MissingResolution"},
+      {"case":"watchdog_waits_on_blocked_invoke_thread", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout"], "set":{"events.5.thread":4}, "error":"DependentDeadline"},
+      {"case":"timeout_after_awaiting_late_transport", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout"], "set":{"events.5.at_ns":750000001,"events.8.at_ns":750000001}, "error":"MissedDeadline"},
+      {"case":"publish_exactly_at_exclusive_deadline", "order":["open","register","accept","invoke","write","reply","success","close"], "set":{"events.7.at_ns":500000000}, "error":"DeadlineExceeded"},
+      {"case":"uncertain_storage_not_quarantined", "order":["open","register","accept","invoke","timer","invalidate","timeout"], "error":"MissingQuarantine"},
+      {"case":"uncertain_epoch_not_invalidated", "order":["open","register","accept","invoke","timer","quarantine","timeout"], "error":"LiveUncertainEpoch"},
+      {"case":"free_on_timeout_alone", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout","dispose"], "error":"PrematureReuse"},
+      {"case":"failed_reset_does_not_authorize_reuse", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout","reset","dispose"], "set":{"events.9.quiesced":false}, "error":"UnconfirmedReset"},
+      {"case":"reopen_and_retry_without_reconciling_uncertain_mutation", "order":["open","register","accept","invoke","write","timer","quarantine","invalidate","timeout","reset","dispose","fresh","retry"], "error":"MissingReconciliation"},
+      {"case":"blind_second_submission_of_mutating_graph", "order":["open","register","accept","invoke","write","invoke"], "error":"BlindReplay"},
+      {"case":"rebuild_from_uncommitted_candidate_end", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout","reset","dispose","fresh","rebuild","retry"], "set":{"events.14.position":256}, "error":"PositionConflict"},
+      {"case":"timeout_publishes_partial_writes", "order":["open","register","accept","invoke","write","timer","quarantine","invalidate","timeout"], "set":{"events.9.published":true}, "error":"FailedPublication"},
+      {"case":"late_success_after_timeout_accepted", "order":["open","register","accept","invoke","timer","quarantine","invalidate","timeout","late","reset","dispose"], "set":{"events.9.disposition":"accept"}, "error":"StaleCompletion"},
+      {"case":"cancel_wrong_attempt", "order":["open","register","accept","cancel","cancelled","close"], "set":{"events.4.cancel_token":87}, "error":"StaleCancellation"},
+      {"case":"idempotent_close_must_not_free_twice", "order":["open","register","close","begin_close","dispose","closed"], "error":"DoubleDispose"},
+      {"case":"simultaneous_close_releases_in_flight_slot", "order":["open","register","accept","invoke","begin_close","join_close","dispose"], "error":"PrematureReuse"},
+      {"case":"new_work_admitted_while_closing", "order":["open","register","begin_close","accept"], "error":"Closing"},
+      {"case":"error_after_dequeue_is_not_retryable", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","take","enomore","take"], "error":"RetryAfterDequeue"},
+      {"case":"fifth_peek_is_unbounded_retry", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","enomore","enomore","enomore","enomore","take"], "error":"PeekBudgetExceeded"},
+      {"case":"reader_busy_polls_while_idle", "transport":"reader_model", "order":["open","register","sleep","close"], "set":{"events.3.polls":1}, "error":"IdlePolling"},
+      {"case":"permanent_reader_loss_hangs", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","reader_loss"], "error":"MissingResolution"},
+      {"case":"worker_sleeps_with_scarce_resource", "transport":"reader_model", "order":["open","register","sleep","close"], "set":{"events.3.held_resources":1}, "error":"IdleResourceLeak"},
+      {"case":"raw_wait_code_mislabeled_as_encoded_aee_enomore", "transport":"reader_model", "order":["open","register","sleep","accept","invoke","wake","enomore","take","write","reply","success","sleep","close"], "set":{"events.7.raw":"0x0000002f"}, "error":"PeekStatusMismatch"}
+    ]
+  },
+  "executor": {
+    "description": "Normalized C0 v1 pair. Gate/up IDs 17 and 18 are layer 8, on opposite sides of cut 17 in the 153-tensor H5.2B inventory. One X, two noncontiguous result views. Physical rows are token-major; the 512-row plan accepts shorter live panels without moving the second output. Slot 6 is the writable activation mapping, not a weight. The test seals the exact little-endian 656-byte C0 image. Each DSP step has its own normalized result, native timestamp and TID. A CRM acquisition additionally requires a positive context. Issued/completed are explicit executor operations, never an estimate of driver DMA. At most 100 synthetic device microseconds from release request to release.",
+    "weights": ["blk.8.ffn_gate.weight", "blk.8.ffn_up.weight"],
+    "activation_capacity": 35655680,
+    "record": {
+      "schema":"h5.2c.executor.v1", "kind":"synthetic", "promoted":false, "dropped_events":0,
+      "route":{"requested":"graph-sync-fp32", "selected":"graph-sync-fp32", "reported":"graph-sync-fp32", "transport":"bounded_rpc", "fallback":null, "explicit_dma":false, "fusion":false},
+      "session":{"version":1, "byte_order":16909060, "capabilities":3, "arch":75, "device_id":75, "epoch":7, "session_id":11, "max_mappings":8, "max_tensors":512, "max_ops":192, "max_tokens":512, "max_position":32768, "max_scratch":8388608},
+      "host_clock":"CLOCK_MONOTONIC", "packing_transform":0, "model_bytes":1846240768
+    },
+    "plan": {
+      "version":1, "byte_order":16909060, "byte_len":656, "packing_revision":1, "plan_id":42,
+      "required_caps":3, "max_tokens":512, "op_count":2, "ops_offset":120, "tensor_count":5, "tensors_offset":216, "scratch_bytes":0, "alias_count":0,
+      "ops":[
+        {"id":17, "code":1, "weight":0, "input":2, "output":3, "depends_on":4294967295, "m":7680, "k":2048, "n":512, "last_m":32, "last_k":2048, "last_n":32},
+        {"id":18, "code":1, "weight":1, "input":2, "output":4, "depends_on":4294967295, "m":7680, "k":2048, "n":512, "last_m":32, "last_k":2048, "last_n":32}
+      ],
+      "tensors":[
+        {"name_id":17, "slot":0, "mapping":0, "role":1, "generation":7, "offset":252641280, "extent":15790080, "dtype":2, "rank":2, "shape":[7680,2048], "strides":[65792,1024], "scale_group":2048, "scale_offset":65536, "first_op":0, "last_op":0, "alias_slot":4294967295, "rights":1},
+        {"name_id":18, "slot":1, "mapping":1, "role":1, "generation":7, "offset":0, "extent":15790080, "dtype":2, "rank":2, "shape":[7680,2048], "strides":[65792,1024], "scale_group":2048, "scale_offset":65536, "first_op":1, "last_op":1, "alias_slot":4294967295, "rights":1},
+        {"name_id":201, "slot":2, "mapping":6, "role":2, "generation":7, "offset":128, "extent":4194304, "dtype":1, "rank":2, "shape":[512,2048], "strides":[8192,4], "scale_group":0, "scale_offset":0, "first_op":0, "last_op":1, "alias_slot":4294967295, "rights":1},
+        {"name_id":202, "slot":3, "mapping":6, "role":4, "generation":7, "offset":4194688, "extent":15728640, "dtype":1, "rank":2, "shape":[512,7680], "strides":[30720,4], "scale_group":0, "scale_offset":0, "first_op":0, "last_op":1, "alias_slot":4294967295, "rights":2},
+        {"name_id":203, "slot":4, "mapping":6, "role":4, "generation":7, "offset":19923584, "extent":15728640, "dtype":1, "rank":2, "shape":[512,7680], "strides":[30720,4], "scale_group":0, "scale_offset":0, "first_op":1, "last_op":1, "alias_slot":4294967295, "rights":2}
+      ]
+    },
+    "workloads": {
+      "primary":{"tokens":256, "chunks":[256], "grants":[8388608]},
+      "tail":{"tokens":513, "chunks":[384,129], "grants":[8388608,1048576]},
+      "minimum":{"tokens":640, "chunks":[512,128], "grants":[2097152,2097152]}
+    },
+    "steps_us": {
+      "power_client":1, "dcvs":2, "hvx_power":3, "hmx_power":4, "attr_init":5, "set_serialize":6, "set_vtcm":7, "set_hmx":8,
+      "hvx_lock":10, "crm_acquire":20, "vtcm_query":30, "bind_scratch":40, "hmx_lock":50, "execute":100, "safe_point":800,
+      "drain":820, "hmx_unlock":830, "crm_release":840, "hvx_unlock":845, "hmx_down":846, "hvx_down":847, "destroy":850
+    },
+    "resource_faults": [
+      {"case":"failed_rc", "field":"rc", "value":-1, "error":"ResourceFailure"},
+      {"case":"missing_rc", "field":"rc", "error":"MissingResourceResult"},
+      {"case":"other_thread", "field":"thread", "value":32, "error":"WrongExecutionThread"}
+    ],
+    "valid": [
+      {"case":"pinned_256_two_full_fp32_products_one_invocation", "expect":{"kind":"synthetic","promoted":false,"submissions":{"setup":2,"data":1,"ack":1,"recovery":0,"teardown":1},"logical_ops":2,"macs":8053063680,"compared_words":3932160,"live_output_bytes":15728640,"warm_packed_w_copy_bytes":0,"derived_vtcm_reservation_bytes":667648}},
+      {"case":"redistributed_513_live_last_row_and_changed_grant", "variant":"tail", "expect":{"chunks":[384,129],"logical_ops":4,"macs":16137584640,"compared_words":7879680,"live_output_bytes":31518720,"submissions":{"setup":2,"data":2,"ack":2,"recovery":1,"teardown":1},"granted_bytes":[8388608,1048576],"derived_vtcm_reservation_bytes":933888}},
+      {"case":"full_then_minimum_panel_same_size_fresh_grant", "variant":"minimum", "expect":{"chunks":[512,128],"logical_ops":4,"macs":20132659200,"compared_words":9830400,"live_output_bytes":39321600,"granted_bytes":[2097152,2097152],"derived_vtcm_reservation_bytes":1200128}}
+    ],
+    "invalid": [
+      {"case":"unnegotiated_route", "set":{"session.capabilities":1}, "error":"CapabilityMismatch"},
+      {"case":"second_op_exceeds_actual_session_limit", "set":{"session.max_ops":1}, "error":"ResourceLimit"},
+      {"case":"different_model_resealed", "plan_set":{"model_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}, "error":"ModelMismatch"},
+      {"case":"different_packing_resealed", "plan_set":{"packing_revision":2}, "error":"PackingMismatch"},
+      {"case":"unsupported_second_opcode_resealed", "plan_set":{"ops.1.code":2}, "error":"UnsupportedOp"},
+      {"case":"overlapping_live_results_resealed", "plan_set":{"tensors.4.offset":19923200}, "error":"Overlap"},
+      {"case":"noncontiguous_token_rows_not_supported_by_c0", "plan_set":{"tensors.4.strides.0":30848}, "error":"InvalidStride"},
+      {"case":"truncated_shared_input_lifetime_resealed", "plan_set":{"tensors.2.last_op":0}, "error":"InvalidLifetime"},
+      {"case":"mutable_weight_segment", "set":{"mappings.0.rights":3,"turns.0.bindings.0.rights":3}, "error":"MutableWeight"},
+      {"case":"plan_bytes_changed_despite_unchanged_attestations", "set":{"plan.tensors.4.name_id":204}, "error":"DigestMismatch"},
+      {"case":"receiver_registered_other_image", "set":{"registration.dsp_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "error":"DigestMismatch"},
+      {"case":"rpc_borrow_survives_registration", "set":{"registration.immutable":false}, "error":"MutablePlan"},
+      {"case":"submit_after_failed_receiver_validation", "set":{"registration.dsp_rc":-5}, "error":"UnregisteredPlan"},
+      {"case":"receiver_side_effect_during_validation", "set":{"registration.writes":1}, "error":"WriteBeforeValidation"},
+      {"case":"second_turn_stale_registered_image", "variant":"tail", "set":{"turns.1.plan_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"DigestMismatch"},
+      {"case":"second_turn_stale_activation_binding", "variant":"tail", "set":{"turns.1.bindings.6.generation":6}, "error":"StaleGeneration"},
+      {"case":"same_capacity_different_weight_handle", "set":{"turns.0.bindings.0.handle":9}, "error":"BindingMismatch"},
+      {"case":"wrong_session_on_request", "set":{"turns.0.request.session_id":12}, "error":"RequestMismatch"},
+      {"case":"reused_generation_in_same_epoch", "variant":"tail", "set":{"turns.1.request.generation":8,"turns.1.completion.generation":8}, "error":"StaleGeneration"},
+      {"case":"tail_not_at_committed_prefix", "variant":"tail", "set":{"turns.1.request.start_position":383,"turns.1.completion.end_position":512}, "error":"PositionConflict"},
+      {"case":"real_last_panel_omitted", "variant":"tail", "drop":["turns.1"], "error":"PanelCoverage"},
+      {"case":"short_forced_chunk", "set":{"turns.0.request.valid_tokens":127}, "error":"UnsupportedShape"},
+      {"case":"one_row_tail_reported_as_full_tile", "variant":"tail", "set":{"turns.1.ops.1.last_n":32}, "error":"InvalidTail"},
+      {"case":"weight_from_another_identically_shaped_ffn", "set":{"turns.0.ops.1.tensor":"blk.9.ffn_up.weight"}, "error":"WeightBinding"},
+      {"case":"gate_and_up_mapped_to_same_w8_segment", "set":{"turns.0.ops.1.weight_handle":1,"turns.0.ops.1.weight_offset":252641280}, "error":"WeightBinding"},
+      {"case":"gate_and_up_input_views_differ", "set":{"turns.0.ops.1.input_slot":3}, "error":"SharedInputMismatch"},
+      {"case":"equal_slot_but_second_input_changed", "set":{"turns.0.ops.1.input_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "error":"SharedInputMismatch"},
+      {"case":"input_modified_in_place", "set":{"turns.0.input_after":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "error":"InputMutation"},
+      {"case":"swapped_identical_shape_destinations", "exchange":"ops", "fields":["output_slot","offset"], "error":"BindingMismatch"},
+      {"case":"intact_products_in_opposite_buffers", "variant":"tail", "exchange":"readbacks", "fields":["sha256"], "error":"ProjectionMismatch"},
+      {"case":"exchange_reference_labels_and_results_together", "exchange":"references", "fields":["tensor","sha256"], "error":"ReferenceBinding"},
+      {"case":"one_ulp_at_last_token_last_channel", "variant":"tail", "flip_last":true, "error":"ProjectionMismatch"},
+      {"case":"diagnostic_method14_is_not_plain_method6", "set":{"turns.0.references.1.method":"0x0e030200","turns.0.references.1.reply_bytes":272,"turns.0.references.1.profile_version":1}, "error":"ReferenceRoute"},
+      {"case":"reference_uses_wrong_input", "set":{"turns.0.references.0.input_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "error":"ReferenceBinding"},
+      {"case":"reference_only_sampled_first_channel", "set":{"turns.0.references.1.checked":256}, "error":"ReferenceCoverage"},
+      {"case":"second_output_not_returned", "drop":["turns.0.readbacks.1"], "error":"OutputCoverage"},
+      {"case":"second_output_only_partially_read", "set":{"turns.0.readbacks.1.bytes":7864316}, "error":"OutputCoverage"},
+      {"case":"readback_at_packed_not_physical_tail_offset", "variant":"tail", "set":{"turns.1.readbacks.1.offset":8157568}, "error":"BindingMismatch"},
+      {"case":"wrote_padding_row_after_up", "variant":"tail", "set":{"turns.1.ops.1.written_bytes":3993600}, "error":"InvalidExtent"},
+      {"case":"guard_in_gap_changed", "set":{"turns.0.guards.2.changed_bytes":1}, "error":"GuardChanged"},
+      {"case":"unchecked_unused_tail_between_results", "variant":"tail", "set":{"turns.1.guards.2.checked_bytes":256}, "error":"GuardCoverage"},
+      {"case":"missing_producer_publish", "set":{"turns.0.published_x_bytes":0}, "error":"MissingPublish"},
+      {"case":"consumer_acquired_only_gate", "set":{"turns.0.acquired_y_bytes":7864320}, "error":"MissingAcquire"},
+      {"case":"stale_completion_in_new_epoch", "set":{"turns.0.completion.epoch":6}, "error":"StaleCompletion"},
+      {"case":"wrong_sequence_even_with_same_request", "set":{"turns.0.completion.sequence_id":52}, "error":"StaleCompletion"},
+      {"case":"nonfinite_last_output_status", "set":{"turns.0.completion.finite":0}, "error":"NonFinite"},
+      {"case":"completion_counts_live_bytes_instead_of_bounding_range", "set":{"turns.0.completion.output_bytes":15728640}, "error":"CompletionMismatch"},
+      {"case":"failed_op_in_success_reply", "set":{"turns.0.completion.failed_op":18}, "error":"CompletionMismatch"},
+      {"case":"padded_macs_not_live_macs", "variant":"tail", "set":{"turns.1.completion.macs":5033164800}, "error":"CompletionMismatch"},
+      {"case":"hmx_tag_but_failed_kernel", "set":{"turns.0.ops.1.status":5}, "error":"DispatchStatus"},
+      {"case":"nonfinite_check_off_by_one", "set":{"turns.0.ops.1.checked":1966079}, "error":"OutputCoverage"},
+      {"case":"forced_graph_cpu_fallback", "set":{"route.selected":"cpu"}, "error":"ForcedFallback"},
+      {"case":"single_hidden_cpu_projection", "set":{"turns.0.ops.1.device":"cpu","turns.0.ops.1.implementation":"cpu.q8_0"}, "error":"RouteMismatch"},
+      {"case":"pre_silu_boundary_changed", "set":{"turns.0.ops.0.epilogue":"silu"}, "error":"RouteMismatch"},
+      {"case":"fp16_output_variant_not_approved", "set":{"turns.0.ops.1.epilogue":"fp16"}, "error":"RouteMismatch"},
+      {"case":"explicit_dma_variant_not_this_route", "set":{"route.explicit_dma":true}, "error":"RouteMismatch"},
+      {"case":"polling_kernel_not_bounded_rpc", "set":{"route.transport":"poll_forever"}, "error":"UnboundedExecution"},
+      {"case":"worker_model_is_not_a_board_executor", "set":{"route.transport":"reader_model"}, "error":"RouteMismatch"},
+      {"case":"split_projections_across_submissions", "set":{"calls.2.logical_ops":[17],"calls.3.op":"execute","calls.3.kind":"data","calls.3.logical_ops":[18],"turns.0.ops.1.dispatch":4}, "error":"DispatchCount"},
+      {"case":"data_hidden_under_ack", "set":{"calls.3.logical_ops":[18]}, "error":"SubmissionClass"},
+      {"case":"recovery_counted_as_data", "variant":"tail", "set":{"calls.4.kind":"data"}, "error":"SubmissionClass"},
+      {"case":"second_registration_in_warm_path", "variant":"tail", "set":{"calls.4.kind":"setup","calls.4.op":"register"}, "error":"RepeatedRegistration"},
+      {"case":"whole_tensor_resubmitted_by_stub", "set":{"calls.2.tensor_arg_bytes":15790080}, "error":"TensorResubmission"},
+      {"case":"warm_packed_weight_copy", "set":{"calls.2.packed_w_copy_bytes":15790080}, "error":"WarmWeightCopy"},
+      {"case":"dropped_rpc_evidence", "set":{"dropped_events":1}, "error":"DroppedEvents"},
+      {"case":"no_context_despite_normalized_success", "set":{"turns.0.resources.steps.crm_acquire.context":0}, "error":"ResourceFailure"},
+      {"case":"unlock_wrong_context", "set":{"turns.0.resources.steps.hmx_unlock.context":99}, "error":"ResourceContext"},
+      {"case":"hvx_context_acquired_after_hmx_lock", "set":{"turns.0.resources.steps.hvx_lock.at_us":55}, "error":"ResourceOrder"},
+      {"case":"no_grant_query_on_reacquire", "variant":"tail", "drop":["turns.1.resources.steps.vtcm_query"], "error":"MissingGrant"},
+      {"case":"requested_size_substituted_for_actual_grant", "variant":"tail", "set":{"turns.1.resources.steps.bind_scratch.capacity":8388608}, "error":"StaleScratch"},
+      {"case":"stale_scratch_even_when_grant_size_unchanged", "variant":"minimum", "set":{"turns.1.resources.steps.bind_scratch.grant_id":200,"turns.1.resources.steps.execute.grant_id":200}, "error":"StaleScratch"},
+      {"case":"one_byte_short_including_alignment_skip", "variant":"tail", "set":{"turns.1.resources.steps.vtcm_query.granted_bytes":534655,"turns.1.resources.steps.bind_scratch.capacity":534655}, "error":"ScratchExhausted"},
+      {"case":"underreported_scratch_omits_last_pack", "set":{"turns.0.resources.steps.bind_scratch.reservation_bytes":534528}, "error":"ScratchAccounting"},
+      {"case":"release_request_not_honored_within_bound", "set":{"turns.0.resources.release_requested_us":700}, "error":"ReleaseDeadline"},
+      {"case":"unlock_before_drain", "set":{"turns.0.resources.steps.drain.at_us":835}, "error":"DrainRequired"},
+      {"case":"reader_still_outstanding_at_release", "set":{"turns.0.resources.steps.drain.completed.reads":3}, "error":"DrainRequired"},
+      {"case":"write_still_outstanding_at_release", "set":{"turns.0.resources.steps.drain.completed.writes":1}, "error":"DrainRequired"},
+      {"case":"dma_still_outstanding_at_release", "set":{"turns.0.resources.steps.execute.issued.dma":1}, "error":"DrainRequired"},
+      {"case":"idle_turn_started_before_resource_release", "set":{"turns.0.resources.idle_us":835}, "error":"IdleResourceLeak"},
+      {"case":"boolean_return_code_is_not_success", "set":{"turns.0.resources.steps.hmx_unlock.rc":false}, "error":"ResourceFailure"}
+    ]
+  },
+  "evidence": {
+    "description": "Separate from projection parity: 100 independent synthetic opens, each with 100 small mapped echo invocations and one cancellation before dispatch. One generation-scoped writable slot, re-acquired on each open. Each challenge repeats little-endian (epoch, request_id) at mixed widths. Reject stale or foreign payloads even when IDs and aggregate counts look right. A board capture must independently bind raw FastRPC traffic and artifacts. No simulated invocation, synthetic digest or self-reported total counts as board traffic. Unknown driver/firmware and continuous peaks are null; policy limits are not measurements.",
+    "pins":["model_sha256","model_bytes","host_sha256","skeleton_sha256","board","target","cpu","optimize","affinity","threads"],
+    "record": {
+      "schema":"h5.2c.session.v1", "kind":"synthetic", "promoted":false, "dropped_events":0,
+      "provenance":{
+        "source":"offline_fixture", "transport":"synthetic", "arch":75, "host_clock":"CLOCK_MONOTONIC", "clock_unit":"ns",
+        "board_traffic":null, "raw_transport_sha256":null, "fastrpc_sha256":null, "cdsp_image_sha256":null, "sdk":null,
+        "zig":"synthetic-0.17", "hexagon_toolchain":"synthetic-v75", "power_policy":null, "temperature_mc":null
+      },
+      "policy":{"mapped_budget_bytes":1610612736,"segment_limit_bytes":268435456,"max_mappings":8},
+      "unobserved":{"driver_capacity_bytes":null,"kernel_smmu_iovas":null,"physical_dram_bytes":null,"driver_dma_bytes":null,"continuous_peak_pss_bytes":null,"vtcm_scratch_peak_bytes":null},
+      "limitations":"Synthetic only; no board authentication or performance claim. Application policy is not driver capacity. VTCM reservation is derived. Unobservable transfers, peaks and sensors remain null."
+    },
+    "loads": {
+      "mixed":{"sessions":100,"calls":100,"sizes":[1,2,4,8]},
+      "uniform":{"sessions":100,"calls":100,"sizes":[1]}
+    },
+    "valid": [
+      {"case":"ten_thousand_mixed_calls_plus_one_hundred_cancellations", "expect":{"kind":"synthetic","promoted":false,"board_traffic":null,"sessions":100,"accepted":10100,"resolved":10100,"data_submissions":10000,"cancelled":100,"hangs":0,"duplicate_completions":0,"accepted_stale":0,"guard_failures":0,"leaked_slots":0,"cross_session_leaks":0,"driver_capacity_bytes":null,"physical_dram_bytes":null}}
+    ],
+    "invalid": [
+      {"case":"9999_calls_even_with_more_than_ten_thousand_accepts", "drop":["cycles.99.requests.100"], "error":"InsufficientSubmissions"},
+      {"case":"not_a_mixed_workload", "variant":"uniform", "error":"UnmixedWorkload"},
+      {"case":"hang_on_last_real_submission", "set":{"cycles.99.requests.100.resolutions":[]}, "error":"MissingResolution"},
+      {"case":"duplicate_final_reply", "duplicate":"replies", "error":"DuplicateCompletion"},
+      {"case":"single_reply_published_twice", "duplicate":"resolutions", "error":"DuplicateResolution"},
+      {"case":"response_from_previous_epoch_with_matching_numeric_slot", "set":{"cycles.99.requests.100.replies.0.epoch":99}, "error":"StaleCompletion"},
+      {"case":"stale_generation_under_correct_epoch", "set":{"cycles.99.requests.100.replies.0.generation":100}, "error":"StaleCompletion"},
+      {"case":"same_epoch_wrong_request_accepted", "set":{"cycles.99.requests.100.replies.0.request_id":100}, "error":"StaleCompletion"},
+      {"case":"correct_ticket_but_previous_sessions_bytes", "set":{"cycles.1.requests.0.replies.0.output":"0100000001000000"}, "error":"CrossSessionLeak"},
+      {"case":"previous_session_residue_visible_before_first_write", "set":{"cycles.1.before_first_write":"01000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}, "error":"CrossSessionLeak"},
+      {"case":"corrupted_suffix_guard_in_middle_session", "set":{"cycles.49.requests.30.guards.1":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a00"}, "error":"GuardChanged"},
+      {"case":"late_release_of_previous_slot_generation", "set":{"cycles.99.requests.100.returned_generation":100}, "error":"LeakedSlot"},
+      {"case":"slot_live_after_last_close", "set":{"cycles.99.live_slots":1}, "error":"LeakedSlot"},
+      {"case":"reacquire_stale_epoch", "set":{"cycles.99.epoch":99}, "error":"StaleEpoch"},
+      {"case":"unconfirmed_teardown", "set":{"cycles.99.close_rc":-1}, "error":"UnconfirmedClose"},
+      {"case":"pre_dispatch_cancel_counted_as_a_call", "set":{"cycles.0.requests.50.submit_ns":1050010}, "error":"CancellationMismatch"},
+      {"case":"late_success_past_exclusive_deadline", "set":{"cycles.0.requests.0.resolutions.0.at_ns":1000100}, "error":"DeadlineExceeded"},
+      {"case":"incomplete_log_even_if_totals_match", "set":{"dropped_events":1}, "error":"DroppedEvents"},
+      {"case":"traffic_without_pair_proof", "drop":["executor"], "error":"MissingExecutorTrace"},
+      {"case":"traffic_cannot_hide_failed_pair_proof", "set":{"executor.turns.0.completion.finite":0}, "error":"NonFinite"},
+      {"case":"aggregate_only_in_place_of_raw_traffic", "drop":["cycles"], "add":{"data_submissions":10000}, "error":"MissingTraffic"},
+      {"case":"relabel_offline_records_as_measured", "set":{"kind":"measured"}, "error":"MissingBoardTraffic"},
+      {"case":"board_count_not_a_raw_trace", "set":{"kind":"measured","provenance.board_traffic":10000}, "error":"MissingBoardTraffic"},
+      {"case":"simulated_rows_cannot_claim_board_calls", "set":{"provenance.board_traffic":10000}, "error":"SyntheticBoardClaim"},
+      {"case":"no_hardware_approval_by_replay", "set":{"promoted":true}, "error":"PromotionForbidden"},
+      {"case":"missing_host_binary_pin", "drop":["provenance.host_sha256"], "error":"InvalidProvenance"},
+      {"case":"missing_skeleton_pin", "drop":["provenance.skeleton_sha256"], "error":"InvalidProvenance"},
+      {"case":"mismatched_execution_target", "set":{"provenance.arch":73}, "error":"InvalidProvenance"},
+      {"case":"wrong_pinned_backbone", "set":{"provenance.model_bytes":1846240767}, "error":"ModelMismatch"},
+      {"case":"missing_limitations", "drop":["limitations"], "error":"MissingLimitations"},
+      {"case":"policy_budget_not_driver_capacity", "set":{"unobserved.driver_capacity_bytes":1610612736}, "error":"UnobservableClaim"},
+      {"case":"unknown_driver_dma_is_not_zero", "set":{"unobserved.driver_dma_bytes":0}, "error":"UnobservableClaim"},
+      {"case":"logical_bytes_not_physical_dram", "set":{"unobserved.physical_dram_bytes":15728640}, "error":"UnobservableClaim"},
+      {"case":"derived_reservation_is_not_measured_peak", "set":{"unobserved.vtcm_scratch_peak_bytes":667648}, "error":"UnobservableClaim"},
+      {"case":"mapping_budget_one_byte_short", "set":{"policy.mapped_budget_bytes":1508114431}, "error":"MappingLimit"}
+    ]
+  }
+}
