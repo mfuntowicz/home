@@ -1,0 +1,58 @@
+--- a/tools/ai/hmx_session_plan.zig
++++ b/tools/ai/hmx_session_plan.zig
+@@ -108,2 +108,3 @@
+     pub const capture_bytes = 3 * tokens * (k + m) * 4;
++    pub const pack_bytes = tokens * (m + 4 * @sizeOf(f32));
+     pub const down_bytes = (k / 32) * (m * 32 + 4 * 256);
+@@ -140,1 +141,1 @@
+-        return sizes[index] + if (diagnostic and index == activation) @as(u32, capture_bytes) else 0;
++        return sizes[index] + if (diagnostic and index == activation) @as(u32, capture_bytes + pack_bytes) else 0;
+--- a/tools/ai/hmx_session_wire.zig
++++ b/tools/ai/hmx_session_wire.zig
+@@ -206,1 +206,1 @@
+-            if (p.base.h.mode == ffn_diagnostic_mode) 6 else 0);
++            if (p.base.h.mode == ffn_diagnostic_mode) 7 else 0);
+--- a/tools/ai/hmx_session.zig
++++ b/tools/ai/hmx_session.zig
+@@ -641,1 +641,1 @@
+-    const taps = arena[ffn.capture_offset..][0 .. if (diagnostic) ffn.capture_bytes else 0];
++    const taps = arena[ffn.capture_offset..][0 .. if (diagnostic) ffn.capture_bytes + ffn.pack_bytes else 0];
+@@ -661,1 +661,9 @@
+-        const stages = ref.diagnostics(layer, taps, metrics) catch |err| s.fail(@errorName(err));
++        const stages = ref.diagnostics(layer, taps[0..ffn.capture_bytes], metrics) catch |err| s.fail(@errorName(err));
++        const pin = @import("v75_k1_taps.zig").observe(taps) catch |err| s.fail(@errorName(err));
++        s.link.trace.event("k1_taps", .{ .layer = layer, .timed = false, .central_rows = pin.central_rows,
++            .gate_sha256 = @as([]const u8, &pin.gate),
++            .up_sha256 = @as([]const u8, &pin.up),
++            .product_sha256 = @as([]const u8, &pin.product),
++            .w2_pack_sha256 = @as([]const u8, &pin.w2_pack),
++            .down_sha256 = @as([]const u8, &pin.down),
++        });
+@@ -837,2 +845,3 @@
+     const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.Usage) orelse return error.Usage;
++    if (mode != .ffn_diagnostic) return error.Usage;
+     const requested_tokens: ?u32 = if (args.next()) |value|
+--- a/dsp/hexagon/hmx/hmx_session_impl.h
++++ b/dsp/hexagon/hmx/hmx_session_impl.h
+@@ -263,2 +263,21 @@
+     status = ffn ? hs_ffn(s, q, reply, vtcm) : hs_pair(s, q, p, vtcm);
++    /* K1 diagnostic only. W2 is the last GEMM and the full panel is
++     * still resident under this grant/lock. Skip the unused 1024 bytes
++     * at the end of each pack. Never copy unused VTCM or private pages. */
++    if (!status && s->owner.mode == HS_FFN_DIAGNOSTIC) {
++        const unsigned offset = FFN_CAPTURE + 3 * HS_FFN_TOKENS * (FFN_WIDTH + FFN_HIDDEN) * 4;
++        const unsigned live = 64 * (FFN_HIDDEN + 4 * sizeof(float));
++        if (arena->capacity < offset + packs * live) {
++            status = HS_INVALID;
++        } else {
++            ++r->issued.reads;
++            ++r->issued.writes;
++            for (unsigned i = 0; i < packs; ++i)
++                ffn_snapshot((ffn_vec *)(arena->base + offset + i * live),
++                             (const ffn_vec *)((uint8_t *)vtcm + r->bias_skip + 413696u + i * 493568u), live / 128);
++            hmx_syncht();
++            ++r->completed.reads;
++            ++r->completed.writes;
++        }
++    }
+     hs_step_done(&steps->execute, (int)status);
