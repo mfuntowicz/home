@@ -380,9 +380,18 @@ promoted.
 | H5.2C0 | RED/GREEN PASS | `61d93db644a5` | Portable plan/ABI/compiler/scheduler; 27 named tests + root, 28/28 Debug & ReleaseSafe; static 153-op LFM3 plan |
 | H5.2B | RED/GREEN PASS | `03667346b2a6` | Method-16 persistent rpcmem/FastRPC mapping route; Ventuno 1-tensor and 153-tensor inventory captures (`measured_schema PASS`); zero application packed-W copies/stub weight bytes on warm path; 612 readbacks; 128 MiB capacity denial `InsufficientCapacity`; ownership rollback/quarantine controls |
 | H5.2C | RED/GREEN PASS | `638b3a7e7b24` | Method-17 session-resident W1/W3 executor; shared-input pair parity vs method 6; Ventuno capture: 10,000 board-traffic submissions + 100 cancellations across 100 sessions, 0 hangs/duplicates/leaks/guard failures; `measured_schema PASS`; verifier pipeliner miscompile fixed with full allowlist/SHA-256 retained |
+| H5.2D | RED/GREEN contract PASS (portable; hardware BLOCKED) | `12dbc5514f` / `4b6b6a636b` | 177 synthetic FP32 epilogue cases, sticky first-failure and disjoint evidence validator; no device HVX/sticky acceleration or FP16 cycle claimed |
+| H5.2E | RED/GREEN contract PASS (portable; hardware BLOCKED) | `cf2b58b136` / `4a586be387` | 188 plan/scheduler/evidence cases plus 6 delayed-consumer corruption witnesses; synchronous route retained, no overlap claim |
+| H5.2F | RED/GREEN contract PASS (portable; hardware BLOCKED) | `aa731fd637` / `857cb6997d` | 135 FFN boundary/evidence cases plus independent oracle; no fused FFN device route or 24-set board capture claimed |
+| H5.2G | RED/GREEN contract PASS (portable; hardware BLOCKED) | `b878ecff54` / `2143b506bb` | 135 attention/cache/evidence cases plus dense FP64 oracle; no DSP attention route or KV capture claimed |
+| H5.2H | RED/GREEN contract PASS (portable; hardware BLOCKED) | `2f42642246`+`c5ad270613` / `45f154aafa` | 154 ShortConv/residual cases plus oracle; no DSP ShortConv route or state capture claimed |
+| H5.2I | RED/GREEN contract PASS (portable; hardware BLOCKED) | `38f3abddce` / `5cac894f0a` | 187 backbone/decode cases plus witnesses; no one-submission graph route or device capture claimed |
+| H5.2J | RED/GREEN contract PASS (portable; hardware BLOCKED) | `b319f5ae93` / `352238b2e1` | 226 confirmation/statistics/disposition cases; no benchmark promotion or H4 closure |
 
-Remaining H5.2 gates (`D`, `E`, `F`, `G`, `H`, `I`, `J`) and the final
-handoff ledger are open. They require epilogue/precision, DMA/overlap, fused
-FFN, attention, ShortConv/residual, full-backbone evidence and ablations;
-none is claimed complete. H5.2A/B/C0/C evidence packets are review artifacts, not
-production defaults.
+Remaining H5.2 production work (`D` device HVX/sticky epilogue and FP16 cycle,
+`E` real DMA overlap, `F` fused FFN route, `G` DSP attention, `H` ShortConv
+route, `I` one-submission backbone, `J` board confirmations/ablations) is not
+implemented; only the frozen portable RED/GREEN contracts and validators are
+complete. See `docs/h5.2-final-ledger.md` for the final handoff and rollback
+baseline. No route is promoted and H5.2 evidence packets are not production
+defaults.
