@@ -53,7 +53,11 @@ Kimi-K3.1 PASS; packet `96fc7e5b...`):
   allocation/copy counters and JSONL samples, preserving the original eight
   cases and host BLOCKED semantics. Host runs show zero correctness failures,
   label-depth-bounded probes (`max_cut_probes` 4-8; zero cuts = 0 probes) and
-  zero warm allocations/copies; target Ventuno G6 was not run in this pass.
+  zero warm allocations/copies. The same ReleaseFast bench was also built and
+  run on Ventuno (20 PASS cases, 12,800 samples, zero correctness failures),
+  but G6 remains BLOCKED because `/proc/device-tree/model` reports the SoC
+  addons name without identifying a verified Ventuno target; target hardware
+  authentication and live UDP/TCP/TLS/soak evidence remain missing.
 - **Verification:** Debug and ReleaseSafe combined dnsd gates green
   (`114/114` steps; `18/18` tests), bench build 20 PASS cases, bench inline tests
   `2/2`, original-case baseline comparison without regression or correctness
