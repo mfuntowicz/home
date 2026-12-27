@@ -382,6 +382,42 @@ pub fn Layout(comptime dtype: DataType) type {
             }
         }
 
+        // The same ql byte feeds two SDOTs, 64 columns apart. Align
+        // the two qh fields to bits 0:1 and 4:5, then insert a nibble
+        // in each direction. Both codes stay unsigned for x.offset.
+        inline fn q6DecodeDots(block: *const Block, half: usize, x: *const [2]DecodePair) Int4 {
+            const sc: @Vector(8, i8) = @bitCast(block[192 + 8 * half ..][0..8].*);
+            var partial: [2][2]Int4 = undefined;
+            inline for (0..2) |group| {
+                var acc: [2][2]Int4 = undefined;
+                inline for (0..2) |part| {
+                    const ql: Bytes = block[half * 64 + group * 32 + part * 16 ..][0..16].*;
+                    const qh: Bytes = block[128 + half * 32 + part * 16 ..][0..16].*;
+                    const hi = qh >> @splat(2 * group);
+                    const upper = asm ("sri %[w].16b, %[ql].16b, #4"
+                        : [w] "=w" (-> Codes),
+                        : [_] "0" (hi & @as(Bytes, @splat(0x3f))),
+                          [ql] "w" (ql),
+                    );
+                    const lower = asm ("sli %[w].16b, %[qh].16b, #4"
+                        : [w] "=w" (-> Codes),
+                        : [_] "0" (ql),
+                          [qh] "w" (hi & @as(Bytes, @splat(3))),
+                    );
+                    acc[0][part] = dot16(@splat(0), x[0].codes[group][part], lower);
+                    acc[1][part] = dot16(@splat(0), x[1].codes[group][part], upper);
+                }
+                inline for (0..2) |p| partial[p][group] = pairSum(acc[p][0], acc[p][1]);
+            }
+            var weighted: [2]Int4 = undefined;
+            inline for (0..2) |p| {
+                const dots = pairSum(partial[p][0], partial[p][1]) + x[p].offset;
+                weighted[p] = dots * @as(Int4, @intCast(std.simd.extract(sc, p * 4, 4)));
+            }
+            // Even 32 * 127 * 128 * 32 is below 2^24.
+            return pairSum(weighted[0], weighted[1]);
+        }
+
         // Eight independent 16-code SDOTs per half. ADDP first reduces
         // within each signed subscale; only after the integer multiplies
         // may adjacent subscales share their 32-code activation scale.
@@ -404,19 +440,7 @@ pub fn Layout(comptime dtype: DataType) type {
                     // Reuse a half's activations across rows, but reduce its
                     // eight dots before unpacking the next row's codes.
                     inline for (blocks, 0..) |block, r| {
-                        const sc: @Vector(8, i8) = @bitCast(block[192 + 8 * half ..][0..8].*);
-                        var weighted: [2]Int4 = undefined;
-                        inline for (0..2) |p| {
-                            var acc: [4]Int4 = undefined;
-                            inline for (0..4) |j| {
-                                const w = q6Unsigned(block, half * 8 + p * 4 + j);
-                                acc[j] = dot16(@splat(0), x[p].codes[j / 2][j % 2], w);
-                            }
-                            const dots = reduceDots(4, acc) + x[p].offset;
-                            weighted[p] = dots * @as(Int4, @intCast(std.simd.extract(sc, p * 4, 4)));
-                        }
-                        // Even 32 * 127 * 128 * 32 is below 2^24.
-                        const dots = pairSum(weighted[0], weighted[1]);
+                        const dots = q6DecodeDots(block, half, x);
                         const products = @as(Float4, @floatFromInt(dots)) * (@as(Float4, @splat(scales[r])) * dx);
                         inline for (0..4) |j| sums[r] += products[j];
                     }
