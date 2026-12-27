@@ -105,6 +105,8 @@ pub const Capability = struct {
     write_only: bool = false,
     tombstoned: bool = false,
     needs_reconcile: bool = false,
+    // Engine-only hint into the observation queue, never persisted.
+    pending_measurement_slot: ?usize = null,
 
     pub fn key(self: *const Capability) home.Key {
         return .{

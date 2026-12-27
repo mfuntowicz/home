@@ -76,6 +76,60 @@ pub const PendingObservation = struct {
     }
 };
 
+const ObservationQueue = struct {
+    storage: std.ArrayListUnmanaged(PendingObservation) = .empty,
+    // Only this live suffix owns event IDs. Hooks can inspect, replace or
+    // append rows while an earlier observation is being dispatched.
+    items: []PendingObservation = &.{},
+
+    fn deinit(self: *ObservationQueue, allocator: std.mem.Allocator) void {
+        for (self.items) |*pending| allocator.free(pending.vendor_event_id);
+        self.storage.deinit(allocator);
+    }
+
+    fn pendingMeasurement(self: *const ObservationQueue, store: *StateStore, capability: *state.Capability) ?*PendingObservation {
+        const slot = capability.pending_measurement_slot orelse return null;
+        const storage = self.storage.items;
+        const head = storage.len - self.items.len;
+        if (slot >= head and slot < storage.len) {
+            const pending = &storage[slot];
+            if (pending.coalescable and pending.capability.eql(capability.id)) return pending;
+        }
+
+        // Compaction or rule-input partitioning can move many rows at once.
+        // Repair all live hints on the first miss, not once per replacement.
+        capability.pending_measurement_slot = null;
+        for (self.items, head..) |*pending, index| {
+            if (!pending.coalescable) continue;
+            const target = store.capabilityById(pending.capability) orelse continue;
+            target.pending_measurement_slot = index;
+        }
+        const repaired = capability.pending_measurement_slot orelse return null;
+        return &storage[repaired];
+    }
+
+    fn append(self: *ObservationQueue, allocator: std.mem.Allocator, entry: PendingObservation) !usize {
+        const storage = &self.storage;
+        // Reclaim the consumed prefix before an append would grow the buffer.
+        if (storage.items.len == storage.capacity and self.items.len < storage.items.len) {
+            std.mem.copyForwards(PendingObservation, storage.items[0..self.items.len], self.items);
+            storage.items.len = self.items.len;
+        }
+        const head = storage.items.len - self.items.len;
+        try storage.append(allocator, entry);
+        self.items = storage.items[head..];
+        return storage.items.len - 1;
+    }
+
+    fn popFirst(self: *ObservationQueue) ?PendingObservation {
+        if (self.items.len == 0) return null;
+        const entry = self.items[0];
+        self.items = self.items[1..];
+        if (self.items.len == 0) self.storage.clearRetainingCapacity();
+        return entry;
+    }
+};
+
 pub const Stats = struct {
     observations_enqueued: u64 = 0,
     observations_applied: u64 = 0,
@@ -382,7 +436,7 @@ pub const Engine = struct {
     timers: TimerService,
     ports: Ports,
     rules: RuleIndex,
-    observations: std.ArrayListUnmanaged(PendingObservation) = .empty,
+    observations: ObservationQueue = .{},
     event_windows: std.AutoHashMapUnmanaged(u128, EventWindow) = .empty,
     observation_bytes: usize = 0,
     stats: Stats = .{},
@@ -416,7 +470,6 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
-        for (self.observations.items) |pending| self.allocator.free(pending.vendor_event_id);
         self.observations.deinit(self.allocator);
         var windows = self.event_windows.valueIterator();
         while (windows.next()) |window| window.accepted.deinit(self.allocator);
@@ -494,9 +547,7 @@ pub const Engine = struct {
         const coalescable = kind == .measurement and isReplaceableMeasurement(capability.kind);
 
         if (coalescable) {
-            for (self.observations.items) |*pending| {
-                if (!pending.coalescable) continue;
-                if (!pending.capability.eql(capability_id)) continue;
+            if (self.observations.pendingMeasurement(&self.state, capability)) |pending| {
                 const old_bytes = pending.bytes();
                 pending.value = owned;
                 pending.quality = quality;
@@ -537,7 +588,8 @@ pub const Engine = struct {
         }
         if (vendor_event_id.len != 0) entry.vendor_event_id = try self.allocator.dupe(u8, vendor_event_id);
         errdefer self.allocator.free(entry.vendor_event_id);
-        self.observations.append(self.allocator, entry) catch return error.OutOfMemory;
+        const slot = self.observations.append(self.allocator, entry) catch return error.OutOfMemory;
+        if (coalescable) capability.pending_measurement_slot = slot;
         self.observation_bytes += entry_bytes;
         self.stats.observations_enqueued += 1;
         if (self.observations.items.len > self.stats.observation_queue_high_water) {
@@ -578,8 +630,7 @@ pub const Engine = struct {
     }
 
     pub fn drainObservations(self: *Engine) void {
-        while (self.observations.items.len != 0) {
-            const observation = self.observations.orderedRemove(0);
+        while (self.observations.popFirst()) |observation| {
             defer self.allocator.free(observation.vendor_event_id);
             const bytes = observation.bytes();
             if (self.observation_bytes >= bytes) {
@@ -588,6 +639,7 @@ pub const Engine = struct {
                 self.observation_bytes = 0;
             }
             const capability_ptr = self.state.capabilityById(observation.capability) orelse continue;
+            if (observation.coalescable) capability_ptr.pending_measurement_slot = null;
             var state_source = observation.source;
             if (state_source == .driver) {
                 const previous = capability_ptr.state.reported;
@@ -754,6 +806,97 @@ test "observations coalesce replaceable measurements but preserve transitions an
     try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(motion).?.state.revision);
     try testing.expectEqual(@as(u64, 2), engine.state.capabilityById(button).?.state.revision);
     try testing.expectEqual(@as(usize, 0), engine.observations.items.len);
+}
+
+test "observation queue drains rule additions in FIFO order against the remaining budget" {
+    const pairs = 16;
+    const limit = 2 * pairs + 2;
+    var engine = Engine.init(testing.allocator, .{
+        .max_observations = limit,
+        .max_observation_bytes = limit * @sizeOf(PendingObservation),
+    }, .{});
+    defer engine.deinit();
+    const Hook = struct {
+        engine: *Engine,
+        pending: home.PublicId,
+        motion: home.PublicId,
+        button: home.PublicId,
+        order: [limit + 1]u64 = undefined,
+        count: usize = 0,
+        result: anyerror!void = error.NotCalled,
+
+        fn record(ctx: ?*anyopaque, invocation: *const RuleInvocation) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.order[self.count] = invocation.observed_utc_ms;
+            self.count += 1;
+            if (self.count == 1) self.result = self.refill(invocation.trigger);
+        }
+
+        fn refill(self: *@This(), current: home.PublicId) !void {
+            const e = self.engine;
+            for (0..pairs) |i| {
+                _ = try e.observe(self.motion, .{ .boolean = i % 2 == 0 }, .confirmed, 3 + 2 * i, .driver);
+                _ = try e.observeEvent(self.button, .{ .trigger = {} }, 4 + 2 * i);
+            }
+            // The dispatching measurement has freed its slot. Both pending
+            // measurements can still be replaced in place at the limit.
+            try testing.expectEqual(EnqueueResult.queued, try e.observe(current, .{ .integer = 30 }, .confirmed, 100, .driver));
+            try testing.expectEqual(EnqueueResult.coalesced, try e.observe(self.pending, .{ .integer = 40 }, .confirmed, 101, .driver));
+            try testing.expectEqual(EnqueueResult.coalesced, try e.observe(current, .{ .integer = 50 }, .confirmed, 102, .driver));
+            try testing.expectError(error.Busy, e.observeEvent(self.button, .{ .trigger = {} }, 103));
+        }
+    };
+    const first = try addObservationFixture(&engine, .brightness);
+    var hook = Hook{
+        .engine = &engine,
+        .pending = try addObservationFixture(&engine, .battery),
+        .motion = try addObservationFixture(&engine, .motion),
+        .button = try addObservationFixture(&engine, .button),
+    };
+    try engine.registerRule(@splat(1), &.{ first, hook.pending, hook.motion, hook.button }, Hook.record, &hook);
+    _ = try engine.observe(hook.pending, .{ .integer = 20 }, .confirmed, 2, .driver);
+    _ = try engine.observe(first, .{ .integer = 10 }, .confirmed, 1, .driver);
+    // Model the runtime's stable partition moving a rule input ahead of telemetry.
+    std.mem.swap(PendingObservation, &engine.observations.items[0], &engine.observations.items[1]);
+    engine.drainObservations();
+
+    try hook.result;
+    try testing.expectEqual(@as(usize, limit + 1), hook.count);
+    try testing.expectEqualSlices(u64, &.{ 1, 101 }, hook.order[0..2]);
+    for (hook.order[2..limit], 3..) |actual, expected| try testing.expectEqual(@as(u64, expected), actual);
+    try testing.expectEqual(@as(u64, 102), hook.order[limit]);
+    try testing.expectEqual(@as(i64, 40), engine.state.capabilityById(hook.pending).?.state.reported.?.integer);
+    try testing.expectEqual(@as(i64, 50), engine.state.capabilityById(first).?.state.reported.?.integer);
+    try testing.expectEqual(@as(usize, limit), engine.stats.observation_queue_high_water);
+    try testing.expectEqual(@as(usize, 0), engine.observation_bytes);
+}
+
+test "observation queue keeps same-kind targets and events distinct through rejection and reuse" {
+    var engine = Engine.init(testing.allocator, .{ .max_observations = 2 }, .{});
+    defer engine.deinit();
+    const first = try addObservationFixture(&engine, .brightness);
+    const other = try engine.state.ensureCapability(engine.state.capabilityById(first).?.device_id, .{
+        .external_device = "sensor-1",
+        .endpoint = "other",
+        .kind = .brightness,
+    }, home.descriptor(.brightness));
+    try engine.registerRule(@splat(1), &.{ first, other }, null, null);
+    _ = try engine.observe(first, .{ .integer = 10 }, .confirmed, 1, .driver);
+    _ = try engine.observeEvent(first, .{ .integer = 30 }, 3);
+    try testing.expectError(error.Busy, engine.observe(other, .{ .integer = 35 }, .confirmed, 3, .driver));
+    try testing.expectEqual(EnqueueResult.coalesced, try engine.observe(first, .{ .integer = 20 }, .confirmed, 2, .driver));
+    engine.drainObservations();
+
+    try testing.expectEqual(EnqueueResult.queued, try engine.observe(other, .{ .integer = 40 }, .confirmed, 4, .driver));
+    _ = try engine.observe(first, .{ .integer = 50 }, .confirmed, 2, .driver);
+    engine.drainObservations();
+    try testing.expectEqual(@as(u64, 1), engine.stats.observations_rejected);
+    try testing.expectEqual(EnqueueResult.queued, try engine.observe(first, .{ .integer = 60 }, .confirmed, 6, .driver));
+    engine.drainObservations();
+
+    const causes = engine.rules.cause_log.items;
+    try testing.expectEqual(@as(usize, 4), causes.len);
+    for (causes, [_]i64{ 20, 30, 40, 60 }) |*cause, value| try testing.expectEqual(value, cause.value.integer);
 }
 
 test "remaining time coalesces while appliance transitions stay non-coalesced" {
