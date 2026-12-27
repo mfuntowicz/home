@@ -1,5 +1,7 @@
 # Ventuno Q three-track Hexagon gate ledger
 
+> **Archived ledger.** The gate results describe the retired Hexagon kernels and probes. Their commands, parity targets and remaining work are historical, not current requirements. See [LFM3-Omni on Hexagon](hexagon.md).
+
 Status as of 2026-12-25. This ledger records the completed, dual-reviewed gate
 packets and the remaining work. Gate packets live outside the measured source
 tree under `/tmp/ventuno-gates/`; every accepted GREEN has two distinct,

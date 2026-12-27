@@ -1,5 +1,7 @@
 # HMX feasibility probe for LFM3 Q8
 
+> **Archived probe.** These measurements describe the retired Hexagon Q8 and HMX paths. The build commands and parity targets no longer apply. See [LFM3-Omni on Hexagon](hexagon.md) for the current design.
+
 This standalone FastRPC probe exercises three separate layers:
 
 1. FastRPC capability queries.

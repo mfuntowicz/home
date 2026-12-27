@@ -1,5 +1,7 @@
 # AI sprint progress — Ventuno Omni
 
+> **Archived Hexagon results.** The Q8 and strict W8 Hexagon kernels and probes have been retired. Their measurements remain here for reference; their commands and parity targets no longer apply. See [LFM3-Omni on Hexagon](hexagon.md) for the current design.
+
 Source plan: `/mnt/c/Users/momo-/Downloads/Ventuno-Omni-Plan.md`
 
 ## Operating rules

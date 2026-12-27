@@ -1,5 +1,7 @@
 # V75 kernel audit and learned8 SiLU ledger
 
+> **Archived ledger.** These measurements and decisions cover the retired strict W8 and learned8 probes. Their parity targets, next tests and rollback instructions no longer apply. See [LFM3-Omni on Hexagon](hexagon.md) for the current design.
+
 Date: 2026-12-26. Base branch HEAD at audit start: `caae365bda`. This ledger records
 reviewed evidence; it does not promote any route or change defaults.
 
