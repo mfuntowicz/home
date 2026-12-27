@@ -78,6 +78,9 @@ static struct {
     OmniWork work;
     void *arg;
     unsigned dma_epoch;
+    /* Keep the completed stripe even after this worker accepts the next one. */
+    const half_t *dequant;
+    unsigned tiles, completed;
 } jobs[helpers];
 static struct {
     volatile OmniDma *desc;
@@ -817,6 +820,11 @@ int omni_unpack(const uint8_t *src, half_t *dst, unsigned tiles) {
             }
         }
     }
+    if (current_worker < helpers) {
+        jobs[current_worker].dequant = dst - tiles * 1024;
+        jobs[current_worker].tiles = tiles;
+        jobs[current_worker].completed = jobs[current_worker].dma_epoch;
+    }
     return 0;
 }
 
@@ -1086,6 +1094,35 @@ void omni_mma_panel(const half_t *a, const half_t *b, unsigned nt, unsigned mt, 
                      c + (t * mt + j) * 1024, bias);
         }
     }
+}
+
+int omni_mma_projection_token(const half_t *a, const half_t *b, unsigned mt, half_t *c,
+                              const uint8_t *bias, const half_t *prev, half_t *dst, unsigned cols) {
+    assert(grant == OMNI_ROW_GRANT && !band && !kv_start && scratch_start == projection_start);
+    assert(current_worker == helpers && (uintptr_t)a % (512 * 1024) == 0);
+    assert((uintptr_t)b % 65536 == 0);
+    assert((cols == 256 && (mt == 8 || mt == 1)) || (cols == 384 && mt == 12) ||
+           (cols == 704 && (mt == 22 || mt == 18)));
+    const unsigned bytes = cols / 32 * tile_bytes;
+    scratch(prev, bytes, tile_bytes);
+    assert(disjoint(prev, bytes, a, 64 * tile_bytes));
+    assert(disjoint(prev, bytes, b, mt * 64 * tile_bytes));
+    assert(disjoint(prev, bytes, c, mt * tile_bytes));
+    assert(!dst || disjoint(dst, cols * sizeof(*dst), base, grant));
+
+    /* At most one newer DMA has retired. Its readers are still pending.
+     * The gate alone splits two ways, skipping the middle reader. */
+    const unsigned epoch = dma_epoch - (jobs[0].work != NULL);
+    unsigned done = 0;
+    for (unsigned i = 0; i < helpers; ++i) {
+        if (mt == 1 && i == 1)
+            continue;
+        assert(jobs[i].completed == epoch && jobs[i].dequant == b + done * 1024);
+        done += jobs[i].tiles;
+    }
+    assert(done == mt * 64);
+    omni_mma_panel(a, b, 1, mt, 64, 1, c, bias);
+    return dst ? omni_store_projection_token(prev, dst, cols) : 0;
 }
 
 void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,

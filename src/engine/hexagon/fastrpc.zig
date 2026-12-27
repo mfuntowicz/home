@@ -966,6 +966,32 @@ fn checkPrediction(mode: WaitMode) !void {
     try testing.expectEqual(0, sample.sleepNs(1, 0, 0, mode));
 }
 
+test "Hexagon one-row waits stay bounded across a long stall and block on every missed prediction" {
+    const testing = std.testing;
+    const us = std.time.ns_per_us;
+    const budget = 120 * std.time.ns_per_s;
+    // The first whole microsecond that would wrap a 32-bit conversion to ns.
+    const stalled_us = std.math.maxInt(u32) / us + 1;
+    for ([_]WaitMode{ .io_uring_timer, .sleep }) |mode| {
+        var sample: WaitSample = .{};
+        const cold = sample.sleepNs(1, 0, budget, mode);
+        sample.record(1, stalled_us, 0);
+        const stalled = sample.sleepNs(1, 0, budget, mode);
+        try testing.expect(stalled > cold and stalled <= 500 * us);
+
+        // After prefill, a short DSP measurement must override host descheduling.
+        sample.record(512, 40_000, 3_000);
+        sample.record(1, stalled_us, 100);
+        const first = sample.sleepNs(1, 0, budget, mode);
+        try testing.expect(first > cold and first <= 100 * us);
+        for ([_]u64{ first, 100 * us, 108 * us, 113 * us, budget - 1 }) |elapsed| {
+            const left = budget - elapsed;
+            const retry = sample.sleepNs(1, elapsed, left, mode);
+            try testing.expect(retry > 0 and retry <= @min(left, 500 * us));
+        }
+    }
+}
+
 const PairMailbox = struct {
     const text = @backingInt(model.Attention.text);
     const hidden = 512 * 2048;
@@ -1005,6 +1031,40 @@ const PairMailbox = struct {
         return error.TestUnexpectedResult;
     }
 };
+
+test "Hexagon rejected one-row replies preserve a warm estimate and only timely matches release the slot" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var arena: [wire.input_offset + 3072 * 2]u8 align(128) = @splat(0);
+    var w: Worker = .{ .timeout_ms = 120_000, .epoch = 46 };
+    w.buffers[0].bytes = &arena;
+    var t: Transport = .{ .worker = &w, .phase = .active, .last_elapsed_us = 89 };
+    const sample = &t.attention_wait[P.text - 1];
+    sample.record(1, 100, 89);
+    const delay = sample.sleepNs(1, 0, std.time.ns_per_s, t.wait_mode);
+
+    for ([_]enum { numerical, cancelled, late }{ .numerical, .cancelled, .late }) |fault| {
+        var cancel: workers.CancelToken = .{};
+        _ = try t.input(3072);
+        try t.publish(null, 2, P.text, 1, 0, 0, 0, &cancel);
+        if (fault == .numerical) P.reply(w.mailbox(), 3, 0, 1) else P.reply(w.mailbox(), 0, 2048, 1);
+        switch (fault) {
+            .numerical => try testing.expectError(error.NonFinite, t.finishRequest()),
+            .cancelled => {
+                cancel.cancel();
+                try testing.expectError(error.Cancelled, t.finishRequest());
+            },
+            .late => {
+                t.pending.?.until = .fromNow(w.sync.io(), .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+                try testing.expectError(error.RpcTimeout, t.finishRequest());
+            },
+        }
+        try testing.expectEqual(delay, sample.sleepNs(1, 0, std.time.ns_per_s, t.wait_mode));
+        try testing.expectEqual(89, t.last_elapsed_us);
+    }
+    try testing.expectEqual(3, w.mailbox().request.sequence);
+    try testing.expectError(error.Unavailable, t.input(3072));
+}
 
 test "Hexagon sleeping pair accepts an early reply but quarantines one visible after expiry" {
     const testing = std.testing;

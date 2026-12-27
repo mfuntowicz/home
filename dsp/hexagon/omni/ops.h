@@ -129,6 +129,13 @@ void omni_mma_rescale(const half_t *v, const half_t *p, const half_t *diag, unsi
 void omni_mma_panel(const half_t *a, const half_t *b, unsigned nt, unsigned mt, unsigned kt,
                     unsigned expanding, half_t *c, const uint8_t *bias);
 
+/* Single-row projection, 64 K tiles. A is 512 KiB aligned and B is 64 KiB
+ * aligned. While issuing C, optionally publish cols from a disjoint, fenced
+ * previous slot as in omni_store_projection_token. NULL dst skips that store.
+ * C is complete on return, including when the store reports an error. */
+int omni_mma_projection_token(const half_t *a, const half_t *b, unsigned mt, half_t *c,
+                              const uint8_t *bias, const half_t *prev, half_t *dst, unsigned cols);
+
 /* Single-row text FFN only. A starts on a 512 KiB boundary, B on a
  * 64 KiB boundary. Full K is 64 tiles for up/gate and 240 for down. */
 void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,

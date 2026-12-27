@@ -783,8 +783,9 @@ void omni_mma_panel(const half_t *a, const half_t *b, unsigned nt, unsigned mt, 
     sync_thread();
 }
 
-void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,
-                        const uint8_t *bias) {
+static inline __attribute__((always_inline)) void issue_token(const half_t *a, const half_t *b,
+                                                              unsigned mt, int down, half_t *c,
+                                                              const uint8_t *bias) {
     /* A fits within one CRM page. Keep all full W packets aligned to
      * 64 KiB so none can cross a page. For 240 tiles, alternate which
      * end takes the 16-tile packet. Never reorder the K reduction. */
@@ -814,5 +815,19 @@ void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down,
         Q6_cvt_hf_acc_R(2);
         Q6_mxmem_cvt_RR(c + j * 1024, 0x700);
     }
+}
+
+int omni_mma_projection_token(const half_t *a, const half_t *b, unsigned mt, half_t *c,
+                              const uint8_t *bias, const half_t *prev, half_t *dst, unsigned cols) {
+    issue_token(a, b, mt, 0, c, bias);
+    /* Only the preceding slot is visible to HVX until this fence. */
+    const int rc = dst ? omni_store_projection_token(prev, dst, cols) : 0;
+    sync_thread();
+    return rc;
+}
+
+void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,
+                        const uint8_t *bias) {
+    issue_token(a, b, mt, down, c, bias);
     sync_thread();
 }

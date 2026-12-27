@@ -825,6 +825,31 @@ const Conv = struct {
     pending: []f32,
     last_only: bool,
 
+    // One row has no reuse for a transposed kernel or a private ring.
+    // Stage only the new B*X; runGlu publishes it after every stripe passes.
+    fn decode(state: *const ops.ShortConv, ch: usize, input: []const f16, noalias output: []f16, noalias pending: []f32) error{NonFinite}!void {
+        @setFloatMode(.strict);
+        var raw: ReplyPeak = .{};
+        var peak: Peak = .{};
+        for (0..stripe / 8) |i| {
+            const p = ch + 8 * i;
+            const kernel = state.kernel[p * taps ..][0 .. 8 * taps];
+            const bx = raw.read(0, input, p) * raw.read(1, input, p + 2 * width);
+            pending[p..][0..8].* = bx;
+            var sum: F8 = @splat(0);
+            inline for (0..taps) |tap| {
+                var w: F8 = undefined;
+                inline for (0..8) |j| w[j] = kernel[j * taps + tap];
+                const x: F8 = if (tap == past) bx else state.history[tap * width + p ..][0..8].*;
+                sum += w * x;
+            }
+            const c = raw.read(0, input, p + width);
+            peak.store(0, output, p, sum * c);
+        }
+        try raw.check();
+        try peak.check(f16);
+    }
+
     // Slide across four times in registers. Each tap vector feeds all four
     // independent sums, still in chronological order. By the time a new B*X
     // enters on the right, its destination has fallen out on the left.
@@ -895,6 +920,8 @@ const Conv = struct {
         @setFloatMode(.strict);
         std.debug.assert(end == begin + 1);
         const ch = begin * stripe;
+        const n = self.output.len / width;
+        if (n == 1) return decode(self.state, ch, self.input, self.output, self.pending);
         var weights: [taps]Row = undefined;
         for (0..stripe / 8) |i| {
             inline for (0..taps) |tap| {
@@ -906,7 +933,6 @@ const Conv = struct {
         inline for (0..past) |tap| slots[tap] = &ring[tap];
         var raw: ReplyPeak = .{};
         var peak: Peak = .{};
-        const n = self.output.len / width;
         var t: usize = 0;
         if (self.last_only) {
             self.seedLast(ch, &slots, &raw);
@@ -1453,10 +1479,12 @@ test "native text striped GLU preserves chronological history across short panel
     defer pool.deinit();
     var token: workers.CancelToken = .{};
     const ctx = Context{ .pool = &pool, .cancel = &token };
-    for ([_]usize{ 3, n, 2, 1 }) |rows| {
+    // Decode through a full history turnover, then consume only decoded rows.
+    const decode: [taps]usize = @splat(1);
+    for ([_]usize{ 3, n, 2 } ++ decode, 0..) |rows, step| {
         const input = bcx[0 .. rows * spec.conv_width];
         const widened = ref_input[0..input.len];
-        fill(widened, rows + 1);
+        fill(widened, if (rows == 1) step + 2 else rows + 1);
         roundTrip(widened, input);
         try slow.glu(widened, expected[0 .. rows * width]);
         try glu(ctx, &state, input, actual[0 .. rows * width], &scratch);
@@ -1465,13 +1493,21 @@ test "native text striped GLU preserves chronological history across short panel
         }
         try std.testing.expectEqualSlices(f32, slow.read(), state.read());
     }
-    bcx[bcx.len - 1] = std.math.nan(f16);
-    try std.testing.expectError(error.NonFinite, glu(ctx, &state, bcx, actual, &scratch));
-    try std.testing.expectEqualSlices(f32, slow.read(), state.read());
-    bcx[bcx.len - 1] = 1;
+    const failure_rows = [_]usize{ 1, n };
+    for (failure_rows, [_]f16{ -65504, std.math.nan(f16) }) |rows, bad| {
+        const input = bcx[0 .. rows * spec.conv_width];
+        const last = input.len - 1;
+        const saved = input[last];
+        input[last] = bad;
+        try std.testing.expectError(error.NonFinite, glu(ctx, &state, input, actual[0 .. rows * width], &scratch));
+        try std.testing.expectEqualSlices(f32, slow.read(), state.read());
+        input[last] = saved;
+    }
     token.cancel();
-    try std.testing.expectError(error.Cancelled, glu(ctx, &state, bcx, actual, &scratch));
-    try std.testing.expectEqualSlices(f32, slow.read(), state.read());
+    for (failure_rows) |rows| {
+        try std.testing.expectError(error.Cancelled, glu(ctx, &state, bcx[0 .. rows * spec.conv_width], actual[0 .. rows * width], &scratch));
+        try std.testing.expectEqualSlices(f32, slow.read(), state.read());
+    }
 }
 
 test "terminal GLU matches the full panel's seven taps and retains the last six FP32 products" {

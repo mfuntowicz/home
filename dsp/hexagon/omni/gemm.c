@@ -28,6 +28,7 @@ enum {
     TRIPLE_TILES = 96,
     TEXT_MT = 7680 / 32,
     TEXT_KT = 2048 / 32,
+    TOKEN_ALIGN = 256 * TILE_BYTES,
 };
 
 /* omni_mma_panel cuts its deep packets at both operands' 1 MiB boundaries.
@@ -36,6 +37,8 @@ _Static_assert(TILE_BYTES == 2048 && (1 << 20) % TILE_BYTES == 0, "HMX tile size
 _Static_assert(2 * PACKED_BYTES == 9 * 128, "V2 weight pair extent");
 _Static_assert(OMNI_SWIGLU_SCRATCH == BIAS_OFFSET + TILE_BYTES, "non-overlapping SiLU scratch");
 _Static_assert(ACT_OFFSET % TILE_BYTES == 0, "aligned A tiles");
+_Static_assert(TOKEN_ALIGN == 512 * 1024 && TEXT_KT * TILE_BYTES == 128 * 1024,
+               "token A and B column alignment");
 
 #define SMALLER(a, b) ((a) < (b) ? (a) : (b))
 
@@ -343,8 +346,13 @@ static inline int advance(Flight *f, const Layout *l, const uint8_t *weights, un
                                pair1 * slab_bytes <=                                               \
                            OMNI_ROW_INPUT,                                                         \
                    "square and convolution row arena");                                            \
+    enum { span = SMALLER(wide1 + 1u, room1 / (2 * (slab_bytes + col1))) & ~1u };                  \
+    _Static_assert((GRANT) != LARGE_GRANT || kt != TEXT_KT ||                                      \
+                       (m != 2048 && m != 6144 && m != 128000) ||                                  \
+                       (mt >= 2 * span && mt % 2 == 0 &&                                           \
+                        TOKEN_ALIGN - TILE_BYTES + 2 * span * (slab_bytes + col1) <= room1),       \
+                   "aligned token slots and two full initial transfers");                          \
     if (pair1 % 4 != 0 && n == 1 && text_token_shape(m, kt)) {                                     \
-        enum { span = SMALLER(wide1 + 1u, room1 / (2 * (slab_bytes + col1))) & ~1u };              \
         _Static_assert(span >= 2 && 2 * span * (slab_bytes + col1) <= room1, "token slots");       \
         static const Layout token = {mt, (mt + span - 1) / span, kt, 1, 2 * span, 0};              \
         return &token;                                                                             \
@@ -475,7 +483,7 @@ static inline int stream_row(Flight *f, unsigned i, const uint8_t *next, unsigne
     return rc ? rc : readers(f, &f->slab[i & 1], 1, pending);
 }
 
-/* Both streams start with two consecutive same-size slabs. Pack the first
+/* Row streams start with two consecutive same-size slabs. Pack the first
  * block during DMA, then the second while three readers unpack B0.
  * Even for an in-place FFN both blocks are resident before any store. */
 static inline int start_rows(Flight *f, half_t *b, uint8_t *packed, unsigned tiles, unsigned initial,
@@ -508,6 +516,46 @@ static inline int store_rows(const half_t *src, half_t *dst, unsigned rows, unsi
     return 0;
 }
 
+/* Align A to a half page. Each full-K B column then starts on a 128 KiB
+ * boundary, including in the alternate slot. */
+static inline half_t *token_activation(uint8_t *vtcm) {
+    uint8_t *a = vtcm + ACT_OFFSET;
+    return (half_t *)(a + (-(uintptr_t)a & (TOKEN_ALIGN - 1)));
+}
+
+/* Only the last panel can be short. Even across Q/K/V, the fenced
+ * previous slot always publishes a full, vector-aligned span. */
+static inline int token_panel(const Flight *f, unsigned p, unsigned span, unsigned width,
+                              const half_t *a, half_t *c, half_t *y, const uint8_t *bias) {
+    const unsigned slot = span * TILE_ELEMS, cols = span * 32;
+    return omni_mma_projection_token(a, f->slab[p & 1].dequant, width, c + (p & 1) * slot, bias,
+                                     c + ((p + 1) & 1) * slot, p ? y + (p - 1) * cols : NULL, cols);
+}
+
+static int text_projection_token(const Layout *l, const uint8_t *weights, const half_t *x,
+                                 half_t *y, uint8_t *vtcm) {
+    const unsigned span = l->pair / 2, tiles = span * TEXT_KT;
+    const unsigned last = l->panels - 1, tail = l->mt - last * span;
+    half_t *a = token_activation(vtcm);
+    half_t *b = a + TEXT_KT * TILE_ELEMS;
+    half_t *c = b + 2 * tiles * TILE_ELEMS;
+    uint8_t *packed = (uint8_t *)(c + 2 * span * TILE_ELEMS);
+    Flight flight;
+    TRY(start_rows(&flight, b, packed, tiles, tiles, weights, x, a, 1));
+    for (unsigned p = 0; p <= last; ++p) {
+        TRY(ready(&flight, 1));
+        if (p < last) {
+            const unsigned next = p + 2;
+            const uint8_t *src = next <= last ? weights + next * tiles * PACKED_BYTES : NULL;
+            TRY(stream_row(&flight, p + 1, src, next == last ? tail * TEXT_KT : tiles, NULL));
+        }
+        TRY(token_panel(&flight, p, span, p == last ? tail : span, a, c, y, vtcm + BIAS_OFFSET));
+    }
+    TRY(omni_store_projection_token(c + (last & 1) * span * TILE_ELEMS, y + last * span * 32,
+                                    tail * 32));
+    return drain(&flight, 0);
+}
+
 /* Eight Q panels, two each for K and V, then one padded gate tile.
  * Native slots cover complete tiles, but projection offsets in the
  * mailbox count only live rows. Only the gate needs a partial store. */
@@ -526,13 +574,15 @@ static int text_qkvg_rows(unsigned rows, const uint8_t *q, const uint8_t *k, con
     _Static_assert(query * bytes == OMNI_TEXT_Q_BYTES && kv * bytes == OMNI_TEXT_KV_BYTES &&
                        TEXT_KT * PACKED_BYTES == OMNI_TEXT_GATE_BYTES,
                    "whole QKVG slabs");
+    _Static_assert(query >= 2 && span % 2 == 0 && gate_cols <= 32,
+                   "paired QKV panels followed by one gate tile");
     enum { end = ACT_OFFSET + (2 * TEXT_KT + 2 * tiles + 4 * span) * TILE_BYTES + 2 * bytes };
-    _Static_assert(end <= OMNI_WORK_END && end <= OMNI_BAND_INPUT,
+    _Static_assert(end + TOKEN_ALIGN - TILE_BYTES <= OMNI_WORK_END && end <= OMNI_BAND_INPUT,
                    "two rows below the minimum-grant LUT and staged input");
     const unsigned nt = (rows + 31) / 32;
     const unsigned panel = rows * cols;
     const unsigned result = nt * span * TILE_ELEMS;
-    half_t *a = (half_t *)(vtcm + ACT_OFFSET);
+    half_t *a = rows == 1 ? token_activation(vtcm) : (half_t *)(vtcm + ACT_OFFSET);
     half_t *b = a + nt * TEXT_KT * TILE_ELEMS;
     half_t *c = b + 2 * tiles * TILE_ELEMS;
     uint8_t *packed = (uint8_t *)(c + 2 * result);
@@ -552,6 +602,10 @@ static int text_qkvg_rows(unsigned rows, const uint8_t *q, const uint8_t *k, con
             else if (next == tail)
                 src = gate;
             TRY(stream_row(&flight, p + 1, src, next == tail ? TEXT_KT : tiles, NULL));
+        }
+        if (rows == 1) {
+            TRY(token_panel(&flight, p, span, p == tail ? 1 : span, a, c, y, vtcm + BIAS_OFFSET));
+            continue;
         }
         omni_mma_panel(a, flight.slab[p & 1].dequant, nt, p == tail ? 1 : span, TEXT_KT,
                        nt == 1 && p < query, c + (p & 1) * result, vtcm + BIAS_OFFSET);
@@ -770,6 +824,9 @@ int omni_gemm(uint32_t id, unsigned n, const uint8_t *weights, const half_t *x, 
                                  n * m * sizeof(*y), vtcm, grant,
                                  k == 2048 && (m == 2048 || m == 6144) ? n : 0))
         return 1;
+    if (n == 1 && grant == LARGE_GRANT && k == 2048 && (m == 2048 || m == 6144 || m == 128000) &&
+        !(((uintptr_t)x | (uintptr_t)y) % 128))
+        return text_projection_token(l, weights, x, y, vtcm);
     return project(l, n, weights, x, y, vtcm, ROW_MAJOR);
 }
 

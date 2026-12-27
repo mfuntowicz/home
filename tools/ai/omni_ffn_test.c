@@ -278,6 +278,13 @@ static void check_tail_projection(uint8_t *vtcm, uint8_t *w) {
     omni_test_check_vtcm();
 }
 
+static void check_unpublished(const half_t *y, size_t extent) {
+    CHECK(omni_test_idle());
+    omni_test_check_vtcm();
+    for (size_t i = 0; i < extent; ++i)
+        CHECK(y[i] == 0xffff);
+}
+
 // Sparse input and hidden tiles keep the full text geometry affordable. Each
 // output selects one lane, including both ends of the native hidden panel.
 static void check_text(uint8_t *vtcm, unsigned rows) {
@@ -354,14 +361,19 @@ static void check_text(uint8_t *vtcm, unsigned rows) {
         put(d, HIDDEN, WIDTH - 1, HIDDEN - 2, 0, 0.125f);
         memset(y, 0xff, WIDTH * sizeof(*y));
         if (omni_vtcm_bytes() == OMNI_ROW_GRANT) {
-            // Fail the next reader while both packed banks are changing
-            // width. No readout may escape, and the next call must recover.
-            omni_test_fail_dma(u + (2 * 10) * (WIDTH / 64) * PAIR_BYTES);
-            CHECK(omni_ffn(id, rows, u, g, d, input, y, vtcm) == 4);
-            CHECK(omni_test_idle());
-            omni_test_check_vtcm();
-            for (unsigned k = 0; k < WIDTH; ++k)
-                CHECK(y[k] == 0xffff);
+            // Use a different token for the failures so the clean run
+            // below cannot reuse stale up, gate or down results.
+            const half_t saved_input = input[WIDTH - 1];
+            input[WIDTH - 1] = omni_half(-1);
+            // Target the up ramp and projection boundaries by DDR address,
+            // independent of how many transfers are queued at each turn.
+            const uint8_t *transfers[] = {u + (2 * 10) * (WIDTH / 64) * PAIR_BYTES, g,
+                                          g + SIZE - 1, d};
+            for (unsigned i = 0; i < sizeof(transfers) / sizeof(*transfers); ++i) {
+                omni_test_fail_dma(transfers[i]);
+                CHECK(omni_ffn(id, rows, u, g, d, input, y, vtcm) == 4);
+                check_unpublished(y, extent);
+            }
 
             // A bad scale at the very end of gate must drain the pending
             // SwiGLU, sibling readers and down prefetch without publishing Y.
@@ -369,11 +381,15 @@ static void check_text(uint8_t *vtcm, unsigned rows) {
             uint8_t saved = *scale;
             *scale = 0x7e;
             CHECK(omni_ffn(id, rows, u, g, d, input, y, vtcm) == 3);
-            CHECK(omni_test_idle());
-            omni_test_check_vtcm();
+            check_unpublished(y, extent);
             *scale = saved;
-            for (unsigned k = 0; k < WIDTH; ++k)
-                CHECK(y[k] == 0xffff);
+
+            // The first down reader must reject -8 * 8188 = -65504 even
+            // though hidden lane 64 is zero and would mask it in the dot.
+            put(d, HIDDEN, 0, 64, -8, 8188);
+            CHECK(omni_ffn(id, rows, u, g, d, input, y, vtcm) == 3);
+            check_unpublished(y, extent);
+            put(d, HIDDEN, 0, 64, 0, 0);
 
             // Fail after earlier down panels have already been stored.
             // The clean run below must be able to reuse every slot.
@@ -381,6 +397,7 @@ static void check_text(uint8_t *vtcm, unsigned rows) {
             CHECK(omni_ffn(id, rows, u, g, d, input, y, vtcm) == 4);
             CHECK(omni_test_idle());
             omni_test_check_vtcm();
+            input[WIDTH - 1] = saved_input;
             memset(y, 0xff, WIDTH * sizeof(*y));
         }
     }

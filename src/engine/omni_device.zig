@@ -448,6 +448,77 @@ fn textEpoch(t: *Transport, head_gate: Fixture) !void {
     try t.stop();
 }
 
+fn tiedHeadEpoch(t: *Transport) !void {
+    const k = 2048;
+    const m = 128000;
+    const head = TextWeight{ .p = model.find(m, k).?, .slot = 1, .offset = 0 };
+    var tokens: [2][k]f32 = undefined;
+    const expected = try allocator.alloc([m]f32, tokens.len);
+    defer allocator.free(expected);
+    {
+        // Build 4000 distinct M32 slabs from the 64 x 64 combinations of
+        // two K halves. Only the small source needs a dense FP32 matrix.
+        const segment = try allocator.alloc(u8, head.p.bytes);
+        defer allocator.free(segment);
+        const source = try Fixture.init(.{ .m = k, .k = k, .n = 1 }, 0, .projection);
+        defer source.deinit();
+        fillInput(&tokens[0], 6323);
+        // Number slabs backwards so only the final logit matches this row
+        // in both halves. Its scaled dot can fail after all preceding stores.
+        for (&tokens[1], source.weights[31 * k ..][0..k]) |*v, w| v.* = 8 * w;
+        var lo: [tokens.len][k]f32 = undefined;
+        var hi: [tokens.len][k]f32 = undefined;
+        for (&tokens, 0..) |*x, r| {
+            for (0..k) |i| {
+                const row = source.weights[i * k ..][0..k];
+                lo[r][i] = dot(x[0 .. k / 2], row[0 .. k / 2]);
+                hi[r][i] = dot(x[k / 2 ..], row[k / 2 ..]);
+            }
+        }
+        const count = source.p.mt;
+        const stride = source.p.bytes / count;
+        const half = stride / 2;
+        for (0..head.p.mt) |slab| {
+            const index = head.p.mt - 1 - slab;
+            const a = index % count;
+            const b = (a + index / count) % count;
+            const dst = segment[slab * stride ..][0..stride];
+            @memcpy(dst[0..half], source.segment[a * stride ..][0..half]);
+            @memcpy(dst[half..], source.segment[b * stride + half ..][0..half]);
+            for (expected, 0..) |*ref, r| {
+                for (ref[slab * 32 ..][0..32], 0..) |*y, lane| y.* = lo[r][a * 32 + lane] + hi[r][b * 32 + lane];
+            }
+        }
+        try t.start(&.{segment});
+    }
+
+    const output = t.worker.?.buffers[0].bytes[wire.output_offset..][0 .. m * @sizeOf(f16)];
+    @memset(output, 0xff);
+    print("tied head m={d} k={d} n=1 ", .{ m, k });
+    const first = try head.gemm(t, &tokens[0]);
+    try compare(&expected[0], first, m, 0.02, 0.006);
+    const saved = std.mem.asBytes(&expected[0])[0..output.len];
+    @memcpy(saved, std.mem.sliceAsBytes(first));
+
+    const gain = 66000 / expected[1][m - 1];
+    for (expected[1][0 .. m - 1]) |y| {
+        if (@abs(gain * y) >= 64000) return error.AmbiguousHeadSaturation;
+    }
+    var bad: [k]f32 = undefined;
+    for (&bad, &tokens[1]) |*v, x| v.* = gain * x;
+    try head.reject(t, &bad);
+    @memset(output, 0xff);
+    print("tied head n=1 after final logit saturation ", .{});
+    try compare(&expected[1], try head.gemm(t, &tokens[1]), m, 0.02, 0.006);
+
+    tokens[1][k - 1] = std.math.nan(f32);
+    try head.reject(t, &tokens[1]);
+    @memset(output, 0xff);
+    const repeat = try head.gemm(t, &tokens[0]);
+    if (!std.mem.eql(u8, saved, std.mem.sliceAsBytes(repeat))) return error.NonDeterministicProjection;
+    try t.stop();
+}
+
 const TextCase = struct {
     integer: u32,
     native: u32,
@@ -985,6 +1056,8 @@ const Check = struct {
             try t.stop();
             self.phase = "checking text QKVG, SwiGLU and projection batch transitions";
             try textEpoch(t, fixtures[0]);
+            self.phase = "checking single-token tied vocabulary projection";
+            try tiedHeadEpoch(t);
         }
         self.phase = "closing first session";
         try t.close();

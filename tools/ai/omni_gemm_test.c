@@ -291,6 +291,33 @@ static void prepare(struct sample *a) {
         memset(a->weights + i, 0, 128);
         memset(a->weights + i + 128, 0x88, 1024);
     }
+    if (M == 128000) {
+        // Stream the real tied head, including its short final panel, without
+        // a dense 128000 x 2048 reference. The last K pair gives an 8-step
+        // ramp; the first adds an odd offset. Together with the power-of-two
+        // scale this distinguishes all 500 banks of 256 logits. The unscaled
+        // sum is odd and at most 1223 in magnitude, exact even on recovery.
+        memset(a->x, 0, K * sizeof(*a->x));
+        a->x[0] = omni_half(16);
+        a->x[1] = omni_half(1);
+        a->x[K - 2] = omni_half(128);
+        a->x[K - 1] = omni_half(8);
+        for (unsigned m = 0; m < M; ++m) {
+            unsigned bank = m / 256;
+            unsigned tag = 2 * (bank / 16) + 1;
+            float scale = (float)(1u << (bank % 16)) / 1024.0f;
+            uint8_t *first = a->weights + (m / 32) * (K / 64) * PAIR_BYTES;
+            uint8_t *last = first + (K / 64 - 1) * PAIR_BYTES;
+            encode(first, m % 32, 0, scale, tag / 16);
+            encode(first, m % 32, 1, scale, tag % 16);
+            encode(last, m % 32, 62, scale, m / 16 % 16);
+            encode(last, m % 32, 63, scale, m % 16);
+            int offset = (int)tag - 8 * (16 + 1);
+            int ramp = (int)(m % 256) - 8 * (16 + 1);
+            a->expected[m] = scale * (float)(offset + 8 * ramp);
+        }
+        return;
+    }
 
     float *x = malloc((a->n + 1) * K * sizeof(float));
     CHECK(x != NULL);
@@ -411,20 +438,34 @@ static void pair_edges(struct sample *a) {
     run(a, id, 32, 0);
 }
 
-// Decode has one real activation row, not a 32-row panel. Reject a bad
-// last input and a clipped last output, then reproduce every dense dot.
+// Decode has one real activation row. Reuse its arena after late failures
+// and check the whole projection against a different token on recovery.
 static void decode_edges(struct sample *a) {
     const unsigned id = a->s->id;
     half_t *last = a->x + a->s->k - 1;
     const half_t saved = *last;
+    CHECK(omni_gemm(id, 1, a->weights, a->y, a->y, vtcm) == 1);
+    CHECK(omni_gemm(id, 1, a->weights, a->x, (half_t *)a->weights, vtcm) == 1);
+    CHECK(omni_test_idle());
     *last = 0x7e00;
     run(a, id, 1, 3);
+    *last = saved;
 
-    // Isolate the final high nibble even though its scale is shared.
+    // The failed completion installs valid bytes. Neither it nor a bad
+    // scale on all-zero codes may publish the last output.
     uint8_t *pair = a->weights + a->s->bytes - PAIR_BYTES;
+    omni_test_fail_dma(pair + PAIR_BYTES - 1);
+    run(a, id, 1, 4);
+    CHECK(a->y[a->s->m - 1] == 0xffff);
+
     uint8_t original[PAIR_BYTES];
     memcpy(original, pair, sizeof(original));
     memset(pair, 0x88, PAIR_BYTES);
+    encode(pair, 16, 62, -65504, 8);
+    run(a, id, 1, 3);
+    CHECK(a->y[a->s->m - 1] == 0xffff);
+
+    // Isolate clipping at the final high nibble even though its scale is shared.
     encode(pair, 16, 62, 32752, 8);
     encode(pair, 31, 63, 32752, 9);
     *last = omni_half(4);
@@ -616,6 +657,13 @@ static void qkvg(void) {
     for (unsigned i = 0; i < 4; ++i)
         w[i] = sparse(cols[i], k, bytes[i], i);
 
+    // Unlike QKVG, a standalone projection accepts half-aligned DDR views.
+    x[k - 1] = omni_half(1);
+    CHECK(omni_gemm(OMNI_TEXT_Q_ID, 1, w[0], x + 1, y + 1, vtcm) == 0);
+    CHECK(omni_test_idle() && y[0] == 0xffff);
+    check_output(y + 1, cols, 1, 1, y + n * width);
+    x[k - 1] = 0;
+
     CHECK(omni_qkvg(0, w[0], w[1], w[2], w[3], x, y, vtcm) == 1);
     CHECK(omni_qkvg(513, w[0], w[1], w[2], w[3], x, y, vtcm) == 1);
     CHECK(omni_qkvg(n, w[0], w[1], w[2], w[3], y, y, vtcm) == 1);
@@ -704,15 +752,17 @@ int main(void) {
     exercise(8, 512, 129, 0, 0);   // larger N band with a one-row tail
     exercise(2017, 1024, 1, 0, 0); // single-token head, one live column in final tile
     exercise(2048, 7680, 1, 0, 0); // text down projection, alternating wide/narrow panels
+    exercise(6144, 2048, 1, 0, 0); // short final convolution panel on the smaller grant
     qkvg();
     CHECK(omni_runtime_stop() == 0);
     omni_test_release();
 
     vtcm = omni_test_grant(8, 0);
     CHECK(omni_runtime_start() == 0);
-    // Ordinary DDR decode: text output projection and three-way expansion.
-    exercise(2048, 2048, 1, 0, 0);
+    // Fail the first transfer, unpack and store as well as the final panel.
+    exercise(2048, 2048, 1, 1, 3);
     exercise(6144, 2048, 1, 0, 0);
+    exercise(128000, 2048, 1, 0, 0);
     qkvg();
     CHECK(omni_runtime_stop() == 0);
     omni_test_release();
