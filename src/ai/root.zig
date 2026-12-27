@@ -1,8 +1,8 @@
 //! Native local inference foundation for `home`.
 //!
-//! The module is intentionally narrow: a loopback-only GenieX-style adapter,
-//! deterministic fake, bounded queue, independent worker restart, explain-only
-//! rule-decision records and inert typed proposals/rule drafts. It imports
+//! Inference uses a loopback-only GenieX-style adapter, deterministic fake
+//! or direct worker port, with bounded admission and independent restart.
+//! Rule-decision explanations, typed proposals and rule drafts are inert. It imports
 //! only `home` and `std`; all storage, device resolution and rule validation
 //! are injected ports so automation remains usable with every model unloaded.
 
@@ -41,6 +41,7 @@ pub const HttpTransport = http.HttpTransport;
 
 pub const CompletionRequest = adapter.CompletionRequest;
 pub const Completion = adapter.Completion;
+pub const Native = adapter.Native;
 pub const InitOptions = adapter.InitOptions;
 pub const Inference = adapter.Inference;
 

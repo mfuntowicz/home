@@ -64,13 +64,16 @@ pub const Error = error{
 
 /// The requested/actual execution backend. `cpu_fallback` is always recorded
 /// and never satisfies native NPU acceptance. `deterministic_fake` is a test
-/// and offline-simulation backend.
+/// and offline-simulation backend. The home backends run in the inference
+/// worker itself; choosing the CPU explicitly is not a fallback.
 pub const Backend = enum {
     geniex_npu,
     llama_cpp_hexagon,
     cpu_fallback,
     deterministic_fake,
     unavailable,
+    home_cpu,
+    home_hexagon,
 };
 
 pub const FallbackReason = enum {
@@ -112,7 +115,7 @@ pub const WorkerState = enum {
 };
 
 pub const AdapterConfig = struct {
-    /// Loopback-only HTTP base URL, for example `http://127.0.0.1:8080`.
+    /// Loopback-only HTTP base URL, or empty for a direct home worker.
     /// It is never serialized through `publicJson` or a Space-visible view.
     endpoint: []const u8,
     model_id: []const u8,
@@ -130,12 +133,15 @@ pub const AdapterConfig = struct {
     max_output_tokens: u16 = 512,
 
     pub fn validate(self: AdapterConfig) Error!void {
-        _ = try Endpoint.parseLoopback(self.endpoint);
-        try validateModelId(self.model_id);
         switch (self.requested_backend) {
-            .geniex_npu, .llama_cpp_hexagon => {},
+            .home_cpu, .home_hexagon => {
+                if (self.endpoint.len != 0) return error.InvalidEndpoint;
+                if (self.max_queue != 1) return error.InvalidQueueCapacity;
+            },
+            .geniex_npu, .llama_cpp_hexagon => _ = try Endpoint.parseLoopback(self.endpoint),
             else => return error.InvalidConfig,
         }
+        try validateModelId(self.model_id);
         try validateTimeout(self.request_timeout_ms);
         try validateTimeout(self.connect_timeout_ms);
         try validateTimeout(self.health_timeout_ms);
@@ -266,7 +272,7 @@ pub const Measurement = struct {
     queue: QueueStats = .{},
 
     pub fn hardwareGate(self: Measurement) HardwareGate {
-        if (self.backend == .cpu_fallback or self.accelerator == .cpu) return .cpu_execution;
+        if (self.backend == .cpu_fallback or self.backend == .home_cpu or self.accelerator == .cpu) return .cpu_execution;
         if (self.evidence != .hardware) return .simulated_only;
         if (self.backend == .unavailable or self.accelerator == .unknown) return .unavailable;
         if (self.accelerator == .npu and

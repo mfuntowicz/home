@@ -235,13 +235,258 @@ test "configuration rejects non-loopback endpoints, bad models and unbounded set
     try testing.expectError(error.InvalidTimeout, zero_timeout.validate());
 }
 
+const NativeWorker = struct {
+    clock: ai.FakeClock = .{},
+    available: bool = true,
+    probes: usize = 0,
+    calls: usize = 0,
+    tokens: u16 = 0,
+    reply: []const u8 = "first reply",
+    ttft_us: u64 = 123,
+    elapsed_ms: u32 = 7,
+    cancel_on_return: bool = false,
+    failure: ?ai.Error = null,
+    reenter: ?*ai.Inference = null,
+    nested_error: ?ai.Error = null,
+
+    const request = ai.CompletionRequest{
+        .system_prompt = "SECRET_ROOM\nsystem",
+        .user_prompt = "user \"question\" <raw>",
+        .max_output_tokens = 20,
+    };
+
+    fn config(backend: ai.Backend) ai.AdapterConfig {
+        return .{
+            .model_id = "lfm3",
+            .endpoint = "",
+            .requested_backend = backend,
+            .max_queue = 1,
+            .max_output_tokens = 9,
+            .max_response_bytes = 256,
+            .request_timeout_ms = 25,
+        };
+    }
+
+    fn port(self: *NativeWorker, backend: ai.Backend) ai.adapter.Native {
+        return .{ .ctx = self, .backend = backend, .ready = ready, .generate = generate };
+    }
+
+    fn initService(self: *NativeWorker, allocator: std.mem.Allocator, backend: ai.Backend) !ai.Inference {
+        return ai.Inference.init(allocator, config(backend), .{
+            .native = self.port(backend),
+            .clock = self.clock.port(),
+            .evidence = .hardware,
+        });
+    }
+
+    fn ready(ctx: *anyopaque) bool {
+        const self: *NativeWorker = @ptrCast(@alignCast(ctx));
+        self.probes += 1;
+        return self.available;
+    }
+
+    fn generate(
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        input: ai.CompletionRequest,
+        max_tokens: u16,
+        max_bytes: usize,
+        timeout_ms: u32,
+    ) ai.Error!ai.adapter.Native.Generated {
+        const self: *NativeWorker = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        self.tokens = max_tokens;
+        if (!std.mem.eql(u8, input.system_prompt, request.system_prompt) or
+            !std.mem.eql(u8, input.user_prompt, request.user_prompt) or
+            max_bytes != 256 or timeout_ms != 25) return error.InvalidRequest;
+        if (self.reenter) |service| {
+            self.reenter = null;
+            if (service.complete(allocator, input)) |result| {
+                var nested = result;
+                nested.deinit(allocator);
+            } else |err| {
+                self.nested_error = err;
+            }
+        }
+        if (self.failure) |err| return err;
+        self.clock.advanceMs(self.elapsed_ms);
+        if (self.cancel_on_return) input.cancellation.?.cancel();
+        return .{ .content = try allocator.dupe(u8, self.reply), .ttft_us = self.ttft_us };
+    }
+};
+
+test "native inference requires a matching exclusive worker and one slot" {
+    const alloc = testing.allocator;
+    var worker = NativeWorker{};
+    const cpu = worker.port(.home_cpu);
+    var config = NativeWorker.config(.home_cpu);
+    var fake = ai.FakeAdapter{};
+    defer fake.deinit(alloc);
+    try testing.expectError(error.InvalidConfig, ai.Inference.init(alloc, config, .{}));
+    try testing.expectError(error.InvalidConfig, ai.Inference.init(alloc, config, .{ .native = worker.port(.home_hexagon) }));
+    try testing.expectError(error.InvalidConfig, ai.Inference.init(alloc, config, .{ .native = cpu, .io = testing.io }));
+    try testing.expectError(error.InvalidConfig, ai.Inference.init(alloc, config, .{ .native = cpu, .transport = fake.transport() }));
+    try testing.expectError(error.InvalidConfig, ai.Inference.init(alloc, baseConfig(1, 25), .{ .native = cpu, .transport = fake.transport() }));
+    config.max_queue = 2;
+    try testing.expectError(error.InvalidQueueCapacity, config.validate());
+    config.max_queue = 1;
+    config.endpoint = test_endpoint;
+    try testing.expectError(error.InvalidEndpoint, config.validate());
+    config.endpoint = "";
+    config.requested_backend = .geniex_npu;
+    try testing.expectError(error.InvalidEndpoint, config.validate());
+}
+
+test "native health probes back off without generating or admitting work" {
+    var worker = NativeWorker{ .available = false };
+    var service = try worker.initService(testing.allocator, .home_cpu);
+    defer service.deinit();
+    try testing.expectError(error.AdapterUnavailable, service.start());
+    const status = service.workerStatus();
+    try testing.expectEqual(ai.WorkerState.backoff, status.state);
+    try testing.expectEqual(ai.Backend.unavailable, status.backend);
+    try testing.expect(status.next_restart_at_ns > worker.clock.now_ns);
+    try testing.expectError(error.AdapterUnavailable, service.complete(testing.allocator, NativeWorker.request));
+    try testing.expectEqual(@as(usize, 1), worker.probes);
+    worker.clock.now_ns = status.next_restart_at_ns;
+    worker.available = true;
+    try testing.expectEqual(ai.WorkerState.healthy, (try service.healthCheck()).state);
+    try testing.expectEqual(@as(usize, 2), worker.probes);
+    try testing.expectEqual(@as(usize, 0), worker.calls);
+    try testing.expectEqual(@as(u64, 0), service.queueStats().admitted);
+    try testing.expectEqual(@as(u64, 0), worker.clock.sleep_calls);
+}
+
+test "native completion owns raw content, caps tokens and reports worker TTFT without hardware evidence" {
+    const alloc = testing.allocator;
+    inline for (.{ ai.Backend.home_cpu, ai.Backend.home_hexagon }) |backend| {
+        var worker = NativeWorker{};
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var service = try worker.initService(arena.allocator(), backend);
+        defer service.deinit();
+        try service.start();
+        var first = try service.complete(alloc, NativeWorker.request);
+        defer first.deinit(alloc);
+        try testing.expectEqual(@as(u16, 9), worker.tokens);
+        try testing.expectEqual(backend, first.backend);
+        try testing.expectEqual(ai.FallbackReason.none, first.fallback);
+        try testing.expectEqual(@as(?u64, 123), first.ttft_us);
+        try testing.expectEqual(first.ttft_us, first.measurement.ttft_us);
+        try testing.expectEqual(backend, first.measurement.backend);
+        try testing.expectEqual(ai.MeasurementEvidence.simulated, first.measurement.evidence);
+        try testing.expect(first.measurement.accelerator != .npu);
+        try testing.expect(!first.measurement.meetsNativeNpuAcceptance());
+        const public = try service.publicJson(alloc);
+        defer alloc.free(public);
+        try expectNoForbidden(alloc, public);
+        const backend_field = if (backend == .home_cpu) "\"backend\":\"home_cpu\"" else "\"backend\":\"home_hexagon\"";
+        try testing.expect(indexOf(public, backend_field) != null);
+        try testing.expect(indexOf(public, "\"native_npu_accepted\":false") != null);
+
+        var short = NativeWorker.request;
+        short.max_output_tokens = 1;
+        worker.reply = "é";
+        var second = try service.complete(alloc, short);
+        defer second.deinit(alloc);
+        try testing.expectEqual(@as(u16, 1), worker.tokens);
+        try testing.expectEqualStrings("é", second.content);
+        try testing.expectEqualStrings("first reply", first.content);
+    }
+}
+
+test "native completion frees rejected output and releases admission without publishing it" {
+    const alloc = testing.allocator;
+    var worker = NativeWorker{};
+    var service = try worker.initService(alloc, .home_cpu);
+    defer service.deinit();
+    try service.start();
+    worker.reply = "";
+    try testing.expectError(error.InvalidResponse, service.complete(alloc, NativeWorker.request));
+    worker.reply = "truncated\xc3";
+    try testing.expectError(error.InvalidResponse, service.complete(alloc, NativeWorker.request));
+    const bytes: [257]u8 = @splat('x');
+    worker.reply = &bytes;
+    try testing.expectError(error.OversizedResponse, service.complete(alloc, NativeWorker.request));
+    try testing.expectEqual(@as(?u64, null), service.measurement().ttft_us);
+    try testing.expectEqual(@as(u64, 0), service.queueStats().completed);
+    worker.reply = bytes[0..256];
+    var exact = try service.complete(alloc, NativeWorker.request);
+    defer exact.deinit(alloc);
+    try testing.expectEqualStrings(worker.reply, exact.content);
+}
+
+test "native cancellation and deadline discard successful worker returns" {
+    const alloc = testing.allocator;
+    var worker = NativeWorker{};
+    var service = try worker.initService(alloc, .home_hexagon);
+    defer service.deinit();
+    try service.start();
+    var cancellation = home.Cancellation{};
+    var request = NativeWorker.request;
+    request.cancellation = &cancellation;
+    cancellation.cancel();
+    try testing.expectError(error.Cancelled, service.complete(alloc, request));
+    try testing.expectEqual(@as(usize, 0), worker.calls);
+    try testing.expectEqual(@as(u64, 0), service.queueStats().admitted);
+    cancellation.reset();
+    worker.cancel_on_return = true;
+    try testing.expectError(error.Cancelled, service.complete(alloc, request));
+    try testing.expectEqual(@as(u64, 1), service.queueStats().cancelled);
+    try testing.expectEqual(@as(?u64, null), service.measurement().ttft_us);
+    try testing.expectEqual(ai.WorkerState.healthy, service.workerStatus().state);
+
+    worker.cancel_on_return = false;
+    var success = try service.complete(alloc, NativeWorker.request);
+    defer success.deinit(alloc);
+    worker.ttft_us = 456;
+    worker.elapsed_ms = 25;
+    try testing.expectError(error.Timeout, service.complete(alloc, NativeWorker.request));
+    try testing.expectEqual(ai.WorkerState.stalled, service.workerStatus().state);
+    try testing.expectEqual(success.ttft_us, service.measurement().ttft_us);
+    try testing.expectError(error.Stalled, service.complete(alloc, NativeWorker.request));
+    try testing.expectEqual(@as(usize, 3), worker.calls);
+    const stats = service.queueStats();
+    try testing.expectEqual(@as(u64, 1), stats.timeouts);
+    try testing.expectEqual(@as(u64, 1), stats.completed);
+    try testing.expectEqual(@as(u32, 0), stats.active);
+    try testing.expectError(error.BackoffActive, service.restartStalledWorker());
+    worker.clock.now_ns = service.workerStatus().next_restart_at_ns;
+    try service.restartStalledWorker();
+    try testing.expectEqual(ai.Backend.home_hexagon, service.workerStatus().backend);
+}
+
+test "native busy and reentry leave the worker healthy and the outer completion intact" {
+    const alloc = testing.allocator;
+    var worker = NativeWorker{ .failure = error.Busy };
+    var service = try worker.initService(alloc, .home_cpu);
+    defer service.deinit();
+    try service.start();
+    try testing.expectError(error.Busy, service.complete(alloc, NativeWorker.request));
+    try testing.expectEqual(ai.WorkerState.healthy, service.workerStatus().state);
+    try testing.expectEqual(@as(u32, 0), service.queueStats().active);
+    const prior_busy = service.queueStats().busy_rejected;
+    worker.failure = null;
+    worker.reenter = &service;
+    var outer = try service.complete(alloc, NativeWorker.request);
+    defer outer.deinit(alloc);
+    try testing.expectEqual(@as(?ai.Error, error.Busy), worker.nested_error);
+    try testing.expectEqual(@as(usize, 2), worker.calls);
+    try testing.expectEqualStrings("first reply", outer.content);
+    try testing.expectEqual(ai.Backend.home_cpu, outer.backend);
+    const stats = service.queueStats();
+    try testing.expectEqual(prior_busy + 1, stats.busy_rejected);
+    try testing.expectEqual(@as(u32, 1), stats.peak);
+    try testing.expectEqual(@as(u32, 0), stats.active);
+    try testing.expectEqual(@as(u64, 1), stats.completed);
+}
 
 test "valid explanation records claims and redacts untrusted prompt data" {
     const alloc = testing.allocator;
     var fake = ai.FakeAdapter{
         .capture_requests = true,
         .content =
-            \\{"summary":"Motion and low light satisfied the recorded conditions.","claims":[{"claim":"trigger","event_id":42,"cause_id":7},{"claim":"condition","event_id":42,"cause_id":8}]}
+        \\{"summary":"Motion and low light satisfied the recorded conditions.","claims":[{"claim":"trigger","event_id":42,"cause_id":7},{"claim":"condition","event_id":42,"cause_id":8}]}
         ,
     };
     defer fake.deinit(alloc);
@@ -346,7 +591,7 @@ test "valid typed proposal is inert and requires local review" {
     var fake = ai.FakeAdapter{
         .capture_requests = true,
         .content =
-            \\{"proposals":[{"device_id":"lamp-1","capability_id":"power","action":"set","value":true}]}
+        \\{"proposals":[{"device_id":"lamp-1","capability_id":"power","action":"set","value":true}]}
         ,
     };
     defer fake.deinit(alloc);
@@ -571,7 +816,6 @@ test "timeout marks worker stalled and restart uses independent bounded backoff"
     try testing.expectEqual(ai.WorkerState.healthy, service.workerStatus().state);
 }
 
-
 test "queue saturation rejects concurrent work with busy and never grows" {
     const alloc = testing.allocator;
     const Reentrant = struct {
@@ -749,5 +993,3 @@ test "loopback HTTP request validation rejects paths timeouts and oversized bodi
     var valid = ai.HttpRequest{ .path = "/health", .timeout_ms = 1_000 };
     try valid.validate();
 }
-
-

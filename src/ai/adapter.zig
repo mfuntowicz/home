@@ -36,6 +36,21 @@ pub const Completion = struct {
     }
 };
 
+/// Borrowed by the inference worker. Readiness must not run a generation.
+/// Generation borrows the request until return and honors the supplied token,
+/// byte and timeout limits. On success it transfers allocator-owned content.
+pub const Native = struct {
+    ctx: *anyopaque,
+    backend: types.Backend,
+    ready: *const fn (*anyopaque) bool,
+    generate: *const fn (*anyopaque, std.mem.Allocator, CompletionRequest, u16, usize, u32) Error!Generated,
+
+    pub const Generated = struct {
+        content: []u8,
+        ttft_us: u64,
+    };
+};
+
 const StateMutex = struct {
     held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -51,6 +66,8 @@ const StateMutex = struct {
 };
 
 pub const InitOptions = struct {
+    /// Direct worker port, mutually exclusive with both HTTP options.
+    native: ?Native = null,
     /// Injected transport. Injected transports are always classified as
     /// simulated for measurement evidence.
     transport: ?http.HttpTransport = null,
@@ -69,13 +86,10 @@ pub const InitOptions = struct {
 pub const Inference = struct {
     allocator: std.mem.Allocator,
     config: types.AdapterConfig,
-    endpoint: types.Endpoint,
+    worker: Worker,
     model_id: []u8,
-    transport: ?http.HttpTransport,
-    io: ?std.Io,
     clock: clock_mod.ClockPort,
     trace: ?*home.Trace,
-    evidence_requested: types.MeasurementEvidence,
     rss_probe: ?*const fn (*anyopaque) ?u64,
     rss_probe_ctx: ?*anyopaque,
 
@@ -100,22 +114,42 @@ pub const Inference = struct {
     failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     restarts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
+    const Worker = union(enum) {
+        native: Native,
+        injected: http.HttpTransport,
+        loopback: struct {
+            io: std.Io,
+            endpoint: types.Endpoint,
+            evidence: types.MeasurementEvidence,
+        },
+    };
+
     pub fn init(allocator: std.mem.Allocator, config: types.AdapterConfig, options: InitOptions) Error!Inference {
         try config.validate();
-        const endpoint = try types.Endpoint.parseLoopback(config.endpoint);
-        const model_id = try allocator.dupe(u8, config.model_id);
-        errdefer allocator.free(model_id);
-        if (options.transport == null and options.io == null) return error.InvalidConfig;
+        const worker: Worker = switch (config.requested_backend) {
+            .home_cpu, .home_hexagon => blk: {
+                const native = options.native orelse return error.InvalidConfig;
+                if (native.backend != config.requested_backend or options.transport != null or options.io != null)
+                    return error.InvalidConfig;
+                break :blk .{ .native = native };
+            },
+            else => blk: {
+                if (options.native != null) return error.InvalidConfig;
+                if (options.transport) |transport| break :blk .{ .injected = transport };
+                break :blk .{ .loopback = .{
+                    .io = options.io orelse return error.InvalidConfig,
+                    .endpoint = try types.Endpoint.parseLoopback(config.endpoint),
+                    .evidence = options.evidence,
+                } };
+            },
+        };
         return .{
             .allocator = allocator,
             .config = config,
-            .endpoint = endpoint,
-            .model_id = model_id,
-            .transport = options.transport,
-            .io = options.io,
+            .worker = worker,
+            .model_id = try allocator.dupe(u8, config.model_id),
             .clock = options.clock,
             .trace = options.trace,
-            .evidence_requested = options.evidence,
             .rss_probe = options.rss_probe,
             .rss_probe_ctx = options.rss_probe_ctx,
         };
@@ -199,10 +233,10 @@ pub const Inference = struct {
         const ttft = self.last_ttft_us;
         const rss = self.last_rss_bytes;
         self.mutex.unlock();
-        const evidence: types.MeasurementEvidence = if (self.transport != null)
-            .simulated
-        else
-            self.evidence_requested;
+        const evidence: types.MeasurementEvidence = switch (self.worker) {
+            .native, .injected => .simulated,
+            .loopback => |loopback| loopback.evidence,
+        };
         const accelerator: types.AcceleratorPlacement = if (evidence != .hardware)
             .unknown
         else switch (backend) {
@@ -347,7 +381,6 @@ pub const Inference = struct {
         return result;
     }
 
-
     fn completeInner(
         self: *Inference,
         allocator: std.mem.Allocator,
@@ -376,10 +409,64 @@ pub const Inference = struct {
         }
 
         try self.acquireSlot();
-        var slot_released = false;
-        defer if (!slot_released) self.releaseSlot();
+        errdefer self.releaseSlot();
 
         const start_ns = self.clock.nowNs();
+        const generated = if (self.worker == .native)
+            self.generateNative(allocator, request, max_tokens, start_ns) catch |err| {
+                self.noteCompletionFailure(err);
+                return err;
+            }
+        else
+            try self.generateHttp(allocator, request, max_tokens, start_ns);
+
+        const rss = self.measureRss();
+        self.mutex.lock();
+        self.last_ttft_us = generated.ttft_us;
+        self.last_rss_bytes = rss;
+        self.mutex.unlock();
+        _ = self.completed.fetchAdd(1, .acq_rel);
+        self.releaseSlot();
+        const sample = self.measurement();
+        return .{
+            .content = generated.content,
+            .backend = sample.backend,
+            .fallback = sample.fallback,
+            .ttft_us = generated.ttft_us,
+            .measurement = sample,
+        };
+    }
+
+    fn generateNative(
+        self: *Inference,
+        allocator: std.mem.Allocator,
+        request: CompletionRequest,
+        max_tokens: u16,
+        start_ns: u64,
+    ) Error!Native.Generated {
+        const native = self.worker.native;
+        const generated = try native.generate(
+            native.ctx,
+            allocator,
+            request,
+            max_tokens,
+            self.config.max_response_bytes,
+            self.config.request_timeout_ms,
+        );
+        errdefer allocator.free(generated.content);
+        _ = try self.checkCompletion(request, start_ns);
+        if (generated.content.len > self.config.max_response_bytes) return error.OversizedResponse;
+        if (generated.content.len == 0 or !std.unicode.utf8ValidateSlice(generated.content)) return error.InvalidResponse;
+        return generated;
+    }
+
+    fn generateHttp(
+        self: *Inference,
+        allocator: std.mem.Allocator,
+        request: CompletionRequest,
+        max_tokens: u16,
+        start_ns: u64,
+    ) Error!Native.Generated {
         const body = try serializeCompletionRequest(self.allocator, self.model_id, request, max_tokens);
         defer self.allocator.free(body);
         const transport_request = http.HttpRequest{
@@ -394,9 +481,7 @@ pub const Inference = struct {
 
         var response = self.send(transport_request) catch |err| {
             _ = self.failures.fetchAdd(1, .acq_rel);
-            slot_released = true;
-            self.releaseSlot();
-            self.noteFailure(err, start_ns);
+            self.noteFailure(err);
             return mapHttpError(err);
         };
         defer response.deinit(self.allocator);
@@ -410,36 +495,43 @@ pub const Inference = struct {
             return error.OversizedResponse;
         }
 
-        const elapsed_ns = self.clock.nowNs() - start_ns;
-        if (elapsed_ns >= @as(u64, self.config.request_timeout_ms) * std.time.ns_per_ms) {
-            _ = self.timeouts.fetchAdd(1, .acq_rel);
-            self.markStalled();
-            return error.Timeout;
-        }
-        if (request.cancellation) |cancellation| {
-            if (cancellation.isCancelled()) {
-                _ = self.cancelled.fetchAdd(1, .acq_rel);
-                return error.Cancelled;
-            }
-        }
-
-        const content = try parseChatContent(allocator, response.body, self.config.max_response_bytes);
-        errdefer allocator.free(content);
-        const rss = self.measureRss();
-        self.mutex.lock();
-        self.last_ttft_us = elapsed_ns / std.time.ns_per_us;
-        self.last_rss_bytes = rss;
-        self.mutex.unlock();
-        _ = self.completed.fetchAdd(1, .acq_rel);
-        slot_released = true;
-        self.releaseSlot();
-        return .{
-            .content = content,
-            .backend = self.currentBackend(),
-            .fallback = self.currentFallback(),
-            .ttft_us = elapsed_ns / std.time.ns_per_us,
-            .measurement = self.measurement(),
+        const elapsed_ns = self.checkCompletion(request, start_ns) catch |err| {
+            self.noteCompletionFailure(err);
+            return err;
         };
+        return .{
+            .content = try parseChatContent(allocator, response.body, self.config.max_response_bytes),
+            .ttft_us = elapsed_ns / std.time.ns_per_us,
+        };
+    }
+
+    fn checkCompletion(self: *Inference, request: CompletionRequest, start_ns: u64) Error!u64 {
+        const elapsed_ns = self.clock.nowNs() - start_ns;
+        if (elapsed_ns >= @as(u64, self.config.request_timeout_ms) * std.time.ns_per_ms) return error.Timeout;
+        if (request.cancellation) |cancellation| {
+            if (cancellation.isCancelled()) return error.Cancelled;
+        }
+        return elapsed_ns;
+    }
+
+    fn noteCompletionFailure(self: *Inference, err: Error) void {
+        switch (err) {
+            error.Timeout => {
+                _ = self.timeouts.fetchAdd(1, .acq_rel);
+                self.markStalled();
+            },
+            error.Cancelled => _ = self.cancelled.fetchAdd(1, .acq_rel),
+            error.Busy => {
+                _ = self.busy_rejected.fetchAdd(1, .acq_rel);
+                if (self.trace) |trace| trace.count(.queue_drops, 1);
+            },
+            error.AdapterUnavailable, error.PortUnavailable, error.TransportFailure => self.noteUnavailable(.healthy),
+            error.Stalled => {
+                _ = self.failures.fetchAdd(1, .acq_rel);
+                self.markStalled();
+            },
+            else => _ = self.failures.fetchAdd(1, .acq_rel),
+        }
     }
 
     fn acquireSlot(self: *Inference) Error!void {
@@ -469,11 +561,11 @@ pub const Inference = struct {
     }
 
     fn send(self: *Inference, transport_request: http.HttpRequest) http.HttpError!http.HttpResponse {
-        if (self.transport) |transport| {
-            return transport.send(self.allocator, transport_request);
-        }
-        const io = self.io.?;
-        return http.sendLoopback(io, self.allocator, self.endpoint, transport_request);
+        return switch (self.worker) {
+            .native => unreachable,
+            .injected => |transport| transport.send(self.allocator, transport_request),
+            .loopback => |loopback| http.sendLoopback(loopback.io, self.allocator, loopback.endpoint, transport_request),
+        };
     }
 
     fn measureRss(self: *Inference) ?u64 {
@@ -490,6 +582,11 @@ pub const Inference = struct {
     };
 
     fn probeHealth(self: *Inference) Error!HealthInfo {
+        if (self.worker == .native) {
+            const native = self.worker.native;
+            if (!native.ready(native.ctx)) return error.AdapterUnavailable;
+            return .{ .backend = native.backend, .fallback = .none };
+        }
         const request = http.HttpRequest{
             .method = .get,
             .path = "/health",
@@ -538,7 +635,6 @@ pub const Inference = struct {
         return .{ .backend = .cpu_fallback, .fallback = .unknown_backend };
     }
 
-
     fn noteUnavailable(self: *Inference, expected: types.WorkerState) void {
         const now = self.clock.nowNs();
         self.mutex.lock();
@@ -546,14 +642,13 @@ pub const Inference = struct {
         if (self.worker_state != expected) return;
         self.worker_state = .backoff;
         self.backend = .unavailable;
-        self.fallback = .transport_unavailable;
+        self.fallback = if (self.worker == .native) .worker_unavailable else .transport_unavailable;
         self.restart_attempts = 0;
         self.next_restart_at_ns = self.backoffDeadline(1, now);
         _ = self.failures.fetchAdd(1, .acq_rel);
     }
 
-    fn noteFailure(self: *Inference, err: http.HttpError, start_ns: u64) void {
-        _ = start_ns;
+    fn noteFailure(self: *Inference, err: http.HttpError) void {
         switch (err) {
             error.Timeout => self.markStalled(),
             error.Unavailable, error.TransportFailure => {
@@ -588,18 +683,6 @@ pub const Inference = struct {
             self.config.restart_max_backoff_ms,
         );
         return std.math.add(u64, now_ns, backoff_ms * std.time.ns_per_ms) catch std.math.maxInt(u64);
-    }
-
-    fn currentBackend(self: *Inference) types.Backend {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.backend;
-    }
-
-    fn currentFallback(self: *Inference) types.FallbackReason {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.fallback;
     }
 };
 
@@ -760,8 +843,13 @@ fn mapOutcome(err: Error) home.trace.Outcome {
         error.Cancelled => .cancelled,
         error.Busy => .busy,
         error.AdapterUnavailable, error.BackoffActive, error.Stalled => .unavailable,
-        error.InvalidRequest, error.OversizedPrompt, error.InvalidJson, error.InvalidResponse,
-        error.InvalidModelOutput, error.UnknownDevice, error.UnknownCapability,
+        error.InvalidRequest,
+        error.OversizedPrompt,
+        error.InvalidJson,
+        error.InvalidResponse,
+        error.InvalidModelOutput,
+        error.UnknownDevice,
+        error.UnknownCapability,
         => .invalid,
         error.OutOfMemory, error.TransportFailure => .failed,
         else => .failed,
@@ -774,17 +862,47 @@ fn mapErrorCode(err: Error) home.trace.ErrorCode {
         error.Cancelled => .cancelled,
         error.Busy => .rate_limited,
         error.AdapterUnavailable, error.BackoffActive, error.Stalled => .unavailable,
-        error.InvalidConfig, error.InvalidEndpoint, error.NonLoopbackEndpoint, error.InvalidScheme,
-        error.InvalidHost, error.InvalidPort, error.InvalidModelId, error.InvalidTimeout,
-        error.InvalidQueueCapacity, error.InvalidLimits, error.InvalidBackoff,
-        error.InvalidRequest, error.OversizedPrompt, error.InvalidJson, error.InvalidResponse,
-        error.OversizedResponse, error.InvalidModelOutput, error.InvalidExplanation,
-        error.InvalidClaim, error.UnknownReference, error.UnknownDevice, error.UnknownCapability,
-        error.UnsupportedCapability, error.UnsupportedAction, error.InvalidValue, error.OutOfRange,
-        error.InvalidScript, error.InvalidUrl, error.UnboundedList, error.MissingField,
-        error.WrongType, error.InvalidProposal, error.InvalidRecord, error.DuplicateField,
-        error.NestingTooDeep, error.TrailingData, error.DecisionNotFound, error.CauseNotFound,
-        error.NotStalled, error.OversizedOutput, error.RuleRejected,
+        error.InvalidConfig,
+        error.InvalidEndpoint,
+        error.NonLoopbackEndpoint,
+        error.InvalidScheme,
+        error.InvalidHost,
+        error.InvalidPort,
+        error.InvalidModelId,
+        error.InvalidTimeout,
+        error.InvalidQueueCapacity,
+        error.InvalidLimits,
+        error.InvalidBackoff,
+        error.InvalidRequest,
+        error.OversizedPrompt,
+        error.InvalidJson,
+        error.InvalidResponse,
+        error.OversizedResponse,
+        error.InvalidModelOutput,
+        error.InvalidExplanation,
+        error.InvalidClaim,
+        error.UnknownReference,
+        error.UnknownDevice,
+        error.UnknownCapability,
+        error.UnsupportedCapability,
+        error.UnsupportedAction,
+        error.InvalidValue,
+        error.OutOfRange,
+        error.InvalidScript,
+        error.InvalidUrl,
+        error.UnboundedList,
+        error.MissingField,
+        error.WrongType,
+        error.InvalidProposal,
+        error.InvalidRecord,
+        error.DuplicateField,
+        error.NestingTooDeep,
+        error.TrailingData,
+        error.DecisionNotFound,
+        error.CauseNotFound,
+        error.NotStalled,
+        error.OversizedOutput,
+        error.RuleRejected,
         => .invalid_request,
         error.OutOfMemory => .out_of_memory,
         error.TransportFailure, error.PortUnavailable => .transport_error,
