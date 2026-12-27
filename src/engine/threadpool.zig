@@ -9,9 +9,11 @@ pub const CancelError = error{ Cancelled, DeadlineExceeded };
 pub const RunError = CancelError || error{ InvalidGrain, Busy, Closed };
 pub const Kernel = *const fn (context: *anyopaque, worker_id: usize, begin: usize, end: usize) void;
 
-/// One token per operation or turn. Only cancel() may race with run().
+/// One token per operation or turn. Only cancellation flags may change during run().
 pub const CancelToken = struct {
     flag: Atomic(bool) = .init(false),
+    /// Borrowed from the request owner until all jobs for this turn have drained.
+    external: ?*const Atomic(bool) = null,
     deadline: ?Deadline = null,
 
     pub const Deadline = struct {
@@ -26,6 +28,9 @@ pub const CancelToken = struct {
 
     pub fn check(self: *const CancelToken) CancelError!void {
         if (self.flag.load(.acquire)) return error.Cancelled;
+        if (self.external) |external| {
+            if (external.load(.acquire)) return error.Cancelled;
+        }
         if (self.deadline) |deadline| {
             if (std.Io.Clock.awake.now(deadline.io).nanoseconds >= deadline.at.nanoseconds)
                 return error.DeadlineExceeded;
@@ -67,6 +72,7 @@ pub const Pool = struct {
 
     const Job = struct {
         stealable: bool,
+        linger_ns: u32,
         total: usize,
         grain: usize,
         batch: usize,
@@ -113,6 +119,7 @@ pub const Pool = struct {
     threads: [max_threads - 1]std.Thread = undefined,
     spawned: u32 = 0,
     original_affinity: ?topology.Mask = null,
+    hot_enabled: bool = false,
     stopping: bool = false,
     job: Job align(std.atomic.cache_line) = undefined,
     lanes: [max_threads]Lane = undefined,
@@ -133,6 +140,11 @@ pub const Pool = struct {
         errdefer self.deinit();
         if (config.placement == .highest_capacity)
             self.original_affinity = topology.pinHighest(io, config.threads);
+        // Check the actual mask inherited by workers, including taskset
+        // without explicit placement. Unknown capacity means no long spins.
+        if (arm and config.threads > 1) {
+            if (topology.currentAffinity()) |mask| self.hot_enabled = mask.count() >= config.threads;
+        }
         const spins: usize = if (self.original_affinity) |mask|
             if (mask.count() >= config.threads) placed_spins else 0
         else
@@ -169,6 +181,23 @@ pub const Pool = struct {
     /// boundaries on every run, although their worker assignments can vary.
     /// Neither success nor cancellation returns while a worker can touch ctx.
     pub fn run(self: *Pool, total: usize, grain: usize, ctx: *anyopaque, kernel: Kernel, cancel: ?*const CancelToken) RunError!void {
+        return self.runImpl(total, grain, ctx, kernel, cancel, 0);
+    }
+
+    /// Short native panel jobs only amortize parallel dispatch if each
+    /// participant can stay runnable through the intervening DSP request.
+    pub fn supportsHotJobs(self: *const Pool) bool {
+        return self.hot_enabled;
+    }
+
+    /// Same barrier and cancellation contract as run. The hint applies
+    /// only to the idle interval following this particular generation.
+    pub fn runHot(self: *Pool, total: usize, grain: usize, ctx: *anyopaque, kernel: Kernel, cancel: ?*const CancelToken, linger_ns: u32) RunError!void {
+        const ns = if (self.hot_enabled) @min(linger_ns, 13 * std.time.ns_per_ms) else 0;
+        return self.runImpl(total, grain, ctx, kernel, cancel, ns);
+    }
+
+    fn runImpl(self: *Pool, total: usize, grain: usize, ctx: *anyopaque, kernel: Kernel, cancel: ?*const CancelToken, linger_ns: u32) RunError!void {
         if (!self.gate.tryLock()) return error.Busy;
         defer self.gate.unlock(self.io);
         if (self.stopping) return error.Closed;
@@ -192,6 +221,7 @@ pub const Pool = struct {
         }
         self.job = .{
             .stealable = tiles > threads,
+            .linger_ns = linger_ns,
             .total = total,
             .grain = grain,
             .batch = batch,
@@ -203,7 +233,7 @@ pub const Pool = struct {
         self.publish();
         self.work(0);
 
-        self.waitForWorkers();
+        self.waitForWorkers(if (linger_ns != 0) placed_spins else spin_count);
         self.job = undefined;
         if (cancel) |token| try token.check();
     }
@@ -218,22 +248,42 @@ pub const Pool = struct {
 
     fn workerMain(self: *Pool, id: usize, spins: usize) void {
         var seen: u32 = 0;
+        var linger_ns: u32 = 0;
         while (true) {
-            seen = self.waitForJob(seen, spins);
+            seen = self.waitForJob(seen, spins, linger_ns);
             if (self.stopping) return;
             self.work(id);
+            // Copy before acknowledging: the owner can invalidate the job
+            // and its borrowed pointers immediately after the last release.
+            linger_ns = self.job.linger_ns;
             // The caller acquires all releases in this RMW chain at zero.
             if (self.pending.fetchSub(1, .release) == (waiting | 1))
                 self.io.futexWake(u32, &self.pending.raw, 1);
         }
     }
 
-    fn waitForJob(self: *Pool, seen: u32, spins: usize) u32 {
-        for (0..spins) |_| {
-            const generation = self.generation.load(.acquire) & ~waiting;
-            if (generation != seen) return generation;
-            std.atomic.spinLoopHint();
+    fn spinForJob(self: *Pool, seen: u32, spins: usize, linger_ns: u32) ?u32 {
+        const start = if (linger_ns != 0) std.Io.Clock.awake.now(self.io) else undefined;
+        var elapsed: i96 = 0;
+        var chunk = spins;
+        while (true) {
+            for (0..chunk) |_| {
+                const generation = self.generation.load(.acquire) & ~waiting;
+                if (generation != seen) return generation;
+                std.atomic.spinLoopHint();
+            }
+            if (linger_ns == 0) return null;
+            // Sample sparsely across the RPC, more often near expiry. A
+            // stopped or regressing clock must not keep workers spinning.
+            const ns = start.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
+            if (ns >= linger_ns or ns <= elapsed) return null;
+            elapsed = ns;
+            chunk = if (linger_ns - ns > 32 * std.time.ns_per_us) spin_count else 128;
         }
+    }
+
+    fn waitForJob(self: *Pool, seen: u32, spins: usize, linger_ns: u32) u32 {
+        if (self.spinForJob(seen, spins, linger_ns)) |generation| return generation;
 
         // One worker marks this generation for all sleepers. If publish
         // already won, neither mark the new generation nor sleep on it.
@@ -246,9 +296,9 @@ pub const Pool = struct {
         return current & ~waiting;
     }
 
-    fn waitForWorkers(self: *Pool) void {
+    fn waitForWorkers(self: *Pool, spins: usize) void {
         // Acquire the decrement chain before reusing the job or its buffers.
-        for (0..spin_count) |_| {
+        for (0..spins) |_| {
             if (self.pending.load(.acquire) == 0) return;
             std.atomic.spinLoopHint();
         }
@@ -307,6 +357,32 @@ test "Linux placement stays within the caller mask, is inherited by workers and 
         for (probe.masks) |mask| try std.testing.expectEqual(selected, mask.?);
     }
     try std.testing.expectEqual(original, topology.currentAffinity().?);
+}
+
+test "hot workers notice the next publication but park on expiry or a stalled clock" {
+    const Clock = struct {
+        pool: *Pool,
+        time: i96 = 0,
+        step: i96 = 100_000,
+
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const time = self.time;
+            if (time == 500_000) self.pool.publish();
+            self.time += self.step;
+            return .fromNanoseconds(time);
+        }
+    };
+    var pool: Pool = undefined;
+    var clock = Clock{ .pool = &pool };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    pool = .{ .io = .{ .userdata = &clock, .vtable = &vtable } };
+    try std.testing.expectEqual(null, pool.spinForJob(0, 1, 200_000));
+    try std.testing.expectEqual(0, pool.generation.load(.acquire));
+    try std.testing.expectEqual(1, pool.spinForJob(0, 1, 1_600_000).?);
+    clock.step = 0;
+    try std.testing.expectEqual(null, pool.spinForJob(1, 1, 1_600_000));
 }
 
 test "fixed tile boundaries and exactly-once writes survive repeated generations" {
@@ -373,6 +449,32 @@ test "cancellation drains the in-flight worker before the caller reuses storage"
     var counter = TestCounter{};
     try pool.run(17, 4, &counter, TestCounter.add, null);
     try std.testing.expectEqual(17, counter.covered.load(.monotonic));
+}
+
+test "external cancellation stops serial and parallel tiles and prevents a new dispatch" {
+    const Request = struct {
+        cancelled: Atomic(bool) = .init(false),
+        calls: Atomic(usize) = .init(0),
+
+        fn tile(raw: *anyopaque, _: usize, _: usize, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            self.cancelled.store(true, .release);
+        }
+    };
+    for ([_]usize{ 1, 2 }) |threads| {
+        var pool: Pool = undefined;
+        try pool.init(std.testing.io, threads);
+        defer pool.deinit();
+        var request: Request = .{};
+        const token: CancelToken = .{ .external = &request.cancelled };
+        try std.testing.expectError(error.Cancelled, pool.run(64, 1, &request, Request.tile, &token));
+        // Each participant can have at most one tile in flight at cancellation.
+        const calls = request.calls.load(.monotonic);
+        try std.testing.expect(calls >= 1 and calls <= threads);
+        try std.testing.expectError(error.Cancelled, pool.run(64, 1, &request, Request.tile, &token));
+        try std.testing.expectEqual(calls, request.calls.load(.monotonic));
+    }
 }
 
 test "monotonic deadline is checked between serial tiles" {
