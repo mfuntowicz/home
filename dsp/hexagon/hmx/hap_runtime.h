@@ -2,14 +2,13 @@
 #define HOME_HAP_RUNTIME_H
 
 /*
- * Minimal ABI declarations for the Hexagon DSP HAP runtime used by the HMX
- * feasibility probe.
+ * Minimal ABI declarations for the Hexagon DSP services used by Omni.
  *
  * The Qualcomm SDK headers are not part of the supplied LLVM toolchain or
  * this repository.  These declarations reproduce only the public API surface
  * and layouts needed to call the DSP image's weak runtime symbols.  They are
- * not vendor headers; keep this file limited to the probe until the SDK
- * headers are available under an acceptable license.
+ * not vendor headers. Replace these declarations with SDK headers if the
+ * corresponding headers become available under an acceptable license.
  */
 
 #include <stddef.h>
@@ -51,7 +50,7 @@ typedef struct {
 } compute_res_hmx_mutex_t;
 
 /* Weak: a missing DSP image entry point must fail closed, not prevent loading. */
-#define HOME_HAP_WEAK __attribute__((weak))
+#define HOME_HAP_WEAK __attribute__((weak, visibility("default")))
 
 /* Optional HAP timer: missing telemetry never substitutes a host timestamp. */
 uint64_t HAP_perf_get_time_us(void) HOME_HAP_WEAK;
