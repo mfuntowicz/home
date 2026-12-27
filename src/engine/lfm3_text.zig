@@ -15,6 +15,38 @@ const disjoint = quant.disjoint;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+test "LFM3 greedy selects the lowest token ID across tied lanes and blocks" {
+    const logits = try testing.allocator.alloc(f32, vocab_size);
+    defer testing.allocator.free(logits);
+    @memset(logits, -std.math.floatMax(f32));
+    try testing.expectEqual(0, try greedyToken(logits));
+    logits[vocab_size - 1] = -1;
+    try testing.expectEqual(vocab_size - 1, try greedyToken(logits));
+    logits[31] = -0.0;
+    logits[32] = 0.0;
+    logits[63] = 0.0;
+    try testing.expectEqual(31, try greedyToken(logits));
+    logits[13] = std.math.floatMax(f32);
+    logits[14] = logits[13];
+    logits[vocab_size - 1] = logits[13];
+    try testing.expectEqual(13, try greedyToken(logits));
+}
+
+test "LFM3 greedy rejects incomplete logits and non-finite values even after a winner" {
+    const logits = try testing.allocator.alloc(f32, vocab_size);
+    defer testing.allocator.free(logits);
+    @memset(logits, 0);
+    try testing.expectError(error.InvalidShape, greedyToken(logits[1..]));
+    logits[0] = std.math.floatMax(f32);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        logits[vocab_size - 1] = bad;
+        try testing.expectError(error.NonFinite, greedyToken(logits));
+    }
+    logits[vocab_size - 1] = 0;
+    logits[0] = std.math.nan(f32);
+    try testing.expectError(error.NonFinite, greedyToken(logits));
+}
+
 // llama.cpp 8642541b, BOS + "Allume la liseuse du salon.", greedy decoding.
 test "LFM3 pinned backbone prefill, greedy ranks on reference prefixes, reset and cancellation" {
     const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
@@ -525,6 +557,32 @@ pub const Error = gguf.Error || kernels.Error || ops.Error || error{
     EmptyPrompt,
     InvalidToken,
 };
+
+/// Validate a complete text projection and choose the lowest ID at its maximum.
+pub fn greedyToken(logits: []const f32) error{ InvalidShape, NonFinite }!u32 {
+    @setFloatMode(.strict);
+    if (logits.len != vocab_size) return error.InvalidShape;
+    const lanes = 16;
+    const Values = @Vector(lanes, f32);
+    const Ids = @Vector(lanes, u32);
+    var ids: Ids = undefined;
+    inline for (0..lanes) |j| ids[j] = j;
+    var best_ids: Ids = @splat(0);
+    var best: Values = @splat(-std.math.inf(f32));
+    var peak: Ids = @splat(0);
+    // Keep the first winner per lane. Track absolute IEEE bits separately
+    // so even a NaN ignored by the floating-point maximum rejects the row.
+    for (0..@divExact(vocab_size, lanes)) |i| {
+        const values: Values = logits[i * lanes ..][0..lanes].*;
+        peak = @max(peak, @as(Ids, @bitCast(@abs(values))));
+        best_ids = @select(u32, values > best, ids, best_ids);
+        best = @max(best, values);
+        ids += @as(Ids, @splat(lanes));
+    }
+    if (@reduce(.Max, peak) >= @as(u32, @bitCast(std.math.inf(f32)))) return error.NonFinite;
+    const winner: Values = @splat(@reduce(.Max, best));
+    return @reduce(.Min, @select(u32, best == winner, best_ids, @as(Ids, @splat(vocab_size))));
+}
 
 fn validatePattern(counts: []const i32, sliding: []const u8) Error!void {
     if (counts.len != block_count or sliding.len != block_count) return error.InvalidMetadata;

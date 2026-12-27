@@ -667,15 +667,6 @@ fn benchTokenizer(b: *Bench, path: []const u8) !void {
     try b.report("tokenizer", b.times, .tokenizer, .{ .operation = "encode_decode", .tokens = prompt_ids.len });
 }
 
-fn greedyToken(logits: []const f32) !u32 {
-    var best: usize = 0;
-    for (logits, 0..) |value, i| {
-        if (!std.math.isFinite(value)) return error.NonFinite;
-        if (value > logits[best]) best = i;
-    }
-    return @intCast(best);
-}
-
 fn benchText(b: *Bench, model: *text.Model) !void {
     try b.prepackHmx(model, b.long_prefill);
     const capacity = @max(base_tokens.len + b.decode_tokens, b.long_prefill + b.long_decode);
@@ -692,7 +683,7 @@ fn benchText(b: *Bench, model: *text.Model) !void {
         try session.prefill(&base_tokens, logits);
         prefill_ns.* = try b.elapsed(prefill_start);
         // Validate and select the greedy continuation outside both timings.
-        const best = try greedyToken(logits);
+        const best = try text.greedyToken(logits);
         const decode_start = b.start("lfm3_text_decode");
         try session.forwardToken(best, base_tokens.len, logits);
         decode_ns.* = try b.elapsed(decode_start);
@@ -716,7 +707,7 @@ fn benchText(b: *Bench, model: *text.Model) !void {
             const begin = b.start(loop_stage);
             for (0..b.decode_tokens) |step| {
                 const position = base_tokens.len + step;
-                const next_token = if (greedy) try greedyToken(logits) else tokens[position];
+                const next_token = if (greedy) try text.greedyToken(logits) else tokens[position];
                 try session.forwardToken(next_token, position, logits);
             }
             ns.* = try b.elapsed(begin);
@@ -739,7 +730,7 @@ fn benchText(b: *Bench, model: *text.Model) !void {
             try session.prefill(long_tokens, logits);
             prefill_ns.* = try b.elapsed(begin);
         }
-        b.long_prefill_top_token = try greedyToken(logits);
+        b.long_prefill_top_token = try text.greedyToken(logits);
         if (b.long_decode != 0) {
             const decode_start = b.start(long_decode_stage);
             for (0..b.long_decode) |step| {
