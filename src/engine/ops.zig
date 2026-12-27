@@ -825,6 +825,18 @@ pub const KVCache = struct {
     /// the same KV head for every query head. Output, scratch, query and
     /// cache writes must not overlap.
     pub fn attention(self: *const KVCache, query: []const f32, position: usize, scale: f32, width: ?usize, scratch: []f32, output: []f32) Error!void {
+        return self.attentionRange(0, self.kv_heads, query, position, scale, width, scratch, output);
+    }
+
+    /// One whole KV group of the same token. Pass the full query and output
+    /// so alias checks include the other groups. Concurrent groups must have
+    /// distinct indices and disjoint scratch; the cache stays read-only.
+    pub fn attentionKv(self: *const KVCache, kv: usize, query: []const f32, position: usize, scale: f32, width: ?usize, scratch: []f32, output: []f32) Error!void {
+        if (kv >= self.kv_heads) return error.InvalidShape;
+        return self.attentionRange(kv, kv + 1, query, position, scale, width, scratch, output);
+    }
+
+    fn attentionRange(self: *const KVCache, begin: usize, end: usize, query: []const f32, position: usize, scale: f32, width: ?usize, scratch: []f32, output: []f32) Error!void {
         @setFloatMode(.strict);
         const dim = self.head_dim;
         if (query.len == 0 or query.len % dim != 0 or output.len != query.len) return error.InvalidShape;
@@ -848,11 +860,16 @@ pub const KVCache = struct {
             try self.checkExternal(used);
             try disjoint(used, query);
             try disjoint(used, output);
+            // Only the single-group decode job owns this scratch layout.
+            if (end - begin == 1 and self.kv_heads == 4 and group == 4 and max_lanes == 4 and dim == DecodeGroup.dim and count >= 128) {
+                const offset = begin * group * dim;
+                return DecodeGroup.run(self, begin, query[offset..][0 .. 4 * dim], output[offset..][0 .. 4 * dim], first_slot, split, scale, @ptrCast(used));
+            }
             // All KV heads reuse the same score runs, including a partial
             // final query group. Bind their bases once per attention call.
             var runs: [4][]f32 = undefined;
             for (0..max_lanes) |h| runs[h] = used[h * count ..][0..count];
-            for (0..self.kv_heads) |kv| {
+            for (begin..end) |kv| {
                 var base: usize = 0;
                 while (base < group) : (base += max_lanes) {
                     const lanes = @min(max_lanes, group - base);
@@ -868,7 +885,7 @@ pub const KVCache = struct {
             }
             return;
         }
-        for (0..self.kv_heads) |kv| {
+        for (begin..end) |kv| {
             for (kv * group..(kv + 1) * group) |h| {
                 const q = query[h * dim ..][0..dim];
                 const out = output[h * dim ..][0..dim];
@@ -876,6 +893,109 @@ pub const KVCache = struct {
             }
         }
     }
+
+    // Keep four query heads in SIMD lanes from the first dot through
+    // softmax. Transpose the shared query once, not every tile of keys.
+    const DecodeGroup = struct {
+        const dim = 128;
+        const stride = 4 * dim;
+        const tile = 8;
+
+        fn run(cache: *const KVCache, kv: usize, query: []const f32, out: []f32, first_slot: usize, split: usize, scale: f32, scores: [][4]f32) Error!void {
+            var q: [dim]F4 = undefined;
+            for (0..dim / 4) |i| q[4 * i ..][0..4].* = columns4(query[4 * i ..], dim);
+            const base = kv * dim;
+            const start = first_slot * stride + base;
+            var maximum = try score(cache.keys[start..], &q, scale, scores[0..split]);
+            if (split != scores.len) maximum = @max(maximum, try score(cache.keys[base..], &q, scale, scores[split..]));
+            normalizeScores(scores, maximum);
+
+            @memset(out, 0);
+            mix(cache.values[start..], scores[0..split], out);
+            if (split != scores.len) mix(cache.values[base..], scores[split..], out);
+            try checkFinite(out);
+        }
+
+        // Stagger the next tile's eight cache lines per row over the
+        // current tile. Never prefetch beyond this live physical span.
+        inline fn prefetchNext(rows: []const f32, remaining: usize, j: usize) void {
+            if (remaining >= 2 * tile) {
+                inline for (0..tile) |r| @prefetch(&rows[(tile + r) * stride + j], .{ .locality = 3 });
+            }
+        }
+
+        fn score(keys: []const f32, q: *const [dim]F4, scale: f32, scores: [][4]f32) Error!F4 {
+            @setFloatMode(.strict);
+            var maximum: F4 = @splat(-std.math.inf(f32));
+            var range: FiniteRange = .{};
+            var i: usize = 0;
+            inline for (.{ tile, 1 }) |slots| {
+                while (scores.len - i >= slots) : (i += slots) {
+                    const rows = keys[i * stride ..];
+                    var sums: [slots]F4 = @splat(@splat(0));
+                    for (0..dim / 16) |line| {
+                        if (slots == tile) prefetchNext(rows, scores.len - i, line * 16);
+                        for (0..4) |part| {
+                            const j = line * 16 + part * 4;
+                            inline for (0..slots) |r| {
+                                const k = load4(rows, r * stride + j);
+                                inline for (0..4) |d| sums[r] += q[j + d] * @as(F4, @splat(k[d]));
+                            }
+                        }
+                    }
+                    inline for (sums, 0..) |sum, r| {
+                        const scaled = sum * @as(F4, @splat(scale));
+                        range.observe(scaled);
+                        maximum = @max(maximum, scaled);
+                        scores[i + r] = scaled;
+                    }
+                }
+            }
+            try range.check();
+            return maximum;
+        }
+
+        fn normalizeScores(scores: [][4]f32, maximum: F4) void {
+            @setFloatMode(.strict);
+            var sum: F4 = @splat(0);
+            // Keep the scalar exp tail at the same positions as softmaxFromMaximum.
+            const bulk = scores.len - scores.len % 4;
+            for (scores[0..bulk]) |*s| {
+                const p = expNeg4(maximum - @as(F4, s.*));
+                sum += p;
+                s.* = p;
+            }
+            for (scores[bulk..]) |*s| {
+                inline for (0..4) |h| s[h] = @exp(s[h] - maximum[h]);
+                sum += @as(F4, s.*);
+            }
+            const inverse = @as(F4, @splat(1)) / sum;
+            for (scores) |*s| s.* = @as(F4, s.*) * inverse;
+        }
+
+        // Consume all dimensions of eight slots before advancing, instead
+        // of walking the entire strided history once per output cache line.
+        fn mix(values: []const f32, scores: []const [4]f32, out: []f32) void {
+            @setFloatMode(.strict);
+            const V = @Vector(16, f32);
+            var i: usize = 0;
+            while (i < scores.len) : (i += tile) {
+                const rows = values[i * stride ..];
+                const weights = scores[i..][0..@min(tile, scores.len - i)];
+                for (0..dim / 16) |line| {
+                    const j = line * 16;
+                    prefetchNext(rows, scores.len - i, j);
+                    var sums: [4]V = undefined;
+                    inline for (0..4) |h| sums[h] = out[h * dim + j ..][0..16].*;
+                    for (weights, 0..) |p, r| {
+                        const v: V = rows[r * stride + j ..][0..16].*;
+                        inline for (0..4) |h| sums[h] += @as(V, @splat(p[h])) * v;
+                    }
+                    inline for (0..4) |h| out[h * dim + j ..][0..16].* = sums[h];
+                }
+            }
+        }
+    };
 
     fn attentionHead(self: *const KVCache, q: []const f32, out: []f32, kv: usize, first_slot: usize, split: usize, count: usize, scale: f32, scores: []f32) Error!void {
         const dim = self.head_dim;
@@ -1248,6 +1368,36 @@ test "growing attention prefixes match scalar reductions across four- and eight-
     try std.testing.expectError(error.NonFinite, cache.attention(&query, slots - 1, 0.25, null, &scores, &actual));
 }
 
+test "decode groups preserve wrapped slot and softmax tails and reject nonfinite rows" {
+    const count = 131;
+    const dim = 128;
+    const stride = 4 * dim;
+    const allocator = std.testing.allocator;
+    const keys = try allocator.alloc(f32, count * stride);
+    defer allocator.free(keys);
+    const values = try allocator.alloc(f32, keys.len);
+    defer allocator.free(values);
+    for (keys, values, 0..) |*k, *v, i| {
+        k.* = @as(f32, @floatFromInt(i % 37)) / 19 - 1;
+        v.* = @as(f32, @floatFromInt(i % 29)) / 13 - 1;
+    }
+    var cache = try KVCache.init(4, dim, keys, values);
+    cache.next_position = count + 23;
+    const position = cache.next_position - 1;
+    var query: [16 * dim]f32 = undefined;
+    for (&query, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 31)) / 17 - 1;
+    var expected: [query.len]f32 = undefined;
+    var actual: [query.len]f32 = undefined;
+    var scratch: [4 * count]f32 = undefined;
+    try cache.attention(&query, position, 0.125, count, &scratch, &expected);
+    for (0..4) |kv| try cache.attentionKv(kv, &query, position, 0.125, count, &scratch, &actual);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+    values[23 * stride - 1] = std.math.inf(f32);
+    try std.testing.expectError(error.NonFinite, cache.attentionKv(3, &query, position, 0.125, count, &scratch, &actual));
+    keys[23 * stride] = std.math.nan(f32);
+    try std.testing.expectError(error.NonFinite, cache.attentionKv(0, &query, position, 0.125, count, &scratch, &actual));
+}
+
 test "grouped GQA preserves wrapped score tails and partial value blocks with limited scratch" {
     const dim = 28; // 16 + 8 + 4 columns
     const slots = 31;
@@ -1278,6 +1428,45 @@ test "grouped GQA preserves wrapped score tails and partial value blocks with li
     }
     values[stride - 1] = std.math.nan(f32);
     try std.testing.expectError(error.NonFinite, cache.attention(&query, position, 0.125, slots, &scores, &actual));
+}
+
+test "decode GQA with four 128-wide queries per KV head excludes future and expired rows" {
+    const dim = 128;
+    const slots = 33;
+    const count = slots - 2;
+    const stride = 4 * dim;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
+    var keys: [slots * stride]f32 = undefined;
+    var values: [keys.len]f32 = undefined;
+    var query: [4 * stride]f32 = undefined;
+    for (&query, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 23)) / 13 - 1;
+    var scores: [4 * count]f32 = undefined;
+    var expected: [query.len]f32 = undefined;
+    var actual: [query.len]f32 = undefined;
+    // Full prefix, then a sliding window split across 18 and 13 slots.
+    for ([_]usize{ count - 1, slots + 12 }, [_]?usize{ null, count }) |position, width| {
+        var cache = try KVCache.init(4, dim, &keys, &values);
+        for (0..@max(slots, position + 2)) |t| {
+            var key: [stride]f32 = undefined;
+            var value: [stride]f32 = undefined;
+            for (&key, &value, 0..) |*k, *v, i| {
+                k.* = @as(f32, @floatFromInt((t * 7 + i) % 29)) / 17 - 1;
+                v.* = @as(f32, @floatFromInt((t * 11 + i) % 31)) / 19 - 1;
+            }
+            _ = try cache.append(&key, &value);
+        }
+        try cache.attention(&query, position, scale, width, scores[0..count], &expected);
+        for (cache.next_position - slots..cache.next_position) |t| {
+            if (t >= position + 1 - count and t <= position) continue;
+            const start = t % slots * stride;
+            @memset(keys[start..][0..stride], std.math.nan(f32));
+            @memset(values[start..][0..stride], std.math.nan(f32));
+        }
+        try cache.attention(&query, position, scale, width, &scores, &actual);
+        try expectClose(&expected, &actual, 2e-6);
+        values[(position % slots + 1) * stride - 1] = std.math.nan(f32);
+        try std.testing.expectError(error.NonFinite, cache.attention(&query, position, scale, width, &scores, &actual));
+    }
 }
 
 fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void {
