@@ -17,23 +17,32 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   ZIG_VERSION: 0.17.1
 
 jobs:
   g0-harness:
     name: G0 harness / manifest / baseline
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - &setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - run: zig build gate-check
       - name: Upload G0 evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: &upload-artifact actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dnsd-g0
           path: |
@@ -44,17 +53,15 @@ jobs:
 
   g1-debug:
     name: G1 pure logic (Debug)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build test -Doptimize=Debug
       - name: Upload G1 Debug evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g1-debug
           path: |
@@ -64,17 +71,15 @@ jobs:
 
   g1-release-safe:
     name: G1 pure logic (ReleaseSafe)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build test -Doptimize=ReleaseSafe
       - name: Upload G1 ReleaseSafe evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g1-release-safe
           path: |
@@ -84,17 +89,15 @@ jobs:
 
   g2-network:
     name: G2 integration / upstream scenarios
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build test-integration
       - name: Upload G2 evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g2
           path: |
@@ -104,18 +107,16 @@ jobs:
 
   g3-security:
     name: G3 defensive checks + bounded fuzz smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build test-security
       - run: zig build fuzz-smoke
       - name: Upload G3 and fuzz-smoke evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g3
           path: |
@@ -127,17 +128,15 @@ jobs:
 
   g4-recovery:
     name: G4 recovery / restart / fault scenarios
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build test-recovery
       - name: Upload G4 evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g4
           path: |
@@ -147,17 +146,15 @@ jobs:
 
   g5-home:
     name: G5 home / voice product integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build test-home
       - name: Upload G5 evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g5
           path: |
@@ -167,17 +164,15 @@ jobs:
 
   g6-bench:
     name: G6 ReleaseFast measurement (BLOCKED without target)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       - run: zig build bench -Doptimize=ReleaseFast
       - name: Upload G6 raw measurement evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g6-host
           path: |
@@ -188,19 +183,17 @@ jobs:
   g7-release-check:
     name: G7 release evidence validation (manual opt-in)
     if: github.event_name == 'workflow_dispatch' && inputs.run_g7
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - *checkout
+      - *setup-zig
       # Validates only; it never starts a rollout or live canary. Missing
       # G0-G7 reports, soak, live VLAN canary or rollback evidence is non-zero.
       - run: zig build release-check
       - name: Upload G7 validation summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *upload-artifact
         with:
           name: dnsd-g7-release-summary
           path: dnsd/reports/release-summary.json

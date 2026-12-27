@@ -3,9 +3,9 @@
 A single-owner home controller for the Arduino VENTUNO Q (Ubuntu on AArch64).
 The board owns device identity, discovery, integrations, policy, timers,
 credentials and physical execution. Rust serves the local dashboard and an
-outbound-only connector to a private Hugging Face Space. One static Svelte 5
-build is used locally and remotely. The system stays fully operational without
-AI, the Space or the Internet.
+outbound-only connector to a private Hugging Face Space. Both dashboards use
+Svelte 5. The system stays fully operational without AI, the Space or the
+Internet.
 
 > **Status of evidence.** Earlier simulation evidence was produced on the WSL2
 > x86_64 development host with deterministic simulators. A validation pass on an
@@ -33,7 +33,7 @@ AI, the Space or the Internet.
 | `home-http connect` | Rust | Separate OS identity, same binary. Outbound WSS to exactly one private Space over port 443, filtered replica, constrained command relay. Never binds an inbound listener. |
 | `home-http space` | Rust | Private Docker Space. HF OIDC login, disposable in-memory replica, command relay at `/v1/connect`. Cannot read board credentials or reach the house network. |
 | `home-http transport` | Rust | Dedicated outbound HTTP/TLS and SmartThings CoAP/DTLS transport service for `homed` device drivers over a peer-UID-checked Unix socket. Binds no TCP listener; enforces destination/TLS identity policy. |
-| UI | Svelte 5 / SvelteKit | One static build (`ui/build`) served by both Rust modes. |
+| UI | Svelte 5 | The local dashboard uses SvelteKit (`ui/build`); the Space image builds Hearth (`hearth/dist`). |
 | Protocol | JSON v1 | `protocol/v1/` schemas and shared valid/invalid fixtures, normative for Zig, Rust and TypeScript. |
 | Storage | SQLite 3.55.0 | Vendored (`vendor/sqlite/`), WAL, `foreign_keys=ON`, `synchronous=FULL`, single writer thread. |
 
@@ -63,10 +63,10 @@ inventory nor updates by default. Network (`network_identifiers`) and Protect
 
 | Tool | Version | Notes |
 |---|---|---|
-| Zig | 0.17.1 | `~/.zig/latest/zig`; minimum `0.17.0` from `build.zig.zon`. Not on `PATH`; call it explicitly. |
+| Zig | 0.17.1 | Minimum `0.17.0` from `build.zig.zon`. The stage scripts expect `~/.zig/latest/zig`; warning checks also need ZLS 0.17.1. |
 | Rust | 1.100.0 | `rust-toolchain.toml` pins channel `1.100.0`; workspace MSRV `1.100`, resolver 3, edition 2024. `Cargo.lock` is committed. |
-| bun | 1.5.0 | `ui/package.json` declares `packageManager: bun@1.5.0`; all UI scripts force the Bun runtime. |
-| python3 | 3.15.3 | Stage exit scripts and the restore drill; `jsonschema` is required for the Rust fixture-validation dev tests. |
+| Bun | 1.5.0 | Use the frozen `bun.lock` in each of `ui/` and `hearth/`. |
+| Python 3 | 3.15.3 on the development host | Stage scripts, restore drill and DNS gates. Rust fixture tests use the locked `jsonschema` crate. |
 | SQLite | 3.55.0 | Vendored amalgamation in `vendor/sqlite/` (source ID `2026-12-07 14:18:39 c63252be…`). SHA-256: `sqlite3.c` `d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a`, `sqlite3.h` `40f64c4288bb9ec835d5f8926bfcbb610e715af625d4041a4d82beaaa3945ed6`. |
 
 Rust HTTPS/WSS/OIDC TLS uses only `rustls` with `aws-lc-rs`; no OpenSSL or other TLS backend is enabled. SmartThings CoAP/DTLS uses the AWS-LC `aws-lc-sys` `ssl` (DTLS 1.2) API directly, with OCF root server verification and a self-signed client certificate. Building that feature requires bindgen/build libclang and a C++ compiler: on Ventuno set `CC=/usr/bin/gcc CXX=/usr/bin/clang++-20` and `LIBCLANG_PATH` to a directory containing `libclang.so` (the workspace links `libstdc++` via `rust/home-http/build.rs`).
@@ -74,16 +74,16 @@ Rust HTTPS/WSS/OIDC TLS uses only `rustls` with `aws-lc-rs`; no OpenSSL or other
 ## Quick start
 
 ```sh
-# Zig is pinned outside PATH.
+# Use the pinned Zig binary.
 export ZIG=~/.zig/latest/zig
 
 # 1. Build the board daemon (zig-out/bin/homed).
 "$ZIG" build
 
-# 2. Build the single UI artifact (ui/build).
+# 2. Build the local dashboard (ui/build).
 cd ui && bun install --frozen-lockfile && bun run build && cd ..
 
-# 3. Boot homed with the deterministic simulator (no devices, no network).
+# 3. Inspect the daemon options without starting it.
 ./zig-out/bin/homed --help   # full option reference
 ```
 
@@ -99,24 +99,52 @@ No daemon or model server is needed.
 
 ## Reproducible build and test commands
 
-All commands below were run on the development host described below. They are
-offline and deterministic; they never touch real equipment.
+GitHub Actions runs three workflows on hosted Ubuntu runners:
+
+- [ci.yml](.github/workflows/ci.yml) runs locked Rust tests, strict Clippy and
+  a release build, plus Bun tests and builds for both frontends and `ui` type checks.
+- [zig.yml](.github/workflows/zig.yml) runs `zig build test` on the 0.17.0
+  minimum. Zig 0.17.1 jobs check ZLS warnings, native and AArch64 ReleaseSafe
+  builds, deployment files, offline blocklists and the LFM3-Omni agent
+  (model-free tests and CLI checks).
+- [dnsd.yml](.github/workflows/dnsd.yml) runs the [DNS gates](dnsd/README.md#gate-interface).
+  G1 runs the full Zig 0.17.1 suite in Debug and ReleaseSafe. G6 records host
+  measurements as `BLOCKED` without target hardware. G7 is manual, opt-in
+  evidence validation only.
+
+Cross-compiling does not test the board, and agent CLI checks do not run
+inference. Run the checks locally from the repository root without GitHub or
+devices. Initial dependency installation may need network access.
 
 ```sh
 ZIG=~/.zig/latest/zig
 
-# Zig: unit, contract, integration and compile-fail tests (always green).
+# Zig: unit, contract, integration and compile-fail tests.
 "$ZIG" build
 "$ZIG" build test
+"$ZIG" build test -Doptimize=ReleaseSafe
 "$ZIG" build -Doptimize=ReleaseSafe
+"$ZIG" build test-deploy test-blocklist -Doptimize=ReleaseSafe
+"$ZIG" build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu --prefix zig-out/aarch64
 
-# Rust: workspace tests with the locked graph.
+# Agent: no weights or Hexagon hardware required.
+"$ZIG" build test-ai test-engine test-voice
+"$ZIG" build install-omni
+./zig-out/bin/homed agent --help
+
+# Rust workspace, using the locked dependency graph.
 cargo test --workspace --locked
+cargo build --workspace --locked --release
 
-# UI: check, test and the static build.
-cd ui && bun install --frozen-lockfile && bun run check && bun run test && bun run build && cd ..
+# Zig/ZLS warnings and strict Clippy (set ZLS if needed):
+# cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+make check-warnings ZIG="$ZIG"
 
-# Stage exit tests (tasks/v1.md §12), each exits 0.
+# Frontends: install from each lockfile, check, test and build.
+(cd ui && bun install --frozen-lockfile && bun run check && bun run test && bun run build)
+(cd hearth && bun install --frozen-lockfile && bun run test && bun run build)
+
+# Stage exit tests (tasks/v1.md §12).
 python3 tests/stage1_exit.py
 python3 tests/stage2_exit.py
 python3 tests/stage2b_exit.py
@@ -137,7 +165,7 @@ Dependency-graph review after dependency changes: `cargo tree -e features` and
 
 ## Tested host and target image
 
-- **Development/test host (where everything above ran):** WSL2 x86_64, kernel
+- **Development/test host:** WSL2 x86_64, kernel
   `6.18.58.1-microsoft-standard-WSL2`, Fedora Linux 45 (WSL), Python 3.15.3,
   Zig 0.17.1, Rust 1.100.0, bun 1.5.0. The host is a simulation environment;
   no board hardware is attached.

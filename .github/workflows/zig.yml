@@ -1,0 +1,115 @@
+name: Zig
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  warnings:
+    name: Zig and ZLS warnings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - name: Install ZLS 0.17.1 (x86_64 Linux)
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://builds.zigtools.org/zls-x86_64-linux-0.17.1.tar.xz -o zls.tar.xz
+          echo 'ea33f60cf1dc01bffd8c3894ebbef1979268b4e3377851fa1beb5366d369c183  zls.tar.xz' | sha256sum -c -
+          tar -xJf zls.tar.xz zls
+          echo "ZLS=$RUNNER_TEMP/zls" >> "$GITHUB_ENV"
+      - run: python3 tools/check_zig_warnings.py
+
+  # dnsd.yml G1 runs the full pinned suite in Debug and ReleaseSafe.
+  floor:
+    name: Zig 0.17.0 minimum
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - run: zig build test
+
+  build:
+    name: ReleaseSafe (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [native, aarch64-linux-gnu]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
+      - name: Test deployment and offline blocklist provisioning
+        if: matrix.target == 'native'
+        run: zig build test-deploy test-blocklist -Doptimize=ReleaseSafe
+
+  agent:
+    name: Offline LFM3-Omni agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - run: zig build test-ai test-engine test-voice
+      - run: zig build install-omni
+      - name: Check installed agent help, option rejection and missing models
+        shell: bash
+        run: |
+          tmp=$(mktemp -d "$RUNNER_TEMP/agent.XXXXXXXX")
+          ./zig-out/bin/homed agent --help > "$tmp/help"
+          grep -F 'Usage: homed agent' "$tmp/help"
+          grep -F 'No automatic fallback' "$tmp/help"
+
+          expect_error() {
+            local reason=$1 hint=$2 status=0
+            shift 2
+            # No default model store, packed weights or DSP environment.
+            env -i HOME_LFM3_BACKBONE="$tmp/missing.gguf" HOME_LFM3_TOKENIZER="$tmp/tokenizer.json" \
+              ./zig-out/bin/homed agent "$@" </dev/null >"$tmp/out" 2>"$tmp/err" || status=$?
+            cat "$tmp/err"
+            test "$status" -eq 1
+            test ! -s "$tmp/out"
+            grep -Fxq "homed agent: $reason" "$tmp/err"
+            grep -Fq "$hint" "$tmp/err"
+          }
+
+          usage="Try 'homed agent --help'"
+          expect_error InvalidArgument "$usage" --unsupported
+          expect_error InvalidArgument "$usage" --cpu --hexagon
+          expect_error FileNotFound 'Check HOME_LFM3_BACKBONE and HOME_LFM3_TOKENIZER' --cpu
