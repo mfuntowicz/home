@@ -428,6 +428,77 @@ pub fn Layout(comptime dtype: DataType) type {
         // Two sequential streams, two successive blocks per stream.
         // [row0 k, row1 k, row0 k+1, row1 k+1] lets FCVTL, ADDP and the
         // scale products run four-wide, but keeps the two FADDs in order.
+        inline fn addDecodePair(comptime nr: usize, rows: []const u8, stride: usize, x: *const DecodePair, initial: @Vector(nr, f32)) @Vector(nr, f32) {
+            @setFloatMode(.strict);
+            var scales: @Vector(2 * nr, f16) = undefined;
+            var weights: [2][nr][2]Codes = undefined;
+            inline for (0..2) |k| {
+                inline for (0..nr) |r| {
+                    const block = rows[r * stride + k * block_bytes ..][0..block_bytes];
+                    scales[k * nr + r] = weightScale(block);
+                    weights[k][r] = weightCodes(block, true);
+                }
+            }
+            // Issue all four independent low halves before extending
+            // their chains. Both rows consume the same RHS register.
+            var acc: [2 * nr]Int4 = @splat(@splat(0));
+            inline for (0..2) |h| {
+                inline for (0..2) |k| {
+                    const codes = x.codes[k][h];
+                    inline for (0..nr) |r| {
+                        const j = k * nr + r;
+                        acc[j] = dot16(acc[j], codes, weights[k][r][h]);
+                    }
+                }
+            }
+            const lanes = @Vector(2, i32){ 0, 2 };
+            var dots = reduceDots(2 * nr, acc);
+            if (dtype == .Q4_0) dots += if (nr == 2) x.offset else @shuffle(i32, x.offset, undefined, lanes);
+            const d = if (nr == 2) x.d else @shuffle(f32, x.d, undefined, lanes);
+            const F = @Vector(2 * nr, f32);
+            const products = @as(F, @floatFromInt(dots)) * (@as(F, @floatCast(scales)) * d);
+            var sums = initial;
+            sums += std.simd.extract(products, 0, nr);
+            sums += std.simd.extract(products, nr, nr);
+            return sums;
+        }
+
+        // Four consecutive Q8 blocks advance each row stream by 136 bytes.
+        // Keep both pairs' integer dots independent, but add in K order.
+        inline fn streamQ8(comptime stride: usize, comptime ahead: ?usize, rows: []const u8, pairs: []const DecodePair, initial: @Vector(2, f32)) @Vector(2, f32) {
+            var sums = initial;
+            for (0..pairs.len / 2) |i| {
+                const base = i * 4 * block_bytes;
+                if (ahead) |offset| {
+                    inline for (0..2) |r| {
+                        const target = base + offset + r * stride;
+                        @prefetch(&rows[target], .{ .locality = 0 });
+                        @prefetch(&rows[target + 64], .{ .locality = 0 });
+                    }
+                }
+                inline for (0..2) |p| {
+                    sums = addDecodePair(2, rows[base + p * 2 * block_bytes ..], stride, &pairs[2 * i + p], sums);
+                }
+            }
+            return sums;
+        }
+
+        /// Fixed-width two-row decode. Split at the point where both
+        /// prefetches advance to the next row pair: no wrap in the K loop.
+        pub fn dotDecodeQ8(comptime k: usize, rows: []const u8, pairs: *const [k / 64]DecodePair) @Vector(2, f32) {
+            if (dtype != .Q8_0 or (k != 2048 and k != 7680)) @compileError("expected a fixed-width Q8 decode");
+            const stride = k / block_len * block_bytes;
+            const lead = 16; // 32 blocks, or 17 cache lines per stream.
+            const split = pairs.len - lead;
+            const distance = lead * 2 * block_bytes;
+            const sums = streamQ8(stride, distance, rows, pairs[0..split], @splat(0));
+            const tail = rows[split * 2 * block_bytes ..];
+            // The very last pair may have only one or no rows after it.
+            if (rows.len >= 3 * stride + distance)
+                return streamQ8(stride, stride + distance, tail, pairs[split..], sums);
+            return streamQ8(stride, null, tail, pairs[split..], sums);
+        }
+
         pub fn dotDecode(comptime nr: usize, rows: []const u8, stride: usize, pairs: []const DecodePair, last: []const Activation) @Vector(nr, f32) {
             @setFloatMode(.strict);
             if (nr != 1 and nr != 2) @compileError("expected one or two decode rows");
@@ -437,40 +508,12 @@ pub fn Layout(comptime dtype: DataType) type {
             }
             std.debug.assert(last.len <= 1 and stride == (2 * pairs.len + last.len) * block_bytes);
             const V = @Vector(nr, f32);
-            const F = @Vector(2 * nr, f32);
             var sums: V = @splat(0);
             for (pairs, 0..) |*x, i| {
                 const base = i * (2 * block_bytes);
                 // 11–15 lines per stream; Q4 consumes fewer bytes per pair.
                 prefetchRows(nr, rows, stride, base, (if (dtype == .Q4_0) 40 else 28) * block_bytes);
-                var scales: @Vector(2 * nr, f16) = undefined;
-                var weights: [2][nr][2]Codes = undefined;
-                inline for (0..2) |k| {
-                    inline for (0..nr) |r| {
-                        const block = rows[r * stride + base + k * block_bytes ..][0..block_bytes];
-                        scales[k * nr + r] = weightScale(block);
-                        weights[k][r] = weightCodes(block, true);
-                    }
-                }
-                // Issue all four independent low halves before extending
-                // their chains. Both rows consume the same RHS register.
-                var acc: [2 * nr]Int4 = @splat(@splat(0));
-                inline for (0..2) |h| {
-                    inline for (0..2) |k| {
-                        const codes = x.codes[k][h];
-                        inline for (0..nr) |r| {
-                            const j = k * nr + r;
-                            acc[j] = dot16(acc[j], codes, weights[k][r][h]);
-                        }
-                    }
-                }
-                const lanes = @Vector(2, i32){ 0, 2 };
-                var dots = reduceDots(2 * nr, acc);
-                if (dtype == .Q4_0) dots += if (nr == 2) x.offset else @shuffle(i32, x.offset, undefined, lanes);
-                const d = if (nr == 2) x.d else @shuffle(f32, x.d, undefined, lanes);
-                const products = @as(F, @floatFromInt(dots)) * (@as(F, @floatCast(scales)) * d);
-                sums += std.simd.extract(products, 0, nr);
-                sums += std.simd.extract(products, nr, nr);
+                sums = addDecodePair(nr, rows[base..], stride, x, sums);
             }
             if (last.len != 0) {
                 // An odd final block is not padded: even the very last

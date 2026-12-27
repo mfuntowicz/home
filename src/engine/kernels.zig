@@ -575,7 +575,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 prepared = .{
                     .stride = packed_stride.?,
                     .kernel = switch (dtype) {
-                        inline .Q4_0, .Q6_K, .Q8_0 => |kind| PackedJob.tile(kind, max_tokens, n),
+                        inline .Q4_0, .Q6_K, .Q8_0 => |kind| PackedJob.tile(kind, max_tokens, n, k),
                         else => unreachable,
                     },
                     .groups = packed_groups,
@@ -942,12 +942,17 @@ const PackedJob = struct {
         return 4 * @max(1, @min(s.m / (128 * 4), macs / s.k / s.n / 4));
     }
 
-    fn tile(comptime dtype: DataType, comptime max_tokens: usize, n: usize) workers.Kernel {
+    fn tile(comptime dtype: DataType, comptime max_tokens: usize, n: usize, k: usize) workers.Kernel {
         // Dispatch once per binding, not inside the K loop. Static token
         // counts let the compiler keep the running sums in NEON registers.
+        if (dtype == .Q8_0 and n == 1) {
+            inline for (.{ 2048, 7680 }) |width| {
+                if (k == width) return kernel(dtype, 1, width);
+            }
+        }
         const limit: usize = @min(max_tokens, hexagon.native_max_tokens);
         inline for (1..limit + 1) |tokens| {
-            if (n == tokens) return kernel(dtype, tokens);
+            if (n == tokens) return kernel(dtype, tokens, 0);
         }
         unreachable;
     }
@@ -995,7 +1000,7 @@ const PackedJob = struct {
         unreachable;
     }
 
-    fn kernel(comptime dtype: DataType, comptime tokens: usize) workers.Kernel {
+    fn kernel(comptime dtype: DataType, comptime tokens: usize, comptime decode_k: usize) workers.Kernel {
         // Q4 needs room for nibble unpacking alongside the ninth token.
         // Q8 still benefits from four rows across two quartets and a tail.
         const narrow = tokens > 9 or (tokens == 9 and dtype == .Q4_0);
@@ -1006,7 +1011,11 @@ const PackedJob = struct {
                 if (self.invalid.load(.monotonic)) return;
                 var row = begin;
                 while (end - row >= nr) : (row += nr) {
-                    self.rows(dtype, tokens, nr, row);
+                    if (decode_k != 0) {
+                        const stride = decode_k / Q8.block_len * Q8.block_bytes;
+                        const lhs = self.lhs[row * stride ..];
+                        self.store(2, row, Q8.dotDecodeQ8(decode_k, lhs, self.pairs[0 .. decode_k / 64]));
+                    } else self.rows(dtype, tokens, nr, row);
                 }
                 while (row < end) : (row += 1) self.rows(dtype, tokens, 1, row);
             }
@@ -1042,6 +1051,60 @@ const PackedJob = struct {
         } else self.output[i..][0..nr].* = values;
     }
 };
+
+test "native SDOT decode preserves Q8_0 and Q4_0 row order at K=2048 and K=7680" {
+    if (!quant.has_dotprod) return error.SkipZigTest;
+    inline for (.{ DataType.Q8_0, DataType.Q4_0 }) |dtype| {
+        try checkDecodeRows(dtype, 2048);
+        try checkDecodeRows(dtype, 7680);
+    }
+}
+
+fn checkDecodeRows(comptime dtype: DataType, comptime k: usize) !void {
+    const m = 7;
+    const layout = quant.Layout(dtype);
+    const bytes = layout.block_bytes;
+    const stride = k / 32 * bytes;
+    var storage: [1 + m * stride]u8 align(16) = undefined;
+    const weights = storage[1..];
+    var input: [k]f32 = undefined;
+    var expected: [m]f64 = @splat(0);
+    for (0..k / 32) |i| {
+        // Anchor each activation scale with -127. The other lanes are
+        // off-grid but round to known codes without using the native packer.
+        const step = @as(f32, @floatFromInt(1 + i % 7)) / 256;
+        var snapped: [32]f32 = undefined;
+        for (&snapped, 0..) |*x, j| {
+            const code: f32 = if (j == 31) -127 else @as(f32, @floatFromInt((i * 13 + j * 37) % 243)) - 121;
+            x.* = code * step;
+            input[i * 32 + j] = if (j == 31) x.* else x.* + 0.25 * step;
+        }
+        for (&expected, 0..) |*sum, r| {
+            const block = weights[r * stride + i * bytes ..][0..bytes];
+            const scales = [_]f16{ -0.0031, 0, 0.0007, -0.0014, 0.0025 };
+            std.mem.writeInt(u16, block[0..2], @bitCast(scales[(r + i) % scales.len]), .little);
+            for (block[2..], 0..) |*b, j| b.* = @truncate(r * 53 + i * 19 + j * 71 + i * j);
+            var decoded: [32]f32 = undefined;
+            try layout.dequantize(block, &decoded);
+            for (decoded, snapped) |w, x| sum.* += @as(f64, w) * x;
+        }
+    }
+    var batch: Batch(1, k) = undefined;
+    const bound = try batch.bind(.{}, 1, dtype, &input);
+    // End every quartet and 1–3 row tail at the end of the allocation.
+    for (0..4) |first| {
+        const matrix: Matrix = .{ .dtype = dtype, .data = weights[first * stride ..] };
+        var actual: [m]f32 = @splat(std.math.nan(f32));
+        try bound.project(matrix, actual[first..]);
+        for (expected[first..], actual[first..]) |e, a| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(e)), a, 1e-4);
+    }
+    std.mem.writeInt(u16, weights[weights.len - bytes ..][0..2], 0x7c00, .little);
+    var output: [m]f32 = undefined;
+    for ([_]usize{ 0, 3 }) |first| {
+        const matrix: Matrix = .{ .dtype = dtype, .data = weights[first * stride ..] };
+        try std.testing.expectError(error.NonFinite, bound.project(matrix, output[first..]));
+    }
+}
 
 test "native projections preserve block rounding across odd K, row and token tails" {
     if (!quant.has_dotprod) return error.SkipZigTest;
