@@ -235,7 +235,19 @@ fn parseIpv6(text: []const u8) Error!ParsedAddress {
         if (std.mem.findScalar(u8, scope.?, '%') != null) return error.InvalidScope;
         try validateScope(scope.?);
     }
-    switch (std.Io.net.Ip6Address.Unresolved.parse(base)) {
+    const Unresolved = std.Io.net.Ip6Address.Unresolved;
+    var parsed = Unresolved.parse(base);
+    // Zig 0.17.0 assumes every ::ffff: suffix is dotted IPv4. Make one
+    // leading zero explicit, retaining :: so a second compression stays invalid.
+    if (comptime Unresolved.parse("::ffff:0:0") == .invalid_ip4_mapping) {
+        if (parsed == .invalid_ip4_mapping and std.mem.findScalar(u8, base, '.') == null) {
+            var expanded: [1 + max_address_bytes]u8 = undefined;
+            expanded[0] = '0';
+            @memcpy(expanded[1..][0..base.len], base);
+            parsed = Unresolved.parse(expanded[0 .. 1 + base.len]);
+        }
+    }
+    switch (parsed) {
         .success => |unresolved| {
             var result = ParsedAddress{
                 .kind = .ipv6,
@@ -646,6 +658,19 @@ test "normalize DNS names and addresses" {
     const v4 = try normalizeAddress(allocator, "192.168.1.10", null);
     defer allocator.free(v4);
     try std.testing.expectEqualStrings("192.168.1.10", v4);
+}
+
+test "IPv4-mapped IPv6 literals accept equivalent hexadecimal and dotted forms" {
+    const dotted = try parseAddress("::ffff:192.0.2.1");
+    for ([_][]const u8{ "::ffff:c000:201%eth.0", "::fFfF:C000:0201%eth.0" }) |text| {
+        const mapped = try parseAddress(text);
+        try std.testing.expectEqualSlices(u8, &dotted.bytes, &mapped.bytes);
+        try std.testing.expectEqualStrings("eth.0", mapped.scope.?);
+    }
+
+    for ([_][]const u8{ "::ffff:g000:201", "::ffff:10000:1", "::ffff::1", "::ffff:192.0.2.256" }) |text| {
+        try std.testing.expectError(error.InvalidAddress, parseAddress(text));
+    }
 }
 
 test "normalize URL parsing rejects file and malformed URLs" {
