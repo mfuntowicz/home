@@ -1,5 +1,5 @@
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
+use home_http::ipc_client;
+
 mod support;
 
 use std::path::PathBuf;
@@ -37,8 +37,7 @@ fn snapshot_envelope(
     snapshot_id: &str,
     part: i64,
     final_part: bool,
-    epoch: &str,
-    rev: &str,
+    (epoch, rev): (&str, &str),
     value: Option<i64>,
     available: Option<bool>,
 ) -> Envelope {
@@ -124,7 +123,7 @@ async fn snapshot_poll_does_not_overlap_parts_and_restarts_on_reconnect() {
     let client = IpcClient::start(test_config(board.path.clone(), 5_000));
     let (first_id, first) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
         .await.unwrap().unwrap();
-    first.send(&snapshot_envelope(&first_id, "partial", 1, false, "boot-1", "1", Some(9), None));
+    first.send(&snapshot_envelope(&first_id, "partial", 1, false, ("boot-1", "1"), Some(9), None));
     let reply = client.request(EnvelopeBody::Command(command_body("during-poll"))).await.unwrap();
     assert!(matches!(reply.body, EnvelopeBody::Result(result) if result.status == "submitted"));
     assert_ne!(reply.request_id, first_id);
@@ -136,7 +135,7 @@ async fn snapshot_poll_does_not_overlap_parts_and_restarts_on_reconnect() {
         .await.unwrap().unwrap();
     assert_ne!(first.connection, second.connection);
     assert_ne!(first_id, second_id);
-    second.send(&snapshot_envelope(&second_id, "full", 1, true, "boot-2", "2", Some(10), Some(true)));
+    second.send(&snapshot_envelope(&second_id, "full", 1, true, ("boot-2", "2"), Some(10), Some(true)));
     wait_until("snapshot after interrupted pull", || client.snapshot().is_some()).await;
     let snapshot = client.snapshot().unwrap();
     assert_eq!(snapshot.epoch, "boot-2");
@@ -157,8 +156,7 @@ async fn snapshot_parts_commit_only_on_terminal_marker_and_keep_prior_state() {
         "snap-1",
         1,
         false,
-        "boot-1",
-        "1",
+        ("boot-1", "1"),
         Some(10),
         Some(true),
     ));
@@ -174,8 +172,7 @@ async fn snapshot_parts_commit_only_on_terminal_marker_and_keep_prior_state() {
         "snap-1",
         2,
         true,
-        "boot-1",
-        "1",
+        ("boot-1", "1"),
         None,
         None,
     ));
@@ -194,8 +191,7 @@ async fn snapshot_parts_commit_only_on_terminal_marker_and_keep_prior_state() {
         "snap-2",
         1,
         false,
-        "boot-1",
-        "2",
+        ("boot-1", "2"),
         Some(99),
         Some(false),
     ));
@@ -216,8 +212,7 @@ async fn snapshot_parts_commit_only_on_terminal_marker_and_keep_prior_state() {
         "snap-3",
         1,
         true,
-        "boot-1",
-        "3",
+        ("boot-1", "3"),
         Some(30),
         Some(true),
     ));
@@ -248,8 +243,7 @@ async fn snapshot_sequence_violation_closes_and_reconnects() {
         "snap-bad",
         2,
         true,
-        "boot-1",
-        "1",
+        ("boot-1", "1"),
         None,
         None,
     ));
@@ -490,6 +484,6 @@ async fn snapshot_frame_length_is_checked_before_payload_read() {
     peer.send_header(0);
     wait_for_connections(&board, 2).await;
     wait_until("reconnected", || client.is_connected()).await;
-    assert_eq!(board.connections.load(Ordering::SeqCst) >= 2, true);
+    assert!(board.connections.load(Ordering::SeqCst) >= 2);
     client.shutdown();
 }

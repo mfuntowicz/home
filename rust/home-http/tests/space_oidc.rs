@@ -1,22 +1,12 @@
-#[allow(dead_code)]
-#[path = "../src/tls.rs"]
-mod tls;
-#[allow(dead_code)]
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[allow(dead_code)]
-#[path = "../src/replication.rs"]
-mod replication;
-#[allow(dead_code)]
-#[path = "../src/oidc.rs"]
-mod oidc;
+use home_http::{ipc_client, oidc};
+
 mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use oidc::{AllowedIdentity, HttpsClient, OidcConfig, OidcError, OidcProvider};
-use support::space_http::{raw_https_get_location, tls_root_store, TestOidcServer};
+use support::space_http::{raw_https_get_location, tls_root_store, TestOidcServer, TokenSettings};
 
 fn config(server: &TestOidcServer) -> OidcConfig {
     OidcConfig::new(
@@ -97,19 +87,20 @@ async fn wrong_nonce_issuer_audience_expiry_signature_and_subject_are_rejected()
     let http = HttpsClient::with_roots(tls_root_store()).expect("https client");
     let provider = provider(&server).await;
 
-    let cases: Vec<(&str, Box<dyn Fn(&mut support::space_http::TokenSettings)>)> = vec![
-        ("wrong nonce", Box::new(|s| s.nonce_override = Some(Some("wrong-nonce".to_string())))),
-        ("missing nonce", Box::new(|s| s.nonce_override = Some(None))),
-        ("wrong issuer", Box::new(|s| s.issuer_override = Some("https://wrong-issuer.test".to_string()))),
-        ("wrong audience", Box::new(|s| s.audience_override = Some("other-client".to_string()))),
-        ("expired", Box::new(|s| s.expiry_offset_secs = -60)),
-        ("bad signature", Box::new(|s| s.tamper_signature = true)),
-        ("missing id token", Box::new(|s| s.omit_id_token = true)),
-        ("disallowed subject", Box::new(|s| s.subject = "intruder".to_string())),
+    type TokenCase = (&'static str, fn(&mut TokenSettings));
+    let cases: &[TokenCase] = &[
+        ("wrong nonce", |s| s.nonce_override = Some(Some("wrong-nonce".to_string()))),
+        ("missing nonce", |s| s.nonce_override = Some(None)),
+        ("wrong issuer", |s| s.issuer_override = Some("https://wrong-issuer.test".to_string())),
+        ("wrong audience", |s| s.audience_override = Some("other-client".to_string())),
+        ("expired", |s| s.expiry_offset_secs = -60),
+        ("bad signature", |s| s.tamper_signature = true),
+        ("missing id token", |s| s.omit_id_token = true),
+        ("disallowed subject", |s| s.subject = "intruder".to_string()),
     ];
-    for (name, update) in cases {
+    for &(name, update) in cases {
         server.update_settings(|s| {
-            *s = support::space_http::TokenSettings::default();
+            *s = TokenSettings::default();
             update(s);
         });
         let error = exchange(&provider, &http).await.expect_err(name);

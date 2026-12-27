@@ -24,17 +24,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::tls;
-
-// Integration tests include transport.rs directly, so give that test crate
-// the same module without changing the existing test target's structure.
-#[cfg(test)]
-#[path = "transport_dtls.rs"]
-mod transport_dtls_local;
-
-#[cfg(not(test))]
 use crate::transport_dtls;
-#[cfg(test)]
-use self::transport_dtls_local as transport_dtls;
 
 const DEFAULT_SOCKET: &str = "/run/home-http-transport/transport.sock";
 pub(crate) const MAX_CONNECTIONS: usize = 8;
@@ -120,7 +110,7 @@ struct HttpReply {
     verified_peer_id: Option<String>,
 }
 
-pub(crate) async fn run() -> io::Result<()> {
+pub async fn run() -> io::Result<()> {
     let uid = std::env::var("HOME_HTTP_TRANSPORT_PEER_UID")
         .ok()
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))

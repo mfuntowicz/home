@@ -217,8 +217,8 @@ fn decode_certificate_pin(pin: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut decoded = [0u8; 32];
-    for (index, pair) in pin.as_bytes().chunks_exact(2).enumerate() {
-        decoded[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    for (byte, &[high, low]) in decoded.iter_mut().zip(pin.as_bytes().as_chunks::<2>().0) {
+        *byte = (nibble(high)? << 4) | nibble(low)?;
     }
     Some(decoded)
 }

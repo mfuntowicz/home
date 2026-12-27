@@ -1,9 +1,5 @@
-#[allow(dead_code)]
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[allow(dead_code)]
-#[path = "../src/replication.rs"]
-mod replication;
+use home_http::{ipc_client, replication};
+
 mod support;
 
 use replication::{

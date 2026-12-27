@@ -454,7 +454,7 @@ impl TestEnv {
         peer.send(&envelope);
         wait_until("snapshot committed", || self.ipc.snapshot().is_some()).await;
         wait_until("event pump processed snapshot", || {
-            self.state.event_count_for_test() >= 1
+            self.state.event_count() >= 1
         })
         .await;
         peer
@@ -586,8 +586,7 @@ impl SseReader {
                 continue;
             }
             let data_text = data_lines.join("\n");
-            let data = serde_json::from_str(&data_text)
-                .unwrap_or_else(|_| Value::String(data_text));
+            let data = serde_json::from_str(&data_text).unwrap_or(Value::String(data_text));
             return Some(SseFrame { id, event, data });
         }
     }

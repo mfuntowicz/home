@@ -1,11 +1,338 @@
-#![allow(dead_code)]
+#![cfg(test)]
 
 #[path = "../src/tls.rs"]
 mod tls;
 #[path = "../src/transport.rs"]
-mod transport;
-#[path = "../src/transport_dtls.rs"]
-mod transport_dtls;
+pub mod transport;
+
+// Keep loopback trust overrides and the test peer in this target only. Including
+// the implementation here gives the fixture access to its private AWS-LC guards.
+mod transport_dtls {
+    use std::os::raw::c_long;
+
+    const DTLS_MTU_DEFAULT: u16 = 1200;
+
+    impl DtlsService {
+    pub(crate) fn new_with_root(root_pem: Vec<u8>) -> Self {
+        Self {
+            registry: Mutex::new(Registry::default()),
+            root_pem: Cow::Owned(root_pem),
+            allow_loopback: true,
+        }
+    }
+
+    pub(crate) fn new_ocf_loopback() -> Self {
+        Self {
+            registry: Mutex::new(Registry::default()),
+            root_pem: Cow::Borrowed(OCF_ROOT_CA_PEM.as_bytes()),
+            allow_loopback: true,
+        }
+    }
+    }
+
+struct EcGuard(*mut ffi::EC_KEY);
+
+impl EcGuard {
+    fn new(ptr: *mut ffi::EC_KEY) -> Result<Self, DtlsError> {
+        if ptr.is_null() {
+            Err(DtlsError::Transport)
+        } else {
+            Ok(Self(ptr))
+        }
+    }
+}
+
+impl Drop for EcGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::EC_KEY_free(self.0) };
+    }
+}
+
+fn generate_ec_key() -> Result<PkeyGuard, DtlsError> {
+    let ec = EcGuard::new(unsafe { ffi::EC_KEY_new_by_curve_name(ffi::NID_X9_62_prime256v1) })?;
+    if unsafe { ffi::EC_KEY_generate_key(ec.0) } != 1 {
+        return Err(DtlsError::Transport);
+    }
+    let key = PkeyGuard::new(unsafe { ffi::EVP_PKEY_new() })?;
+    if unsafe { ffi::EVP_PKEY_assign_EC_KEY(key.0, ec.0) } != 1 {
+        return Err(DtlsError::Transport);
+    }
+    std::mem::forget(ec);
+    Ok(key)
+}
+
+#[derive(Clone)]
+pub(crate) struct TestPki {
+    pub(crate) root_pem: String,
+    pub(crate) server_cert_pem: String,
+    pub(crate) server_key_pem: String,
+}
+
+pub(crate) fn make_test_pki() -> Result<TestPki, DtlsError> {
+    let root_key = generate_ec_key()?;
+    let root = new_test_certificate(&root_key, "Test Root", None, 1, true)?;
+    let server_key = generate_ec_key()?;
+    let server = new_test_certificate(
+        &server_key,
+        "localhost",
+        Some((&root, &root_key)),
+        2,
+        false,
+    )?;
+    Ok(TestPki {
+        root_pem: certificate_pem(root.0)?,
+        server_cert_pem: certificate_pem(server.0)?,
+        server_key_pem: private_key_pem(server_key.0)?,
+    })
+}
+
+fn new_test_certificate(
+    key: &PkeyGuard,
+    common_name: &str,
+    issuer: Option<(&X509Guard, &PkeyGuard)>,
+    serial: c_long,
+    ca: bool,
+) -> Result<X509Guard, DtlsError> {
+    let cert = X509Guard::new(unsafe { ffi::X509_new() })?;
+    unsafe {
+        ffi::ERR_clear_error();
+        if ffi::X509_set_version(cert.0, 2) != 1 {
+            return Err(DtlsError::Transport);
+        }
+        let serial_number = ffi::X509_get_serialNumber(cert.0);
+        if serial_number.is_null() || ffi::ASN1_INTEGER_set(serial_number, serial) != 1 {
+            return Err(DtlsError::Transport);
+        }
+        if ffi::X509_gmtime_adj(ffi::X509_getm_notBefore(cert.0), 0).is_null()
+            || ffi::X509_gmtime_adj(ffi::X509_getm_notAfter(cert.0), 365 * 24 * 3600).is_null()
+        {
+            return Err(DtlsError::Transport);
+        }
+    }
+    let name = NameGuard::new(unsafe { ffi::X509_NAME_new() })?;
+    add_name(name.0, c"CN", common_name)?;
+    if unsafe { ffi::X509_set_subject_name(cert.0, name.0) } != 1 {
+        return Err(DtlsError::Transport);
+    }
+    let issuer_name = match issuer {
+        Some((issuer_cert, _)) => unsafe { ffi::X509_get_subject_name(issuer_cert.0) },
+        None => name.0,
+    };
+    if issuer_name.is_null() || unsafe { ffi::X509_set_issuer_name(cert.0, issuer_name) } != 1 {
+        return Err(DtlsError::Transport);
+    }
+    if unsafe { ffi::X509_set_pubkey(cert.0, key.0) } != 1 {
+        return Err(DtlsError::Transport);
+    }
+    add_ext(
+        cert.0,
+        ffi::NID_basic_constraints,
+        if ca {
+            c"critical,CA:TRUE"
+        } else {
+            c"critical,CA:FALSE"
+        },
+    )?;
+    if ca {
+        add_ext(cert.0, ffi::NID_key_usage, c"critical,keyCertSign,cRLSign")?;
+    } else {
+        add_ext(
+            cert.0,
+            ffi::NID_key_usage,
+            c"critical,digitalSignature,keyEncipherment",
+        )?;
+        add_ext(cert.0, ffi::NID_ext_key_usage, c"serverAuth")?;
+        add_ext(cert.0, ffi::NID_subject_alt_name, c"DNS:localhost")?;
+    }
+    let signing_key = issuer.map_or(key.0, |(_, signing_key)| signing_key.0);
+    if unsafe { ffi::X509_sign(cert.0, signing_key, ffi::EVP_sha256()) } <= 0 {
+        return Err(DtlsError::Transport);
+    }
+    Ok(cert)
+}
+
+pub(crate) struct TestServer {
+    pub(crate) addr: SocketAddr,
+    pub(crate) received: mpsc::Receiver<Vec<u8>>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl TestServer {
+    pub(crate) async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+    }
+}
+
+struct DgramServerConnection {
+    ssl: SslGuard,
+    _ctx: CtxGuard,
+}
+
+unsafe extern "C" fn accept_any_cert(_ok: c_int, _ctx: *mut ffi::X509_STORE_CTX) -> c_int {
+    1
+}
+
+fn new_dgram_server(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    udp: &std::net::UdpSocket,
+    peer: SocketAddr,
+) -> Result<DgramServerConnection, DtlsError> {
+    use std::os::unix::io::AsRawFd;
+
+    let ctx = CtxGuard::new(unsafe { ffi::SSL_CTX_new(ffi::DTLS_server_method()) })?;
+    configure_common(ctx.0)?;
+    configure_certificate(ctx.0, certificate_pem, private_key_pem, false)?;
+    unsafe {
+        ffi::SSL_CTX_set_verify(
+            ctx.0,
+            ffi::SSL_VERIFY_PEER | ffi::SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+            Some(accept_any_cert),
+        );
+    }
+    let ssl = SslGuard::new(unsafe { ffi::SSL_new(ctx.0) })?;
+    unsafe {
+        ffi::SSL_set_accept_state(ssl.0);
+        if ffi::SSL_set_mtu(ssl.0, u32::from(DTLS_MTU_DEFAULT)) != 1 {
+            return Err(DtlsError::Transport);
+        }
+        ffi::DTLSv1_set_initial_timeout_duration(ssl.0, DTLS_INITIAL_TIMEOUT_MS);
+    }
+    let bio = unsafe { ffi::BIO_new_dgram(udp.as_raw_fd(), 0) };
+    if bio.is_null() {
+        return Err(DtlsError::Transport);
+    }
+    let address = unsafe { ffi::BIO_ADDR_new() };
+    if address.is_null() {
+        unsafe { ffi::BIO_free(bio) };
+        return Err(DtlsError::Transport);
+    }
+    // Linux AF_INET/AF_INET6, matching the working AWS-LC probe.
+    let (family, bytes): (c_int, Vec<u8>) = match peer.ip() {
+        IpAddr::V4(ip) => (2, ip.octets().to_vec()),
+        IpAddr::V6(ip) => (10, ip.octets().to_vec()),
+    };
+    let made = unsafe {
+        ffi::BIO_ADDR_rawmake(
+            address,
+            family,
+            bytes.as_ptr().cast::<c_void>(),
+            bytes.len(),
+            peer.port().to_be(),
+        )
+    };
+    let connected = made == 1 && unsafe { ffi::BIO_ctrl_set_connected(bio, address) } == 1;
+    unsafe { ffi::BIO_ADDR_free(address) };
+    if !connected {
+        unsafe { ffi::BIO_free(bio) };
+        return Err(DtlsError::Transport);
+    }
+    // The close flag is zero: the std::net::UdpSocket retains fd ownership.
+    unsafe { ffi::SSL_set_bio(ssl.0, bio, bio) };
+    Ok(DgramServerConnection { ssl, _ctx: ctx })
+}
+
+pub(crate) async fn start_test_server(
+    certificate_pem: String,
+    private_key_pem: String,
+) -> Result<TestServer, DtlsError> {
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|_| DtlsError::Transport)?;
+    let addr = udp.local_addr().map_err(|_| DtlsError::Transport)?;
+    let (received, receiver) = mpsc::channel(16);
+    let (stop, stop_receiver) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            run_dgram_server(udp, certificate_pem, private_key_pem, received, stop_receiver);
+        })
+        .await;
+    });
+    Ok(TestServer {
+        addr,
+        received: receiver,
+        stop: Some(stop),
+        task: Some(task),
+    })
+}
+
+fn run_dgram_server(
+    udp: std::net::UdpSocket,
+    certificate_pem: String,
+    private_key_pem: String,
+    received: mpsc::Sender<Vec<u8>>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    if udp.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
+        return;
+    }
+    let mut datagram = vec![0u8; 65_535];
+    let (_, peer) = match udp.peek_from(&mut datagram) {
+        Ok(result) => result,
+        Err(_) => return,
+    };
+    if udp.connect(peer).is_err() {
+        return;
+    }
+    let connection = match new_dgram_server(
+        certificate_pem.as_bytes(),
+        private_key_pem.as_bytes(),
+        &udp,
+        peer,
+    ) {
+        Ok(connection) => connection,
+        Err(_) => return,
+    };
+    if unsafe { ffi::SSL_accept(connection.ssl.0) } != 1 {
+        return;
+    }
+    if udp.set_read_timeout(Some(Duration::from_millis(100))).is_err() {
+        return;
+    }
+    let mut application = vec![0u8; MAX_APP_PAYLOAD];
+    loop {
+        if stop.try_recv().is_ok() {
+            let _ = unsafe { ffi::SSL_shutdown(connection.ssl.0) };
+            return;
+        }
+        unsafe { ffi::ERR_clear_error() };
+        let result = unsafe {
+            ffi::SSL_read(
+                connection.ssl.0,
+                application.as_mut_ptr().cast::<c_void>(),
+                application.len() as c_int,
+            )
+        };
+        if result > 0 {
+            let payload = application[..result as usize].to_vec();
+            if received.try_send(payload.clone()).is_err() {
+                return;
+            }
+            let written = unsafe {
+                ffi::SSL_write(
+                    connection.ssl.0,
+                    payload.as_ptr().cast::<c_void>(),
+                    payload.len() as c_int,
+                )
+            };
+            if written <= 0 || written as usize != payload.len() {
+                return;
+            }
+            continue;
+        }
+        let error = unsafe { ffi::SSL_get_error(connection.ssl.0, result) };
+        if !matches!(error, ffi::SSL_ERROR_WANT_READ | ffi::SSL_ERROR_WANT_WRITE) {
+            return;
+        }
+    }
+}
+
+    include!("../src/transport_dtls.rs");
+}
 
 use std::os::raw::c_int;
 use std::path::PathBuf;

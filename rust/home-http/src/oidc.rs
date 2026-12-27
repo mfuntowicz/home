@@ -281,7 +281,7 @@ impl<S: AsyncRead + Unpin> BoundedHttpReader<S> {
             if (300..400).contains(&status) {
                 return Err(OidcError::RedirectRejected);
             }
-            if status < 100 || status > 599 {
+            if !(100..=599).contains(&status) {
                 return Err(OidcError::Http("invalid status"));
             }
             let content_encoding = headers
@@ -293,7 +293,7 @@ impl<S: AsyncRead + Unpin> BoundedHttpReader<S> {
                 return Err(OidcError::Http("compressed responses are not accepted"));
             }
             let chunked = headers.iter().any(|(name, value)| {
-                name == &TRANSFER_ENCODING
+                name == TRANSFER_ENCODING
                     && value
                         .to_str()
                         .map(|text| text.eq_ignore_ascii_case("chunked"))
@@ -677,8 +677,8 @@ impl OidcProvider {
             .client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
-                || CsrfToken::new_random(),
-                || Nonce::new_random(),
+                CsrfToken::new_random,
+                Nonce::new_random,
             )
             .set_pkce_challenge(pkce_challenge);
         for scope in &self.config.scopes {

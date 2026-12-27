@@ -55,6 +55,7 @@ use crate::replication::{
     DEVICE_CREDENTIAL_HEADER, FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, MAX_FRAME_BYTES,
     OFFLINE_AFTER_MS,
 };
+use crate::static_csp;
 use crate::tls;
 
 pub const SPACE_SESSION_COOKIE_NAME: &str = "__Host-home_space_session";
@@ -63,8 +64,6 @@ pub const SPACE_CSRF_COOKIE_NAME: &str = "home_space_csrf";
 pub const SPACE_CSRF_HEADER_NAME: &str = "x-csrf-token";
 pub const SPACE_FEATURES: &[&str] = &["remote_control"];
 pub const SPACE_VIEW_FEATURES: &[&str] = &["remote_view"];
-#[path = "static_csp.rs"]
-mod static_csp;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_SESSION_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 const DEFAULT_SESSION_IDLE_MS: u64 = 30 * 60 * 1000;
@@ -562,10 +561,8 @@ impl RateLimits {
             GENERAL_MIN_INTERVAL_MS
         };
         let window = self.target.entry(target.to_string()).or_default();
-        if let Some(last) = window.back() {
-            if now.saturating_sub(*last) < min_interval {
-                return false;
-            }
+        if window.back().is_some_and(|last| now.saturating_sub(*last) < min_interval) {
+            return false;
         }
         window.push_back(now);
         if window.len() > 16 {
@@ -1539,13 +1536,10 @@ fn validate_remote_value(
             "The target is not approved for remote control.",
         ));
     }
-    if !validate_descriptor_value(value, descriptor) {
+    if !validate_descriptor_value(value, descriptor)
+        || policy.allowed_values.as_ref().is_some_and(|allowed| !allowed.contains(value))
+    {
         return Err(SpaceApiError::invalid_value("The capability value is invalid."));
-    }
-    if let Some(allowed) = &policy.allowed_values {
-        if !allowed.iter().any(|allowed| allowed == value) {
-            return Err(SpaceApiError::invalid_value("The capability value is invalid."));
-        }
     }
     if descriptor.kind == "target_temperature" && (policy.min.is_none() || policy.max.is_none()) {
         return Err(SpaceApiError::forbidden(
@@ -1553,22 +1547,15 @@ fn validate_remote_value(
         ));
     }
     if let TypedValue::Int(number) = value {
-        if let Some(min) = policy.min {
-            if *number < min {
-                return Err(SpaceApiError::invalid_value("The capability value is invalid."));
-            }
+        if policy.min.is_some_and(|min| *number < min)
+            || policy.max.is_some_and(|max| *number > max)
+        {
+            return Err(SpaceApiError::invalid_value("The capability value is invalid."));
         }
-        if let Some(max) = policy.max {
-            if *number > max {
-                return Err(SpaceApiError::invalid_value("The capability value is invalid."));
-            }
-        }
-        if descriptor.kind == "target_temperature" {
-            if let (Some(min), Some(max)) = (descriptor.min, descriptor.max) {
-                if *number < min || *number > max {
-                    return Err(SpaceApiError::invalid_value("The capability value is invalid."));
-                }
-            }
+        if descriptor.kind == "target_temperature"
+            && descriptor.min.zip(descriptor.max).is_some_and(|(min, max)| !(min..=max).contains(number))
+        {
+            return Err(SpaceApiError::invalid_value("The capability value is invalid."));
         }
     }
     Ok(())
@@ -1687,7 +1674,7 @@ async fn complete_login(state: &SpaceState, headers: &HeaderMap, query: Option<&
     }
     let pending = entry.pending;
     let timeout = Duration::from_millis(state.inner.config.request_timeout_ms.max(1));
-    let identity = match tokio::time::timeout(timeout, state.inner.oidc.finish_login(pending, &code)).await {
+    let identity = match tokio::time::timeout(timeout, state.inner.oidc.finish_login(pending, code)).await {
         Ok(Ok(identity)) => identity,
         Ok(Err(err)) => return map_oidc_error(err).into_response(),
         Err(_) => return SpaceApiError::unavailable("Authentication timed out.").into_response(),
@@ -2095,9 +2082,7 @@ impl IntoResponse for SpaceApiError {
             .body(Body::from(body.to_string()))
             .unwrap_or_else(|_| Response::new(Body::empty()));
         if let Some(seconds) = self.retry_after_secs {
-            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-                response.headers_mut().insert("retry-after", value);
-            }
+            response.headers_mut().insert("retry-after", HeaderValue::from(seconds));
         }
         response
     }

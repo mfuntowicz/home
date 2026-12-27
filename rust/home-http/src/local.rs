@@ -175,18 +175,18 @@ fn config_from_env() -> Result<LocalConfig, LocalError> {
     let rp_id = env_value("HOME_HTTP_RP_ID", Some("localhost"))?;
     let default_origin = format!("https://localhost:{port}");
     let rp_origin = env_value("HOME_HTTP_RP_ORIGIN", Some(&default_origin))?;
-    if let Ok(parsed) = url::Url::parse(&rp_origin) {
-        if let Some(host) = parsed.host_str() {
-            let authority = match parsed.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host.to_string(),
-            };
-            if !allowed_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(&authority))
-            {
-                allowed_hosts.push(authority);
-            }
+    if let Ok(parsed) = url::Url::parse(&rp_origin)
+        && let Some(host) = parsed.host_str()
+    {
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if !allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&authority))
+        {
+            allowed_hosts.push(authority);
         }
     }
     let mut allowed_origins = match env_optional("HOME_HTTP_ALLOWED_ORIGINS")? {

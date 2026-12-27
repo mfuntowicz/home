@@ -306,7 +306,7 @@ pub fn enroll_soft_passkey(
 
 /// Decodes standard RFC 4648 base64 with required padding (board challenge encoding).
 pub fn standard_b64_decode(text: &str) -> Result<Vec<u8>, String> {
-    if text.is_empty() || text.len() % 4 != 0 {
+    if text.is_empty() || !text.len().is_multiple_of(4) {
         return Err("invalid base64 length".to_string());
     }
     let mut translated = String::with_capacity(text.len());
@@ -323,7 +323,7 @@ pub fn standard_b64_decode(text: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 padding".to_string());
     }
     let decoded = b64url_decode(&translated)?;
-    if (decoded.len() + padding) % 3 != 0 {
+    if !(decoded.len() + padding).is_multiple_of(3) {
         return Err("invalid base64 padding".to_string());
     }
     Ok(decoded)
@@ -331,7 +331,7 @@ pub fn standard_b64_decode(text: &str) -> Result<Vec<u8>, String> {
 
 pub fn standard_b64_encode(bytes: &[u8]) -> String {
     let url = b64url_encode(bytes);
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for byte in url.bytes() {
         out.push(match byte {
             b'-' => '+',
@@ -339,7 +339,7 @@ pub fn standard_b64_encode(bytes: &[u8]) -> String {
             other => other as char,
         });
     }
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push('=');
     }
     out
@@ -453,14 +453,10 @@ impl MockBoard {
                 let _ = peers_tx.send(peer.clone());
                 tokio::spawn(writer_task(write_half, out_rx));
                 let handler = handler.clone();
-                let reader_peer = peer.clone();
                 tokio::spawn(async move {
                     let mut read_half = read_half;
-                    loop {
-                        match read_envelope(&mut read_half).await {
-                            Ok(Some(envelope)) => handler(envelope, reader_peer.clone()),
-                            Ok(None) | Err(_) => break,
-                        }
+                    while let Ok(Some(envelope)) = read_envelope(&mut read_half).await {
+                        handler(envelope, peer.clone());
                     }
                 });
             }

@@ -1,8 +1,9 @@
-#![allow(dead_code)]
 #[path = "../src/tls.rs"]
 mod tls;
 #[path = "../src/transport.rs"]
-mod transport;
+pub mod transport;
+#[path = "../src/transport_dtls.rs"]
+mod transport_dtls;
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;

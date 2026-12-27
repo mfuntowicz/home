@@ -470,10 +470,8 @@ pub fn check_wire_budget(bytes: &[u8]) -> Result<(), ReplicationError> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(ReplicationError::TooLarge(bytes.len()));
     }
-    if bytes.len() > MAX_COMMAND_FRAME_BYTES {
-        if peek_top_level_kind(bytes).as_deref() == Some("command") {
-            return Err(ReplicationError::CommandTooLarge(bytes.len()));
-        }
+    if bytes.len() > MAX_COMMAND_FRAME_BYTES && peek_top_level_kind(bytes).as_deref() == Some("command") {
+        return Err(ReplicationError::CommandTooLarge(bytes.len()));
     }
     Ok(())
 }
@@ -780,15 +778,11 @@ fn validate_descriptor(descriptor: &Descriptor) -> Result<(), ReplicationError> 
     if !matches!(descriptor.access.as_str(), "read" | "read_write" | "action") {
         return Err(invalid("invalid_access"));
     }
-    if let Some(step) = descriptor.step {
-        if !(1..=i64::MAX).contains(&step) {
-            return Err(invalid("invalid_step"));
-        }
+    if descriptor.step.is_some_and(|step| step < 1) {
+        return Err(invalid("invalid_step"));
     }
-    if let Some(precision) = descriptor.precision {
-        if !(0..=9).contains(&precision) {
-            return Err(invalid("invalid_precision"));
-        }
+    if descriptor.precision.is_some_and(|precision| !(0..=9).contains(&precision)) {
+        return Err(invalid("invalid_precision"));
     }
     if let Some(values) = &descriptor.enum_values {
         if values.is_empty() || values.len() > MAX_ENUM_VALUES {

@@ -169,12 +169,8 @@ impl ConnectConfig {
         if self.endpoint.host_str().is_none() {
             return Err(ConnectError::Config("endpoint must contain a host"));
         }
-        if !self.allow_test_endpoint {
-            if let Some(port) = self.endpoint.port() {
-                if port != 443 {
-                    return Err(ConnectError::Config("production endpoint must use port 443"));
-                }
-            }
+        if !self.allow_test_endpoint && self.endpoint.port().is_some_and(|port| port != 443) {
+            return Err(ConnectError::Config("production endpoint must use port 443"));
         }
         if self.board_socket.as_os_str().is_empty() {
             return Err(ConnectError::Config("remote socket path is required"));

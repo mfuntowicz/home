@@ -1,11 +1,6 @@
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/auth.rs"]
-mod auth;
-#[path = "../src/api.rs"]
-mod api;
 mod support;
 
+use home_http::{api, ipc_client};
 use ipc_client::{CommandBody, Envelope, EnvelopeBody, EnvelopeKind, FrameError, Revision, TypedValue};
 use serde_json::{json, Value};
 use support::{
@@ -485,7 +480,7 @@ fn nesting_and_non_integer_budgets_are_enforced_at_parser_boundary() {
     for _ in 0..(ipc_client::MAX_JSON_DEPTH + 2) {
         nested.push('[');
     }
-    nested.push_str("1");
+    nested.push('1');
     for _ in 0..(ipc_client::MAX_JSON_DEPTH + 2) {
         nested.push(']');
     }

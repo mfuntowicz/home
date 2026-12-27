@@ -22,7 +22,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::auth::{
-    AuthenticatedSession, AuthError, AuthService, Clock, SessionInfo, CSRF_HEADER_NAME,
+    AuthenticatedSession, AuthError, AuthService, Clock, RemoteChallenge, SessionInfo, CSRF_HEADER_NAME,
     OWNER_PRINCIPAL, SESSION_COOKIE_NAME,
 };
 use crate::ipc_client::{
@@ -31,9 +31,7 @@ use crate::ipc_client::{
     ResultBody, Revision, Rule, SetupBody, SetupInput, SetupStep, Snapshot, StrictJson, TypedValue,
     parse_hex32, parse_rule_value,
 };
-
-#[path = "static_csp.rs"]
-mod static_csp;
+use crate::static_csp;
 
 pub const LOCAL_FEATURES: &[&str] = &["local_ui", "owner_setup", "rules", "history"];
 
@@ -233,9 +231,7 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("no-store"),
         );
         if let Some(seconds) = self.retry_after_secs {
-            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-                headers.insert(HeaderName::from_static("retry-after"), value);
-            }
+            headers.insert(HeaderName::from_static("retry-after"), HeaderValue::from(seconds));
         }
         response
     }
@@ -978,10 +974,10 @@ impl CommandState {
         {
             return BeginOutcome::RateLimited(retry);
         }
-        if let Some(&last) = self.target_history[&request.target].back() {
-            if now < last.saturating_add(min_interval) {
-                return BeginOutcome::RateLimited(last.saturating_add(min_interval) - now);
-            }
+        if let Some(&last) = self.target_history[&request.target].back()
+            && now < last.saturating_add(min_interval)
+        {
+            return BeginOutcome::RateLimited(last.saturating_add(min_interval) - now);
         }
         if let Some(window) = self.identity_history.get_mut(principal) {
             window.push_back(now);
@@ -1085,10 +1081,10 @@ impl CommandState {
 
     fn cancel(&mut self, command_id: &str) {
         let id = board_command_id(command_id);
-        if let Some(record) = self.records.remove(&id) {
-            if self.pending.get(&record.target) == Some(&id) {
-                self.pending.remove(&record.target);
-            }
+        if let Some(record) = self.records.remove(&id)
+            && self.pending.get(&record.target) == Some(&id)
+        {
+            self.pending.remove(&record.target);
         }
         self.order.retain(|entry| *entry != id);
     }
@@ -1507,8 +1503,8 @@ impl AppState {
         self.events.push_command_result(epoch, revision, &record.command_id, &record.status);
     }
 
-    #[cfg(test)]
-    pub fn event_count_for_test(&self) -> u64 {
+    /// Total events published since startup, including those evicted from the replay ring.
+    pub fn event_count(&self) -> u64 {
         self.events.inner.lock().expect("event hub lock").next_id
     }
 
@@ -1867,10 +1863,9 @@ async fn browser_auth(
     if matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) {
-        if let Err(error) = require_csrf(req.headers(), &session) {
-            return error.into_response();
-        }
+    ) && let Err(error) = require_csrf(req.headers(), &session)
+    {
+        return error.into_response();
     }
     req.extensions_mut().insert(session);
     next.run(req).await
@@ -3290,31 +3285,31 @@ async fn post_remote_enroll_start(
     }
     let scope: Vec<String> = status
         .targets
-        .iter()
-        .map(|target| target.target.clone())
+        .into_iter()
+        .map(|target| target.target)
         .collect();
     let challenge = state
         .ipc
         .remote_challenge(
             session.principal.clone(),
-            request.credential_id.clone(),
-            request.origin.clone(),
-            request.rp_id.clone(),
+            request.credential_id,
+            request.origin,
+            request.rp_id,
             scope,
         )
         .await
         .map_err(ApiError::from_ipc)?;
     state
         .auth
-        .remote_prepare_challenge(
-            &session.principal,
-            &request.credential_id,
-            &challenge.origin,
-            &challenge.rp_id,
-            &challenge.challenge_id,
-            &challenge.challenge_b64,
-            challenge.expires_utc_ms,
-        )
+        .remote_prepare_challenge(RemoteChallenge {
+            principal: &session.principal,
+            credential_id: &credential.credential_id,
+            origin: &challenge.origin,
+            rp_id: &challenge.rp_id,
+            challenge_id: &challenge.challenge_id,
+            challenge_b64: &challenge.challenge_b64,
+            expires_utc_ms: challenge.expires_utc_ms,
+        })
         .map_err(auth_error_to_api)?;
     Ok(json_response(StatusCode::OK, &challenge))
 }
@@ -3335,7 +3330,7 @@ async fn post_remote_enroll_finish(
         read_json_body(&parts.headers, body, state.config.max_auth_body_bytes).await?;
     let request =
         parse_remote_enroll_finish_request(value).map_err(|_| validation_error())?;
-    let credential: PublicKeyCredential = serde_json::from_value(request.response.clone())
+    let credential: PublicKeyCredential = serde_json::from_value(request.response)
         .map_err(|_| ApiError::invalid_request("The credential response was rejected."))?;
     let verified = state
         .auth
@@ -3348,15 +3343,15 @@ async fn post_remote_enroll_finish(
         .map_err(auth_error_to_api)?;
     let grant = state
         .ipc
-        .remote_verify_result(
-            request.challenge_id.clone(),
-            verified.verified,
-            verified.credential_id,
-            verified.origin,
-            verified.rp_id,
-            verified.user_verification,
-            verified.fingerprint,
-        )
+        .remote_verify_result(ipc_client::RemoteVerifyResult {
+            challenge_id: request.challenge_id,
+            verified: verified.verified,
+            credential_id: verified.credential_id,
+            origin: verified.origin,
+            rp_id: verified.rp_id,
+            user_verification: verified.user_verification,
+            fingerprint: verified.fingerprint,
+        })
         .await
         .map_err(ApiError::from_ipc)?;
     state.clear_remote_rate("enroll-finish", &session.principal);

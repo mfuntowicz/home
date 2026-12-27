@@ -317,26 +317,26 @@ fn parse_non_empty_string(value: StrictJson) -> Result<String, FrameError> {
 
 fn parse_revision_string(value: StrictJson) -> Result<Revision, FrameError> {
     let text = parse_string(value)?;
-    Revision::parse(&text).map_err(|_| invalid("invalid_revision"))
+    Revision::parse(&text)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Revision(String);
 
 impl Revision {
-    pub fn parse(text: &str) -> Result<Self, ()> {
+    pub fn parse(text: &str) -> Result<Self, FrameError> {
         if text.is_empty() || text.len() > 19 {
-            return Err(());
+            return Err(invalid("invalid_revision"));
         }
         if text.len() > 1 && text.starts_with('0') {
-            return Err(());
+            return Err(invalid("invalid_revision"));
         }
         if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(());
+            return Err(invalid("invalid_revision"));
         }
-        let value: u64 = text.parse().map_err(|_| ())?;
+        let value: u64 = text.parse().map_err(|_| invalid("invalid_revision"))?;
         if value > i64::MAX as u64 {
-            return Err(());
+            return Err(invalid("invalid_revision"));
         }
         Ok(Self(text.to_string()))
     }
@@ -446,6 +446,17 @@ pub struct RemoteChallengeResponse {
     pub origin: String,
     pub rp_id: String,
     pub expires_utc_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteVerifyResult {
+    pub challenge_id: String,
+    pub verified: bool,
+    pub credential_id: String,
+    pub origin: String,
+    pub rp_id: String,
+    pub user_verification: bool,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -754,9 +765,9 @@ pub struct CommandBody {
     pub expected_revision: Revision,
 }
 
-// Match homed's decodeCommandId: snapshots identify the same command by
-// compact hex even when the browser supplied a dashed UUID or an opaque ID.
-pub(crate) fn board_command_id(text: &str) -> Uuid {
+/// Match homed's decodeCommandId: snapshots identify the same command by
+/// compact hex even when the browser supplied a dashed UUID or an opaque ID.
+pub fn board_command_id(text: &str) -> Uuid {
     if matches!(text.len(), 32 | 36) && let Ok(id) = Uuid::parse_str(text) {
         return id;
     }
@@ -2063,7 +2074,7 @@ fn parse_instances_body(value: StrictJson) -> Result<InstancesBody, FrameError> 
 }
 
 impl LocatorConfirmation {
-    pub(crate) fn parse(value: StrictJson) -> Result<Self, FrameError> {
+    pub fn parse(value: StrictJson) -> Result<Self, FrameError> {
         let mut map = parse_object(value)?;
         let locator = Self::take_from(&mut map)?;
         finish_map(map)?;
@@ -3226,23 +3237,17 @@ impl IpcClient {
 
     pub async fn remote_verify_result(
         &self,
-        challenge_id: String,
-        verified: bool,
-        credential_id: String,
-        origin: String,
-        rp_id: String,
-        user_verification: bool,
-        fingerprint: String,
+        result: RemoteVerifyResult,
     ) -> Result<RemoteGrant, IpcCallError> {
         let envelope = self
             .request(EnvelopeBody::Remote(RemoteBody::VerifyResultRequest {
-                challenge_id,
-                verified,
-                credential_id,
-                origin,
-                rp_id,
-                user_verification,
-                fingerprint,
+                challenge_id: result.challenge_id,
+                verified: result.verified,
+                credential_id: result.credential_id,
+                origin: result.origin,
+                rp_id: result.rp_id,
+                user_verification: result.user_verification,
+                fingerprint: result.fingerprint,
             }))
             .await?;
         match envelope.body {

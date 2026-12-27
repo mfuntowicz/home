@@ -1,19 +1,16 @@
-#![allow(dead_code)]
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
 mod support;
 
-use support::wait_for_connections;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use home_http::ipc_client;
 use ipc_client::{
     Envelope, EnvelopeBody, EnvelopeKind, ErrorBody, IpcCallError, IpcClient, IpcConfig,
     RemoteBody, RemoteChallengeResponse, RemoteGrant, RemoteStatus, RemoteStatusTarget,
-    RemoteTargetPolicy, TypedValue,
+    RemoteTargetPolicy, RemoteVerifyResult, TypedValue,
 };
-use support::{wait_until, FrameHandler, MockBoard, MockPeer};
+use support::{wait_for_connections, wait_until, FrameHandler, MockBoard, MockPeer};
 
 fn client_config(path: std::path::PathBuf, timeout_ms: u64) -> IpcConfig {
     let mut config = IpcConfig::new(path);
@@ -258,7 +255,7 @@ async fn typed_remote_calls_round_trip_over_mock_board() {
     wait_until("remote IPC connected", || client.is_connected()).await;
 
     let status = client.remote_status().await.expect("remote status");
-    assert_eq!(status.enabled, true);
+    assert!(status.enabled);
     assert_eq!(status.policy_version, 3);
     assert_eq!(status.targets.len(), 1);
 
@@ -286,15 +283,15 @@ async fn typed_remote_calls_round_trip_over_mock_board() {
     assert_eq!(challenge.challenge_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 
     let grant = client
-        .remote_verify_result(
-            challenge.challenge_id.clone(),
-            true,
-            "dGVzdC1jcmVk".to_string(),
-            "https://space.test".to_string(),
-            "space.test".to_string(),
-            true,
-            "0".repeat(64),
-        )
+        .remote_verify_result(RemoteVerifyResult {
+            challenge_id: challenge.challenge_id,
+            verified: true,
+            credential_id: "dGVzdC1jcmVk".to_string(),
+            origin: "https://space.test".to_string(),
+            rp_id: "space.test".to_string(),
+            user_verification: true,
+            fingerprint: "0".repeat(64),
+        })
         .await
         .expect("verify result");
     assert_eq!(grant.grant_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");

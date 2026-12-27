@@ -1,11 +1,4 @@
-#![allow(dead_code)]
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/replication.rs"]
-mod replication;
-#[path = "../src/replica.rs"]
-mod replica;
-mod support;
+use home_http::{ipc_client, replica, replication};
 
 use ipc_client::{Area, Descriptor, Device, Observation, Revision, TypedValue};
 use replica::{Replica, ReplicaApply};
@@ -78,8 +71,7 @@ fn observation(target: &str, value: i64, revision: &str) -> Observation {
 fn snapshot_part(
     snapshot_id: &str,
     part: i64,
-    epoch: &str,
-    revision: &str,
+    (epoch, revision): (&str, &str),
     areas: Vec<Area>,
     devices: Vec<Device>,
     descriptors: Vec<Descriptor>,
@@ -121,8 +113,7 @@ fn snapshot_parts_commit_atomically_and_filter_forbidden_records() {
     let mut part1 = snapshot_part(
         "snap-1",
         1,
-        "boot-1",
-        "1",
+        ("boot-1", "1"),
         vec![area("living-room", "Living room"), area("raw", "192.168.1.10")],
         vec![
             device("dev-1", "Lamp"),
@@ -142,8 +133,7 @@ fn snapshot_parts_commit_atomically_and_filter_forbidden_records() {
     let part2 = snapshot_part(
         "snap-1",
         2,
-        "boot-1",
-        "1",
+        ("boot-1", "1"),
         vec![],
         vec![device("dev-2", "Hall lamp")],
         vec![Descriptor {
@@ -192,8 +182,7 @@ fn display_words_are_not_secrets_and_unsafe_devices_leave_no_orphaned_capabiliti
     let part = snapshot_part(
         "names",
         1,
-        "boot-1",
-        "7",
+        ("boot-1", "7"),
         vec![
             area("living", "Living room setup"),
             area("private", "Bridge 192.168.1.10:443"),
@@ -261,8 +250,7 @@ fn commit_snapshot(
     let part = snapshot_part(
         "snap-x",
         1,
-        epoch,
-        revision,
+        (epoch, revision),
         Vec::new(),
         vec![device("dev-1", "Lamp")],
         descriptors,
@@ -377,8 +365,7 @@ fn delta_availability_and_unknown_targets_are_filtered() {
     let part = snapshot_part(
         "snap-1",
         1,
-        "boot-1",
-        "1",
+        ("boot-1", "1"),
         Vec::new(),
         devices.clone(),
         vec![descriptor("t")],

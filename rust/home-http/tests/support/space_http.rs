@@ -537,10 +537,11 @@ pub async fn raw_https_get_location(url: &str) -> Result<String, String> {
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("location") {
-                return Ok(value.trim().to_string());
-            }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("location") {
+            return Ok(value.trim().to_string());
         }
     }
     Err("missing Location".to_string())

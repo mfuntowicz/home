@@ -226,19 +226,12 @@ impl Replica {
             return self.resync(ResyncReason::Gap);
         }
 
-        if let Some(pending) = &self.pending {
-            if pending.snapshot_id != body.snapshot_id
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.snapshot_id != body.snapshot_id
                 || pending.epoch != body.epoch
                 || pending.revision != body.revision
-            {
-                if body.part == 1 {
-                    self.pending = None;
-                } else {
-                    self.pending = None;
-                    self.ready = false;
-                    return self.resync(ResyncReason::Gap);
-                }
-            }
+        }) {
+            self.pending = None;
         }
         if self.pending.is_none() {
             if body.part != 1 {
@@ -434,13 +427,11 @@ impl Replica {
 }
 
 fn sanitize_area(area: &Area) -> Option<Area> {
-    if !safe_text(&area.id) || !safe_display_name(&area.name) {
+    if !safe_text(&area.id)
+        || !safe_display_name(&area.name)
+        || !area.parent_id.as_deref().is_none_or(safe_text)
+    {
         return None;
-    }
-    if let Some(parent) = &area.parent_id {
-        if !safe_text(parent) {
-            return None;
-        }
     }
     Some(area.clone())
 }
@@ -449,13 +440,9 @@ fn sanitize_device(device: &Device) -> Option<Device> {
     if !safe_text(&device.id)
         || !safe_text(&device.instance_id)
         || !safe_display_name(&device.name)
+        || !device.area_id.as_deref().is_none_or(safe_text)
     {
         return None;
-    }
-    if let Some(area) = &device.area_id {
-        if !safe_text(area) {
-            return None;
-        }
     }
     Some(device.clone())
 }
@@ -465,13 +452,12 @@ fn sanitize_descriptor(descriptor: &Descriptor) -> Option<Descriptor> {
         || !safe_text(&descriptor.target)
         || !safe_text(&descriptor.kind)
         || !safe_text(&descriptor.unit)
+        || descriptor
+            .enum_values
+            .as_ref()
+            .is_some_and(|values| values.iter().any(|value| !safe_text(value)))
     {
         return None;
-    }
-    if let Some(values) = &descriptor.enum_values {
-        if values.iter().any(|value| !safe_text(value)) {
-            return None;
-        }
     }
     Some(descriptor.clone())
 }

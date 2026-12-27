@@ -9,6 +9,9 @@ publish = false
 name = "home-http"
 path = "src/main.rs"
 
+[lints.rust]
+warnings = "deny"
+
 # New direct dependencies (minimized; alternatives noted):
 # - webauthn-rs 0.6: audited Kanidm WebAuthn implementation using RustCrypto (MSRV 1.89).
 #   Alternatives: passkey-auth (smaller, less established) or webauthn-rs-core (lower level).

@@ -1,9 +1,3 @@
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/auth.rs"]
-mod auth;
-#[path = "../src/api.rs"]
-mod api;
 mod support;
 mod http_support;
 
@@ -13,6 +7,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
+use home_http::{api, auth, ipc_client};
 use serde_json::{json, Value};
 
 use http_support::{
@@ -540,9 +535,9 @@ async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
         let EnvelopeBody::Snapshot(data) = &mut update.body else { unreachable!() };
         data.descriptors[0].max = Some(60);
         data.descriptors[0].access = access.into();
-        let before = env.state.event_count_for_test();
+        let before = env.state.event_count();
         peer.send(&update);
-        wait_until("updated descriptor projected", || env.state.event_count_for_test() > before).await;
+        wait_until("updated descriptor projected", || env.state.event_count() > before).await;
         let (status, _, retry) = post("saved", 70).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(retry, original);
@@ -1112,9 +1107,9 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
     data.descriptors[0].target = "disconnect-target".into();
     data.observations[0].target = "disconnect-target".into();
     data.observations[0].pending_command_id = Some("cmd-disconnect".into());
-    let before = env.state.event_count_for_test();
+    let before = env.state.event_count();
     reconnected_peer.send(&snapshot);
-    wait_until("pending reconnect snapshot", || env.state.event_count_for_test() > before).await;
+    wait_until("pending reconnect snapshot", || env.state.event_count() > before).await;
     env.clock.advance(300);
     let next = command_json("cmd-after-disconnect", "disconnect-target", json!(70));
     let (status, _, _) = env
@@ -1125,9 +1120,9 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
 
     let EnvelopeBody::Snapshot(data) = &mut snapshot.body else { unreachable!() };
     data.observations[0].pending_command_id = None;
-    let before = env.state.event_count_for_test();
+    let before = env.state.event_count();
     reconnected_peer.send(&snapshot);
-    wait_until("reconciled reconnect snapshot", || env.state.event_count_for_test() > before).await;
+    wait_until("reconciled reconnect snapshot", || env.state.event_count() > before).await;
     let (status, _, body) = env
         .send_json(Method::POST, "/v1/commands", Some(&session), Some(next))
         .await;
@@ -1193,7 +1188,7 @@ async fn uncertain_and_terminal_unknown_commands_release_without_replay() {
         let EnvelopeBody::Command(command) = envelope.body else { return };
         calls.lock().unwrap().push(command.command_id.clone());
         match command.command_id.as_str() {
-            "timeout" => return,
+            "timeout" => (),
             "mismatch" => peer.send(&result_envelope(&envelope.request_id, "wrong", "confirmed")),
             "unknown" => peer.send(&result_envelope(&envelope.request_id, "unknown", "unknown")),
             _ => peer.send(&result_envelope(&envelope.request_id, &command.command_id, "submitted")),
@@ -1668,7 +1663,7 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
         data.devices[0].available = !data.devices[0].available;
         peer.send(&latest_snapshot);
     }
-    wait_until("SSE ring overflow", || env.state.event_count_for_test() >= first_number + 261).await;
+    wait_until("SSE ring overflow", || env.state.event_count() >= first_number + 261).await;
     let response = open_events(&env, &session, Some(&first_id)).await;
     let mut stale = SseReader::new(response.into_body());
     let checkpoint = stale.next_frame(Duration::from_secs(2)).await.unwrap();
@@ -1694,7 +1689,7 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
         .unwrap();
     let response = env.send(request).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let (status, _, body) = read_response(response).await;
+    let (_, _, body) = read_response(response).await;
     assert_error_shape(&body, "unauthenticated");
 
     let request = env

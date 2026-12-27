@@ -1,12 +1,5 @@
-#![allow(dead_code)]
-#[path = "../src/tls.rs"]
-mod tls;
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/replication.rs"]
-mod replication;
-#[path = "../src/connect.rs"]
-mod connect;
+use home_http::{connect, ipc_client, replication, tls};
+
 mod support;
 
 use std::path::PathBuf;

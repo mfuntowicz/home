@@ -102,6 +102,14 @@ impl AuthConfig {
             remote_state_file: None,
         }
     }
+
+    fn ceremony_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.ceremony_ttl_ms.clamp(1_000, 60_000))
+    }
+
+    fn remote_relying_party(&self) -> Option<(&str, &str)> {
+        self.remote_origin.as_deref().zip(self.remote_rp_id.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +198,16 @@ pub struct RemoteCredentialInfo {
     pub principal: String,
 }
 
+pub struct RemoteChallenge<'a> {
+    pub principal: &'a str,
+    pub credential_id: &'a str,
+    pub origin: &'a str,
+    pub rp_id: &'a str,
+    pub challenge_id: &'a str,
+    pub challenge_b64: &'a str,
+    pub expires_utc_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRemoteAssertion {
     pub verified: bool,
@@ -266,9 +284,6 @@ struct AuthInner {
     sessions: HashMap<String, Session>,
     session_order: VecDeque<String>,
     remote_webauthn: Option<Webauthn>,
-    remote_origin: Option<String>,
-    remote_rp_id: Option<String>,
-    remote_state_file: Option<PathBuf>,
     remote_credential: Option<RemoteCredential>,
     remote_challenges: HashMap<String, PendingRemoteChallenge>,
     remote_challenge_order: VecDeque<String>,
@@ -306,7 +321,7 @@ impl AuthService {
             .rp_name("Home")
             .allow_subdomains(false)
             .allow_any_port(false)
-            .timeout(std::time::Duration::from_millis(config.ceremony_ttl_ms.min(60_000).max(1_000)));
+            .timeout(config.ceremony_timeout());
         let webauthn = builder
             .build()
             .map_err(|_| AuthError::Configuration("webauthn configuration rejected".into()))?;
@@ -314,12 +329,11 @@ impl AuthService {
             Some(path) => load_passkey(path)?,
             None => None,
         };
-        let (remote_webauthn, remote_origin, remote_rp_id) = build_remote_config(&config)?;
+        let remote_webauthn = build_remote_config(&config)?;
         let remote_credential = match &config.remote_state_file {
             Some(path) if remote_webauthn.is_some() => load_remote_credential(path)?,
             _ => None,
         };
-        let remote_state_file = config.remote_state_file.clone();
         Ok(Self {
             clock,
             config,
@@ -327,9 +341,6 @@ impl AuthService {
                 webauthn,
                 passkey,
                 remote_webauthn,
-                remote_origin,
-                remote_rp_id,
-                remote_state_file,
                 remote_credential,
                 remote_challenges: HashMap::new(),
                 remote_challenge_order: VecDeque::new(),
@@ -628,12 +639,12 @@ impl AuthService {
     }
 
     pub fn remote_configured(&self) -> bool {
-        self.inner.lock().expect("auth lock").remote_origin.is_some()
+        self.config.remote_relying_party().is_some()
     }
 
     pub fn remote_expected(&self) -> Option<(String, String)> {
-        let inner = self.inner.lock().expect("auth lock");
-        Some((inner.remote_origin.clone()?, inner.remote_rp_id.clone()?))
+        let (origin, rp_id) = self.config.remote_relying_party()?;
+        Some((origin.to_string(), rp_id.to_string()))
     }
 
     pub fn remote_credential_info(&self) -> Option<RemoteCredentialInfo> {
@@ -655,7 +666,7 @@ impl AuthService {
         principal: &str,
     ) -> Result<RemoteCredentialInfo, AuthError> {
         let mut inner = self.inner.lock().expect("auth lock");
-        if inner.remote_origin.is_none() {
+        if !self.remote_configured() {
             return Err(AuthError::RemoteNotConfigured);
         }
         if principal != OWNER_PRINCIPAL {
@@ -669,7 +680,7 @@ impl AuthService {
             fingerprint,
             principal: principal.to_string(),
         };
-        store_remote_credential(inner.remote_state_file.as_deref(), &credential)?;
+        store_remote_credential(self.config.remote_state_file.as_deref(), &credential)?;
         inner.remote_credential = Some(credential.clone());
         inner.remote_challenges.clear();
         inner.remote_challenge_order.clear();
@@ -682,19 +693,20 @@ impl AuthService {
 
     pub fn remote_prepare_challenge(
         &self,
-        principal: &str,
-        credential_id: &str,
-        origin: &str,
-        rp_id: &str,
-        challenge_id: &str,
-        challenge_b64: &str,
-        expires_utc_ms: u64,
+        request: RemoteChallenge<'_>,
     ) -> Result<(), AuthError> {
+        let RemoteChallenge {
+            principal,
+            credential_id,
+            origin,
+            rp_id,
+            challenge_id,
+            challenge_b64,
+            expires_utc_ms,
+        } = request;
         let now = self.clock.now_ms();
         let mut inner = self.inner.lock().expect("auth lock");
-        let (Some(remote_origin), Some(remote_rp_id)) =
-            (inner.remote_origin.as_deref(), inner.remote_rp_id.as_deref())
-        else {
+        let Some((remote_origin, remote_rp_id)) = self.config.remote_relying_party() else {
             return Err(AuthError::RemoteNotConfigured);
         };
         if principal != OWNER_PRINCIPAL {
@@ -782,9 +794,7 @@ impl AuthService {
     ) -> Result<VerifiedRemoteAssertion, AuthError> {
         let now = self.clock.now_ms();
         let mut inner = self.inner.lock().expect("auth lock");
-        let (Some(remote_origin), Some(remote_rp_id)) =
-            (inner.remote_origin.clone(), inner.remote_rp_id.clone())
-        else {
+        let Some((remote_origin, remote_rp_id)) = self.config.remote_relying_party() else {
             return Err(AuthError::RemoteNotConfigured);
         };
         if principal != OWNER_PRINCIPAL {
@@ -844,7 +854,7 @@ impl AuthService {
             principal: credential.principal.clone(),
         };
         if changed || result.needs_update() {
-            store_remote_credential(inner.remote_state_file.as_deref(), &updated_credential)?;
+            store_remote_credential(self.config.remote_state_file.as_deref(), &updated_credential)?;
         }
         inner.remote_credential = Some(updated_credential);
         Ok(VerifiedRemoteAssertion {
@@ -1011,11 +1021,11 @@ fn store_passkey(path: Option<&Path>, passkey: &Passkey) -> Result<(), AuthError
     let Some(path) = path else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| AuthError::StateStore(err.kind().to_string()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| AuthError::StateStore(err.kind().to_string()))?;
     }
     let payload = serde_json::to_vec(&PersistedPasskey {
         v: 1,
@@ -1045,18 +1055,14 @@ fn remote_credential_fingerprint(credential_id: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn build_remote_config(
-    config: &AuthConfig,
-) -> Result<(Option<Webauthn>, Option<String>, Option<String>), AuthError> {
-    let (Some(remote_rp_id), Some(remote_origin)) =
-        (config.remote_rp_id.as_deref(), config.remote_origin.as_deref())
-    else {
+fn build_remote_config(config: &AuthConfig) -> Result<Option<Webauthn>, AuthError> {
+    let Some((remote_origin, remote_rp_id)) = config.remote_relying_party() else {
         if config.remote_rp_id.is_some() || config.remote_origin.is_some() {
             return Err(AuthError::Configuration(
                 "remote origin and rp_id must be configured together".into(),
             ));
         }
-        return Ok((None, None, None));
+        return Ok(None);
     };
     if remote_rp_id.is_empty()
         || remote_rp_id.contains('/')
@@ -1086,17 +1092,11 @@ fn build_remote_config(
         .rp_name("Home")
         .allow_subdomains(false)
         .allow_any_port(false)
-        .timeout(std::time::Duration::from_millis(
-            config.ceremony_ttl_ms.min(60_000).max(1_000),
-        ));
+        .timeout(config.ceremony_timeout());
     let webauthn = builder
         .build()
         .map_err(|_| AuthError::Configuration("remote webauthn configuration rejected".into()))?;
-    Ok((
-        Some(webauthn),
-        Some(remote_origin.to_string()),
-        Some(remote_rp_id.to_string()),
-    ))
+    Ok(Some(webauthn))
 }
 
 fn load_remote_credential(
@@ -1140,11 +1140,11 @@ fn store_remote_credential(
     let Some(path) = path else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| AuthError::StateStore(err.kind().to_string()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| AuthError::StateStore(err.kind().to_string()))?;
     }
     let payload = serde_json::to_vec(&PersistedRemoteCredential {
         v: 1,

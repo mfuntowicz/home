@@ -1,9 +1,3 @@
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/auth.rs"]
-mod auth;
-#[path = "../src/api.rs"]
-mod api;
 mod support;
 mod http_support;
 
@@ -12,6 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use auth::{AuthConfig, AuthService, FixedClock};
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
+use home_http::{api, auth, ipc_client};
 use serde_json::json;
 use std::sync::Arc;
 

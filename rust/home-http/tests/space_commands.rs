@@ -1,18 +1,5 @@
-#![allow(dead_code)]
-#[path = "../src/tls.rs"]
-mod tls;
-#[path = "../src/mode.rs"]
-mod mode;
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/replication.rs"]
-mod replication;
-#[path = "../src/oidc.rs"]
-mod oidc;
-#[path = "../src/replica.rs"]
-mod replica;
-#[path = "../src/space.rs"]
-mod space;
+use home_http::{ipc_client, oidc, replica, replication, space, tls};
+
 mod support;
 
 use std::collections::HashMap;
@@ -277,7 +264,6 @@ struct TestEnv {
     oidc_server: TestOidcServer,
     clock: Arc<replication::FixedClock>,
     static_dir: PathBuf,
-    port: u16,
 }
 
 impl Drop for TestEnv {
@@ -344,7 +330,6 @@ impl TestEnv {
             oidc_server,
             clock,
             static_dir,
-            port,
         }
     }
 
@@ -368,7 +353,7 @@ impl TestEnv {
         let request = Request::builder()
             .method(Method::GET)
             .uri("/v1/auth/login")
-            .header("host", format!("localhost:{}", self.port))
+            .header("host", format!("localhost:{}", self.server.port))
             .body(Body::empty())
             .unwrap();
         let (status, headers, _) = self.send(request).await;
@@ -388,7 +373,7 @@ impl TestEnv {
         let request = Request::builder()
             .method(Method::GET)
             .uri(&path)
-            .header("host", format!("localhost:{}", self.port))
+            .header("host", format!("localhost:{}", self.server.port))
             .header("cookie", login_cookie(&headers))
             .body(Body::empty())
             .unwrap();
@@ -422,7 +407,7 @@ impl TestEnv {
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri("/v1/commands")
-            .header("host", format!("localhost:{}", self.port))
+            .header("host", format!("localhost:{}", self.server.port))
             .header("cookie", &session.0)
             .header("x-csrf-token", &session.1)
             .header("content-type", "application/json");
@@ -440,7 +425,7 @@ impl TestEnv {
     async fn get_command(&self, session: &(String, String), id: &str) -> (StatusCode, serde_json::Value) {
         let request = Request::builder()
             .uri(format!("/v1/commands/{id}"))
-            .header("host", format!("localhost:{}", self.port))
+            .header("host", format!("localhost:{}", self.server.port))
             .header("cookie", &session.0)
             .body(Body::empty())
             .unwrap();
@@ -451,7 +436,7 @@ impl TestEnv {
     async fn events(&self, session: &(String, String), cursor: &str) -> axum::response::Response {
         let request = Request::builder()
             .uri("/v1/events")
-            .header("host", format!("localhost:{}", self.port))
+            .header("host", format!("localhost:{}", self.server.port))
             .header("cookie", &session.0)
             .header("last-event-id", cursor)
             .body(Body::empty())
@@ -464,7 +449,7 @@ impl TestEnv {
         headers: &[(&str, &str)],
         query: &str,
     ) -> Result<(WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, tokio_tungstenite::tungstenite::handshake::client::Response), String> {
-        let uri = format!("wss://localhost:{}/v1/connect{query}", self.port);
+        let uri = format!("wss://localhost:{}/v1/connect{query}", self.server.port);
         let mut request = uri.into_client_request().map_err(|e| e.to_string())?;
         for (name, value) in headers {
             let header_name = tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
@@ -476,7 +461,7 @@ impl TestEnv {
         let roots = tls_root_store();
         let config = tls::client_config_with_roots(roots).map_err(|e| e.to_string())?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", self.server.port))
             .await
             .map_err(|e| e.to_string())?;
         let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string())
@@ -680,7 +665,7 @@ async fn board_wss_machine_auth_headers_and_unauthorized_upgrades_are_rejected()
     assert!(!env.state.board_connected());
 
     // Valid connection upgrades, does not negotiate compression, and receives initial resync.
-    let mut ws = env.connect_authorized_board().await;
+    let ws = env.connect_authorized_board().await;
     assert!(env.state.board_connected());
     // Compression extension requested by a client is not negotiated in the response.
     let (_, response) = env
@@ -713,7 +698,7 @@ async fn space_relays_snapshot_delta_resync_heartbeat_command_and_result() {
     let request = Request::builder()
         .method(Method::GET)
         .uri("/v1/snapshot")
-        .header("host", format!("localhost:{}", env.port))
+        .header("host", format!("localhost:{}", env.server.port))
         .header("cookie", &session.0)
         .body(Body::empty())
         .unwrap();
@@ -1104,9 +1089,8 @@ async fn capability_extension_kinds_are_not_remote_writable() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{target}: {response}");
         assert_eq!(response["code"], "forbidden");
     }
-    match try_recv_frame(&mut board, Duration::from_millis(150)).await {
-        Some(Ok(frame)) => panic!("capability extension command must not relay: {frame:?}"),
-        _ => {}
+    if let Some(Ok(frame)) = try_recv_frame(&mut board, Duration::from_millis(150)).await {
+        panic!("capability extension command must not relay: {frame:?}");
     }
 }
 
@@ -1593,9 +1577,8 @@ async fn unauthorized_origin_target_temperature_and_stale_commands_send_zero_fra
         let (status, response) = env.post_command(&session, body, origin).await;
         assert_eq!(status, expected, "{response}");
     }
-    match try_recv_frame(&mut board, Duration::from_millis(150)).await {
-        Some(Ok(frame)) => panic!("unauthorized command should not relay: {frame:?}"),
-        _ => {}
+    if let Some(Ok(frame)) = try_recv_frame(&mut board, Duration::from_millis(150)).await {
+        panic!("unauthorized command should not relay: {frame:?}");
     }
 }
 
@@ -1639,9 +1622,8 @@ async fn revoked_grant_and_revoked_credential_and_replaced_board_stop_relaying()
     });
     let (status, _) = env.post_command(&session, body, Some(ORIGIN)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    match try_recv_frame(&mut board, Duration::from_millis(100)).await {
-        Some(Ok(frame)) => panic!("revoked grant should not relay: {frame:?}"),
-        _ => {}
+    if let Some(Ok(frame)) = try_recv_frame(&mut board, Duration::from_millis(100)).await {
+        panic!("revoked grant should not relay: {frame:?}");
     }
 
     // Re-authorize, then replace the board connection: the old socket closes and only the
@@ -1685,9 +1667,8 @@ async fn revoked_grant_and_revoked_credential_and_replaced_board_stop_relaying()
         ReplicationBody::Command(command) => assert_eq!(command.command_id, "cmd-replaced-1"),
         other => panic!("unexpected replacement frame: {other:?}"),
     }
-    match try_recv_frame(&mut board, Duration::from_millis(100)).await {
-        Some(Ok(frame)) => panic!("replaced board should not receive commands: {frame:?}"),
-        _ => {}
+    if let Some(Ok(frame)) = try_recv_frame(&mut board, Duration::from_millis(100)).await {
+        panic!("replaced board should not receive commands: {frame:?}");
     }
 
     // Revoking the device credential closes the live connection and rejects reconnect + commands.
@@ -1750,16 +1731,12 @@ async fn offline_board_rejects_commands_and_never_replays_them() {
     drop(board);
     support::wait_until("board disconnect", || !env.state.board_connected()).await;
     assert!(!env.state.board_connected());
-    let (status, _) = env.post_command(&session, body.clone(), Some(ORIGIN)).await;
+    let (status, _) = env.post_command(&session, body, Some(ORIGIN)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     // Reconnect: the offline command is not queued/replayed. New connection gets only resync.
     let mut reconnected = env.connect_authorized_board().await;
-    assert!(matches!(
-        try_recv_frame(&mut reconnected, Duration::from_millis(150)).await,
-        None
-    ));
-    let _ = body;
+    assert!(try_recv_frame(&mut reconnected, Duration::from_millis(150)).await.is_none());
 }
 
 #[tokio::test]

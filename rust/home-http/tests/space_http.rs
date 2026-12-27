@@ -1,18 +1,5 @@
-#![allow(dead_code)]
-#[path = "../src/tls.rs"]
-mod tls;
-#[path = "../src/mode.rs"]
-mod mode;
-#[path = "../src/ipc_client.rs"]
-mod ipc_client;
-#[path = "../src/replication.rs"]
-mod replication;
-#[path = "../src/oidc.rs"]
-mod oidc;
-#[path = "../src/replica.rs"]
-mod replica;
-#[path = "../src/space.rs"]
-mod space;
+use home_http::{ipc_client, oidc, replication, space};
+
 mod support;
 
 use std::collections::HashMap;
