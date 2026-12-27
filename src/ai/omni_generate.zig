@@ -1,9 +1,10 @@
-//! Single-turn text provider. The model owner and pool outlive this generator;
-//! keep it at a stable address from native() through the last adapter call.
+//! The one-shot port wipes its prefix on return. A terminal session keeps
+//! just the accepted token IDs and their KV/ShortConv state between turns.
 const std = @import("std");
 const ai = @import("ai");
 const engine = @import("engine");
 const Models = @import("omni.zig").Models;
+const Stream = @import("omni_chat.zig").Stream;
 const tokenizer = engine.tokenizer;
 const text = engine.lfm3_text;
 const CancelToken = engine.threadpool.CancelToken;
@@ -19,7 +20,46 @@ pub const Generator = struct {
     tok: tokenizer.Tokenizer,
     prompt: []u8,
     logits: []f32,
-    output_ids: []u32,
+    ids: []u32,
+    chat: ?*Chat = null,
+
+    /// Exclusive to one local terminal. Keep the generator and its native
+    /// inference port at stable addresses until this chat has finished.
+    pub const Chat = struct {
+        generator: *Generator,
+        inference: *ai.Inference,
+        used: usize = 0,
+        stream: Stream = undefined,
+
+        pub fn respond(self: *Chat, prompt: []const u8, out: *std.Io.Writer) !void {
+            const gen = self.generator;
+            const previous = self.used;
+            self.stream = .{ .out = out };
+            gen.chat = self;
+            defer gen.chat = null;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&self.stream));
+            const allocator = gen.session.allocator;
+            var result = self.inference.complete(allocator, .{ .user_prompt = prompt }) catch |err| {
+                // Input rejection preserves the live cache. A failed graph or
+                // partial reply requires rebuilding only the accepted prefix.
+                if (self.used != previous) self.truncate(previous);
+                return err;
+            };
+            defer result.deinit(allocator);
+            std.crypto.secureZero(u8, result.content);
+        }
+
+        pub fn clear(self: *Chat) void {
+            self.truncate(0);
+        }
+
+        fn truncate(self: *Chat, keep: usize) void {
+            const gen = self.generator;
+            if (gen.session.next_position != 0) gen.session.reset();
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(gen.ids[keep..self.used]));
+            self.used = keep;
+        }
+    };
 
     pub fn init(allocator: Allocator, io: std.Io, models: *Models, tokenizer_path: []const u8, base: engine.kernels.Execution, capacity: usize) !Generator {
         // Cancellation is borrowed per request, never from a previous turn.
@@ -38,7 +78,7 @@ pub const Generator = struct {
             .tok = tok,
             .prompt = prompt,
             .logits = logits,
-            .output_ids = try allocator.alloc(u32, capacity),
+            .ids = try allocator.alloc(u32, capacity),
         };
     }
 
@@ -53,7 +93,8 @@ pub const Generator = struct {
 
     pub fn deinit(self: *Generator) void {
         const allocator = self.session.allocator;
-        allocator.free(self.output_ids);
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.ids));
+        allocator.free(self.ids);
         allocator.free(self.logits);
         allocator.free(self.prompt);
         self.tok.deinit();
@@ -104,13 +145,14 @@ pub const Generator = struct {
                 error.InputTooLong, error.OutputTooSmall, error.TooManyTokens, error.OversizedPrompt => return error.OversizedPrompt,
                 error.OversizedResponse => return error.OversizedResponse,
                 error.InvalidResponse, error.NonFinite => return error.InvalidResponse,
+                error.WriteFailed => return error.TransportFailure,
                 else => {
                     next = .failed;
                     return error.AdapterUnavailable;
                 },
             }
         };
-        // Include cache reset and scratch erasure in the request deadline.
+        // Include scratch erasure in the request deadline.
         cancel.check() catch |err| {
             std.crypto.secureZero(u8, result.content);
             allocator.free(result.content);
@@ -124,28 +166,42 @@ pub const Generator = struct {
         const budget = @min(max_tokens, request.max_output_tokens orelse max_tokens);
         if (budget == 0 or request.user_prompt.len == 0) return error.InvalidRequest;
         defer std.crypto.secureZero(u8, self.prompt);
-        const rendered = try tokenizer.renderPrompt(self.prompt, .{
-            .system = request.system_prompt,
-            .user = request.user_prompt,
-            .enable_thinking = false,
-        });
+        const previous = if (self.chat) |chat| chat.used else 0;
+        const rendered = if (previous != 0)
+            try tokenizer.renderFollowUp(self.prompt, request.user_prompt)
+        else
+            try tokenizer.renderPrompt(self.prompt, .{
+                .system = request.system_prompt,
+                .user = request.user_prompt,
+            });
         try cancel.check();
         defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.tok.worker.ids_scratch.items));
         const prompt_ids = try self.tok.encode(rendered);
         try cancel.check();
-        if (prompt_ids.len >= self.session.max_seq) return error.OversizedPrompt;
-        const limit = @min(budget, self.session.max_seq - prompt_ids.len);
+        const remaining = self.session.max_seq - previous;
+        if (prompt_ids.len >= remaining) return error.OversizedPrompt;
+        const limit = @min(budget, remaining - prompt_ids.len);
 
         self.session.exec.cancel = cancel;
         defer self.session.exec.cancel = null;
         defer {
-            // The session already aborts and wipes failed graph executions.
-            if (self.session.next_position != 0) self.session.reset();
+            if (self.chat == null and self.session.next_position != 0) self.session.reset();
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.logits));
         }
-        try self.session.prefill(prompt_ids, self.logits);
+        var prefill = prompt_ids;
+        var output = self.ids;
+        if (self.chat) |chat| {
+            // At a token-budget stop the last emitted token has not yet been
+            // forwarded. At EOS all emitted tokens are cached. Both cases, plus
+            // replay after an aborted graph, use the same contiguous suffix.
+            @memcpy(self.ids[previous..][0..prompt_ids.len], prompt_ids);
+            chat.used += prompt_ids.len;
+            prefill = self.ids[self.session.next_position..chat.used];
+            output = self.ids[chat.used..];
+        }
+        try self.session.prefill(prefill, self.logits);
         var count: usize = 0;
-        defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.output_ids[0..count]));
+        defer if (self.chat == null) std.crypto.secureZero(u8, std.mem.sliceAsBytes(output[0..count]));
         var bytes: usize = 0;
         var ttft_us: u64 = 0;
         while (count < limit) {
@@ -163,20 +219,25 @@ pub const Generator = struct {
                 ttft_us = std.math.cast(u64, @divTrunc(elapsed, std.time.ns_per_us)) orelse return error.InvalidClock;
             }
             bytes += piece.len;
-            self.output_ids[count] = id;
+            output[count] = id;
             count += 1;
+            if (self.chat) |chat| {
+                chat.used += 1;
+                try chat.stream.write(piece);
+            }
             if (count == limit) break;
             try self.session.forwardToken(id, self.session.next_position, self.logits);
         }
         try cancel.check();
         if (bytes == 0) return error.InvalidResponse;
+        if (self.chat) |chat| try chat.stream.finish();
         const content = try allocator.alloc(u8, bytes);
         errdefer {
             std.crypto.secureZero(u8, content);
             allocator.free(content);
         }
         // Validate UTF-8 once, across piece boundaries, including budget stops.
-        _ = self.tok.decode(self.output_ids[0..count], content) catch return error.InvalidResponse;
+        _ = self.tok.decode(output[0..count], content) catch return error.InvalidResponse;
         return .{ .content = content, .ttft_us = ttft_us };
     }
 };

@@ -6,6 +6,7 @@ const Execution = engine.kernels.Execution;
 const hexagon = engine.kernels.hexagon;
 
 pub const Generator = @import("omni_generate.zig").Generator;
+pub const chat = @import("omni_chat.zig");
 pub const Placement = enum { cpu, hexagon };
 
 pub const Asset = struct {
@@ -201,5 +202,6 @@ pub const Models = struct {
 };
 
 test {
+    _ = chat;
     _ = @import("omni_test.zig");
 }

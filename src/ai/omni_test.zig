@@ -106,4 +106,45 @@ test "omni pinned CPU generator rejects invalid turns and recovers after cancell
     defer testing.allocator.free(result.content);
     try testing.expect(result.content.len > 0 and result.content.len <= max_bytes);
     try testing.expect(std.unicode.utf8ValidateSlice(result.content));
+
+    // A one-token reply stops before the last token is fed back. The next
+    // prefill must consume it exactly once, even after a rejected prompt.
+    var inference = try ai.Inference.init(testing.allocator, .{
+        .model_id = "lfm3-omni-2b",
+        .requested_backend = port.backend,
+        .endpoint = "",
+        .max_queue = 1,
+        .max_output_tokens = 1,
+        .request_timeout_ms = 120_000,
+        .stall_timeout_ms = 120_000,
+    }, .{ .native = port });
+    defer inference.deinit();
+    try inference.start();
+    defer inference.stop();
+    var chat: omni.Generator.Chat = .{ .generator = &generator, .inference = &inference };
+    var output: [512]u8 = undefined;
+    var out = std.Io.Writer.fixed(&output);
+    try chat.respond(request.user_prompt, &out);
+    try testing.expect(std.mem.eql(u8, result.content, out.buffered()));
+    try testing.expectError(error.InvalidRequest, chat.respond(injected_user.user_prompt, &out));
+    try testing.expectError(error.OversizedPrompt, chat.respond(too_long.user_prompt, &out));
+    const follow_up = "Repeat.";
+    try chat.respond(follow_up, &out);
+    var expected: [512]u8 = undefined;
+    const transcript = try engine.tokenizer.renderChat(&expected, .{ .messages = &.{
+        .{ .user = &.{.{ .text = request.user_prompt }} },
+        .{ .assistant = .{ .content = &.{.{ .text = result.content }} } },
+        .{ .user = &.{.{ .text = follow_up }} },
+    } });
+    var actual: [512]u8 = undefined;
+    const history = try generator.tok.decode(generator.ids[0..chat.used], &actual);
+    try testing.expect(std.mem.startsWith(u8, history, transcript));
+    try testing.expect(std.mem.eql(u8, history[transcript.len..], out.buffered()[result.content.len..]));
+    try testing.expectEqual(chat.used - 1, generator.session.next_position);
+    chat.clear();
+    try testing.expectEqual(0, generator.session.next_position);
+    try testing.expectEqual(0, chat.used);
+    out.end = 0;
+    try chat.respond(request.user_prompt, &out);
+    try testing.expect(std.mem.eql(u8, result.content, out.buffered()));
 }

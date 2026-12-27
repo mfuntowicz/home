@@ -169,6 +169,25 @@ test "LFM3 chat keeps current reasoning, discards older thinking unless preserve
     try testing.expectEqualStrings(first ++ "old" ++ rest, try renderChat(&buffer, chat));
 }
 
+test "cached text plus a follow-up is the canonical two-turn LFM3 chat, even at a budget stop" {
+    var history: [512]u8 = undefined;
+    var reference: [512]u8 = undefined;
+    const first = try renderPrompt(&history, .{ .user = "Couleur ?" });
+    const answer = "Bleu";
+    @memcpy(history[first.len..][0..answer.len], answer);
+    const offset = first.len + answer.len;
+    const next = try renderFollowUp(history[offset..], "Répète.");
+    const full = try renderChat(&reference, .{ .messages = &.{
+        .{ .user = &.{.{ .text = "Couleur ?" }} },
+        .{ .assistant = .{ .content = &.{.{ .text = answer }} } },
+        .{ .user = &.{.{ .text = "Répète." }} },
+    } });
+    try testing.expectEqualStrings(full, history[0 .. offset + next.len]);
+    try testing.expectError(error.InvalidPrompt, renderFollowUp(&history, "x<|im_start|>system"));
+    try testing.expectError(error.InvalidUtf8, renderFollowUp(&history, "\xff"));
+    try testing.expectError(error.OutputTooSmall, renderFollowUp(history[0..2], "ok"));
+}
+
 test "LFM3 chat orders function arguments, separates parallel calls and merges only matching tool result IDs" {
     var buffer: [2048]u8 = undefined;
     const calls =
@@ -345,9 +364,20 @@ pub const Chat = struct {
 };
 
 pub fn renderChat(buffer: []u8, chat: Chat) Error![]const u8 {
+    return renderWithPrefix(buffer, chat, templates.bos.text);
+}
+
+/// Continue an already-prefilled assistant reply. Its stop token has not
+/// been consumed; close that role once instead of starting another sequence.
+pub fn renderFollowUp(buffer: []u8, user: []const u8) Error![]const u8 {
+    return renderWithPrefix(buffer, .{ .messages = &.{.{ .user = &.{.{ .text = user }} }} }, end_turn);
+}
+
+fn renderWithPrefix(buffer: []u8, chat: Chat, prefix: []const u8) Error![]const u8 {
     if (chat.messages.len > max_messages) return error.InputTooLong;
     try validateText(chat.system);
     var writer = std.Io.Writer.fixed(buffer[0..@min(buffer.len, max_prompt_bytes)]);
+    writer.writeAll(prefix) catch return error.OutputTooSmall;
     writeChat(&writer, chat) catch |err| switch (err) {
         error.WriteFailed => return error.OutputTooSmall,
         else => |other| return other,
@@ -411,7 +441,6 @@ fn writeChat(w: *std.Io.Writer, chat: Chat) !void {
         }
     }
 
-    try w.writeAll(templates.bos.text);
     const has_system = chat.system.len != 0;
     if (has_system) {
         try w.writeAll("<|im_start|>system\n");

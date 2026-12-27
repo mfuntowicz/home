@@ -1,39 +1,58 @@
-//! One offline worker turn, with no listener or control connection.
+//! Offline one-shot inference and `homed agent`. Neither opens a listener
+//! or a controller connection.
 const std = @import("std");
 const ai = @import("ai");
 const engine = @import("engine");
 const omni = @import("omni");
 
 const allocator = std.heap.smp_allocator;
-const max_prompt_bytes = 16 * 1024;
+const max_prompt_bytes = omni.chat.max_prompt_bytes;
 const timeout_ms = 120_000;
 
 pub fn main(init: std.process.Init) u8 {
-    run(init) catch |err| {
-        std.debug.print("omni-infer: {s}\n", .{@errorName(err)});
+    var args = init.minimal.args.iterate();
+    _ = args.skip();
+    var rest = args;
+    const chat = std.mem.eql(u8, rest.next() orelse "", "--chat");
+    run(init, if (chat) &rest else &args, chat) catch |err| {
+        const command = if (chat) "homed agent" else "omni-infer";
+        std.debug.print("{s}: {s}\n", .{ command, @errorName(err) });
+        if (chat) switch (err) {
+            error.FileNotFound,
+            error.MissingBackbone,
+            error.MissingTokenizer,
+            error.FileMismatch,
+            error.ModelMismatch,
+            => std.debug.print("Check HOME_LFM3_BACKBONE and HOME_LFM3_TOKENIZER (pinned local LFM3-Omni files).\n", .{}),
+            error.InvalidArgument,
+            error.MissingTokenLimit,
+            error.InvalidTokenLimit,
+            error.HexagonSleepRequiresHexagon,
+            => std.debug.print("Try 'homed agent --help'.\n", .{}),
+            else => {},
+        };
         return 1;
     };
     return 0;
 }
 
-fn run(init: std.process.Init) !void {
+const Mode = enum { cpu, hexagon, hexagon_int8 };
+
+fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !void {
     const io = init.io;
-    var args = try init.minimal.args.iterateAllocator(allocator);
-    defer args.deinit();
-    _ = args.next();
-    var placement: omni.Placement = .cpu;
-    var int8_prefill = false;
+    var requested: ?Mode = null;
     var hexagon_sleep = false;
     var help = false;
     var tokens: ?u16 = null;
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help")) {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             help = true;
-        } else if (std.mem.eql(u8, arg, "--hexagon") and placement == .cpu) {
-            placement = .hexagon;
-        } else if (std.mem.eql(u8, arg, "--hexagon-int8") and placement == .cpu) {
-            placement = .hexagon;
-            int8_prefill = true;
+        } else if (chat and std.mem.eql(u8, arg, "--cpu") and requested == null) {
+            requested = .cpu;
+        } else if (std.mem.eql(u8, arg, "--hexagon") and requested == null) {
+            requested = .hexagon;
+        } else if (std.mem.eql(u8, arg, "--hexagon-int8") and requested == null) {
+            requested = .hexagon_int8;
         } else if (std.mem.eql(u8, arg, "--hexagon-sleep")) {
             if (hexagon_sleep) return error.DuplicateHexagonSleep;
             hexagon_sleep = true;
@@ -44,12 +63,28 @@ fn run(init: std.process.Init) !void {
             tokens = limit;
         } else return error.InvalidArgument;
     }
-    if (hexagon_sleep and placement != .hexagon) return error.HexagonSleepRequiresHexagon;
+    const mode: Mode = requested orelse if (chat) .hexagon_int8 else .cpu;
+    if (hexagon_sleep and mode == .cpu) return error.HexagonSleepRequiresHexagon;
     if (help) {
-        return std.Io.File.stdout().writeStreamingAll(io,
+        const usage = if (chat)
+            \\Usage: homed agent [--cpu | --hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
+            \\Chat locally with LFM3-Omni-2B. Default: --hexagon-int8.
+            \\Use --hexagon for FP16 prefill or --cpu for CPU-only chat.
+            \\No automatic fallback, tools or home device access.
+            \\One prompt per line. /help, /clear, /exit or Ctrl+D. History stays in memory.
+            \\The default store is $XDG_DATA_HOME/home/ai-models/lfm3-omni (usually
+            \\~/.local/share/home/ai-models/lfm3-omni): Q4_0 backbone and base/tokenizer.json.
+            \\Override with HOME_LFM3_BACKBONE (Q4_0 or Q8_0) and HOME_LFM3_TOKENIZER.
+            \\
+        else
             \\Usage: omni-infer [--hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
-            \\Read one UTF-8 prompt from stdin. N is 1..4096 (default 128).
+            \\Read one UTF-8 prompt from stdin.
             \\Set HOME_LFM3_BACKBONE and HOME_LFM3_TOKENIZER (tokenizer.json).
+            \\
+        ;
+        try std.Io.File.stdout().writeStreamingAll(io, usage);
+        return std.Io.File.stdout().writeStreamingAll(io,
+            \\--max-tokens N limits each reply to 1..4096 tokens (default 128).
             \\--hexagon-int8 uses W8A8 for eligible text prefill projections and
             \\FFNs in panels of 33..512 live rows (8 MiB VTCM). Decode stays FP16.
             \\--hexagon-sleep forces ordinary timer sleeps instead of io_uring
@@ -59,43 +94,63 @@ fn run(init: std.process.Init) !void {
         );
     }
 
-    const backbone = init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingBackbone;
-    const tokenizer_path = init.environ_map.get("HOME_LFM3_TOKENIZER") orelse return error.MissingTokenizer;
+    const pins = try engine.manifest.validate(@embedFile("g0_manifest"));
+    const backbone = init.environ_map.get("HOME_LFM3_BACKBONE") orelse
+        if (chat) try modelPath(init, "backbone", pins.q4_0.backbone.name) else return error.MissingBackbone;
+    const tokenizer_path = init.environ_map.get("HOME_LFM3_TOKENIZER") orelse
+        if (chat) try modelPath(init, "base", pins.base.tokenizer.name) else return error.MissingTokenizer;
     if (backbone.len == 0 or tokenizer_path.len == 0) return error.InvalidConfig;
     const packed_path = init.environ_map.get("HOME_LFM3_BACKBONE_HMX");
     if (packed_path) |path| {
-        if (placement != .hexagon or path.len == 0) return error.InvalidConfig;
+        if (mode == .cpu or path.len == 0) return error.InvalidConfig;
     }
-    const options = try pinnedBackbone(io, backbone);
+    const options = try pinnedBackbone(io, backbone, &pins);
 
-    var input: [max_prompt_bytes + 1]u8 = undefined;
+    var input: [max_prompt_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &input);
-    var reader = std.Io.File.stdin().readerStreaming(io, &.{});
-    const n = try reader.interface.readSliceShort(&input);
-    if (n > max_prompt_bytes) return error.OversizedPrompt;
-    const prompt = std.mem.trim(u8, input[0..n], "\r\n");
-    if (prompt.len == 0 or !std.unicode.utf8ValidateSlice(prompt)) return error.InvalidRequest;
+    const prompt = if (chat) null else try readPrompt(io, &input);
+    const interactive = chat and try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io);
+    if (interactive) try std.Io.File.stderr().writeStreamingAll(io, "Loading local LFM3-Omni…\n");
 
     var models = try omni.Models.init(allocator, io, .{
-        .placement = placement,
-        .int8_prefill = int8_prefill,
+        .placement = if (mode == .cpu) .cpu else .hexagon,
+        .int8_prefill = mode == .hexagon_int8,
         .hexagon_sleep = hexagon_sleep,
         .backbone = .{ .path = backbone, .packed_path = packed_path, .options = options },
         .timeout_ms = timeout_ms,
     });
-    var completion = complete(io, &models, tokenizer_path, prompt, tokens orelse 128) catch |err| {
+    var completion = complete(io, &models, tokenizer_path, prompt, tokens orelse 128, &input, interactive) catch |err| {
         try models.deinit();
         return err;
     };
-    defer completion.deinit(allocator);
+    defer if (completion) |*answer| answer.deinit(allocator);
     try models.deinit();
-    try std.Io.File.stdout().writeStreamingAll(io, completion.content);
+    if (completion) |answer| try std.Io.File.stdout().writeStreamingAll(io, answer.content);
+}
+
+fn readPrompt(io: std.Io, input: []u8) ![]const u8 {
+    var reader = std.Io.File.stdin().readerStreaming(io, &.{});
+    const n = try reader.interface.readSliceShort(input[0 .. max_prompt_bytes + 1]);
+    if (n > max_prompt_bytes) return error.OversizedPrompt;
+    const prompt = std.mem.trim(u8, input[0..n], "\r\n");
+    if (prompt.len == 0 or !std.unicode.utf8ValidateSlice(prompt)) return error.InvalidRequest;
+    return prompt;
+}
+
+fn modelPath(init: std.process.Init, subdir: []const u8, name: []const u8) ![]const u8 {
+    const arena = init.arena.allocator();
+    const xdg = init.environ_map.get("XDG_DATA_HOME") orelse "";
+    const root = if (std.fs.path.isAbsolute(xdg)) xdg else blk: {
+        const home = init.environ_map.get("HOME") orelse return error.MissingBackbone;
+        if (!std.fs.path.isAbsolute(home)) return error.InvalidConfig;
+        break :blk try std.fs.path.join(arena, &.{ home, ".local", "share" });
+    };
+    return std.fs.path.join(arena, &.{ root, "home", "ai-models", "lfm3-omni", subdir, name });
 }
 
 // Size selects a candidate, never authorizes it. The GGUF loader hashes the
 // opened file against that pin, independently of its local filename.
-fn pinnedBackbone(io: std.Io, path: []const u8) !engine.gguf.LoadOptions {
-    const pins = try engine.manifest.validate(@embedFile("g0_manifest"));
+fn pinnedBackbone(io: std.Io, path: []const u8, pins: *const engine.manifest.Report) !engine.gguf.LoadOptions {
     const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (stat.kind != .file) return error.NotRegularFile;
     for ([_]engine.manifest.Asset{ pins.q4_0.backbone, pins.q8_0.backbone }) |pin| {
@@ -104,7 +159,15 @@ fn pinnedBackbone(io: std.Io, path: []const u8) !engine.gguf.LoadOptions {
     return error.FileMismatch;
 }
 
-fn complete(io: std.Io, models: *omni.Models, tokenizer_path: []const u8, prompt: []const u8, max_tokens: u16) !ai.Completion {
+fn complete(
+    io: std.Io,
+    models: *omni.Models,
+    tokenizer_path: []const u8,
+    prompt: ?[]const u8,
+    max_tokens: u16,
+    input: []u8,
+    interactive: bool,
+) !?ai.Completion {
     var pool: engine.threadpool.Pool = undefined;
     try pool.initConfig(io, .{ .threads = 4, .placement = .highest_capacity });
     defer pool.deinit();
@@ -125,5 +188,18 @@ fn complete(io: std.Io, models: *omni.Models, tokenizer_path: []const u8, prompt
     defer inference.deinit();
     try inference.start();
     defer inference.stop();
-    return inference.complete(allocator, .{ .user_prompt = prompt });
+    if (prompt) |line| return try inference.complete(allocator, .{ .user_prompt = line });
+
+    var chat: omni.Generator.Chat = .{ .generator = &generator, .inference = &inference };
+    var reader = std.Io.File.stdin().readerStreaming(io, input);
+    var output_buffer: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &output_buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &output_buffer);
+    var stderr = std.Io.File.stderr().writerStreaming(io, &.{});
+    const backend = if (models.device) |*device|
+        if (device.int8_prefill) "Hexagon INT8 prefill" else "Hexagon FP16 prefill"
+    else
+        "CPU";
+    try omni.chat.run(&reader.interface, &stdout.interface, &stderr.interface, interactive, backend, &chat);
+    return null;
 }

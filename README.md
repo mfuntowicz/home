@@ -92,6 +92,11 @@ simulator-state file and a clock file; see
 [docs/configuration.md](docs/configuration.md) for every flag and the exact JSON
 shapes, and the stage exit scripts for working end-to-end examples.
 
+For [local LFM3-Omni chat](docs/configuration.md#local-lfm3-chat), run
+`./zig-out/bin/homed agent` on Ventuno with the pinned model files and Hexagon
+library installed, or `./zig-out/bin/homed agent --cpu` on a CPU-only host.
+No daemon or model server is needed.
+
 ## Reproducible build and test commands
 
 All commands below were run on the development host described below. They are

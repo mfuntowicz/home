@@ -9163,6 +9163,9 @@ fn printHelp(io: std.Io) !void {
         \\  --io-backend auto|fallback    Shared Zig I/O backend preference (default auto; env HOME_IO_BACKEND)
         \\  --help                        Show this help
         \\
+        \\Chat locally with LFM3-Omni without starting the daemon:
+        \\  homed agent [options]         See homed agent --help for options
+        \\
         \\Explain stored rule decisions and resulting actions:
         \\  homed explain --db PATH [--rule ID] [--correlation ID] [--event ID]
         \\

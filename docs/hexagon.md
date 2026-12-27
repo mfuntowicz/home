@@ -1,10 +1,12 @@
 # LFM3-Omni on Hexagon V75
 
-Home runs LFM3-Omni directly in the local inference worker. Select `--hexagon`
-for native V75 execution with INT4 weights and FP16 activations. CPU is the
-default. No external operator library, QNN graph, converter or inference
-server is required. Only the worker needs model files and cDSP access;
-`homed` and its loopback client do not load this backend.
+`homed agent` defaults to `--hexagon-int8` on V75: W8A8 for eligible
+prompt panels and FP16 for single-token decode. Use `--hexagon` for FP16
+prefill or `--cpu` for CPU-only chat. `omni-infer` (one shot) and
+`omni-bench` still default to CPU. No external operator library, QNN graph,
+converter or inference server is required. Only the worker needs model files
+and cDSP access; the `homed` daemon and its loopback client do not load this
+backend.
 
 ## Build and run
 
@@ -21,9 +23,11 @@ export ZIG="$HOME/.zig/latest/zig"
 
 Target the Cortex-A55 instruction set so Linux can schedule the tools on either
 CPU cluster. An A78C-only build can fault on cores 4–7, even before `main`.
-On the VENTUNO Q, place `zig-out/lib/libhome_omni_skel.so` in a trusted directory
-on `DSP_LIBRARY_PATH`, and the three tools from `zig-out/bin` on the worker's
-`PATH`. Rebuild and deploy the worker tools and DSP library together. Older
+On the VENTUNO Q, keep `homed` and `omni-infer` together in `bin/` and
+`libhome_omni_skel.so` in `lib/` under the same trusted prefix. `homed agent`
+uses that directory if `DSP_LIBRARY_PATH` is unset. Set `DSP_LIBRARY_PATH`
+for the standalone worker and benchmark. Rebuild and deploy the worker tools
+and DSP library together. Older
 DSP libraries reject `--hexagon-int8` panels that are not multiples of 64
 rows. FastRPC control version 2 rejects mixed V1/V2 deployments before mapping
 weights, but matching versions alone do not guarantee the same panel sizes
@@ -41,6 +45,9 @@ export DSP_LIBRARY_PATH=/path/to/trusted/dsp
 export HOME_LFM3_BACKBONE=/path/to/backbone.gguf
 export HOME_LFM3_TOKENIZER=/path/to/tokenizer.json
 printf '%s\n' 'What is the capital of France?' | omni-infer --hexagon --max-tokens 16
+
+# Interactive text chat with the matching V75 worker installed.
+homed agent
 
 # Add the matching audio, depth and codec weights for the full benchmark.
 export HOME_LFM3_MMPROJ=/path/to/mmproj.gguf
@@ -88,10 +95,11 @@ Decode stages include `tokens_per_s`. `cpu_ns` is process CPU time across
 threads and `device` records DSP microseconds for the same observation(s)
 as the median wall time. Neither includes the preceding context preparation.
 
-## Opting into W8A8 text prefill
+## W8A8 text prefill
 
-Use `--hexagon-int8` **instead of** `--hexagon` with `omni-infer` or
-`omni-bench`. It requires the text backbone and an 8 MiB VTCM grant for
+This is the default for `homed agent`. To select it for `omni-infer` or
+`omni-bench`, use `--hexagon-int8` **instead of** `--hexagon`.
+It requires the text backbone and an 8 MiB VTCM grant for
 integer commands. A smaller grant makes those commands unavailable, not a
 request to retry them on the CPU. Both modes use the same Q4_0 or Q8_0 GGUF
 and unchanged V2 INT4 `.hmx` packs. No new pack is needed.

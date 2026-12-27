@@ -42,9 +42,34 @@ Subcommands (no daemon):
 
 ```text
 homed explain --db PATH [--rule ID] [--correlation ID] [--event ID]
+homed agent [--cpu | --hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
 homed ai explain|propose|draft-rule|status ...
 homed archive delete --path P --owner O --reason R --bucket B [...]
 ```
+
+### Local LFM3 chat
+
+Run `homed agent` as the user with access to the model files. `zig build`
+installs `homed` and its `omni-infer` worker together; keep them side by side.
+The worker loads LFM3-Omni-2B once and streams each reply. It does not start
+the daemon, open the home database, contact a model server or operate devices.
+
+The default model directory is `$XDG_DATA_HOME/home/ai-models/lfm3-omni`
+(normally `~/.local/share/home/ai-models/lfm3-omni`). Provision
+`backbone/LFM3-Omni-2B-Q4_0.gguf` and `base/tokenizer.json` there, or set
+`HOME_LFM3_BACKBONE` and `HOME_LFM3_TOKENIZER` to the pinned local files.
+The worker also accepts the pinned Q8_0 backbone. It never downloads weights.
+Chat defaults to [Hexagon INT8 prefill](hexagon.md#build-and-run) without
+CPU fallback. Use `homed agent --hexagon` for FP16 prefill or
+`homed agent --cpu` for CPU-only chat. Both Hexagon modes decode in FP16.
+With the standard `bin/` and `lib/` layout the launcher finds the matching
+DSP library automatically, unless `DSP_LIBRARY_PATH` is set explicitly.
+
+Enter one prompt per line. Follow-ups share the session until you type
+`/clear`. Use `/help` for commands and `/exit` or Ctrl+D to quit. No history
+file is written. Each line is limited to 16 KiB; the context holds 4096 tokens
+plus the reply budget (`--max-tokens`, default 128, range 1–4096). Clear the
+session when it fills. With piped input, only replies go to stdout.
 
 ## Instance configuration (`--config`)
 

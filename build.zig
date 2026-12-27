@@ -731,7 +731,6 @@ pub fn build(b: *std.Build) void {
         .name = "homed",
         .root_module = exe_module,
     });
-    b.installArtifact(exe);
 
     const voice_sim_mod = b.createModule(.{
         .root_source_file = b.path("src/voice_sim/sim.zig"),
@@ -828,8 +827,13 @@ pub fn build(b: *std.Build) void {
     omni_pack_run.stdio = .inherit;
     b.step("pack-omni", "Prepack optional native weights (-- input.gguf output.hmx)").dependOn(&omni_pack_run.step);
 
-    const omni_install = b.step("install-omni", "Install the local Omni worker, benchmark and offline packer");
-    for ([_]*std.Build.Step.Compile{ omni_infer_exe, omni_bench_exe, omni_pack_exe }) |tool|
+    const omni_install = b.step("install-omni", "Install homed, the local Omni worker, benchmark and offline packer");
+    for ([_]*std.Build.Step.Compile{ exe, omni_infer_exe }) |bin| {
+        const install = b.addInstallArtifact(bin, .{});
+        b.getInstallStep().dependOn(&install.step);
+        omni_install.dependOn(&install.step);
+    }
+    for ([_]*std.Build.Step.Compile{ omni_bench_exe, omni_pack_exe }) |tool|
         omni_install.dependOn(&b.addInstallArtifact(tool, .{}).step);
 
     // Cross-build the DSP separately from the Linux target and only on
@@ -1457,6 +1461,8 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run homed");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
+    // Run the installed homed so `agent` can resolve its sibling omni-infer.
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
+    run_cmd.stdio = .inherit;
 }
