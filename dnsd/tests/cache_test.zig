@@ -139,6 +139,16 @@ test "C01 canonical names are bounded and case folded" {
     try testing.expectError(error.InvalidName, c.Name.init("bad..example."));
     try testing.expectError(error.InvalidName, c.Name.init(".example."));
     try testing.expectError(error.InvalidName, c.Name.init(""));
+    var labels: [1 + 2 * c.max_labels]u8 = @splat('.');
+    labels[0] = 'a';
+    for (0..c.max_labels) |i| labels[1 + 2 * i] = 'Z';
+    const longest = try c.Name.init(labels[1..]);
+    for (0..c.max_labels) |i| labels[1 + 2 * i] = 'z';
+    try testing.expectEqualStrings(labels[1..], longest.slice());
+    try testing.expectError(error.InvalidName, c.Name.init(&labels));
+    for ([_][]const u8{ "a b.", "a\\b.", "a\x7f.", "a\x80." }) |invalid| {
+        try testing.expectError(error.InvalidName, c.Name.init(invalid));
+    }
 
     var upper = try makeKey("Example.COM.", 1);
     var lower = try makeKey("example.com.", 1);
@@ -813,6 +823,10 @@ test "C02 every unsafe key dimension is isolated in cache and coalescer" {
         try testing.expectEqual(@as(usize, 1), coalescer.pendingCount());
     }
 
+    // A cut may cross qtypes, but no other key dimension.
+    try testing.expectEqual(c.PutResult.replaced, try putNegative(&cache, &base, "cut", c.rcode_nxdomain, 60, 60, 0));
+    for (variants[1..]) |*variant| try expectMiss(&cache, variant, 0);
+
     var unmodeled = base;
     unmodeled.options.unmodeled = true;
     try testing.expectEqual(c.PutResult.skipped_unmodeled_options, try putPositive(&cache, &unmodeled, "unmodeled", 30, 0));
@@ -1170,6 +1184,8 @@ test "C01 audit-F07 only reachable same-class answers and terminal-zone negative
     wrong_zone = soa;
     wrong_zone.class = 3;
     try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ first, middle }, wrong_zone, &scratch));
+    const invalid_alias = c.AnswerRecord{ .owner = "alias.example.", .rtype = 5, .target = "bad..example." };
+    try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{invalid_alias}, null, &scratch));
     var loop = middle;
     loop.target = "ALIAS.example.";
     try testing.expectError(error.InvalidAnswer, c.proveAnswer(&key, 0, &.{ loop, first }, null, &scratch));
@@ -1213,7 +1229,7 @@ test "C02 audit-F08 owned and borrowed policy aliases retain every hop" {
 }
 
 test "C01 audit-F11 NX reuse distinguishes question replay from matched route cuts" {
-    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 8, .prefetch_percent = 0 });
+    var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 8 });
     defer cache.deinit();
     const nx = try makeKey("Example.Net.", 1);
     const spec = c.ReplySpec{
@@ -1249,6 +1265,21 @@ test "C01 audit-F11 NX reuse distinguishes question replay from matched route cu
     try testing.expectEqual(c.PutResult.inserted, try cache.put(&local, spec, 0));
     try expectMiss(&cache, &child, 0);
     try testing.expect((try cache.lookupView(&local, 0)).?.exact_question);
+
+    // An expired exact answer falls back to the same owner's other-qtype cut.
+    // Only the producing question may replay TTL offsets or trigger prefetch.
+    var other = nx;
+    other.qtype = 28;
+    try testing.expectEqual(c.PutResult.inserted, try putPositive(&cache, &other, "address", 56, 0));
+    try testing.expect((try cache.lookupView(&other, 55_999)).?.exact_question);
+    var fallback = try expectHit(&cache, &other, 56_000);
+    defer fallback.deinit();
+    try testing.expectEqual(c.EntryKind.negative_nxdomain, fallback.kind);
+    try testing.expect(!fallback.exact_question and !fallback.prefetch_due);
+    try testing.expectEqual(@as(usize, 0), fallback.reply.ttl_offsets.len);
+    const original = (try cache.lookupView(&nx, 56_000)).?;
+    try testing.expect(original.exact_question and original.prefetch_due);
+    try testing.expectEqualSlices(u16, &.{12}, original.ttl_offsets);
 }
 
 test "C01 audit-F12 effective SOA and per-record age expire at the freshness boundary" {

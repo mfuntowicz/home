@@ -356,7 +356,7 @@ pub const Config = struct {
     }
 
     fn listenerExists(self: *const Config, id: u16) bool {
-        for (self.routes.listeners) |slot| {
+        for (&self.routes.listeners) |*slot| {
             if (slot.used and slot.id == id) return true;
         }
         return false;
@@ -423,13 +423,13 @@ pub const Config = struct {
 
         try self.stageViews(history);
 
-        for (self.proxy_sources) |slot| {
+        for (&self.proxy_sources) |*slot| {
             if (!slot.used) continue;
             if (slot.has_listener and !self.listenerExists(slot.listener_id)) return error.UnknownListener;
         }
-        for (self.local_records) |slot| {
+        for (&self.local_records) |*slot| {
             if (!slot.used) continue;
-            const rec = slot.record;
+            const rec = &slot.record;
             if (rec.name.len == 0) return error.InvalidConfiguration;
             switch (rec.data) {
                 .a => if (rec.qtype != .a) return error.InvalidConfiguration,
@@ -506,7 +506,7 @@ pub fn explainRoute(config: *const Config, input: RouteExplainInput) !RouteExpla
         result.local_action = "local-negative";
     } else if (decision.result != .noerror) {
         result.local_action = "refused";
-    } else if (findLocalRecord(config, input.qname, @backingInt(input.qtype)) != .none) {
+    } else if (findLocalRecord(&config.local_records, input.qname, @backingInt(input.qtype)).owner_exists) {
         result.local_record = true;
         result.local_action = "local-record";
     } else {
@@ -681,6 +681,8 @@ pub const ClientReply = struct {
     truncated: bool,
     outcome: types.Outcome,
     explanation: DecisionExplanation,
+    /// Completing an admitted waiter, even if it timed out or was denied.
+    from_pending: bool = false,
 };
 
 pub const OutputSink = struct {
@@ -840,6 +842,15 @@ const ConfigSnapshot = struct {
     generation: u64,
     config: Config,
     table: routes.RouteTable,
+    local_span: usize,
+    proxy_span: usize,
+
+    // Config slots can be sparse. Trim only the unused tail at publication.
+    fn usedSpan(slots: anytype) usize {
+        var end: usize = slots.len;
+        while (end != 0 and !slots[end - 1].used) end -= 1;
+        return end;
+    }
 
     fn retain(self: *ConfigSnapshot) void {
         _ = self.refs.fetchAdd(1, .acq_rel);
@@ -892,9 +903,8 @@ const IdentityBinding = struct {
 
 const ResolvedIdentity = struct {
     mode: IdentityMode = .unknown,
-    host_key: stats.HostKey = .{ .registered = 0 },
     device_id: ?u32 = null,
-    registry_id: ?u64 = null,
+    proxy_registry_id: ?u64 = null,
     groups: []const u32 = &.{},
     scope_id: u64 = 0,
     lease_epoch: u32 = 0,
@@ -910,7 +920,6 @@ const ClientQuestion = struct {
     cd: bool = false,
     ad: bool = false,
     edns_present: bool = false,
-    edns_udp_size: u16 = 0,
     edns_do: bool = false,
     client_id: u16 = 0,
     client_transport: cache.Transport = .udp,
@@ -945,7 +954,7 @@ const SubmitTiming = struct {
         if (self.render_ns) |start| recorder.render_encode.record((self.sink_ns orelse end_ns) -| start);
         recorder.total.record(end_ns -| self.started_ns);
         // A refresh may use a synchronous upstream transport after delivery.
-        if (self.cached) recorder.cached_total.record((self.prefetch_ns orelse end_ns) -| self.started_ns);
+        if (self.cached) recorder.recordCached((self.prefetch_ns orelse end_ns) -| self.started_ns);
     }
 };
 
@@ -954,6 +963,7 @@ const SubmitTiming = struct {
 const DeliveryTicket = struct {
     stats_ticket: stats.Ticket,
     latency: ?*SubmitTiming = null,
+    from_pending: bool = false,
 
     fn beginRender(self: DeliveryTicket, service: *const Service) void {
         const sample = self.latency orelse return;
@@ -961,7 +971,8 @@ const DeliveryTicket = struct {
         if (sample.render_ns == null) sample.render_ns = service.latencyNow();
     }
 
-    fn deliver(self: DeliveryTicket, service: *Service, reply: *const ClientReply) void {
+    fn deliver(self: DeliveryTicket, service: *Service, reply: *ClientReply) void {
+        reply.from_pending = self.from_pending;
         const recorder = service.options.latency orelse return service.options.sink.deliver(reply);
         const start = service.latencyNow();
         service.options.sink.deliver(reply);
@@ -991,7 +1002,6 @@ const PendingLookup = struct {
     cache_key: cache.Key = undefined,
     question: ClientQuestion = .{},
     decision: routes.Decision = .{},
-    explanation: DecisionExplanation = .{},
     deadline_ms: u64 = 0,
     current_endpoint: routes.Endpoint = .{},
     current_kind: routes.DestinationKind = .local_router,
@@ -1104,6 +1114,8 @@ pub const Service = struct {
             .generation = initial_generation,
             .config = config,
             .table = table,
+            .local_span = ConfigSnapshot.usedSpan(&config.local_records),
+            .proxy_span = ConfigSnapshot.usedSpan(&config.proxy_sources),
         };
 
         var policy_engine = try policy.PolicyEngine.initWithConfig(allocator, config.policy_limits, initial_policy_rules);
@@ -1363,28 +1375,24 @@ pub const Service = struct {
 // ---------------------------------------------------------------------------
 // Query admission, identity and policy helpers.
 
-const LocalMatch = enum { none, record, owner_exists };
+const LocalMatch = struct {
+    owner_exists: bool = false,
+    record: ?*const LocalRecord = null,
+};
 
-fn findLocalRecord(config: *const Config, canonical: []const u8, qtype: u16) LocalMatch {
-    var owner_exists = false;
-    for (config.local_records) |slot| {
-        if (!slot.used) continue;
-        if (!slot.record.name.eqlText(canonical)) continue;
-        owner_exists = true;
-        if (slot.record.qtype.toU16() == qtype or slot.record.qtype == .cname) return .record;
+fn findLocalRecord(slots: []const LocalRecordSlot, canonical: []const u8, qtype: u16) LocalMatch {
+    var match = LocalMatch{};
+    for (slots) |*slot| {
+        if (!slot.used or !slot.record.name.eqlText(canonical)) continue;
+        match.owner_exists = true;
+        if (slot.record.qtype.toU16() == qtype) {
+            match.record = &slot.record;
+            break;
+        }
+        // A later exact type still takes precedence over the first CNAME.
+        if (slot.record.qtype == .cname and match.record == null) match.record = &slot.record;
     }
-    return if (owner_exists) .owner_exists else .none;
-}
-
-fn findLocalRecordIndex(config: *const Config, canonical: []const u8, qtype: u16) ?usize {
-    var cname_index: ?usize = null;
-    for (config.local_records, 0..) |slot, index| {
-        if (!slot.used) continue;
-        if (!slot.record.name.eqlText(canonical)) continue;
-        if (slot.record.qtype.toU16() == qtype) return index;
-        if (slot.record.qtype == .cname and cname_index == null) cname_index = index;
-    }
-    return cname_index;
+    return match;
 }
 
 fn routeQuestionFromClient(question: *const ClientQuestion) routes.Question {
@@ -1404,18 +1412,16 @@ fn responseCodeFromRoute(result: routes.ResultCode) types.ResponseCode {
 }
 
 fn explanationForDecision(
-    config: *const Config,
-    decision: routes.Decision,
-    identity: ResolvedIdentity,
+    decision: *const routes.Decision,
+    view_id: types.ViewId,
+    mode: IdentityMode,
+    host_key: stats.HostKey,
 ) DecisionExplanation {
     var explanation = DecisionExplanation{
         .route_reason = decision.reason,
         .response_code = responseCodeFromRoute(decision.result),
         .view = decision.view orelse routes.ShortName{},
-        .view_id = if (decision.view) |view|
-            config.viewIdForName(view.slice()) orelse 0
-        else
-            0,
+        .view_id = view_id,
         .allowed = decision.result == .noerror,
         .protected_name = decision.reason == .local_route or
             decision.reason == .local_nxdomain_home_arpa or
@@ -1425,11 +1431,11 @@ fn explanationForDecision(
             decision.reason == .refused_shared_router_restricted or
             decision.reason == .refused_bare_label or
             decision.reason == .refused_mdns_local,
-        .identity_mode = identity.mode,
-        .host_key = identity.host_key,
+        .identity_mode = mode,
+        .host_key = host_key,
         .local = decision.result == .nxdomain,
     };
-    if (decision.destination) |destination| {
+    if (decision.destination) |*destination| {
         explanation.destination_name = destination.name;
         explanation.endpoint = destination.endpoint;
         explanation.kind = destination.kind;
@@ -1440,63 +1446,46 @@ fn explanationForDecision(
 
 fn resolveIdentity(
     self: *Service,
-    config: *const Config,
-    table: *const routes.RouteTable,
-    ingress: routes.Ingress,
+    snapshot: *const ConfigSnapshot,
+    client: *const ClientQuestion,
     now_ms: u64,
 ) ResolvedIdentity {
     var identity = ResolvedIdentity{};
-    var view_id: types.ViewId = 0;
-    var view_name: routes.ShortName = .{};
-    switch (table.resolveView(ingress)) {
-        .found => |index| {
-            view_name = table.config.views[@as(usize, index)].name;
-            view_id = config.viewIdForName(view_name.slice()) orelse 0;
-        },
-        else => {},
-    }
+    // The route decision already resolved ingress. On completion recheckAttempt
+    // requires the same named view, whose numeric ID is pinned by stageViews.
+    const view_id = client.view_id;
+    const ingress = &client.ingress;
 
     // A configured proxy collapses clients into one explicitly identified
     // aggregate. The proxy address, never an EDNS Client Subnet option, is
     // the identity evidence.
     if (view_id != 0) {
-        for (config.proxy_sources) |proxy| {
+        for (snapshot.config.proxy_sources[0..snapshot.proxy_span]) |*proxy| {
             if (!proxy.used) continue;
             if (proxy.has_listener) {
                 const lid = ingress.listener_id orelse continue;
                 if (lid != proxy.listener_id) continue;
             }
             if (!proxy.prefix.contains(ingress.source)) continue;
-            const proxy_space = stats.proxySpace(view_id);
-            const ip = toTypesIp(ingress.source);
             identity.mode = .proxy_aggregate;
-            identity.host_key = if (proxy.aggregate_registry_id) |id|
-                .{ .registered = id }
-            else
-                .{ .provisional = .{ .space = proxy_space, .epoch = 0, .ip = ip } };
+            identity.proxy_registry_id = proxy.aggregate_registry_id;
             identity.scope_id = hashIp(0x2000_0000_0000_0000, ingress.source) ^ @as(u64, view_id);
             return identity;
         }
     }
 
-    var binding: ?*const IdentityBinding = null;
-    for (self.bindings) |*candidate| {
-        if (!candidate.used) continue;
-        if (candidate.view_id != view_id or !candidate.ip.eql(ingress.source)) continue;
-        if (now_ms < candidate.observed_at_ms or now_ms >= candidate.valid_until_ms) continue;
-        if (ingress.lease_epoch != 0 and candidate.lease_epoch != ingress.lease_epoch) break;
-        binding = candidate;
-        break;
-    }
-
-    if (binding) |lease| {
+    for (self.bindings) |*lease| {
+        // First-free insertion leaves a virgin tail. Pruning keeps the epoch
+        // nonzero, so an expired hole never hides a later live binding.
+        if (lease.lease_epoch == 0) break;
+        if (!lease.used or lease.view_id != view_id or !lease.ip.eql(ingress.source)) continue;
+        if (now_ms < lease.observed_at_ms or now_ms >= lease.valid_until_ms) continue;
+        if (ingress.lease_epoch != 0 and lease.lease_epoch != ingress.lease_epoch) break;
         identity.mode = if (lease.registry_id != null) .direct_registered else .direct_provisional;
         identity.device_id = lease.device_id;
-        identity.registry_id = lease.registry_id;
         identity.groups = lease.groups[0..@as(usize, lease.group_count)];
         identity.lease_epoch = lease.lease_epoch;
         identity.valid_until_ms = lease.valid_until_ms;
-        identity.host_key = self.host_dir.resolve(view_id, toTypesIp(ingress.source), now_ms);
         identity.scope_id = if (lease.device_id) |device|
             0x1000_0000 | @as(u64, device)
         else if (lease.registry_id) |registry|
@@ -1509,14 +1498,6 @@ fn resolveIdentity(
     }
 
     identity.mode = .direct_provisional;
-    // A caller-supplied epoch cannot resurrect a predecessor or borrow the
-    // identity of a new lease. Unversioned socket ingress uses the directory's
-    // retained post-expiry incarnation, including after capacity reclamation.
-    const ip = toTypesIp(ingress.source);
-    identity.host_key = if (ingress.lease_epoch != 0)
-        .{ .provisional = .{ .space = view_id, .epoch = 0, .ip = ip } }
-    else
-        self.host_dir.resolve(view_id, ip, now_ms);
     identity.scope_id = if (view_id != 0)
         0x3000_0000 | @as(u64, view_id)
     else
@@ -1524,20 +1505,31 @@ fn resolveIdentity(
     return identity;
 }
 
+// Host attribution is fixed at admission. Rechecks refresh policy identity
+// without resolving the stats directory again or changing an existing ticket.
+fn admissionHostKey(self: *const Service, client: *const ClientQuestion, identity: *const ResolvedIdentity, now_ms: u64) stats.HostKey {
+    const ip = toTypesIp(client.source);
+    if (identity.mode == .proxy_aggregate) {
+        if (identity.proxy_registry_id) |id| return .{ .registered = id };
+        return .{ .provisional = .{ .space = stats.proxySpace(client.view_id), .epoch = 0, .ip = ip } };
+    }
+    // A caller-supplied epoch cannot resurrect a predecessor. Once any lease
+    // has existed, unversioned ingress must retain post-expiry incarnations.
+    if (self.bindings[0].lease_epoch == 0 or (client.ingress.lease_epoch != 0 and identity.lease_epoch == 0))
+        return .{ .provisional = .{ .space = client.view_id, .epoch = 0, .ip = ip } };
+    return self.host_dir.resolve(client.view_id, ip, now_ms);
+}
+
 fn clientQuestionFromMessage(
-    self: *Service,
     config: *const Config,
     input: QueryInput,
     msg: *const wire.Message,
     now_ms: u64,
 ) ClientQuestion {
-    _ = self;
-    const question = msg.question.?;
-    var original = question.original_name;
-    if (original.len == 0) original = question.name;
+    const question = &msg.question.?;
     var client = ClientQuestion{
-        .canonical_name = question.name,
-        .original_name = original,
+        .canonical_name = undefined,
+        .original_name = undefined,
         .qtype = question.qtype,
         .qclass = question.qclass,
         .rd = msg.header.rd(),
@@ -1555,13 +1547,18 @@ fn clientQuestionFromMessage(
             .claimed_subnet = input.claimed_subnet,
         },
     };
+    // Only the occupied bytes of each bounded name are part of the question.
+    const original = if (question.original_name.len == 0) &question.name else &question.original_name;
+    client.canonical_name.len = question.name.len;
+    client.original_name.len = original.len;
+    @memcpy(client.canonical_name.bytes[0..question.name.len], question.name.asSlice());
+    @memcpy(client.original_name.bytes[0..original.len], original.asSlice());
     client.client_transport = switch (input.transport) {
         .udp => .udp,
         .tcp, .tls, .doh, .doq => .tcp,
     };
     if (msg.edns) |edns| {
         client.edns_present = true;
-        client.edns_udp_size = edns.udp_payload_size;
         client.edns_do = edns.doBit();
     }
     var budget: usize = input.udp_budget orelse if (input.transport == .udp)
@@ -1580,12 +1577,13 @@ const FilterResultKind = enum { allow, denied, blocked };
 
 const FilterResult = struct {
     kind: FilterResultKind = .allow,
-    decision: policy.Decision = .{},
+    reason: policy.Reason = .default_allow,
+    rule_id: ?u64 = null,
+    source: ?types.RuleSource = null,
     blocklist_match: ?blocklist.Match = null,
-    blocked_by_list: bool = false,
 };
 
-fn initialPolicyContext(self: *Service, identity: ResolvedIdentity, revision: u64) cache.PolicyContext {
+fn initialPolicyContext(self: *Service, identity: *const ResolvedIdentity, revision: u64) cache.PolicyContext {
     return .{
         .scope_id = identity.scope_id,
         .revision = revision,
@@ -1598,17 +1596,13 @@ fn evaluateNamesWithSnapshot(
     self: *Service,
     snapshot: policy.SnapshotRef,
     blocklist_view: ?*const blocklist.View,
-    identity: ResolvedIdentity,
+    identity: *const ResolvedIdentity,
     view_id: types.ViewId,
     original: []const u8,
     aliases: []const []const u8,
     now_ms: u64,
     policy_context: *cache.PolicyContext,
 ) FilterResult {
-    var original_name = types.BoundedDomain.initCanonical(original) catch return .{
-        .kind = .blocked,
-        .decision = .{ .action = .block, .reason = .alias_limit, .revision = snapshot.revision() },
-    };
     const ctx = policy.QueryContext{
         .device_id = identity.device_id,
         .group_ids = identity.groups,
@@ -1616,49 +1610,43 @@ fn evaluateNamesWithSnapshot(
         .access = .allowed,
     };
     const now = policy.Now{ .boottime_ms = now_ms };
-    const first = snapshot.evaluate(ctx, original_name, &.{}, now);
-    if (first.action == .deny) return .{ .kind = .denied, .decision = first };
-    if (first.action == .block) return .{ .kind = .blocked, .decision = first };
-    if (first.reason == .paused) {
-        policy_context.bypass_deadline_ms = first.pause_deadline_ms;
-        return .{ .kind = .allow, .decision = first };
-    }
-    if (aliases.len >= self.policy_engine.limits.max_aliases) {
-        return .{
-            .kind = .blocked,
-            .decision = .{ .action = .block, .reason = .alias_limit, .revision = snapshot.revision() },
-        };
-    }
-
-    var total: usize = 0;
-    while (total <= aliases.len) : (total += 1) {
-        const text = if (total == 0) original else aliases[total - 1];
-        var name = types.BoundedDomain.initCanonical(text) catch return .{
-            .kind = .blocked,
-            .decision = .{ .action = .block, .reason = .alias_limit, .revision = snapshot.revision() },
-        };
+    const alias_limit = FilterResult{ .kind = .blocked, .reason = .alias_limit };
+    var first: FilterResult = undefined;
+    for (0..aliases.len + 1) |index| {
+        const text = if (index == 0) original else aliases[index - 1];
+        const name = types.BoundedDomain.initCanonical(text) catch return alias_limit;
         const decision = snapshot.evaluate(ctx, name, &.{}, now);
-        switch (decision.action) {
-            .deny => return .{ .kind = .denied, .decision = decision },
-            .block => return .{ .kind = .blocked, .decision = decision },
-            .allow => {},
+        var result = FilterResult{
+            .kind = switch (decision.action) {
+                .allow => .allow,
+                .deny => .denied,
+                .block => .blocked,
+            },
+            .reason = decision.reason,
+            .rule_id = decision.rule_id,
+            .source = decision.source,
+        };
+        if (result.kind != .allow) return result;
+        if (index == 0) {
+            if (decision.reason == .paused) {
+                policy_context.bypass_deadline_ms = decision.pause_deadline_ms;
+                return result;
+            }
+            if (aliases.len >= self.policy_engine.limits.max_aliases) return alias_limit;
+            first = result;
         }
         if (decision.reason == .default_allow) {
             if (blocklist_view) |view| {
                 const match = view.matchCanonical(name.slice());
                 if (match.blocked()) {
-                    return .{
-                        .kind = .blocked,
-                        .decision = decision,
-                        .blocklist_match = match,
-                        .blocked_by_list = true,
-                    };
+                    result.kind = .blocked;
+                    result.blocklist_match = match;
+                    return result;
                 }
             }
         }
-        if (total == 0) original_name = name;
     }
-    return .{ .kind = .allow, .decision = first };
+    return first;
 }
 
 fn nextRandomU16(self: *Service) u16 {
@@ -1726,7 +1714,7 @@ fn cacheOptionsFromMessage(msg: *const wire.Message) cache.Options {
 fn makeCacheKey(
     client: *const ClientQuestion,
     msg: *const wire.Message,
-    decision: routes.Decision,
+    decision: *const routes.Decision,
     policy_context: cache.PolicyContext,
 ) !cache.Key {
     return .{
@@ -1747,21 +1735,20 @@ fn makeCacheKey(
     };
 }
 
-fn uniqueCoalesceKey(self: *Service, original: cache.Key) cache.Key {
-    var key = original;
-    if (key.options.unmodeled) {
-        self.next_attempt_id +%= 1;
-        key.options.unmodeled = false;
-        key.options.option_fingerprint = hashBytes(key.options.option_fingerprint, std.mem.asBytes(&self.next_attempt_id));
-    }
-    return key;
+fn uniqueCoalesceKey(self: *Service, original: *const cache.Key, unique: *cache.Key) *const cache.Key {
+    if (!original.options.unmodeled) return original;
+    unique.* = original.*;
+    self.next_attempt_id +%= 1;
+    unique.options.unmodeled = false;
+    unique.options.option_fingerprint = hashBytes(unique.options.option_fingerprint, std.mem.asBytes(&self.next_attempt_id));
+    return unique;
 }
 
 fn addExplanationPolicy(explanation: *DecisionExplanation, filter: FilterResult, policy_context: cache.PolicyContext) void {
     explanation.policy_revision = policy_context.revision;
-    explanation.policy_reason = filter.decision.reason;
-    explanation.policy_rule_id = filter.decision.rule_id;
-    explanation.policy_source = filter.decision.source;
+    explanation.policy_reason = filter.reason;
+    explanation.policy_rule_id = filter.rule_id;
+    explanation.policy_source = filter.source;
     if (filter.blocklist_match) |match| {
         explanation.blocklisted = match.blocked();
         explanation.blocklist_exact = match.exact;
@@ -1821,22 +1808,11 @@ fn finishAndDeliver(
         self.output_drops +|= 1;
         return;
     };
-    var explanation = initial_explanation;
-    explanation.outcome = outcome;
-
-    var decoded: ?wire.Message = null;
-    if (payload) |bytes| {
-        decoded = wire.decodeMessage(self.allocator, bytes) catch {
-            self.output_drops +|= 1;
-            return;
-        };
-    }
-    defer if (decoded) |*message| message.deinit(self.allocator);
-
-    var msg = if (decoded) |message| message else blk: {
-        if (template) |source| break :blk source.*;
-        break :blk wire.Message{};
-    };
+    var msg = if (payload) |bytes| wire.decodeMessage(self.allocator, bytes) catch {
+        self.output_drops +|= 1;
+        return;
+    } else if (template) |source| source.* else wire.Message{};
+    defer if (payload != null) msg.deinit(self.allocator);
     msg.header.id = client.client_id;
     msg.header.setQr(true);
     msg.header.setOpcode(0);
@@ -1846,7 +1822,6 @@ fn finishAndDeliver(
     msg.header.setRa(true);
     msg.header.setZ(false);
     const status = (render.status orelse msg.fullRcode()).forClient(client.edns_present);
-    explanation.response_code = typeResponseCode(@intCast(status.forClient(false).toU12()));
     msg.question = .{
         .name = client.canonical_name,
         .original_name = client.original_name,
@@ -1865,7 +1840,7 @@ fn finishAndDeliver(
         msg.edns = null;
     }
     msg.setFullRcode(status) catch unreachable;
-    if (decoded != null) {
+    if (payload != null) {
         ageRecordTtls(msg.answers, render.elapsed_sec, null);
         ageRecordTtls(msg.authorities, render.elapsed_sec, render.negative_ttl_sec);
     }
@@ -1898,7 +1873,7 @@ fn finishAndDeliver(
         encoded = framed;
     }
 
-    const reply = ClientReply{
+    var reply = ClientReply{
         .client_tag = client.client_tag,
         .listener_id = client.listener_id,
         .source = client.source,
@@ -1908,8 +1883,10 @@ fn finishAndDeliver(
         .bytes = encoded.?,
         .truncated = truncated,
         .outcome = outcome,
-        .explanation = explanation,
+        .explanation = initial_explanation,
     };
+    reply.explanation.outcome = outcome;
+    reply.explanation.response_code = typeResponseCode(@intCast(status.forClient(false).toU12()));
     ticket.deliver(self, &reply);
 }
 
@@ -1970,15 +1947,15 @@ fn deliverLocalRecord(
     switch (record.data) {
         .a => |address| data = .{ .a = address },
         .aaaa => |address| data = .{ .aaaa = address },
-        .ptr => |target| data = .{ .ptr = wire.Name.parse(target.slice()) catch {
+        .ptr => |*target| data = .{ .ptr = wire.Name.parse(target.slice()) catch {
             deliverSynthetic(self, ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
             return;
         } },
-        .cname => |target| data = .{ .cname = wire.Name.parse(target.slice()) catch {
+        .cname => |*target| data = .{ .cname = wire.Name.parse(target.slice()) catch {
             deliverSynthetic(self, ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
             return;
         } },
-        .txt => |txt| {
+        .txt => |*txt| {
             txt_raw[0] = txt.len;
             if (txt.len > 0) @memcpy(txt_raw[1 .. 1 + @as(usize, txt.len)], txt.bytes[0..@as(usize, txt.len)]);
             data = .{ .txt = txt_raw[0 .. 1 + @as(usize, txt.len)] };
@@ -1993,12 +1970,6 @@ fn deliverLocalRecord(
     };
     var template = wire.Message{};
     template.answers = answer[0..];
-    template.question = .{
-        .name = client.canonical_name,
-        .original_name = client.original_name,
-        .qtype = client.qtype,
-        .qclass = client.qclass,
-    };
     template.header.setAa(true);
     finishAndDeliver(self, ticket, client, &template, null, .{}, .{ .lookup = .local }, explanation);
 }
@@ -2120,15 +2091,13 @@ fn deliverEncodedReply(
     client: *const ClientQuestion,
     bytes: []const u8,
     terminal: stats.Terminal,
-    explanation: DecisionExplanation,
+    explanation: *const DecisionExplanation,
 ) void {
     const outcome = self.worker.complete(ticket.stats_ticket, terminal) catch {
         self.output_drops +|= 1;
         return;
     };
-    var final_explanation = explanation;
-    final_explanation.outcome = outcome;
-    ticket.deliver(self, &.{
+    var reply = ClientReply{
         .client_tag = client.client_tag,
         .listener_id = client.listener_id,
         .source = client.source,
@@ -2138,8 +2107,10 @@ fn deliverEncodedReply(
         .bytes = bytes,
         .truncated = false,
         .outcome = outcome,
-        .explanation = final_explanation,
-    });
+        .explanation = explanation.*,
+    };
+    reply.explanation.outcome = outcome;
+    ticket.deliver(self, &reply);
 }
 
 /// Only for owned, re-encoded answers with upstream OPT and additionals
@@ -2152,7 +2123,7 @@ fn deliverSharedReply(
     ttl_offsets: ?[]const u16,
     render: Render,
     terminal: stats.Terminal,
-    explanation: DecisionExplanation,
+    explanation: *const DecisionExplanation,
 ) void {
     ticket.beginRender(self);
     fast: {
@@ -2179,19 +2150,18 @@ fn deliverSharedReply(
         deliverEncodedReply(self, ticket, client, out, terminal, explanation);
         return;
     }
-    finishAndDeliver(self, ticket, client, null, payload, render, terminal, explanation);
+    finishAndDeliver(self, ticket, client, null, payload, render, terminal, explanation.*);
 }
 
 fn startPrefetch(
     self: *Service,
     key: *const cache.Key,
     client: *const ClientQuestion,
-    decision: routes.Decision,
-    explanation: DecisionExplanation,
+    decision: *const routes.Decision,
     config: *const Config,
 ) void {
     if (self.shutting_down) return;
-    const destination = decision.destination orelse return;
+    const destination = &decision.destination.?;
     const now_ms = self.options.clock.now();
     if (now_ms >= client.deadline_ms or self.current.generation != key.route_generation or
         key.policy.pause_generation != self.control_generation or key.policy.revision != self.policy_engine.currentRevision()) return;
@@ -2208,8 +2178,7 @@ fn startPrefetch(
         .leader_ticket = handle.ticket,
         .cache_key = key.*,
         .question = client.*,
-        .decision = decision,
-        .explanation = explanation,
+        .decision = decision.*,
         .deadline_ms = clampAdd(now_ms, config.limits.max_total_lifetime_ms),
         .current_endpoint = destination.endpoint,
         .current_kind = destination.kind,
@@ -2260,21 +2229,14 @@ fn recordHealth(self: *Service, kind: HealthEventKind, now_ms: u64) void {
 }
 
 fn findPending(self: *Service, lookup_id: cache.LookupId) ?usize {
-    for (self.pending, 0..) |slot, index| {
+    for (self.pending, 0..) |*slot, index| {
         if (slot.active and slot.lookup_id == lookup_id) return index;
     }
     return null;
 }
 
-fn findWaiterByTicket(self: *Service, ticket: cache.TicketId) ?usize {
-    for (self.waiters, 0..) |slot, index| {
-        if (slot.active and slot.ticket == ticket) return index;
-    }
-    return null;
-}
-
 fn findWaiter(self: *Service, lookup_id: cache.LookupId, ticket: cache.TicketId) ?usize {
-    for (self.waiters, 0..) |slot, index| {
+    for (self.waiters, 0..) |*slot, index| {
         if (slot.active and slot.lookup_id == lookup_id and slot.ticket == ticket) return index;
     }
     return null;
@@ -2295,19 +2257,16 @@ fn countPendingForPeer(self: *Service, client: *const ClientQuestion) usize {
     return count;
 }
 
-fn findReentry(self: *Service, client: *const ClientQuestion, decision: routes.Decision) ?cache.LookupId {
-    const destination = decision.destination orelse return null;
-    for (self.pending) |slot| {
+fn findReentry(self: *Service, client: *const ClientQuestion, destination: routes.IpAddress) ?cache.LookupId {
+    for (self.pending) |*slot| {
         if (!slot.active) continue;
         if (slot.question.view_id != client.view_id) continue;
         if (slot.question.qtype != client.qtype or slot.question.qclass != client.qclass) continue;
-        if (!slot.question.canonical_name.eql(&client.canonical_name)) continue;
-        const original_destination = slot.decision.destination orelse continue;
-        if ((slot.current_endpoint.address.eql(client.source) or original_destination.endpoint.address.eql(client.source)) and
-            (slot.current_endpoint.address.eql(destination.endpoint.address) or original_destination.endpoint.address.eql(destination.endpoint.address)))
-        {
-            return slot.lookup_id;
-        }
+        const current = &slot.current_endpoint.address;
+        const original = &slot.decision.destination.?.endpoint.address;
+        if (!current.eql(client.source) and !original.eql(client.source)) continue;
+        if (!current.eql(destination) and !original.eql(destination)) continue;
+        if (slot.question.canonical_name.eql(&client.canonical_name)) return slot.lookup_id;
     }
     return null;
 }
@@ -2315,7 +2274,7 @@ fn findReentry(self: *Service, client: *const ClientQuestion, decision: routes.D
 fn recordPhysicalSend(self: *Service, pending: *PendingLookup) void {
     if (pending.sent) return;
     pending.sent = true;
-    if (findWaiterByTicket(self, pending.leader_ticket)) |index| {
+    if (findWaiter(self, pending.lookup_id, pending.leader_ticket)) |index| {
         self.worker.recordUpstreamSend(self.waiters[index].stats_ticket) catch {};
     }
     self.physical_upstream_sends +|= 1;
@@ -2358,7 +2317,6 @@ fn abortPendingLookup(
     lookup_id: cache.LookupId,
     rcode: types.ResponseCode,
     kind: AbortKind,
-    explanation: DecisionExplanation,
 ) void {
     const index = findPending(self, lookup_id) orelse return;
     const pending = &self.pending[index];
@@ -2373,7 +2331,6 @@ fn abortPendingLookup(
         if (!waiter.active or waiter.lookup_id != lookup_id) continue;
         const ticket = waiter.ticket;
         const stats_ticket = waiter.stats_ticket;
-        const client = waiter.question;
         var final_explanation = waiter.explanation;
         final_explanation.response_code = rcode;
         final_explanation.allowed = false;
@@ -2385,9 +2342,8 @@ fn abortPendingLookup(
             .denied => .{ .access_denied = true, .lookup = .failed },
             .blocked => .{ .filter_blocked = true, .lookup = .failed },
         };
-        deliverSynthetic(self, .{ .stats_ticket = stats_ticket }, &client, rcode, terminal, final_explanation, false);
+        deliverSynthetic(self, .{ .stats_ticket = stats_ticket, .from_pending = true }, &waiter.question, rcode, terminal, final_explanation, false);
     }
-    _ = explanation;
 }
 
 fn encodeUpstreamQuery(
@@ -2461,7 +2417,8 @@ fn validateUpstreamMessage(
     if (message.edns) |*edns| {
         if (!edns.optionsValid()) return error.InvalidResponse;
     }
-    const question = message.question orelse return error.InvalidResponse;
+    if (message.question == null) return error.InvalidResponse;
+    const question = &message.question.?;
     if (!question.name.eql(&client.canonical_name)) return error.InvalidResponse;
     if (question.qtype != client.qtype or question.qclass != client.qclass) return error.InvalidResponse;
     return message;
@@ -2526,7 +2483,7 @@ fn proveMessage(
 fn aliasesWithinRoute(
     table: *const routes.RouteTable,
     client: *const ClientQuestion,
-    planned: routes.Decision,
+    planned: *const routes.Decision,
     peer: routes.Endpoint,
     aliases: []const []const u8,
 ) bool {
@@ -2534,7 +2491,7 @@ fn aliasesWithinRoute(
         const checked = table.recheckAttempt(client.ingress, .{
             .name = alias,
             .qtype = routeQType(client.qtype),
-        }, planned, peer);
+        }, planned.*, peer);
         if (!checked.valid) return false;
     }
     return true;
@@ -2557,13 +2514,13 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     const pending = &self.pending[index];
     const now_ms = self.options.clock.now();
     if (now_ms >= pending.deadline_ms) {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     }
     if (pending.total_attempts >= self.current.config.limits.max_total_sends or
         pending.current_sends >= self.current.config.limits.max_sends_per_endpoint)
     {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     }
 
@@ -2574,7 +2531,7 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     if (!table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint).valid or
         (pending.current_kind == .local_router and !upstream.isLanAddress(toTypesIp(pending.current_endpoint.address))))
     {
-        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+        abortPendingLookup(self, lookup_id, .refused, .denied);
         return;
     }
     if (pending.current_kind == .public_upstream and pending.current_sends == 0) {
@@ -2598,12 +2555,12 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     pending.sent = false;
 
     const query = encodeUpstreamQuery(self, config, &pending.question, pending.upstream_id) catch {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     };
     defer self.allocator.free(query);
     const response_buf = self.options.transport.responseBuffer(self.allocator, config.limits.max_upstream_response_bytes) catch {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     };
     defer self.allocator.free(response_buf);
@@ -2667,23 +2624,22 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
 }
 
 fn handleTransportFailure(self: *Service, lookup_id: cache.LookupId, failure: TransportFailure) void {
-    const index = findPending(self, lookup_id) orelse return;
-    const pending = &self.pending[index];
+    if (findPending(self, lookup_id) == null) return;
     const now_ms = self.options.clock.now();
     switch (failure) {
         .loop_detected => {
             recordHealth(self, .loop_detected, now_ms);
-            abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+            abortPendingLookup(self, lookup_id, .servfail, .failed);
             return;
         },
         .tls_trust_failed, .tls_hostname_mismatch, .tls_unavailable => {
             recordHealth(self, .tls_failure, now_ms);
-            abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+            abortPendingLookup(self, lookup_id, .servfail, .failed);
             return;
         },
         .ambiguous_write, .canceled, .unsupported_transport, .wrong_transport => {
             if (failure != .canceled) recordHealth(self, .upstream_failure, now_ms);
-            abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+            abortPendingLookup(self, lookup_id, .servfail, .failed);
             return;
         },
         else => {},
@@ -2703,7 +2659,7 @@ fn handleAttemptFailure(self: *Service, lookup_id: cache.LookupId, outcome: rout
     const pending = &self.pending[index];
     const recheck = table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint);
     if (!recheck.valid) {
-        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+        abortPendingLookup(self, lookup_id, .refused, .denied);
         return;
     }
     const disposition = routes.handleUpstreamOutcome(recheck.decision, outcome);
@@ -2721,7 +2677,7 @@ fn handleAttemptFailure(self: *Service, lookup_id: cache.LookupId, outcome: rout
         if (!pending.failover_attempted and pending.total_attempts < self.current.config.limits.max_total_sends and now_ms < pending.deadline_ms) {
             if (!table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, endpoint).valid) {
                 recordHealth(self, .integrity_reject, now_ms);
-                abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+                abortPendingLookup(self, lookup_id, .servfail, .failed);
                 return;
             }
             pending.current_endpoint = endpoint;
@@ -2736,7 +2692,7 @@ fn handleAttemptFailure(self: *Service, lookup_id: cache.LookupId, outcome: rout
         }
     }
     if (outcome == .timeout) rememberTimeout(self, pending, now_ms);
-    abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+    abortPendingLookup(self, lookup_id, .servfail, .failed);
 }
 
 fn rememberTimeout(self: *Service, pending: *const PendingLookup, now_ms: u64) void {
@@ -2762,8 +2718,7 @@ fn completePendingWithReply(
     lookup_id: cache.LookupId,
     spec: cache.ReplySpec,
     completion_kind: CompletionKind,
-    planned_decision: routes.Decision,
-    explanation: DecisionExplanation,
+    planned_decision: *const routes.Decision,
 ) void {
     const pending_index = findPending(self, lookup_id) orelse return;
     const leader_ticket = self.pending[pending_index].leader_ticket;
@@ -2775,7 +2730,7 @@ fn completePendingWithReply(
         null;
     const now_ms = self.options.clock.now();
     var report = self.coalescer.complete(lookup_id, .{ .reply = spec }, now_ms) catch {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     };
     defer report.deinit();
@@ -2786,10 +2741,12 @@ fn completePendingWithReply(
     var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
     const aliases = cache.borrowAliases(owned.cnameChain(), &scratch);
 
-    for (report.deliveries) |delivery| {
+    for (report.deliveries) |*delivery| {
         const waiter_index = findWaiter(self, lookup_id, delivery.ticket) orelse continue;
         const waiter = &self.waiters[waiter_index];
         const stats_ticket = waiter.stats_ticket;
+        // The released slot can be reused by a health hook or sink. Snapshot
+        // only this delivery, never the entire pending lookup or waiter table.
         const client = waiter.question;
         const waiter_explanation = waiter.explanation;
         waiter.active = false;
@@ -2816,13 +2773,13 @@ fn deliverCompletionWaiter(
     owned: *const cache.OwnedReply,
     aliases: []const []const u8,
     completion_kind: CompletionKind,
-    planned_decision: routes.Decision,
+    planned_decision: *const routes.Decision,
     peer: routes.Endpoint,
     negative_ttl_sec: ?u32,
     initial_explanation: DecisionExplanation,
     is_leader: bool,
 ) void {
-    const stats_ticket = DeliveryTicket{ .stats_ticket = waiter_ticket };
+    const stats_ticket = DeliveryTicket{ .stats_ticket = waiter_ticket, .from_pending = true };
     var explanation = initial_explanation;
     const now_ms = self.options.clock.now();
     if (now_ms >= client.deadline_ms) {
@@ -2832,9 +2789,8 @@ fn deliverCompletionWaiter(
     // Output callbacks can re-enter between two deliveries.
     var config_ref = self.acquireConfig();
     defer config_ref.release();
-    const config = &config_ref.ptr.config;
     const table = &config_ref.ptr.table;
-    const recheck = table.recheckAttempt(client.ingress, routeQuestionFromClient(client), planned_decision, peer);
+    const recheck = table.recheckAttempt(client.ingress, routeQuestionFromClient(client), planned_decision.*, peer);
     if (!recheck.valid) {
         explanation.response_code = .refused;
         explanation.allowed = false;
@@ -2859,13 +2815,13 @@ fn deliverCompletionWaiter(
     var list_reader = self.blocklist_manager.acquire();
     defer if (list_reader) |*reader| reader.deinit();
     const list_view = if (list_reader) |*reader| reader.view() else null;
-    const identity = resolveIdentity(self, config, table, client.ingress, now_ms);
-    var policy_context = initialPolicyContext(self, identity, policy_ref.revision());
+    const identity = resolveIdentity(self, config_ref.ptr, client, now_ms);
+    var policy_context = initialPolicyContext(self, &identity, policy_ref.revision());
     const filter = evaluateNamesWithSnapshot(
         self,
         policy_ref,
         list_view,
-        identity,
+        &identity,
         explanation.view_id,
         client.canonical_name.asSlice(),
         aliases,
@@ -2905,7 +2861,7 @@ fn deliverCompletionWaiter(
         };
         if (encoded) |bytes| {
             defer self.allocator.free(bytes);
-            deliverEncodedReply(self, stats_ticket, client, bytes, terminal, explanation);
+            deliverEncodedReply(self, stats_ticket, client, bytes, terminal, &explanation);
         } else {
             var tc = wire.Message{};
             tc.header.setAa(owned.flags.authoritative);
@@ -2918,7 +2874,7 @@ fn deliverCompletionWaiter(
         .status = status,
         .elapsed_sec = owned.age_sec,
         .negative_ttl_sec = negative_ttl_sec,
-    }, terminal, explanation);
+    }, terminal, &explanation);
 }
 
 fn readU32(bytes: []const u8, pos: usize) u32 {
@@ -2936,7 +2892,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     const endpoint = pending.current_endpoint;
     const transport = pending.current_transport;
     const upstream_id = pending.upstream_id;
-    const question = pending.question;
+    const question = &pending.question;
 
     const expected_tls_name = pending.tls_server_name[0..pending.tls_server_name_len];
     const now_ms = self.options.clock.now();
@@ -2946,7 +2902,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         return;
     }
 
-    var message = validateUpstreamMessage(self, bytes, &question, upstream_id) catch {
+    var message = validateUpstreamMessage(self, bytes, question, upstream_id) catch {
         self.integrity_rejections +|= 1;
         handleAttemptFailure(self, lookup_id, .wrong_source, .integrity_reject);
         return;
@@ -2956,9 +2912,9 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     var config_ref = self.acquireConfig();
     defer config_ref.release();
     const table = &config_ref.ptr.table;
-    const recheck = table.recheckAttempt(question.ingress, routeQuestionFromClient(&question), pending.decision, endpoint);
+    const recheck = table.recheckAttempt(question.ingress, routeQuestionFromClient(question), pending.decision, endpoint);
     if (!recheck.valid) {
-        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+        abortPendingLookup(self, lookup_id, .refused, .denied);
         return;
     }
     if (message.header.tc()) {
@@ -2982,7 +2938,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         completePendingWithReply(self, lookup_id, .{
             .payload = &.{},
             .rcode = status.toU12(),
-        }, .failed_response, recheck.decision, pending.explanation);
+        }, .failed_response, &recheck.decision);
         return;
     }
     var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
@@ -2990,12 +2946,12 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     const proof = proveMessage(&message, &pending.cache_key, status, &scratch, &soa) catch {
         self.integrity_rejections +|= 1;
         recordHealth(self, .integrity_reject, now_ms);
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     };
-    if (!aliasesWithinRoute(table, &question, recheck.decision, endpoint, proof.cname_chain)) {
+    if (!aliasesWithinRoute(table, question, &recheck.decision, endpoint, proof.cname_chain)) {
         recordHealth(self, .alias_boundary_reject, now_ms);
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     }
 
@@ -3004,29 +2960,29 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     var list_reader = self.blocklist_manager.acquire();
     defer if (list_reader) |*reader| reader.deinit();
     const list_view = if (list_reader) |*reader| reader.view() else null;
-    const identity = resolveIdentity(self, &config_ref.ptr.config, table, question.ingress, now_ms);
-    var policy_context = initialPolicyContext(self, identity, policy_ref.revision());
+    const identity = resolveIdentity(self, config_ref.ptr, question, now_ms);
+    var policy_context = initialPolicyContext(self, &identity, policy_ref.revision());
     if (proof.cname_chain.len >= self.policy_engine.limits.max_aliases) {
-        abortPendingLookup(self, lookup_id, .refused, .blocked, pending.explanation);
+        abortPendingLookup(self, lookup_id, .refused, .blocked);
         return;
     }
     const filter = evaluateNamesWithSnapshot(
         self,
         policy_ref,
         list_view,
-        identity,
-        pending.explanation.view_id,
+        &identity,
+        question.view_id,
         question.canonical_name.asSlice(),
         proof.cname_chain,
         now_ms,
         &policy_context,
     );
     if (filter.kind == .denied) {
-        abortPendingLookup(self, lookup_id, .refused, .denied, pending.explanation);
+        abortPendingLookup(self, lookup_id, .refused, .denied);
         return;
     }
     if (filter.kind == .blocked) {
-        abortPendingLookup(self, lookup_id, .refused, .blocked, pending.explanation);
+        abortPendingLookup(self, lookup_id, .refused, .blocked);
         return;
     }
 
@@ -3054,7 +3010,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
         var offsets: [wire.max_total_records]u16 = undefined;
         const layout = wire.collectResponseOffsets(bytes, &offsets) catch unreachable; // Fully decoded above.
         if (pending.refresh) self.cache_store.noteRefreshFailure(&pending.cache_key, now_ms);
-        completePendingWithReply(self, lookup_id, spec, .{ .original = layout }, recheck.decision, pending.explanation);
+        completePendingWithReply(self, lookup_id, spec, .{ .original = layout }, &recheck.decision);
         return;
     }
 
@@ -3066,7 +3022,7 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     var offsets: [wire.max_total_records]u16 = undefined;
     const ttls = offsets[0..spec.ttl_values_sec.len];
     const payload = wire.encodeMessageAllocOptions(self.allocator, &message, wire.max_message_len, .{ .ttl_offsets = ttls }) catch {
-        abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+        abortPendingLookup(self, lookup_id, .servfail, .failed);
         return;
     };
     defer self.allocator.free(payload);
@@ -3085,15 +3041,15 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     if (pending.refresh and !stored) self.cache_store.noteRefreshFailure(&pending.cache_key, now_ms);
     // The coalescer copies the packet for reentrant delivery. Its TTL layout
     // remains live on this stack, so it need not allocate a second index.
-    completePendingWithReply(self, lookup_id, spec, .{ .usable = ttls }, recheck.decision, pending.explanation);
+    completePendingWithReply(self, lookup_id, spec, .{ .usable = ttls }, &recheck.decision);
 }
 
 fn attachWaiter(
     self: *Service,
     handle: cache.LookupHandle,
-    client: ClientQuestion,
+    client: *const ClientQuestion,
     stats_ticket: stats.Ticket,
-    explanation: DecisionExplanation,
+    explanation: *const DecisionExplanation,
 ) ?usize {
     for (self.waiters, 0..) |*slot, index| {
         if (slot.active) continue;
@@ -3102,8 +3058,8 @@ fn attachWaiter(
             .ticket = handle.ticket,
             .lookup_id = handle.lookup_id,
             .stats_ticket = stats_ticket,
-            .question = client,
-            .explanation = explanation,
+            .question = client.*,
+            .explanation = explanation.*,
         };
         return index;
     }
@@ -3111,7 +3067,7 @@ fn attachWaiter(
 }
 
 fn findFreePending(self: *Service) ?usize {
-    for (self.pending, 0..) |slot, index| {
+    for (self.pending, 0..) |*slot, index| {
         if (!slot.active) return index;
     }
     return null;
@@ -3168,15 +3124,16 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         return .malformed;
     }
 
-    var client = clientQuestionFromMessage(self, config, input, &message, now_ms);
+    var client = clientQuestionFromMessage(config, input, &message, now_ms);
     const decision = config_ref.ptr.table.decide(client.ingress, routeQuestionFromClient(&client));
-    client.view_id = if (decision.view) |view| config.viewIdForName(view.slice()) orelse 0 else 0;
-    const identity = resolveIdentity(self, config, &config_ref.ptr.table, client.ingress, now_ms);
+    client.view_id = if (decision.view) |*view| config.viewIdForName(view.slice()) orelse 0 else 0;
+    const identity = resolveIdentity(self, config_ref.ptr, &client, now_ms);
+    const host_key = admissionHostKey(self, &client, &identity, now_ms);
     const stats_ticket = DeliveryTicket{
-        .stats_ticket = self.worker.admit(identity.host_key, client.view_id, now_ms) catch return .dropped,
+        .stats_ticket = self.worker.admit(host_key, client.view_id, now_ms) catch return .dropped,
         .latency = latency,
     };
-    var explanation = explanationForDecision(config, decision, identity);
+    var explanation = explanationForDecision(&decision, client.view_id, identity.mode, host_key);
 
     if (client.deadline_ms <= now_ms) {
         explanation.response_code = .servfail;
@@ -3239,21 +3196,21 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
     var list_reader = self.blocklist_manager.acquire();
     defer if (list_reader) |*reader| reader.deinit();
     const list_view = if (list_reader) |*reader| reader.view() else null;
-    if (findReentry(self, &client, decision)) |loop_lookup| {
+    if (findReentry(self, &client, decision.destination.?.endpoint.address)) |loop_lookup| {
         recordHealth(self, .loop_detected, now_ms);
-        abortPendingLookup(self, loop_lookup, .servfail, .failed, explanation);
+        abortPendingLookup(self, loop_lookup, .servfail, .failed);
         explanation.response_code = .servfail;
         explanation.allowed = false;
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     }
 
-    var policy_context = initialPolicyContext(self, identity, policy_ref.revision());
+    var policy_context = initialPolicyContext(self, &identity, policy_ref.revision());
     var filter = evaluateNamesWithSnapshot(
         self,
         policy_ref,
         list_view,
-        identity,
+        &identity,
         client.view_id,
         client.canonical_name.asSlice(),
         &.{},
@@ -3274,19 +3231,17 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         return .replied;
     }
 
-    const local_match = findLocalRecord(config, client.canonical_name.asSlice(), client.qtype);
-    if (local_match == .record) {
-        const record_index = findLocalRecordIndex(config, client.canonical_name.asSlice(), client.qtype).?;
-        const record = &config.local_records[record_index].record;
+    const local_match = findLocalRecord(config.local_records[0..config_ref.ptr.local_span], client.canonical_name.asSlice(), client.qtype);
+    if (local_match.record) |record| {
         if (record.qtype == .cname) {
             const target = record.data.cname.slice();
             const alias_list = [_][]const u8{target};
-            if (!aliasesWithinRoute(&config_ref.ptr.table, &client, decision, decision.destination.?.endpoint, &alias_list)) {
+            if (!aliasesWithinRoute(&config_ref.ptr.table, &client, &decision, decision.destination.?.endpoint, &alias_list)) {
                 recordHealth(self, .alias_boundary_reject, now_ms);
                 deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
                 return .replied;
             }
-            filter = evaluateNamesWithSnapshot(self, policy_ref, list_view, identity, client.view_id, client.canonical_name.asSlice(), alias_list[0..], now_ms, &policy_context);
+            filter = evaluateNamesWithSnapshot(self, policy_ref, list_view, &identity, client.view_id, client.canonical_name.asSlice(), alias_list[0..], now_ms, &policy_context);
             addExplanationPolicy(&explanation, filter, policy_context);
             if (filter.kind == .denied) {
                 explanation.response_code = .refused;
@@ -3303,14 +3258,14 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         deliverLocalRecord(self, stats_ticket, &client, record, explanation);
         return .replied;
     }
-    if (local_match == .owner_exists) {
+    if (local_match.owner_exists) {
         explanation.local = true;
         explanation.response_code = .noerror;
         deliverSynthetic(self, stats_ticket, &client, .noerror, .{ .lookup = .local }, explanation, true);
         return .replied;
     }
 
-    const key = makeCacheKey(&client, &message, decision, policy_context) catch {
+    const key = makeCacheKey(&client, &message, &decision, policy_context) catch {
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
@@ -3336,13 +3291,16 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         }
         var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
         const aliases = cache.borrowAliases(cached.cname_chain, &scratch);
-        if (!aliasesWithinRoute(&config_ref.ptr.table, &client, decision, peer, aliases)) {
+        if (!aliasesWithinRoute(&config_ref.ptr.table, &client, &decision, peer, aliases)) {
             recordHealth(self, .alias_boundary_reject, now_ms);
             deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
             return .replied;
         }
-        filter = evaluateNamesWithSnapshot(self, policy_ref, list_view, identity, client.view_id, client.canonical_name.asSlice(), aliases, now_ms, &policy_context);
-        addExplanationPolicy(&explanation, filter, policy_context);
+        // The original was just checked against these same retained snapshots.
+        if (aliases.len != 0) {
+            filter = evaluateNamesWithSnapshot(self, policy_ref, list_view, &identity, client.view_id, client.canonical_name.asSlice(), aliases, now_ms, &policy_context);
+            addExplanationPolicy(&explanation, filter, policy_context);
+        }
         if (filter.kind == .denied) {
             explanation.response_code = .refused;
             explanation.allowed = false;
@@ -3362,10 +3320,10 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         deliverSharedReply(self, stats_ticket, &client, cached.payload, if (cached.exact_question) cached.ttl_offsets else null, .{
             .elapsed_sec = cached.elapsed_sec,
             .negative_ttl_sec = if (cached.kind == .positive) null else cached.remaining_ttl_sec,
-        }, .{ .lookup = .cached }, explanation);
+        }, .{ .lookup = .cached }, &explanation);
         if (prefetch) {
             if (latency) |sample| sample.prefetch_ns = self.latencyNow();
-            startPrefetch(self, &key, &client, decision, explanation, config);
+            startPrefetch(self, &key, &client, &decision, config);
         }
         return .replied;
     }
@@ -3376,9 +3334,9 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         return .replied;
     }
 
-    const coalesce_key = uniqueCoalesceKey(self, key);
+    var unique: cache.Key = undefined;
     const join_result = self.coalescer.join(.{
-        .key = &coalesce_key,
+        .key = uniqueCoalesceKey(self, &key, &unique),
         .client = .{ .id = client.client_id, .transport = client.client_transport, .udp_budget = client.udp_budget },
         .now_ms = now_ms,
         .origin = .client,
@@ -3392,26 +3350,25 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         .leader => |value| value,
         .follower => |value| value,
     };
-    const waiter_index = attachWaiter(self, handle, client, stats_ticket.stats_ticket, explanation) orelse {
+    const waiter_index = attachWaiter(self, handle, &client, stats_ticket.stats_ticket, &explanation) orelse {
         _ = self.coalescer.cancel(handle);
         deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
         return .replied;
     };
-    _ = waiter_index;
 
     switch (join_result) {
         .follower => {
-            if (findWaiter(self, handle.lookup_id, handle.ticket)) |index| self.waiters[index].explanation.coalesced = true;
+            self.waiters[waiter_index].explanation.coalesced = true;
             return .pending;
         },
         .leader => {
             const pending_index = findFreePending(self) orelse {
                 _ = self.coalescer.cancel(handle);
-                if (findWaiter(self, handle.lookup_id, handle.ticket)) |index| self.waiters[index].active = false;
+                self.waiters[waiter_index].active = false;
                 deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
                 return .replied;
             };
-            const destination = decision.destination.?;
+            const destination = &decision.destination.?;
             self.pending[pending_index] = .{
                 .active = true,
                 .lookup_id = handle.lookup_id,
@@ -3419,7 +3376,6 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
                 .cache_key = key,
                 .question = client,
                 .decision = decision,
-                .explanation = explanation,
                 .deadline_ms = client.deadline_ms,
                 .current_endpoint = destination.endpoint,
                 .current_kind = destination.kind,
@@ -3495,7 +3451,6 @@ fn cancelWaiterIndex(self: *Service, index: usize, deliver_timeout: bool) void {
                 pending.leader_ticket = promoted.ticket;
                 const next = &self.waiters[findWaiter(self, lookup_id, promoted.ticket).?];
                 pending.question = next.question;
-                pending.explanation = next.explanation;
             }
         },
         .lookup_removed => {
@@ -3509,7 +3464,7 @@ fn cancelWaiterIndex(self: *Service, index: usize, deliver_timeout: bool) void {
     }
     if (deliver_timeout) {
         explanation.response_code = .servfail;
-        deliverSynthetic(self, .{ .stats_ticket = stats_ticket }, &client, .servfail, .{ .lookup = .failed }, explanation, false);
+        deliverSynthetic(self, .{ .stats_ticket = stats_ticket, .from_pending = true }, &client, .servfail, .{ .lookup = .failed }, explanation, false);
     } else {
         _ = self.worker.complete(stats_ticket, .{ .lookup = .failed }) catch {};
     }
@@ -3517,7 +3472,7 @@ fn cancelWaiterIndex(self: *Service, index: usize, deliver_timeout: bool) void {
 
 fn serviceCancelTag(self: *Service, tag: u64) bool {
     var cancelled = false;
-    for (self.waiters, 0..) |slot, index| {
+    for (self.waiters, 0..) |*slot, index| {
         if (slot.active and slot.question.client_tag == tag) {
             cancelWaiterIndex(self, index, false);
             cancelled = true;
@@ -3543,12 +3498,12 @@ fn serviceTick(self: *Service) void {
                 const pending = &self.pending[index];
                 rememberTimeout(self, pending, now_ms);
                 recordHealth(self, .upstream_failure, now_ms);
-                abortPendingLookup(self, lookup_id, .servfail, .failed, pending.explanation);
+                abortPendingLookup(self, lookup_id, .servfail, .failed);
             } else {
                 handleAttemptFailure(self, lookup_id, .timeout, .upstream_failure);
             }
         } else if (now_ms >= slot.deadline_ms) {
-            abortPendingLookup(self, slot.lookup_id, .servfail, .failed, slot.explanation);
+            abortPendingLookup(self, slot.lookup_id, .servfail, .failed);
         }
     }
     for (self.waiters, 0..) |*slot, index| {
@@ -3580,6 +3535,8 @@ fn serviceSwapConfig(self: *Service, new_config: Config, now_ms: u64) !void {
         .generation = next_generation,
         .config = new_config,
         .table = new_table,
+        .local_span = ConfigSnapshot.usedSpan(&new_config.local_records),
+        .proxy_span = ConfigSnapshot.usedSpan(&new_config.proxy_sources),
     };
 
     // No fallible work after this point. Invalidate revoked jobs before the
@@ -3605,10 +3562,10 @@ fn serviceSwapConfig(self: *Service, new_config: Config, now_ms: u64) !void {
         if (!pending.active) continue;
         const recheck = snapshot.table.recheckAttempt(pending.question.ingress, routeQuestionFromClient(&pending.question), pending.decision, pending.current_endpoint);
         if (!recheck.valid) {
-            abortPendingLookup(self, pending.lookup_id, .refused, .denied, pending.explanation);
+            abortPendingLookup(self, pending.lookup_id, .refused, .denied);
         } else if (!encryptedIdentityMatches(pending, &new_config)) {
             // Route rechecks cover the IP and port, not the encrypted endpoint identity.
-            abortPendingLookup(self, pending.lookup_id, .servfail, .failed, pending.explanation);
+            abortPendingLookup(self, pending.lookup_id, .servfail, .failed);
         }
     }
     recordHealth(self, .config_swapped, now_ms);
@@ -3866,12 +3823,12 @@ fn handleEnrichmentResponse(self: *Service, entry: *EnrichmentEntry, meta: Respo
     defer message.deinit(self.allocator);
     const status = message.fullRcode();
     if (message.header.tc() or !status.isAnswerStatus()) return failEnrichment(self, entry, .malformed_response, now_ms);
-    const key = makeCacheKey(&client, &message, entry.decision, .{}) catch unreachable;
+    const key = makeCacheKey(&client, &message, &entry.decision, .{}) catch unreachable;
     var scratch: [cache.hard_max_cname_names][]const u8 = undefined;
     var soa: ?cache.Soa = null;
     const proof = proveMessage(&message, &key, status, &scratch, &soa) catch
         return failEnrichment(self, entry, .malformed_response, now_ms);
-    if (!aliasesWithinRoute(&config_ref.ptr.table, &client, entry.decision, peer, proof.cname_chain))
+    if (!aliasesWithinRoute(&config_ref.ptr.table, &client, &entry.decision, peer, proof.cname_chain))
         return failEnrichment(self, entry, .canceled, now_ms);
     if (proof.has_data_answer) {
         var ttl = config_ref.ptr.config.cache.max_positive_ttl_sec;
@@ -4008,10 +3965,10 @@ fn serviceHealthSnapshot(self: *Service, now_ms: u64) HealthSnapshot {
     const status = self.blocklist_manager.status();
     var pending_lookups: usize = 0;
     var pending_waiters: usize = 0;
-    for (self.pending) |slot| {
+    for (self.pending) |*slot| {
         if (slot.active) pending_lookups += 1;
     }
-    for (self.waiters) |slot| {
+    for (self.waiters) |*slot| {
         if (slot.active) pending_waiters += 1;
     }
     return .{
@@ -4089,7 +4046,7 @@ fn serviceShutdown(self: *Service) void {
     const now_ms = self.options.clock.now();
     recordHealth(self, .shutdown, now_ms);
     for (self.pending) |*pending| {
-        if (pending.active) abortPendingLookup(self, pending.lookup_id, .servfail, .failed, pending.explanation);
+        if (pending.active) abortPendingLookup(self, pending.lookup_id, .servfail, .failed);
     }
     for (self.enrichment) |*entry| {
         if (entry.active) retireEnrichment(self, entry);

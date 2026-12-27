@@ -49,7 +49,7 @@ fn viewListener(_: types.ViewId) ?u16 {
 }
 
 fn routeQType(qtype: types.QType) routes.QueryType {
-    return @enumFromInt(qtype.toU16());
+    return @fromBackingInt(@intCast(qtype.toU16()));
 }
 
 fn clockNow(ptr: ?*anyopaque) u64 {
@@ -1150,6 +1150,23 @@ test "N06 direct and proxy identity ignores client subnet claims and isolates re
     var blocked_old = try paused_env.pop();
     defer blocked_old.deinit();
     try testing.expectEqual(types.Outcome.blocked, blocked_old.meta.outcome);
+
+    // Pruning the earlier address leaves a hole before this live binding.
+    try paused_env.driver.observeLease(.{
+        .view_id = harness.view_home,
+        .listener_id = 1,
+        .source = ip("192.168.10.51"),
+        .lease_epoch = 1,
+        .valid_until_ms = paused_env.clock.nowBoottime() + 200_000,
+        .observed_at_ms = paused_env.clock.nowBoottime(),
+        .registry_id = 51,
+    });
+    paused_env.clock.advanceBoottime(100_000);
+    paused_env.driver.tick();
+    _ = try paused_env.submitWith("www.example.com.", .a, .{ .listener_id = 1, .source = ip("192.168.10.51"), .source_port = 53000, .transport = .udp }, 0x9005);
+    var registered = try paused_env.pop();
+    defer registered.deinit();
+    try testing.expectEqual(server.IdentityMode.direct_registered, registered.meta.explanation.identity_mode);
 }
 
 const FailingHooks = struct {
@@ -1431,6 +1448,7 @@ test "N08 F24 sanitized fresh, coalesced and cached answers match independent cl
                 try testing.expectEqual(tc, reply.meta.truncated);
                 const outcome: types.Outcome = if (round == 1) .cached else if (id == 1) .forwarded else .coalesced;
                 try testing.expectEqual(outcome, reply.meta.outcome);
+                try testing.expectEqual(round == 0, reply.meta.from_pending);
             }
             try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
             env.clock.elapse(3000);
@@ -1829,6 +1847,9 @@ test "S01 exact terminal outcome and physical-send reconciliation" {
     try testing.expectEqual(types.Outcome.blocked, b_blocked.meta.outcome);
 
     var local_config = env.config;
+    // Even when the first matching owner is a blocked alias, an exact type
+    // takes priority. A different type must still pass the alias policy.
+    try local_config.addLocalRecord("host.local.example.org.", .cname, "ads.example.com.", 10);
     try local_config.addLocalRecord("host.local.example.org.", .a, "192.0.2.55", 60);
     try env.driver.swapConfig(local_config, env.clock.nowBoottime());
     env.config = local_config;
@@ -1837,6 +1858,7 @@ test "S01 exact terminal outcome and physical-send reconciliation" {
     var b_local = try env.pop();
     defer b_local.deinit();
     try testing.expectEqual(types.Outcome.local, b_local.meta.outcome);
+    try testing.expectEqual(@as(u32, 60), try responseAnswerTtl(&b_local));
 
     var denied_config = env.config;
     try denied_config.routes.revokeDestination("home", "R20");
@@ -1891,6 +1913,10 @@ test "S01 exact terminal outcome and physical-send reconciliation" {
     try testing.expectEqual(@as(u64, 1), snapshot.global.denied);
     try testing.expectEqual(@as(u64, 4), snapshot.global.physical_sends);
     try testing.expect(snapshot.reconcilesExact());
+
+    var alias = try expectSingle(env, harness.view_home, .aaaa, "host.local.example.org.", .refused);
+    defer alias.deinit();
+    try testing.expectEqual(types.Outcome.blocked, alias.meta.outcome);
 }
 
 fn smallBounds(config: *server.Config) !void {
@@ -2290,10 +2316,16 @@ test "latency JSON includes every stage and each empty or populated summary" {
             total: Fields,
         },
         cached_total: Fields,
+        output_drops: u64,
+        pending_udp_replies: usize,
+        cached_at_or_above_100us: u64,
     };
     var recorder: timing.Recorder = .{};
     recorder.total.record(1234);
     recorder.cached_total.record(1234);
+    recorder.output_drops = 3;
+    recorder.pending_udp_replies = 2;
+    recorder.cached_at_or_above_100us = 1;
     var buffer: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try recorder.writeJson(&writer);
@@ -2308,6 +2340,19 @@ test "latency JSON includes every stage and each empty or populated summary" {
     try testing.expectEqual(1, stages.total.count);
     try testing.expectEqual(1234, stages.total.p95_ns);
     try testing.expectEqualDeep(stages.total, report.value.cached_total);
+    try testing.expectEqual(3, report.value.output_drops);
+    try testing.expectEqual(2, report.value.pending_udp_replies);
+    try testing.expectEqual(1, report.value.cached_at_or_above_100us);
+}
+
+test "cached latency preserves the exact 100 us boundary within a quantile bucket" {
+    var recorder: timing.Recorder = .{};
+    for ([_]u64{ 99_999, 100_000, 100_001 }) |ns| recorder.recordCached(ns);
+    try testing.expectEqual(3, recorder.cached_total.count);
+    try testing.expectEqual(2, recorder.cached_at_or_above_100us);
+    recorder.cached_total.count = std.math.maxInt(u64);
+    recorder.recordCached(200_000);
+    try testing.expectEqual(2, recorder.cached_at_or_above_100us);
 }
 
 test "latency is opt-in and separates cached rendering, sink work and upstream waits" {
@@ -2383,6 +2428,8 @@ test "latency is opt-in and separates cached rendering, sink work and upstream w
     defer refreshed.deinit();
     try testing.expectEqual(types.Outcome.cached, refreshed.meta.outcome);
     try testing.expectEqual(3, recorder.cached_total.count);
+    // The slow background refresh was never on the hit's critical path.
+    try testing.expectEqual(0, recorder.cached_at_or_above_100us);
     try testing.expect(recorder.total.summary().max_ns >= std.time.ns_per_s);
     try testing.expect(recorder.cached_total.summary().max_ns < std.time.ns_per_s);
 }

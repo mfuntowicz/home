@@ -12,9 +12,13 @@ binary with the pinned Q4_0 backbone and HMX W8A8 route.
   `dnsd/src/timing.zig`, `server.zig`, `main.zig`): bounded nanosecond
   histograms for `decode`, `policy`, `cache_lookup`, `render_encode`, `sink`,
   `total`, and a separate `cached_total` histogram. The JSON report is written
-  atomically on graceful shutdown. Histograms use nearest-rank bucket
-  estimates (under 3.125% relative error). Disabled instrumentation takes no
-  clock samples and does not affect request behavior.
+  atomically on graceful shutdown. Percentiles use nearest-rank bucket
+  estimates (under 3.125% relative error). The maximum and the number of hits
+  at or above the strict 100 µs threshold (`cached_at_or_above_100us`) are
+  exact. `cached_total` ends at synchronous delivery to the sink, not network
+  receipt. `output_drops` counts known delivery failures; `pending_udp_replies`
+  counts sends still unresolved after the shutdown drain. Disabled
+  instrumentation takes no clock samples.
 - `dnsd/tools/upstream_sim.py`: deterministic loopback UDP+TCP upstream
   simulator with configurable per-request latency (500 ms used below), TTLs,
   deterministic `192.0.2.0/24` answers and NXDOMAIN suffixes; writes readiness
@@ -22,8 +26,9 @@ binary with the pinned Q4_0 backbone and HMX W8A8 route.
 - `dnsd/tools/dns_load_bench.py`: controlled cache-hit isolation,
   concurrent-miss, sustained concurrency ramp and AI-command overlap modes;
   emits `summary.json` and bounded `raw.jsonl` with client and server-side
-  verdicts. Missing server telemetry is reported as null/BLOCKED, never
-  estimated.
+  verdicts. The server target applies to the maximum, not p99. Missing server
+  telemetry, reported drops, or unresolved UDP sends prevent a passing server
+  verdict. Older reports without delivery counters are still accepted.
 - `dnsd/tools/fair_pihole_bench.py`: paired resolver comparison wrapper that
   requires matching upstream identity and explicit equivalent-path evidence;
   otherwise it marks the comparison unfair while still retaining the paired

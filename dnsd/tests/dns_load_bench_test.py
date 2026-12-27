@@ -75,6 +75,18 @@ class EvidenceTest(unittest.TestCase):
         self.assertIsNone(verdict["server_cache_hit_under_100us"])
         self.assertIsNone(verdict["client_cache_hit_under_100us"])
 
+    def test_incomplete_delivery_cannot_pass_server_target(self):
+        for field in ("output_drops", "pending_udp_replies"):
+            with self.subTest(field=field):
+                summary = dict(mode="cache-hit-isolation", blocked=[], upstream_stats=None,
+                               hit=dict(successes=1, failures=0, max_ns=90000),
+                               miss=dict(successes=1, failures=0),
+                               server_latency={"cached_total": dict(count=1, max_ns=5000), field: 1})
+                verdict = bench.verdicts(summary)
+                self.assertIsNone(verdict["server_cache_hit_under_100us"])
+                self.assertFalse(verdict["cache_hit_verified"])
+                self.assertTrue(any(field in reason for reason in summary["blocked"]))
+
     def test_upstream_requery_prevents_cache_claim(self):
         names = bench.hit_names(14, "bench.test")
         counts = dict.fromkeys(names, 1)

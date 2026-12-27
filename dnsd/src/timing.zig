@@ -71,6 +71,16 @@ pub const Recorder = struct {
     sink: Histogram = .{},
     total: Histogram = .{},
     cached_total: Histogram = .{},
+    output_drops: u64 = 0,
+    pending_udp_replies: usize = 0,
+    cached_at_or_above_100us: u64 = 0,
+
+    pub fn recordCached(self: *Recorder, ns: u64) void {
+        // A histogram bucket straddles the strict cache-hit target.
+        if (self.cached_total.count == std.math.maxInt(u64)) return;
+        if (ns >= 100 * std.time.ns_per_us) self.cached_at_or_above_100us += 1;
+        self.cached_total.record(ns);
+    }
 
     pub fn writeJson(self: *const Recorder, writer: *std.Io.Writer) !void {
         try std.json.Stringify.value(.{
@@ -85,6 +95,9 @@ pub const Recorder = struct {
                 .total = self.total.summary(),
             },
             .cached_total = self.cached_total.summary(),
+            .output_drops = self.output_drops,
+            .pending_udp_replies = self.pending_udp_replies,
+            .cached_at_or_above_100us = self.cached_at_or_above_100us,
         }, .{}, writer);
         try writer.writeByte('\n');
     }

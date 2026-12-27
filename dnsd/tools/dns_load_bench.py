@@ -472,6 +472,14 @@ def verdicts(summary):
             blocked.append("server cached_total.max_ns unavailable")
         elif verified:
             server_ok = cached["max_ns"] < THRESHOLD_NS
+    if server:
+        # Older reports lack delivery counters. Never interpret a recorded
+        # drop or an unresolved send as a fast server response.
+        for field in ("output_drops", "pending_udp_replies"):
+            count = server.get(field, 0)
+            if type(count) is not int or count != 0:
+                blocked.append(f"server {field} is not zero")
+                verified, server_ok = False, None
     miss = summary["miss"]
     if summary["mode"] != "sustained":
         if not miss["successes"]:

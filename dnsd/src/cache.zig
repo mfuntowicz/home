@@ -46,41 +46,40 @@ pub const Name = struct {
     pub const InitError = error{InvalidName};
 
     pub fn init(input: []const u8) InitError!Name {
-        if (input.len == 0 or input.len > max_name_len) return error.InvalidName;
-
-        var result = Name{};
-        const n: usize = input.len;
-
-        if (n == 1 and input[0] == '.') {
-            result.len = 1;
-            result.bytes[0] = '.';
-            return result;
-        }
-        if (input[n - 1] != '.') return error.InvalidName;
-
-        var label_len: usize = 0;
-        var label_count: usize = 0;
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            var c: u8 = input[i];
-            if (c == '.') {
-                if (label_len == 0) return error.InvalidName;
-                label_count += 1;
-                if (label_count > max_labels) return error.InvalidName;
-                label_len = 0;
-            } else {
-                if (c <= 0x20 or c >= 0x7f) return error.InvalidName;
-                if (c == 0x5c) return error.InvalidName; // backslash escapes unsupported
-                if (c >= 'A' and c <= 'Z') c = c + 32;
-                label_len += 1;
-                if (label_len > max_label_len) return error.InvalidName;
-            }
-            result.bytes[i] = c;
-        }
-        if (label_len != 0 or label_count == 0) return error.InvalidName;
-
-        result.len = @intCast(n);
+        var result: Name = undefined;
+        try parse(input, &result);
         return result;
+    }
+
+    fn valid(input: []const u8) bool {
+        parse(input, null) catch return false;
+        return true;
+    }
+
+    // Validation-only callers borrow the original spelling, so omit the fold
+    // and all output stores for them. Owned aliases parse into their final slot.
+    inline fn parse(input: []const u8, out: ?*Name) InitError!void {
+        if (input.len == 0 or input.len > max_name_len or input[input.len - 1] != '.') return error.InvalidName;
+        if (input.len == 1) {
+            if (out) |name| {
+                name.len = 1;
+                name.bytes[0] = '.';
+            }
+            return;
+        }
+
+        // Each nonempty label consumes at least one byte plus its dot.
+        comptime std.debug.assert(max_name_len / 2 <= max_labels);
+        var start: usize = 0;
+        for (input, 0..) |c, i| {
+            if (c == '.') {
+                const len = i - start;
+                if (len == 0 or len > max_label_len) return error.InvalidName;
+                start = i + 1;
+            } else if (c <= 0x20 or c >= 0x7f or c == '\\') return error.InvalidName;
+            if (out) |name| name.bytes[i] = std.ascii.toLower(c);
+        }
+        if (out) |name| name.len = @intCast(input.len);
     }
 
     pub fn slice(self: *const Name) []const u8 {
@@ -233,7 +232,7 @@ pub const Soa = struct {
     fn covers(self: Soa, terminal: []const u8, qclass: u16) bool {
         const zone = self.owner orelse return false;
         if (self.class != qclass) return false;
-        _ = Name.init(zone) catch return false;
+        if (!Name.valid(zone)) return false;
         return zone.len == 1 or inZone(terminal, zone);
     }
 };
@@ -310,7 +309,7 @@ pub fn proveAnswer(
         }
         const target = next orelse break;
         if (count == out.len) return error.TooManyCnames;
-        _ = Name.init(target) catch return error.InvalidAnswer;
+        if (!Name.valid(target)) return error.InvalidAnswer;
         if (onPath(root, out[0..count], target)) return error.InvalidAnswer;
         out[count] = target;
         count += 1;
@@ -327,7 +326,7 @@ pub fn proveAnswer(
             continue;
         }
         if (rr.rtype == 39) {
-            _ = Name.init(rr.target orelse return error.InvalidAnswer) catch return error.InvalidAnswer;
+            if (!Name.valid(rr.target orelse return error.InvalidAnswer)) return error.InvalidAnswer;
             if (synthesizedBy(rr, root, chain)) continue;
         }
         // Accompanying signatures are not proof of the requested data.
@@ -422,10 +421,7 @@ pub const OwnedReply = struct {
 
         const chain = try allocator.alloc(Name, spec.cname_chain.len);
         errdefer allocator.free(chain);
-        var i: usize = 0;
-        while (i < spec.cname_chain.len) : (i += 1) {
-            chain[i] = try Name.init(spec.cname_chain[i]);
-        }
+        for (spec.cname_chain, chain) |target, *name| try Name.parse(target, name);
 
         var offsets: []u16 = &.{};
         if (spec.ttl_offsets.len > 0) {
@@ -773,7 +769,7 @@ pub const Cache = struct {
     used_bytes: usize = 0,
     sequence: u64 = 0,
 
-    pub const InitError = error{InvalidConfig, OutOfMemory};
+    pub const InitError = error{ InvalidConfig, OutOfMemory };
     pub const LookupError = error{OutOfMemory};
 
     pub fn init(allocator: std.mem.Allocator, config: CacheConfig) InitError!Cache {
@@ -923,8 +919,8 @@ pub const Cache = struct {
             if (soa.class != key.qclass or (soa.owner != null and !soa.covers(terminal, key.qclass))) return .skipped_uncacheable_scope;
         }
         if (cls.kind == .failure) {
-            if (self.findLookupIndex(key, now_ms)) |idx| {
-                if (self.entries[idx].kind != .failure) return .skipped_uncacheable_scope;
+            if (self.findLookupIndex(key, now_ms)) |hit| {
+                if (self.entries[hit.index].kind != .failure) return .skipped_uncacheable_scope;
             }
         }
 
@@ -1007,17 +1003,24 @@ pub const Cache = struct {
         return if (replaced) .replaced else .inserted;
     }
 
-    fn findLookupIndex(self: *Cache, key: *const Key, now_ms: u64) ?usize {
+    const LookupMatch = struct {
+        index: u32,
+        exact_question: bool,
+    };
+
+    fn findLookupIndex(self: *Cache, key: *const Key, now_ms: u64) ?LookupMatch {
         if (!key.shareable()) return null;
         if (key.policy.bypassExpiredAt(now_ms)) return null;
 
         const hashes = keyHashes(key);
         if (self.findExactOccupied(key, hashes.exact)) |idx| {
-            if (now_ms < self.entries[idx].expires_at_ms) return idx;
+            if (now_ms < self.entries[idx].expires_at_ms) return .{ .index = idx, .exact_question = true };
             self.removeEntry(idx);
         }
         if (key.route_namespace == 0) return null;
 
+        // A live exact question would have returned above. Even the full
+        // owner suffix is now a cut from a different qtype, not a replay.
         // Longest suffix first; each bucket is newest first. No table scan:
         // at most one bucket per DNS label, and no work when there are no cuts.
         var suffix = key.name.slice();
@@ -1034,7 +1037,7 @@ pub const Cache = struct {
                     continue;
                 }
                 if (std.mem.eql(u8, suffix, entry.key.name.slice()) and
-                    Key.sameContextAndClass(&entry.key, key)) return idx;
+                    Key.sameContextAndClass(&entry.key, key)) return .{ .index = idx, .exact_question = false };
                 link = &entry.next_cut;
             }
             const dot = std.mem.findScalar(u8, suffix, '.') orelse break;
@@ -1045,41 +1048,43 @@ pub const Cache = struct {
     }
 
     pub fn lookupView(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedView {
-        const idx = self.findLookupIndex(key, now_ms) orelse return null;
-        return self.viewAt(idx, key, now_ms);
+        const hit = self.findLookupIndex(key, now_ms) orelse return null;
+        return self.viewAt(hit, now_ms);
     }
 
-    fn viewAt(self: *Cache, idx: usize, key: *const Key, now_ms: u64) CachedView {
+    fn viewAt(self: *Cache, hit: LookupMatch, now_ms: u64) CachedView {
+        const idx = hit.index;
         const entry = &self.entries[idx];
         const lru = self.lruFor(entry.kind);
         const previous_use = entry.last_used_seq;
         entry.last_used_seq = self.bumpSeq();
         if (lru.newest != idx or entry.last_used_seq < previous_use) {
             lru.unlink(self.entries, idx);
-            lru.insert(self.entries, @intCast(idx));
+            lru.insert(self.entries, idx);
         }
-        const exact = key.qtype == entry.key.qtype and key.qclass == entry.key.qclass and Name.eql(&key.name, &entry.key.name);
-        return .{
+        var view = CachedView{
             .payload = entry.reply.payloadSlice(),
             .cname_chain = entry.reply.cnameChain(),
-            .ttl_offsets = if (exact) entry.reply.ttl_offsets else &.{},
-            .exact_question = exact,
+            .ttl_offsets = if (hit.exact_question) entry.reply.ttl_offsets else &.{},
+            .exact_question = hit.exact_question,
             .kind = entry.kind,
-            .matched_name = entry.key.name,
+            .matched_name = .{ .len = entry.key.name.len },
             .initial_ttl_sec = entry.initial_ttl_sec,
             .remaining_ttl_sec = remainingTtlSec(entry.expires_at_ms, now_ms),
             .elapsed_sec = entry.reply.age_sec +| ((now_ms -| entry.inserted_at_ms) / 1000),
-            .prefetch_due = exact and self.prefetchDue(entry, now_ms),
+            .prefetch_due = hit.exact_question and self.prefetchDue(entry, now_ms),
             .rcode = entry.reply.rcode,
             .flags = entry.reply.flags,
         };
+        @memcpy(view.matched_name.bytes[0..entry.key.name.len], entry.key.name.slice());
+        return view;
     }
 
     pub fn lookup(self: *Cache, key: *const Key, now_ms: u64) LookupError!?CachedReply {
-        const idx = self.findLookupIndex(key, now_ms) orelse return null;
-        const view = self.viewAt(idx, key, now_ms);
+        const hit = self.findLookupIndex(key, now_ms) orelse return null;
+        const view = self.viewAt(hit, now_ms);
         return CachedReply{
-            .reply = try self.entries[idx].reply.cloneForReplay(view.exact_question),
+            .reply = try self.entries[hit.index].reply.cloneForReplay(hit.exact_question),
             .kind = view.kind,
             .matched_name = view.matched_name,
             .exact_question = view.exact_question,
@@ -1092,7 +1097,7 @@ pub const Cache = struct {
 
     fn prefetchDue(self: *const Cache, entry: *const Entry, now_ms: u64) bool {
         if (entry.kind == .failure or self.config.prefetch_percent == 0) return false;
-        if (now_ms < entry.refresh_after_ms or now_ms >= entry.expires_at_ms) return false;
+        if (now_ms < entry.refresh_after_ms) return false;
         const remaining_ms = entry.expires_at_ms - now_ms;
         const initial_ms = entry.expires_at_ms - entry.inserted_at_ms;
         return remaining_ms * 100 < initial_ms * @as(u64, self.config.prefetch_percent);
@@ -1192,11 +1197,11 @@ pub const Cache = struct {
         self.free.release(idx);
     }
 
-    fn findExactOccupied(self: *const Cache, key: *const Key, hash: u64) ?usize {
+    fn findExactOccupied(self: *const Cache, key: *const Key, hash: u64) ?u32 {
         var pos = hash & self.slot_mask;
         while (self.slots[pos].index != empty_slot) {
             if (self.slots[pos].hash == hash) {
-                const idx: usize = self.slots[pos].index;
+                const idx = self.slots[pos].index;
                 if (self.entries[idx].occupied and Key.eqlExact(&self.entries[idx].key, key)) return idx;
             }
             pos = (pos + 1) & self.slot_mask;
@@ -1416,7 +1421,7 @@ pub const Coalescer = struct {
     next_lookup_id: LookupId = 0,
     next_ticket_id: TicketId = 0,
 
-    pub const InitError = error{InvalidConfig, OutOfMemory};
+    pub const InitError = error{ InvalidConfig, OutOfMemory };
     pub const CompleteError = error{
         UnknownLookup,
         TruncatedReply,

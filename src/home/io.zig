@@ -253,7 +253,6 @@ const TestState = struct {
 };
 
 const CANCEL_TAG: u64 = 0x8000_0000_0000_0000;
-const RING_POLL_SENTINEL: u32 = std.math.maxInt(u32);
 
 var probe_socket_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
 var probe_buf: [4]u8 = undefined;
@@ -367,19 +366,22 @@ fn ringWaitEvent(ring: *IoUring, timeout_ms: i32) RingWait {
         if (status == .ready and fds[0].revents & linux.POLL.IN == 0) return .failed;
         return status;
     }
-    var ts = linux.kernel_timespec{
+    return timedEnter(ring.fd, .{
         .sec = @divTrunc(timeout_ms, 1000),
         .nsec = @as(i64, @rem(timeout_ms, 1000)) * 1_000_000,
-    };
-    var arg = linux.io_uring_getevents_arg{
+    });
+}
+
+fn timedEnter(fd: linux.fd_t, timeout: linux.kernel_timespec) RingWait {
+    const arg = linux.io_uring_getevents_arg{
         .sigmask = 0,
         .sigmask_sz = 0,
         .pad = 0,
-        .ts = @intFromPtr(&ts),
+        .ts = @intFromPtr(&timeout),
     };
     const res = linux.syscall6(
         .io_uring_enter,
-        @as(u32, @bitCast(ring.fd)),
+        @as(u32, @bitCast(fd)),
         0,
         1,
         linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG,
@@ -393,6 +395,54 @@ fn ringWaitEvent(ring: *IoUring, timeout_ms: i32) RingWait {
         else => .failed,
     };
 }
+
+/// Private, submission-free timer for short, bounded rechecks of shared
+/// memory. EXT_ARG waits synchronously: no mapped queues, outstanding SQEs
+/// or timeout buffers left for teardown, and no change to thread timer slack.
+pub const RingTimer = struct {
+    fd: linux.fd_t = -1,
+
+    pub fn init() RingTimer {
+        if (builtin.os.tag != .linux) return .{};
+        var params = std.mem.zeroes(linux.io_uring_params);
+        const rc = linux.io_uring_setup(1, &params);
+        if (linux.errno(rc) != .SUCCESS) return .{};
+        const fd: linux.fd_t = @intCast(rc);
+        if (params.features & linux.IORING_FEAT_EXT_ARG == 0 or
+            timedEnter(fd, .{ .sec = 0, .nsec = 1 }) != .timeout)
+        {
+            _ = linux.close(fd);
+            return .{};
+        }
+        return .{ .fd = fd };
+    }
+
+    pub fn available(self: RingTimer) bool {
+        return self.fd >= 0;
+    }
+
+    pub fn deinit(self: *RingTimer) void {
+        if (self.available()) _ = linux.close(self.fd);
+        self.* = .{};
+    }
+
+    /// True means recheck the caller's condition (including on a signal),
+    /// never that an operation completed. False requests the fallback timer.
+    pub fn wait(self: *RingTimer, ns: u64) bool {
+        if (!self.available()) return false;
+        const result = timedEnter(self.fd, .{
+            .sec = @intCast(ns / std.time.ns_per_s),
+            .nsec = @intCast(ns % std.time.ns_per_s),
+        });
+        switch (result) {
+            .interrupted, .timeout => return true,
+            .ready, .failed => {
+                self.deinit();
+                return false;
+            },
+        }
+    }
+};
 
 fn setNonblocking(fd: posix.fd_t) ?u32 {
     const flags_rc = linux.fcntl(fd, linux.F.GETFL, 0);
@@ -427,6 +477,8 @@ pub const IoService = struct {
     test_state: ?*TestState = null,
     clock: Clock = .{},
     active: u32 = 0,
+    active_fallbacks: u32 = 0,
+    active_deadlines: u32 = 0,
     shutting_down: bool = false,
     shutting_down_done: bool = false,
     poll_fds: []linux.pollfd = &.{},
@@ -455,8 +507,8 @@ pub const IoService = struct {
         self.pending_submits = try allocator.alloc(Slot, max_inflight);
         self.pending_cancels = try allocator.alloc(Slot, max_inflight);
         self.completions = try allocator.alloc(Completion, completion_cap);
-        self.poll_fds = try allocator.alloc(linux.pollfd, max_inflight + 1);
-        self.poll_slots = try allocator.alloc(u32, max_inflight + 1);
+        self.poll_fds = try allocator.alloc(linux.pollfd, max_inflight);
+        self.poll_slots = try allocator.alloc(u32, max_inflight);
 
         self.probe_info.is_linux = builtin.os.tag == .linux;
         copyKernelRelease(&self.probe_info);
@@ -635,8 +687,8 @@ pub const IoService = struct {
         self.pending_submits = try allocator.alloc(Slot, max_inflight);
         self.pending_cancels = try allocator.alloc(Slot, max_inflight);
         self.completions = try allocator.alloc(Completion, completion_cap);
-        self.poll_fds = try allocator.alloc(linux.pollfd, max_inflight + 1);
-        self.poll_slots = try allocator.alloc(u32, max_inflight + 1);
+        self.poll_fds = try allocator.alloc(linux.pollfd, max_inflight);
+        self.poll_slots = try allocator.alloc(u32, max_inflight);
 
         self.probe_info.is_linux = builtin.os.tag == .linux;
         self.probe_info.backend = .test_backend;
@@ -919,6 +971,7 @@ pub const IoService = struct {
             .test_backend => {},
             .fallback => {
                 support.fallback_runs += 1;
+                self.active_fallbacks += 1;
             },
             .linux_io_uring => {
                 if (self.queueUringOp(index)) {
@@ -938,6 +991,7 @@ pub const IoService = struct {
                 }
             },
         }
+        if (slot.deadline_ms != null) self.active_deadlines += 1;
         return slot_id;
     }
 
@@ -1072,12 +1126,19 @@ pub const IoService = struct {
         if (self.ring_dirty) self.ringFlush();
     }
 
-    fn expireDeadlines(self: *IoService, now_ms: u64) void {
+    fn expireDeadlines(self: *IoService, now_ms: u64) ?u64 {
+        var nearest: ?u64 = null;
+        var remaining = self.active_deadlines;
         for (self.slots, 0..) |*slot, index| {
+            if (remaining == 0) break;
             if (slot.state == .free) continue;
             const deadline = slot.deadline_ms orelse continue;
-            if (now_ms < deadline) continue;
+            remaining -= 1;
             if (slot.cancel_reason != null) continue;
+            if (now_ms < deadline) {
+                if (nearest == null or deadline < nearest.?) nearest = deadline;
+                continue;
+            }
             self.probe_info.timeouts += 1;
             switch (slot.backend) {
                 .test_backend => {
@@ -1104,17 +1165,7 @@ pub const IoService = struct {
                 },
             }
         }
-    }
-
-    fn finalizeFallbackCancels(self: *IoService) void {
-        for (self.slots, 0..) |*slot, index| {
-            if (slot.state != .active or slot.backend != .fallback) continue;
-            const reason = slot.cancel_reason orelse continue;
-            if (slot.op == .connect and slot.connect_state == .in_progress) continue;
-            if (!self.completionSpace()) break;
-            const result: Result = if (reason == .timeout) .timeout else .cancelled;
-            self.completeSlot(@intCast(index), result, false);
-        }
+        return nearest;
     }
 
     fn completeSlot(self: *IoService, index: usize, result: Result, drop: bool) void {
@@ -1142,6 +1193,8 @@ pub const IoService = struct {
         }
         if (slot.owns_buffer) self.allocator.free(slot.buffer);
         self.active -= 1;
+        if (slot.backend == .fallback) self.active_fallbacks -= 1;
+        if (slot.deadline_ms != null) self.active_deadlines -= 1;
         const stats = &self.probe_info.ops[@backingInt(op)];
         stats.completed += 1;
         switch (final_result) {
@@ -1399,18 +1452,17 @@ pub const IoService = struct {
         }
     }
 
-    fn buildPollFds(self: *IoService, include_ring: bool) usize {
+    fn prepareFallbackPoll(self: *IoService) usize {
         var count: usize = 0;
-        if (include_ring) {
-            if (self.uring) |*ring| {
-                self.poll_fds[count] = .{ .fd = ring.fd, .events = linux.POLL.IN, .revents = 0 };
-                self.poll_slots[count] = RING_POLL_SENTINEL;
-                count += 1;
-            }
-        }
         for (self.slots, 0..) |*slot, index| {
+            if (count == self.active_fallbacks or !self.completionSpace()) break;
             if (slot.state != .active or slot.backend != .fallback) continue;
-            if (slot.cancel_reason != null and !(slot.op == .connect and slot.connect_state == .in_progress)) continue;
+            if (slot.cancel_reason) |reason| {
+                if (!(slot.op == .connect and slot.connect_state == .in_progress)) {
+                    self.completeSlot(index, if (reason == .timeout) .timeout else .cancelled, false);
+                    continue;
+                }
+            }
             var events: i16 = linux.POLL.ERR | linux.POLL.HUP;
             switch (slot.op) {
                 .read, .accept, .recvfrom => events |= linux.POLL.IN,
@@ -1426,7 +1478,6 @@ pub const IoService = struct {
     fn handlePollEvents(self: *IoService, count: usize) void {
         for (self.poll_fds[0..count], self.poll_slots[0..count]) |*pfd, slot_index| {
             if (pfd.revents == 0) continue;
-            if (slot_index == RING_POLL_SENTINEL) continue;
             if (slot_index >= self.slots.len) continue;
             const slot = &self.slots[slot_index];
             if (slot.state != .active or slot.backend != .fallback) continue;
@@ -1435,9 +1486,7 @@ pub const IoService = struct {
         }
     }
 
-    fn stepFallbackNonblocking(self: *IoService) void {
-        const count = self.buildPollFds(false);
-        if (count == 0) return;
+    fn stepFallbackNonblocking(self: *IoService, count: usize) void {
         switch (rawPoll(self.poll_fds[0..count], 0)) {
             .ready => self.handlePollEvents(count),
             else => {},
@@ -1478,14 +1527,13 @@ pub const IoService = struct {
     }
 
     pub fn poll(self: *IoService, out: []Completion, timeout_ms: i32) PollError!usize {
-        const wall_start = monoMs();
+        const wall_start = if (timeout_ms > 0) monoMs() else 0;
         while (true) {
             self.flushPending();
-            const now = self.clock.nowMs();
-            self.expireDeadlines(now);
-            self.finalizeFallbackCancels();
+            const nearest_deadline = if (self.active_deadlines == 0) null else self.expireDeadlines(self.clock.nowMs());
+            const fallback_count = if (self.active_fallbacks == 0) 0 else self.prepareFallbackPoll();
             self.drainRingCqes();
-            self.stepFallbackNonblocking();
+            if (fallback_count != 0) self.stepFallbackNonblocking(fallback_count);
             if (self.completion_len > 0) return self.deliverCompletions(out);
             if (timeout_ms == 0) return 0;
 
@@ -1497,13 +1545,8 @@ pub const IoService = struct {
             }
 
             var wait_ms = remaining_ms;
-            var nearest_deadline: ?u64 = null;
-            for (self.slots) |*slot| {
-                if (slot.state == .free) continue;
-                const deadline = slot.deadline_ms orelse continue;
-                if (slot.cancel_reason != null) continue;
-                if (nearest_deadline == null or deadline < nearest_deadline.?) nearest_deadline = deadline;
-            }
+            // A completion would have returned above. The same deadlines and
+            // fallback interests still apply, including connects now in progress.
             if (nearest_deadline) |deadline| {
                 const current = self.clock.nowMs();
                 const delta: u64 = if (deadline <= current) 0 else deadline - current;
@@ -1514,7 +1557,6 @@ pub const IoService = struct {
                 if (wait_ms < 0 or cap < wait_ms) wait_ms = cap;
             }
 
-            const fallback_count = self.buildPollFds(false);
             if (self.uring) |*ring| {
                 const defer_taskrun = (ring.flags & linux.IORING_SETUP_DEFER_TASKRUN) != 0;
                 const ring_active = self.active > fallback_count;
@@ -2102,6 +2144,28 @@ test "legacy timed waits need no EXT_ARG and deferred waits never poll the fd" {
     try testing.expectEqual(RingWait.failed, ringWaitEvent(&ring, 10));
 }
 
+test "a rejected timed enter disables the timer without consuming unrelated IO" {
+    var pipe: [2]linux.fd_t = undefined;
+    try createPipe(&pipe);
+    defer closeFd(pipe[1]);
+    var timer: RingTimer = .{ .fd = pipe[0] };
+    defer timer.deinit();
+    try writeRaw(pipe[1], "x");
+    try testing.expect(!timer.wait(1_000));
+    try testing.expect(!timer.available());
+    try testing.expect(!timer.wait(1_000));
+}
+
+test "successive ring timer waits require no outstanding submissions" {
+    var timer = RingTimer.init();
+    defer timer.deinit();
+    if (!timer.available()) return error.SkipZigTest;
+    try testing.expect(timer.wait(1_000));
+    try testing.expect(timer.wait(15_000));
+    timer.deinit();
+    try testing.expect(!timer.wait(1_000));
+}
+
 test "failed shutdown wait is bounded and a cancel acknowledgement cannot retire a borrow" {
     var pipe: [2]linux.fd_t = undefined;
     try createPipe(&pipe);
@@ -2112,6 +2176,7 @@ test "failed shutdown wait is bounded and a cancel acknowledgement cannot retire
     var bytes: [4]u8 = undefined;
     const slot = try svc.submit(.{ .op = .read, .fd = pipe[0], .buffer = &bytes, .borrow_buffer = true });
     svc.slots[slot.index].backend = .linux_io_uring;
+    svc.active_fallbacks -= 1;
     svc.slots[slot.index].cancel_reason = .shutdown;
     svc.shutting_down = true;
     var head: u32 = 0;
@@ -2230,6 +2295,44 @@ test "recvfrom mixed fallback and ring operations can shut down with requests ou
     _ = try svc.submit(.{ .op = .read, .fd = fds[1], .buffer = &packets[1], .borrow_buffer = true });
     svc.shutdown();
     try testing.expectEqual(0, svc.activeCount());
+}
+
+test "mixed polling retires a backpressured timeout and resumes fallback after slot reuse" {
+    var fds: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer closeFd(fds[0]);
+    defer closeFd(fds[1]);
+    var packets: [3][4]u8 = undefined;
+    var clock = FakeClock{};
+    var svc = try IoService.init(testing.allocator, .{
+        .max_inflight = 3,
+        .reserved_control = 0,
+        .max_completions = 1,
+        .clock = clock.clock(),
+    });
+    defer svc.deinit();
+    svc.probe_info.ops[@backingInt(OpKind.recvfrom)].backend = .fallback;
+    const read_slot = try svc.submit(.{ .op = .read, .fd = fds[1], .buffer = &packets[0] });
+    const first = try svc.submit(.{ .op = .recvfrom, .fd = fds[0], .buffer = &packets[1], .deadline_mono_ms = clock.now + 1 });
+    const second = try svc.submit(.{ .op = .recvfrom, .fd = fds[0], .buffer = &packets[2], .deadline_mono_ms = clock.now + 2 });
+    try svc.cancel(first);
+    clock.now += 2;
+    var out: [1]Completion = undefined;
+    try testing.expectEqual(1, try svc.poll(&out, 0));
+    try testing.expect(out[0].slot.eql(first) and out[0].result == .cancelled);
+    try testing.expectEqual(1, try svc.poll(&out, 0));
+    try testing.expect(out[0].slot.eql(second) and out[0].result == .timeout);
+    try testing.expectEqual(1, svc.probe().timeouts);
+
+    const next = try svc.submit(.{ .op = .recvfrom, .fd = fds[0], .buffer = &packets[1] });
+    try writeRaw(fds[1], "dns");
+    try testing.expectEqual(1, try svc.poll(&out, 0));
+    try testing.expect(out[0].slot.eql(next));
+    try testing.expectEqualStrings("dns", packets[1][0..out[0].result.ok]);
+    try writeRaw(fds[0], "ok");
+    _ = try collectCompletions(&svc, &out, 1, 500);
+    try testing.expect(out[0].slot.eql(read_slot));
+    try testing.expectEqualStrings("ok", packets[0][0..out[0].result.ok]);
 }
 
 test "nonblocking stream read waits for data rather than completing with would_block" {
