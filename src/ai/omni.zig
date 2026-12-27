@@ -17,6 +17,7 @@ pub const Asset = struct {
 pub const Config = struct {
     placement: Placement = .cpu,
     int8_prefill: bool = false,
+    hexagon_sleep: bool = false,
     backbone: ?Asset = null,
     mmproj: ?Asset = null,
     timeout_ms: u32 = 60_000,
@@ -24,6 +25,7 @@ pub const Config = struct {
     fn validate(self: Config) !void {
         if (self.backbone == null and self.mmproj == null) return error.InvalidConfig;
         if (self.int8_prefill and (self.placement != .hexagon or self.backbone == null)) return error.InvalidConfig;
+        if (self.hexagon_sleep and self.placement != .hexagon) return error.InvalidConfig;
         if (self.timeout_ms == 0 or self.timeout_ms > 120_000) return error.InvalidConfig;
         for ([_]?Asset{ self.backbone, self.mmproj }) |entry| {
             const asset = entry orelse continue;
@@ -113,6 +115,7 @@ pub const Models = struct {
         const start = std.Io.Clock.awake.now(io);
         self.device = try hexagon.Backend.open(config.timeout_ms);
         self.device.?.int8_prefill = config.int8_prefill;
+        if (config.hexagon_sleep) self.device.?.transport.wait_mode = .sleep;
         try self.device.?.prepare(io, sources[0..count]);
         self.prepare_ns = try elapsed(io, start);
     }

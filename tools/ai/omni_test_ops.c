@@ -1087,3 +1087,10 @@ void omni_mma_panel(const half_t *a, const half_t *b, unsigned nt, unsigned mt, 
         }
     }
 }
+
+void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,
+                        const uint8_t *bias) {
+    assert((uintptr_t)a % (512 * 1024) == 0 && (uintptr_t)b % 65536 == 0);
+    assert(down ? mt == 4 : mt >= 10 && mt <= 15);
+    omni_mma_panel(a, b, 1, mt, down ? 240 : 64, !down, c, bias);
+}

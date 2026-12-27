@@ -491,6 +491,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     engine_mod.addImport("zztok", createZztokModule(b, target, optimize));
+    engine_mod.addImport("home", home_mod);
     // LLVM/LLD preserve zztok's weak Linux pthread references without linking libc.
     const engine_llvm: ?bool = if (target.result.os.tag == .linux) true else null;
     // The local worker can import the engine. The control process imports

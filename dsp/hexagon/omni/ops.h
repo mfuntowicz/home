@@ -129,6 +129,11 @@ void omni_mma_rescale(const half_t *v, const half_t *p, const half_t *diag, unsi
 void omni_mma_panel(const half_t *a, const half_t *b, unsigned nt, unsigned mt, unsigned kt,
                     unsigned expanding, half_t *c, const uint8_t *bias);
 
+/* Single-row text FFN only. A starts on a 512 KiB boundary, B on a
+ * 64 KiB boundary. Full K is 64 tiles for up/gate and 240 for down. */
+void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,
+                        const uint8_t *bias);
+
 /* Status: 0 success, 1 invalid request, 3 numeric range, 4 execution failure. */
 int omni_gemm(uint32_t id, unsigned n, const uint8_t *weights, const half_t *x, half_t *y,
               uint8_t *vtcm);

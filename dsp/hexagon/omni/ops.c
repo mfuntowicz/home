@@ -782,3 +782,37 @@ void omni_mma_panel(const half_t *a, const half_t *b, unsigned nt, unsigned mt, 
     }
     sync_thread();
 }
+
+void omni_mma_ffn_token(const half_t *a, const half_t *b, unsigned mt, int down, half_t *c,
+                        const uint8_t *bias) {
+    /* A fits within one CRM page. Keep all full W packets aligned to
+     * 64 KiB so none can cross a page. For 240 tiles, alternate which
+     * end takes the 16-tile packet. Never reorder the K reduction. */
+    sync_thread();
+    Q6_mxclracc_hf();
+    Q6_bias_mxmem2_A((void *)bias);
+#pragma clang loop unroll(disable)
+    for (unsigned j = 0; j < mt; ++j) {
+        if (!down) {
+            deep(a, b, 32);
+            deep(a + 32 * 1024, b + 32 * 1024, 32);
+            b += 64 * 1024;
+        } else {
+            const unsigned head = (j & 1) * 16;
+            if (head)
+                deep(a, b, 16);
+#pragma clang loop unroll(full)
+            for (unsigned k = 0; k < 224; k += 32) {
+                const unsigned offset = (head + k) * 1024;
+                deep(a + offset, b + offset, 32);
+            }
+            if (!head)
+                deep(a + 224 * 1024, b + 224 * 1024, 16);
+            b += 240 * 1024;
+        }
+        /* Convert, clear and swap accumulators; identity bias is constant. */
+        Q6_cvt_hf_acc_R(2);
+        Q6_mxmem_cvt_RR(c + j * 1024, 0x700);
+    }
+    sync_thread();
+}

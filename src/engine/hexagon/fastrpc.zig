@@ -10,6 +10,7 @@ const model = @import("model.zig");
 const wire = @import("wire.zig");
 const Atomic = std.atomic.Value;
 const Io = std.Io;
+const RingTimer = @import("home").io.RingTimer;
 
 pub const Error = quant.Error || workers.CancelError || error{
     Unavailable,
@@ -416,7 +417,7 @@ const Weights = union(enum) {
     }
 };
 
-const SpinWindow = struct { start_ns: u64, end_ns: u64 };
+pub const WaitMode = enum { io_uring_timer, sleep };
 
 // Only successful, matching completions in this epoch can train the next
 // wait. DSP time can trim scheduler oversleep, never extend the host deadline.
@@ -428,14 +429,18 @@ const WaitSample = struct {
         self.* = .{ .n = n, .us = if (dsp_us == 0) host_us else @min(host_us, dsp_us) };
     }
 
-    fn window(self: WaitSample, n: u32, bulk: bool) SpinWindow {
-        const expected: u64 = if (self.n == n) self.us else 0;
-        // Allow for kernel variation on large prefill GEMMs but cap even
-        // the longest spin at two milliseconds. Keep decode's short window.
-        const lead: u64 = if (bulk) @min(1000, 256 + expected / 16) else 160;
-        const start = expected -| lead;
-        const span = if (bulk) 2 * lead else 256;
-        return .{ .start_ns = start * std.time.ns_per_us, .end_ns = (start + span) * std.time.ns_per_us };
+    fn sleepNs(self: WaitSample, n: u32, elapsed: u64, remaining: u64, mode: WaitMode) u64 {
+        const expected = if (self.n == n) @as(u64, self.us) * std.time.ns_per_us else 0;
+        // Aim slightly early for timer slack and variation in longer kernels.
+        // A cold or missed prediction still blocks on every retry. Back off
+        // on late replies, but request at most 0.5 ms between token checks.
+        const lead = switch (mode) {
+            .io_uring_timer => @min(32_000, 6_000 + expected / 128),
+            .sleep => @min(250_000, 50_000 + expected / 32),
+        };
+        const predicted = expected -| lead -| elapsed;
+        const retry = 1_000 + (elapsed -| expected) / 4;
+        return @min(remaining, 500_000, @max(predicted, retry));
     }
 };
 
@@ -450,11 +455,13 @@ pub const Transport = struct {
         until: Io.Clock.Timestamp,
         cancel: ?*const workers.CancelToken,
         sample: *WaitSample,
-        bulk: bool,
     };
 
     worker: ?*Worker = null,
-    busy: Atomic(bool) = .init(false),
+    /// Select before registration. A failed probe or wait switches to sleep.
+    wait_mode: WaitMode = .io_uring_timer,
+    timer: RingTimer = .{},
+    gate: Io.Mutex = .init,
     phase: enum { idle, active, quarantined, retired } = .idle,
     sequence: u32 = 0,
     staged: usize = 0,
@@ -492,8 +499,22 @@ pub const Transport = struct {
         return if (self.phase == .retired) null else w.caps;
     }
 
+    // The gate must be usable both before open and after worker retirement.
+    // Only lease cleanup blocks on it; ordinary conflicting calls return Busy.
+    var gate_io: Io.Threaded = .init_single_threaded;
+
     fn enter(self: *Transport) Error!void {
-        if (self.busy.swap(true, .acq_rel)) return error.Busy;
+        if (!self.gate.tryLock()) return error.Busy;
+    }
+
+    fn leave(self: *Transport) void {
+        self.gate.unlock(gate_io.io());
+    }
+
+    fn initTimer(self: *Transport) void {
+        if (self.wait_mode == .sleep or self.timer.available()) return;
+        self.timer = RingTimer.init();
+        if (!self.timer.available()) self.wait_mode = .sleep;
     }
 
     fn retire(self: *Transport, w: *Worker) void {
@@ -528,11 +549,12 @@ pub const Transport = struct {
 
     fn register(self: *Transport, weights: Weights) Error!void {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         const w = self.worker orelse return error.Unavailable;
         if (self.phase == .retired) return error.Unavailable;
         if (self.phase != .idle) return error.Busy;
         const count = try weights.measure(&w.sizes);
+        self.initTimer();
         last_epoch = try std.math.add(u32, last_epoch, 1);
         w.epoch = last_epoch;
         w.count = count;
@@ -568,7 +590,7 @@ pub const Transport = struct {
     /// can be abandoned by asking for another span; no command is issued here.
     pub fn input(self: *Transport, count: usize) Error![]f16 {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         if (self.phase != .active) return error.Unavailable;
         if (self.pending != null or self.staged_bank != null) return error.Busy;
         self.staged = 0;
@@ -578,7 +600,7 @@ pub const Transport = struct {
     /// Only the opposite bank may be filled while a paired command is live.
     pub fn pairInput(self: *Transport, bank: u1, count: usize) Error![]f16 {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         if (self.phase != .active) return error.Unavailable;
         if (self.staged != 0) return error.Busy;
         if (self.pending) |*ticket| {
@@ -595,7 +617,7 @@ pub const Transport = struct {
     /// the normalized QKVG input; neither it nor B's ticket is consumed here.
     pub fn pairHistory(self: *Transport, n: usize, past: usize) Error![]f16 {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         if (self.phase != .active) return error.Unavailable;
         const ticket = if (self.pending) |*p| p else return error.InvalidShape;
         const q = ticket.request;
@@ -628,26 +650,23 @@ pub const Transport = struct {
         return span;
     }
 
-    fn poll(self: *Transport, w: *Worker, until: Io.Clock.Timestamp, spin: SpinWindow, cancel: ?*const workers.CancelToken) Error!wire.Reply {
+    fn waitReply(self: *Transport, w: *Worker, ticket: *const Ticket) Error!wire.Reply {
+        // Only a coherent store publishes the reply. A timer wake is not an
+        // acknowledgement; no FastRPC or rpcmem descriptor is polled here.
         const box = w.mailbox();
         const io = w.sync.io();
         const timeout_ns = @as(u64, w.timeout_ms) * std.time.ns_per_ms;
         while (true) {
-            for (0..32) |_| {
-                if (box.receive(self.sequence)) |r| return r;
-                std.atomic.spinLoopHint();
-            }
-            if (cancel) |token| try token.check();
-            const remaining = until.durationFromNow(io).raw.nanoseconds;
+            if (box.receive(self.sequence)) |r| return r;
+            if (ticket.cancel) |token| try token.check();
+            const remaining = ticket.until.durationFromNow(io).raw.nanoseconds;
             if (remaining <= 0) return error.RpcTimeout;
-            const elapsed = timeout_ns - @as(u64, @intCast(remaining));
-            // Cold/short requests spin immediately. For longer ones sleep
-            // towards the window in cancellable steps. Never keep spinning
-            // on a late or lost completion, even with a long RPC timeout.
-            if (elapsed < spin.start_ns) {
-                io.sleep(.fromNanoseconds(@min(remaining, spin.start_ns - elapsed, 100_000)), .awake) catch return error.Cancelled;
-            } else if (elapsed >= spin.end_ns) {
-                io.sleep(.fromNanoseconds(@min(remaining, 25_000)), .awake) catch return error.Cancelled;
+            const budget: u64 = @intCast(remaining);
+            const delay = ticket.sample.sleepNs(ticket.request.n, timeout_ns - budget, budget, self.wait_mode);
+            if (self.wait_mode == .io_uring_timer) {
+                if (!self.timer.wait(delay)) self.wait_mode = .sleep;
+            } else {
+                io.sleep(.fromNanoseconds(delay), .awake) catch return error.Cancelled;
             }
         }
     }
@@ -656,7 +675,7 @@ pub const Transport = struct {
     /// the returned output is borrowed until the next command, stop or close.
     pub fn submit(self: *Transport, op: u32, id: u32, n: usize, past: usize, slot: u32, offset: u32, cancel: ?*const workers.CancelToken) Error![]const f16 {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         try self.publish(null, op, id, n, past, slot, offset, cancel);
         return self.finishRequest();
     }
@@ -665,27 +684,21 @@ pub const Transport = struct {
     /// owns the mailbox; the gate is released for opposite-bank staging.
     pub fn issuePair(self: *Transport, bank: u1, op: u32, id: u32, n: usize, past: u32, slot: u32, offset: u32, cancel: ?*const workers.CancelToken) Error!void {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         try self.publish(bank, op, id, n, past, slot, offset, cancel);
     }
 
     /// Borrow until another issue on this bank, ordinary submit or teardown.
     pub fn completePair(self: *Transport) Error![]const f16 {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         return self.finishRequest();
     }
 
     pub fn discardPair(self: *Transport) void {
         // Lease cleanup cannot drop a ticket if another call holds the gate.
-        while (true) {
-            self.enter() catch {
-                std.atomic.spinLoopHint();
-                continue;
-            };
-            break;
-        }
-        defer self.busy.store(false, .release);
+        self.gate.lockUncancelable(gate_io.io());
+        defer self.leave();
         if (self.staged_bank != null) {
             self.staged = 0;
             self.staged_bank = null;
@@ -741,11 +754,6 @@ pub const Transport = struct {
             wire.int8_qkvg => &self.int8_wait.qkvg,
             else => unreachable,
         };
-        const bulk = q.n > 1 and switch (op) {
-            1 => model.projections[id - 1].k >= 2048,
-            3, 4, wire.int8_projection, wire.int8_ffn, wire.int8_qkvg => true,
-            else => false,
-        };
         // Start the timeout at publication, not when the host resumes polling.
         const until = w.deadline();
         if (cancel) |token| try token.check();
@@ -758,7 +766,6 @@ pub const Transport = struct {
             .until = until,
             .cancel = cancel,
             .sample = sample,
-            .bulk = bulk,
         };
     }
 
@@ -767,21 +774,22 @@ pub const Transport = struct {
         defer self.pending = null;
         const w = self.worker.?;
         const q = ticket.request;
-        const spin = ticket.sample.window(q.n, ticket.bulk);
         self.phase = .quarantined;
-        const r = try self.poll(w, ticket.until, spin, ticket.cancel);
+        const r = try self.waitReply(w, ticket);
         const result = wire.check(q, r, ticket.output);
         result catch |err| {
             if (err == error.InvalidReply or err == error.RpcFailure) return err;
         };
+        // Even a well-formed late status is not permission to issue the next
+        // ticket. Expiry takes precedence over numerical failure/cancellation.
+        const remaining = ticket.until.durationFromNow(w.sync.io()).raw.nanoseconds;
+        if (remaining <= 0) return error.RpcTimeout;
         self.sequence = q.sequence;
         self.phase = .active;
         try result;
         if (ticket.cancel) |token| try token.check();
-        const remaining = ticket.until.durationFromNow(w.sync.io()).raw.nanoseconds;
-        if (remaining <= 0) return error.RpcTimeout;
         const elapsed = @as(u64, w.timeout_ms) * std.time.ns_per_ms - @as(u64, @intCast(remaining));
-        ticket.sample.record(q.n, @intCast(elapsed / std.time.ns_per_us), if (ticket.bulk) r.elapsed_us else 0);
+        ticket.sample.record(q.n, @intCast(elapsed / std.time.ns_per_us), r.elapsed_us);
         self.last_elapsed_us = r.elapsed_us;
         const start_offset = if (ticket.bank == 0) wire.output_offset else wire.alt_output_offset;
         const bytes = w.buffers[0].bytes[start_offset..][0 .. ticket.output * @sizeOf(f16)];
@@ -790,7 +798,7 @@ pub const Transport = struct {
 
     pub fn stop(self: *Transport) Error!void {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         if (self.pending != null) return error.Busy;
         const w = self.worker orelse return;
         if (self.phase == .idle) return;
@@ -803,8 +811,9 @@ pub const Transport = struct {
 
     pub fn close(self: *Transport) Error!void {
         try self.enter();
-        defer self.busy.store(false, .release);
+        defer self.leave();
         if (self.pending != null) return error.Busy;
+        self.timer.deinit();
         const w = self.worker orelse return;
         self.worker = null;
         defer w.release();
@@ -919,17 +928,42 @@ test "Hexagon QKVG packed Q reference cannot turn a stale completion into a new 
     try std.testing.expectError(error.Unavailable, t.input(count));
 }
 
-test "Hexagon prefill poll window discounts host descheduling but never trusts a longer DSP duration" {
+test "Hexagon timer prediction discounts host descheduling and ignores mismatched row counts" {
     const testing = std.testing;
     var sample: WaitSample = .{};
     sample.record(512, 40_000, 3_000);
-    const window = sample.window(512, true);
-    try testing.expect(window.start_ns <= 3_000_000 and window.end_ns > 3_000_000);
-    try testing.expect(window.end_ns < 40_000_000);
-    try testing.expectEqual(0, sample.window(32, true).start_ns);
+    const budget = std.time.ns_per_s;
+    const delay = sample.sleepNs(512, 2_800_000, budget, .io_uring_timer);
+    try testing.expect(delay > 150_000 and delay <= 200_000);
+    try testing.expect(sample.sleepNs(32, 0, budget, .io_uring_timer) < delay);
     sample.record(512, 3_000, std.math.maxInt(u32));
-    const overstated = sample.window(512, true);
-    try testing.expect(overstated.start_ns <= 3_000_000 and overstated.end_ns > 3_000_000);
+    try testing.expectEqual(delay, sample.sleepNs(512, 2_800_000, budget, .io_uring_timer));
+}
+
+test "Hexagon sleep prediction accounts for paired staging and bounds cold, early and late wakes" {
+    for ([_]WaitMode{ .io_uring_timer, .sleep }) |mode| try checkPrediction(mode);
+}
+
+fn checkPrediction(mode: WaitMode) !void {
+    const testing = std.testing;
+    var sample: WaitSample = .{};
+    const budget = std.time.ns_per_s;
+    const cold = sample.sleepNs(1, 0, budget, mode);
+    try testing.expect(cold > 0);
+    sample.record(512, 40_000, 3_000);
+    try testing.expectEqual(cold, sample.sleepNs(1, 0, budget, mode));
+    // Already spent 2.8 ms staging the other bank. Neither a descheduled
+    // host nor an early wake should restart the entire predicted wait.
+    const left = sample.sleepNs(512, 2_800_000, budget, mode);
+    try testing.expect(left > cold and left <= 200_000);
+    try testing.expect(sample.sleepNs(512, 2_810_000, budget, mode) < left);
+    try testing.expect(sample.sleepNs(512, 3_000_000, budget, mode) > 0);
+    const late = sample.sleepNs(512, 8_000_000, budget, mode);
+    try testing.expect(late > cold and late <= 500_000);
+    sample.record(1, 200, std.math.maxInt(u32));
+    try testing.expect(sample.sleepNs(1, 0, budget, mode) <= 200_000);
+    try testing.expectEqual(17, sample.sleepNs(1, 0, 17, mode));
+    try testing.expectEqual(0, sample.sleepNs(1, 0, 0, mode));
 }
 
 const PairMailbox = struct {
@@ -971,6 +1005,50 @@ const PairMailbox = struct {
         return error.TestUnexpectedResult;
     }
 };
+
+test "Hexagon sleeping pair accepts an early reply but quarantines one visible after expiry" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var w = try P.init();
+    defer P.deinit(&w);
+    var t: Transport = .{ .worker = &w, .phase = .active, .wait_mode = .sleep };
+    const box = w.mailbox();
+    _ = try t.pairInput(1, P.flash);
+    try t.issuePair(1, 2, P.text, 512, 0, 0, 0, null);
+    _ = try t.pairInput(0, P.flash);
+    P.reply(box, 0, P.hidden, 37);
+    try testing.expectEqual(P.hidden, (try t.completePair()).len);
+    try testing.expect(t.attention_wait[P.text - 1].us <= 37);
+
+    try t.issuePair(0, 2, P.text, 512, 0, 0, 0, null);
+    t.pending.?.until = .fromNow(w.sync.io(), .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+    P.reply(box, 0, P.hidden, 900);
+    try testing.expectError(error.RpcTimeout, t.completePair());
+    try testing.expectError(error.Unavailable, t.pairInput(1, P.flash));
+    try testing.expectEqual(2, box.request.sequence);
+    try testing.expectEqual(37, t.last_elapsed_us);
+}
+
+test "Hexagon expired matching replies never release the mailbox or train waits" {
+    const P = PairMailbox;
+    for ([_]enum { success, numerical, cancelled }{ .success, .numerical, .cancelled }) |result| {
+        var w = try P.init();
+        defer P.deinit(&w);
+        var t: Transport = .{ .worker = &w, .phase = .active };
+        var cancel: workers.CancelToken = .{};
+        _ = try t.pairInput(1, P.flash);
+        try t.issuePair(1, 2, P.text, 512, 0, 0, 0, &cancel);
+        _ = try t.pairInput(0, P.flash);
+        t.pending.?.until = .fromNow(w.sync.io(), .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+        if (result == .cancelled) cancel.cancel();
+        if (result == .numerical) P.reply(w.mailbox(), 3, 0, 11) else P.reply(w.mailbox(), 0, P.hidden, 11);
+        try std.testing.expectError(error.RpcTimeout, t.completePair());
+        try std.testing.expectError(error.Unavailable, t.issuePair(0, 2, P.text, 512, 0, 0, 0, null));
+        try std.testing.expectError(error.Unavailable, t.pairInput(1, P.flash));
+        try std.testing.expectEqual(0, t.attention_wait[P.text - 1].us);
+        try std.testing.expectEqual(1, w.mailbox().request.sequence);
+    }
+}
 
 test "Hexagon one live ticket allows opposite input staging and preserves the previous bank result" {
     const testing = std.testing;
@@ -1188,6 +1266,10 @@ test "Hexagon paired matching numerical failure retires the ticket without expos
 }
 
 test "Hexagon ambiguous paired completions quarantine both banks even after discard and late success" {
+    for ([_]WaitMode{ .io_uring_timer, .sleep }) |mode| try checkAmbiguousPair(mode);
+}
+
+fn checkAmbiguousPair(mode: WaitMode) !void {
     const testing = std.testing;
     const P = PairMailbox;
     const Fault = enum { stale, tag, epoch, sequence, rows, count, rpc, cancel, timeout, discard };
@@ -1195,7 +1277,9 @@ test "Hexagon ambiguous paired completions quarantine both banks even after disc
         var w = try P.init();
         defer P.deinit(&w);
         if (fault == .timeout) w.timeout_ms = 1;
-        var t: Transport = .{ .worker = &w, .phase = .active };
+        var t: Transport = .{ .worker = &w, .phase = .active, .wait_mode = mode };
+        t.initTimer();
+        defer t.timer.deinit();
         var cancel: workers.CancelToken = .{};
         const box = w.mailbox();
         _ = try t.pairInput(1, P.flash);

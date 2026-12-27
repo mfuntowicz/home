@@ -307,6 +307,9 @@ static void check_text(uint8_t *vtcm, unsigned rows) {
         {0, 0},       {31, 0},      {32, 0},         {257, 0},    {2047, 0}, {3712, 0},
         {4095, 0},    {6247, 0},    {HIDDEN - 1, 0}, {3583, 0},   {3584, 0}, {4096, 0},
         {7360, 1535}, {7361, 1536}, {7488, 511},     {7489, 512},
+        // Straddle the first short decode slabs and the transition to
+        // full width. Losing a column or reusing a slab changes Y.
+        {319, 0}, {320, 0}, {639, 0}, {640, 0}, {3839, 0}, {3840, 0},
     };
     enum { count = sizeof(lanes) / sizeof(lanes[0]) };
     const unsigned id = projection(HIDDEN, WIDTH);
@@ -351,6 +354,15 @@ static void check_text(uint8_t *vtcm, unsigned rows) {
         put(d, HIDDEN, WIDTH - 1, HIDDEN - 2, 0, 0.125f);
         memset(y, 0xff, WIDTH * sizeof(*y));
         if (omni_vtcm_bytes() == OMNI_ROW_GRANT) {
+            // Fail the next reader while both packed banks are changing
+            // width. No readout may escape, and the next call must recover.
+            omni_test_fail_dma(u + (2 * 10) * (WIDTH / 64) * PAIR_BYTES);
+            CHECK(omni_ffn(id, rows, u, g, d, input, y, vtcm) == 4);
+            CHECK(omni_test_idle());
+            omni_test_check_vtcm();
+            for (unsigned k = 0; k < WIDTH; ++k)
+                CHECK(y[k] == 0xffff);
+
             // A bad scale at the very end of gate must drain the pending
             // SwiGLU, sibling readers and down prefetch without publishing Y.
             uint8_t *scale = g + SIZE - PAIR_BYTES + 127;

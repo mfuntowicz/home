@@ -62,29 +62,40 @@ pub fn main(init: std.process.Init) u8 {
 
 const ModelStage = enum { tokenizer, lfm3_text, lfm3_audio, lfm3_depth, liquid_codec };
 const ModelInfo = struct { load_ns: u64, dtype: ?[]const u8 };
-const HexagonStats = struct { prepare_ns: u64, projections: usize, attentions: usize };
+const HexagonStats = struct { prepare_ns: u64, projections: usize, attentions: usize, wait_mode: []const u8 };
 
 // Paired prefill/decode samples share a loop, not an attribution window.
-const Work = struct { commands: usize = 0, int8_commands: usize = 0 };
-const Timer = struct { start: std.Io.Timestamp, work: Work };
+const Work = struct {
+    commands: usize = 0,
+    int8_commands: usize = 0,
+    device: DeviceTimes = .{},
+};
+const Timer = struct {
+    start: std.Io.Timestamp,
+    cpu_start: ?std.Io.Timestamp,
+    work: Work,
+};
 const Sample = struct {
     ns: u64,
     hexagon: HexagonMode,
     device: ?DeviceTimes = null,
+    cpu_ns: ?u64 = null,
 
     fn lessThan(_: void, a: Sample, b: Sample) bool {
         return a.ns < b.ns;
     }
 };
 
+fn midpoint(a: u64, b: u64) u64 {
+    return @min(a, b) + (@max(a, b) - @min(a, b)) / 2;
+}
+
 // Keep device times paired with the wall-clock observation(s) that select
 // the median. An independent median of each device counter can mix runs.
 fn selectedDeviceTimes(lo: Sample, hi: Sample) ?DeviceTimes {
     var times = lo.device orelse return null;
     inline for (@typeInfo(DeviceTimes).@"struct".field_names) |key| {
-        const a = @field(times, key);
-        const b = @field(hi.device.?, key);
-        @field(times, key) = @min(a, b) + (@max(a, b) - @min(a, b)) / 2;
+        @field(times, key) = midpoint(@field(times, key), @field(hi.device.?, key));
     }
     return times;
 }
@@ -110,6 +121,7 @@ const Bench = struct {
     prefill_count: usize = 0,
     profile_out: ?[]const u8 = null,
     hexagon: HexagonMode = .none,
+    hexagon_sleep: bool = false,
     measured_hexagon: bool = false,
     resident: ?omni.Models = null,
     long_prefill_top_token: ?u32 = null,
@@ -170,9 +182,13 @@ const Bench = struct {
             }
             const int8_prefill = std.mem.eql(u8, arg, "--hexagon-int8");
             if (int8_prefill or std.mem.eql(u8, arg, "--hexagon")) {
-                const mode: HexagonMode = if (int8_prefill) .int8 else .fp16;
-                if (self.hexagon != .none and self.hexagon != mode) return error.ConflictingAccelerators;
-                self.hexagon = mode;
+                if (self.hexagon != .none) return error.ConflictingAccelerators;
+                self.hexagon = if (int8_prefill) .int8 else .fp16;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--hexagon-sleep")) {
+                if (self.hexagon_sleep) return error.DuplicateHexagonSleep;
+                self.hexagon_sleep = true;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--gpu") or std.mem.eql(u8, arg, "--gpu-software")) {
@@ -252,6 +268,9 @@ const Bench = struct {
             const value = args.next() orelse return error.MissingValue;
             option.* = try std.fmt.parseInt(u16, value, 10);
         }
+        const use_hexagon = self.hexagon != .none;
+        if (self.hexagon_sleep and !use_hexagon) return error.HexagonSleepRequiresHexagon;
+        if (gpu and use_hexagon) return error.ConflictingAccelerators;
         if (help) {
             const usage = std.fmt.comptimePrint(
                 \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
@@ -261,6 +280,8 @@ const Bench = struct {
                 \\           optional prepacks: HOME_LFM3_BACKBONE_HMX HOME_LFM3_MMPROJ_HMX
                 \\           set DSP_LIBRARY_PATH for libhome_omni_skel.so
                 \\           synthetic products remain on CPU in either Hexagon mode
+                \\         --hexagon-sleep (force ordinary timer sleeps instead of io_uring
+                \\           timed waits; requires either Hexagon mode)
                 \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
                 \\         --gpu-software permits a software ICD when no GPU is visible
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
@@ -297,8 +318,6 @@ const Bench = struct {
         if (self.long_prefill == 0 or self.long_prefill > text.max_seq) return error.InvalidLongPrefill;
         if (self.long_decode > max_decode_tokens or self.long_decode > text.max_seq - self.long_prefill) return error.InvalidLongDecode;
         if (gpu_options and !gpu) return error.GpuOptionRequiresGpu;
-        const use_hexagon = self.hexagon != .none;
-        if (gpu and use_hexagon) return error.ConflictingAccelerators;
         const backbone = try modelAsset(init, "HOME_LFM3_BACKBONE", use_hexagon);
         if (prefill_only and backbone == null) {
             self.current = "--prefill-lengths requires HOME_LFM3_BACKBONE";
@@ -330,6 +349,7 @@ const Bench = struct {
             self.resident = try omni.Models.init(allocator, self.io, .{
                 .placement = if (use_hexagon) .hexagon else .cpu,
                 .int8_prefill = self.hexagon == .int8,
+                .hexagon_sleep = self.hexagon_sleep,
                 .backbone = backbone,
                 .mmproj = mmproj,
             });
@@ -521,6 +541,7 @@ const Bench = struct {
             if (models.device) |*device| return .{
                 .commands = device.projections + device.attentions,
                 .int8_commands = device.int8_commands,
+                .device = device.deviceTimes(),
             };
         }
         return .{};
@@ -529,14 +550,29 @@ const Bench = struct {
     fn start(self: *Bench, stage: []const u8) Timer {
         self.current = stage;
         const work = self.workCount();
-        return .{ .start = std.Io.Clock.awake.now(self.io), .work = work };
+        // CPU clocks bracket the wall sample, never the setup or previous
+        // prefill. Count all process threads, not just the submitting thread.
+        const cpu = if (self.hexagon != .none) std.Io.Clock.cpu_process.now(self.io) else null;
+        return .{ .start = std.Io.Clock.awake.now(self.io), .cpu_start = cpu, .work = work };
     }
 
     fn elapsed(self: *const Bench, begin: Timer) !Sample {
         const ns = begin.start.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
+        const cpu_ns = if (begin.cpu_start) |cpu_start|
+            std.math.cast(u64, cpu_start.durationTo(std.Io.Clock.cpu_process.now(self.io)).nanoseconds) orelse return error.InvalidClock
+        else
+            null;
         const work = self.workCount();
+        var delta = work.device;
+        if (work.commands != begin.work.commands) {
+            inline for (@typeInfo(DeviceTimes).@"struct".field_names) |key| {
+                @field(delta, key) = try std.math.sub(u64, @field(delta, key), @field(begin.work.device, key));
+            }
+        }
         return .{
             .ns = std.math.cast(u64, ns) orelse return error.InvalidClock,
+            .device = if (work.commands != begin.work.commands) delta else null,
+            .cpu_ns = if (work.commands != begin.work.commands) cpu_ns else null,
             .hexagon = if (work.int8_commands > begin.work.int8_commands)
                 .int8
             else if (work.commands != begin.work.commands)
@@ -555,6 +591,7 @@ const Bench = struct {
             .prepare_ns = models.prepare_ns,
             .projections = device.projections,
             .attentions = device.attentions,
+            .wait_mode = @tagName(device.transport.wait_mode),
         } else null;
         try models.deinit();
         if (self.hexagon != .none and !self.measured_hexagon) return error.NoHexagonWork;
@@ -595,11 +632,12 @@ const Bench = struct {
             if (mode != .none) self.measured_hexagon = true;
             break :blk mode.name();
         } else if (self.prefill_count != 0) "cpu" else null;
-        const tokens_per_s: ?f64 = if (model == .lfm3_text and self.prefill_count != 0)
+        const tokens_per_s: ?f64 = if (model == .lfm3_text and (self.prefill_count != 0 or std.mem.startsWith(u8, name, "lfm3_text_decode")))
             @as(f64, @floatFromInt(metrics.tokens)) * std.time.ns_per_s / @as(f64, @floatFromInt(median))
         else
             null;
         const device = selectedDeviceTimes(lo, hi);
+        const cpu_ns = if (lo.cpu_ns) |ns| midpoint(ns, hi.cpu_ns.?) else null;
         if (self.json) |json| {
             try json.write(.{
                 .name = name,
@@ -609,6 +647,7 @@ const Bench = struct {
                 .median_ns = median,
                 .tokens_per_s = tokens_per_s,
                 .device = device,
+                .cpu_ns = cpu_ns,
                 .metrics = metrics,
                 .rss_bytes = rss,
             });
@@ -622,6 +661,7 @@ const Bench = struct {
             }
             if (tokens_per_s) |rate| try out.print(" tokens_per_s={d:.3}", .{rate});
             if (device) |d| try out.print(" projection_us={d} ffn_us={d} attention_us={d}", .{ d.projection_us, d.ffn_us, d.attention_us });
+            if (cpu_ns) |ns| try out.print(" cpu_ns={d}", .{ns});
             inline for (@typeInfo(@TypeOf(metrics)).@"struct".field_names) |key| {
                 if (comptime (model == .lfm3_text and std.mem.eql(u8, key, "tokens"))) continue;
                 const value = @field(metrics, key);
@@ -712,7 +752,6 @@ fn benchPrefillSweep(b: *Bench) !void {
         if (profiler) |p| try p.reserveProjections(session.prefillProjectionCount(n));
         for (b.times, 0..) |*sample, iteration| {
             session.reset();
-            const before = if (device) |d| d.deviceTimes() else null;
             {
                 const capture = if (iteration + 1 == b.times.len) profiler else null;
                 if (capture) |p| p.beginCapture();
@@ -721,14 +760,7 @@ fn benchPrefillSweep(b: *Bench) !void {
                 try session.prefill(tokens[0..n], logits);
                 sample.* = try b.elapsed(begin);
             }
-            if (device) |d| {
-                if (sample.hexagon == .none) return error.NoHexagonWork;
-                var delta = d.deviceTimes();
-                inline for (@typeInfo(DeviceTimes).@"struct".field_names) |key| {
-                    @field(delta, key) = try std.math.sub(u64, @field(delta, key), @field(before.?, key));
-                }
-                sample.device = delta;
-            }
+            if (device != null and sample.hexagon == .none) return error.NoHexagonWork;
             if (session.next_position != n) return error.UnexpectedPositionCount;
             try checkFinite(logits);
         }

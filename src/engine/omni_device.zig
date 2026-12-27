@@ -376,6 +376,21 @@ fn textEpoch(t: *Transport, head_gate: Fixture) !void {
     print("ffn m={d} k={d} n={d} edges ", .{ m, k, panel_n });
     try compare(scratch[0..x.len], try bandSample(tile, panel, k), k, 0.03, 0.006);
 
+    // Alternate distant rows so a stale result or a gap at a changing DMA
+    // width cannot pass by leaving the preceding single-row output intact.
+    for ([_]usize{ 0, n - 1, n / 2, 0 }) |index| {
+        const row = x[index * k ..][0..k];
+        print("ffn m={d} k={d} n=1 row={d} ", .{ m, k, index });
+        try stage(t, row);
+        const actual = try native[2].submit(t, ffn_op, 1);
+        try compare(scratch[index * k ..][0..k], actual, k, 0.03, 0.006);
+        @memcpy(tile[0..k], actual);
+        try stage(t, row);
+        const repeat = try native[2].submit(t, ffn_op, 1);
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(tile[0..k]), std.mem.sliceAsBytes(repeat)))
+            return error.NonDeterministicFfn;
+    }
+
     // Gate lane zero has a +/-32 first weight. A finite input can thus
     // saturate the gate projection before SiLU. Recover with a different
     // oracle row after each rejection on this same stream.

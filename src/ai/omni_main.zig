@@ -23,29 +23,40 @@ fn run(init: std.process.Init) !void {
     _ = args.next();
     var placement: omni.Placement = .cpu;
     var int8_prefill = false;
+    var hexagon_sleep = false;
+    var help = false;
     var tokens: ?u16 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help")) {
-            return std.Io.File.stdout().writeStreamingAll(io,
-                \\Usage: omni-infer [--hexagon | --hexagon-int8] [--max-tokens N]
-                \\Read one UTF-8 prompt from stdin. N is 1..4096 (default 128).
-                \\Set HOME_LFM3_BACKBONE and HOME_LFM3_TOKENIZER (tokenizer.json).
-                \\--hexagon-int8 uses W8A8 for eligible text prefill projections and
-                \\FFNs in panels of 33..512 live rows (8 MiB VTCM). Decode stays FP16.
-                \\Optional with either Hexagon mode: HOME_LFM3_BACKBONE_HMX.
-                \\
-            );
+            help = true;
         } else if (std.mem.eql(u8, arg, "--hexagon") and placement == .cpu) {
             placement = .hexagon;
         } else if (std.mem.eql(u8, arg, "--hexagon-int8") and placement == .cpu) {
             placement = .hexagon;
             int8_prefill = true;
+        } else if (std.mem.eql(u8, arg, "--hexagon-sleep")) {
+            if (hexagon_sleep) return error.DuplicateHexagonSleep;
+            hexagon_sleep = true;
         } else if (std.mem.eql(u8, arg, "--max-tokens") and tokens == null) {
             const value = args.next() orelse return error.MissingTokenLimit;
             const limit = std.fmt.parseInt(u16, value, 10) catch return error.InvalidTokenLimit;
             if (limit == 0 or limit > 4096) return error.InvalidTokenLimit;
             tokens = limit;
         } else return error.InvalidArgument;
+    }
+    if (hexagon_sleep and placement != .hexagon) return error.HexagonSleepRequiresHexagon;
+    if (help) {
+        return std.Io.File.stdout().writeStreamingAll(io,
+            \\Usage: omni-infer [--hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
+            \\Read one UTF-8 prompt from stdin. N is 1..4096 (default 128).
+            \\Set HOME_LFM3_BACKBONE and HOME_LFM3_TOKENIZER (tokenizer.json).
+            \\--hexagon-int8 uses W8A8 for eligible text prefill projections and
+            \\FFNs in panels of 33..512 live rows (8 MiB VTCM). Decode stays FP16.
+            \\--hexagon-sleep forces ordinary timer sleeps instead of io_uring
+            \\timed waits. Requires either Hexagon mode.
+            \\Optional with either Hexagon mode: HOME_LFM3_BACKBONE_HMX.
+            \\
+        );
     }
 
     const backbone = init.environ_map.get("HOME_LFM3_BACKBONE") orelse return error.MissingBackbone;
@@ -68,6 +79,7 @@ fn run(init: std.process.Init) !void {
     var models = try omni.Models.init(allocator, io, .{
         .placement = placement,
         .int8_prefill = int8_prefill,
+        .hexagon_sleep = hexagon_sleep,
         .backbone = .{ .path = backbone, .packed_path = packed_path, .options = options },
         .timeout_ms = timeout_ms,
     });

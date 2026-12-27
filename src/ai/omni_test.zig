@@ -22,6 +22,7 @@ test "omni rejects invalid configurations before accessing assets or devices" {
     try expectLoadError(error.InvalidConfig, .{ .placement = .hexagon });
     try expectLoadError(error.InvalidConfig, .{ .backbone = prepacked });
     try expectLoadError(error.InvalidConfig, .{ .backbone = missing, .mmproj = prepacked });
+    try expectLoadError(error.InvalidConfig, .{ .backbone = missing, .hexagon_sleep = true });
     for ([_]omni.Placement{ .cpu, .hexagon }) |placement| {
         for ([_]u32{ 0, 120_001 }) |timeout_ms| {
             try expectLoadError(error.InvalidConfig, .{ .placement = placement, .backbone = missing, .timeout_ms = timeout_ms });
@@ -38,6 +39,8 @@ test "omni validates either GGUF before opening the selected device" {
         try expectLoadError(error.BadMagic, .{ .placement = placement, .backbone = asset, .timeout_ms = 1 });
         try expectLoadError(error.BadMagic, .{ .placement = placement, .mmproj = asset, .timeout_ms = 120_000 });
     }
+    try expectLoadError(error.BadMagic, .{ .placement = .hexagon, .mmproj = asset, .hexagon_sleep = true });
+    try expectLoadError(error.BadMagic, .{ .placement = .hexagon, .backbone = asset, .hexagon_sleep = true, .int8_prefill = true });
 }
 
 fn pinnedBackbone(path: []const u8) !omni.Asset {

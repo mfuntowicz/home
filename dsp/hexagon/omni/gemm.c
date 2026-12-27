@@ -475,22 +475,22 @@ static inline int stream_row(Flight *f, unsigned i, const uint8_t *next, unsigne
     return rc ? rc : readers(f, &f->slab[i & 1], 1, pending);
 }
 
-/* Both streams start with two consecutive full slabs. Pack the first
+/* Both streams start with two consecutive same-size slabs. Pack the first
  * block during DMA, then the second while three readers unpack B0.
  * Even for an in-place FFN both blocks are resident before any store. */
-static inline int start_rows(Flight *f, half_t *b, uint8_t *packed, unsigned tiles,
+static inline int start_rows(Flight *f, half_t *b, uint8_t *packed, unsigned tiles, unsigned initial,
                              const uint8_t *weights, const half_t *x, half_t *a, unsigned rows) {
     f->active = 0;
     for (unsigned s = 0; s < 2; ++s) {
         f->slab[s].packed = packed + s * tiles * PACKED_BYTES;
         f->slab[s].dequant = b + s * tiles * TILE_ELEMS;
     }
-    int rc = transfer(f, &f->slab[0], weights, tiles);
+    int rc = transfer(f, &f->slab[0], weights, initial);
     if (!rc)
         rc = rows == 1 ? omni_pack_projection_token(x, TEXT_KT * 32, a)
                        : omni_pack_row(x, TEXT_KT * 32, a);
     if (!rc)
-        rc = stream_row(f, 0, weights + tiles * PACKED_BYTES, tiles, NULL);
+        rc = stream_row(f, 0, weights + initial * PACKED_BYTES, initial, NULL);
     if (!rc && rows == 64)
         rc = omni_pack_row(x + TEXT_KT * TILE_ELEMS, TEXT_KT * 32, a + TEXT_KT * TILE_ELEMS);
     return rc;
@@ -537,7 +537,7 @@ static int text_qkvg_rows(unsigned rows, const uint8_t *q, const uint8_t *k, con
     half_t *c = b + 2 * tiles * TILE_ELEMS;
     uint8_t *packed = (uint8_t *)(c + 2 * result);
     Flight flight;
-    TRY(start_rows(&flight, b, packed, tiles, q, x, a, rows));
+    TRY(start_rows(&flight, b, packed, tiles, tiles, q, x, a, rows));
     for (unsigned p = 0; p <= tail; ++p) {
         TRY(ready(&flight, 1));
         if (p < tail) {
@@ -571,15 +571,14 @@ static int text_qkvg_rows(unsigned rows, const uint8_t *q, const uint8_t *k, con
     return drain(&flight, 0);
 }
 
-/* At N1, N32 and N64 the text expansions and contraction divide into the same
- * sixteen full-K slabs. Stream all three through one pair of B slots: DMA
- * i+1 and unpack i run during HMX i-1, even across projection boundaries.
- * Decode pads only the resident tiles; both mailbox views stay one row. */
+/* Stream all three projections through one pair of B slots: DMA i+1
+ * and unpack i run during HMX i-1, even across projection boundaries.
+ * At N1, start each bank with ten columns, then grow by one per turn.
+ * The two shorter initial transfers reduce time to the first readout. */
 static int text_ffn_rows(unsigned rows, const uint8_t *up, const uint8_t *gate, const uint8_t *down,
                          const half_t *x, half_t *y, uint8_t *vtcm) {
     enum {
         panels = 16,
-        total = 3 * panels,
         expand = TEXT_MT / panels,
         contract = TEXT_KT / panels,
         tiles = expand * TEXT_KT,
@@ -588,6 +587,10 @@ static int text_ffn_rows(unsigned rows, const uint8_t *up, const uint8_t *gate, 
         bytes = tiles * PACKED_BYTES,
         row_bytes = (TEXT_MT + TEXT_KT + 2 * expand) * TILE_BYTES,
         fixed_bytes = ACT_OFFSET + 2 * (tiles * TILE_BYTES + bytes),
+        lead = 10,
+        // Two slabs each at 10..14 leave 30 columns, exactly two more slabs.
+        deficit = (expand - lead) * (expand - lead + 1),
+        align = 256 * TILE_BYTES,
     };
     _Static_assert(TEXT_MT % panels == 0 && TEXT_KT % panels == 0 && tiles == 960,
                    "whole equal slabs with pair-aligned reader cuts");
@@ -595,56 +598,92 @@ static int text_ffn_rows(unsigned rows, const uint8_t *up, const uint8_t *gate, 
     _Static_assert(fixed_bytes + row_bytes <= OMNI_ROW_INPUT &&
                        fixed_bytes + 2 * row_bytes <= OMNI_BAND_FFN,
                    "shared FFN arena below staged I/O");
+    _Static_assert(lead < expand && deficit % expand == 0 && 2 * (expand - lead) <= panels,
+                   "complete up projection after ramp");
+    /* N1 uses DDR mailbox views. Align hidden and A on half-page boundaries;
+     * even at the worst base alignment leave the SiLU table untouched. */
+    _Static_assert(fixed_bytes + row_bytes + align - TILE_BYTES + (256 - TEXT_MT) * TILE_BYTES <=
+                       LARGE_GRANT - 65536,
+                   "decode FFN arena");
+    const unsigned initial = rows == 1 ? lead * TEXT_KT : tiles;
+    const unsigned first_gate = panels + (rows == 1 ? deficit / expand : 0);
+    const unsigned first_down = first_gate + panels;
+    const unsigned total = first_down + panels;
     const unsigned nt = (rows + 31) / 32;
     const unsigned slot = nt * result;
-    half_t *hidden = (half_t *)(vtcm + ACT_OFFSET);
-    half_t *a = hidden + nt * TEXT_MT * TILE_ELEMS;
+    const unsigned pad = rows == 1 ? (-(uintptr_t)(vtcm + ACT_OFFSET)) & (align - 1) : 0;
+    half_t *hidden = (half_t *)(vtcm + ACT_OFFSET + pad);
+    half_t *a = hidden + (rows == 1 ? 256 : nt * TEXT_MT) * TILE_ELEMS;
     half_t *b = a + nt * TEXT_KT * TILE_ELEMS;
     half_t *c = b + 2 * tiles * TILE_ELEMS;
     uint8_t *q = (uint8_t *)(c + 2 * slot);
     const uint8_t *bias = vtcm + BIAS_OFFSET;
-    const uint8_t *weights[] = {up, gate, down};
+    const uint8_t *next_up = up + 2 * initial * PACKED_BYTES;
+    half_t *up_out = hidden;
     Flight flight;
-    TRY(start_rows(&flight, b, q, tiles, up, x, a, rows));
+    TRY(start_rows(&flight, b, q, tiles, initial, up, x, a, rows));
     for (unsigned p = 0; p < total; ++p) {
         TRY(ready(&flight, 1));
-        const unsigned col = p % panels;
+        /* Starting DMA p+2 changes this slot's packed count, but its
+         * dequantized slab still belongs to panel p until HMX drains. */
+        const unsigned width = flight.slab[p & 1].tiles / TEXT_KT;
         const half_t *prev = c + ((p + 1) & 1) * slot;
         if (p + 1 < total) {
             /* During gate p, STORE fuses gate p-1 before unpacking its
              * middle share of B[p+1]. The next ready() fences both. */
             Output *pending = NULL;
-            if (p > panels && p < 2 * panels) {
+            if (p > first_gate && p < first_down) {
                 pending = &flight.output;
-                *pending = (Output){prev,         hidden + (col - 1) * result,
+                *pending = (Output){prev,         hidden + (p - first_gate - 1) * result,
                                     TEXT_MT * 32, rows,
                                     expand * 32,  FUSE_GATE,
                                     vtcm,         NULL};
             }
             const unsigned next = p + 2;
-            const uint8_t *src =
-                next < total ? weights[next / panels] + (next % panels) * bytes : NULL;
-            TRY(stream_row(&flight, p + 1, src, tiles, pending));
+            const uint8_t *src = NULL;
+            unsigned count = tiles;
+            if (next < first_gate) {
+                if (rows == 1)
+                    count = SMALLER(lead + next / 2, expand) * TEXT_KT;
+                src = next_up;
+                next_up += count * PACKED_BYTES;
+            } else if (next < first_down) {
+                src = gate + (next - first_gate) * bytes;
+            } else if (next < total) {
+                src = down + (next - first_down) * bytes;
+            }
+            TRY(stream_row(&flight, p + 1, src, count, pending));
         }
         const half_t *w = flight.slab[p & 1].dequant;
         half_t *out = c + (p & 1) * slot;
-        if (p < panels) {
+        if (p < first_gate) {
             /* Write up directly at the full hidden pitch, not the C slot
              * pitch. SwiGLU checks both raw readouts before multiplying. */
-            for (unsigned t = 0; t < nt; ++t)
-                omni_mma_panel(a + t * TEXT_KT * TILE_ELEMS, w, 1, expand, TEXT_KT, 1,
-                               hidden + t * TEXT_MT * TILE_ELEMS + col * result, bias);
-        } else if (p < 2 * panels) {
-            omni_mma_panel(a, w, nt, expand, TEXT_KT, 1, out, bias);
+            if (rows == 1)
+                omni_mma_ffn_token(a, w, width, 0, up_out, bias);
+            else
+                for (unsigned t = 0; t < nt; ++t)
+                    omni_mma_panel(a + t * TEXT_KT * TILE_ELEMS, w, 1, expand, TEXT_KT, 1,
+                                   up_out + t * TEXT_MT * TILE_ELEMS, bias);
+            up_out += width * TILE_ELEMS;
+        } else if (p < first_down) {
+            if (rows == 1)
+                omni_mma_ffn_token(a, w, expand, 0, out, bias);
+            else
+                omni_mma_panel(a, w, nt, expand, TEXT_KT, 1, out, bias);
         } else {
             /* The opposite slot holds the last gate on entry, then down
              * panel col-1. Finish all hidden tiles before the first down. */
+            const unsigned col = p - first_down;
             if (!col) {
                 for (unsigned t = 0; t < nt; ++t)
                     TRY(fuse_gate(hidden + t * TEXT_MT * TILE_ELEMS + (panels - 1) * result,
                                   prev + t * result, result, rows, vtcm));
             }
-            omni_mma_panel(hidden, w, nt, contract, TEXT_MT, 0, out, bias);
+            if (rows == 1)
+                omni_mma_ffn_token(hidden, w, contract, 1, out, bias);
+            else
+                omni_mma_panel(hidden, w, nt, contract, TEXT_MT, 0, out, bias);
             if (col)
                 TRY(store_rows(prev, y + (col - 1) * down_cols, rows, TEXT_KT * 32, down_cols));
         }

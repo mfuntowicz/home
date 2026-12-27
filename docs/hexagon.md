@@ -77,6 +77,17 @@ owner and reports registration separately from timed graph execution.
 Choose one accelerator flag; neither Hexagon mode can be combined with GPU
 execution.
 
+Both Hexagon modes block the host between mailbox checks. On Linux the
+default is a timed `io_uring_enter` wait, with ordinary sleep if the ring or
+timed entry is unavailable. Use `--hexagon-sleep` to force ordinary sleep.
+These are timed rechecks, not completion notifications: the DSP publishes a
+shared-memory reply, not a Linux event. Only a matching reply permits reuse.
+
+`omni-bench --json` reports `hexagon.wait_mode` (`io_uring_timer` or `sleep`).
+Decode stages include `tokens_per_s`. `cpu_ns` is process CPU time across
+threads and `device` records DSP microseconds for the same observation(s)
+as the median wall time. Neither includes the preceding context preparation.
+
 ## Opting into W8A8 text prefill
 
 Use `--hexagon-int8` **instead of** `--hexagon` with `omni-infer` or
@@ -263,7 +274,9 @@ wall time count. Prefill is timed separately.
   magnitude lookup, then runs the down projection. Only the model-width input
   and result cross the mailbox. Profiles group the command under `hexagon_ffn`.
   For single-token text decode, the resident FFN processes only the live
-  lane using the existing INT4 pack and FP16 activations.
+  lane using the existing INT4 pack and FP16 activations. It starts the up
+  projection with smaller DMA transfers and aligns the HMX streams so that
+  each deep packet stays inside a single CRM page.
 - Zig owns model mappings, session state, cancellation and FastRPC. Registration
   maps shared memory once for the resident graphs. The DSP poller consumes sequenced commands
   and publishes replies after completing the output; no per-tile RPC is required.
@@ -277,9 +290,10 @@ uses lossy requantization even for a Q4 source. Check finite outputs and numeric
 error against independent FP32 computations, then evaluate downstream quality
 on representative prompts and audio. The portable tests exercise the production
 schedules with simulated instructions, not V75 performance. For a device check,
-cross-compile `src/engine/omni_device.zig` with `-target aarch64-linux-gnu -mcpu
-cortex_a55 -O ReleaseFast -fllvm -lc -dynamic` and run it with the same DSP
-library. Compare matched `omni-bench` runs with and without `--hexagon`; separate
+cross-compile with `zig build-exe -target aarch64-linux-gnu -mcpu cortex_a55
+-O ReleaseFast -fllvm -lc -dynamic --dep home -Mroot=src/engine/omni_device.zig
+-Mhome=src/home/root.zig` and run it with the same DSP library.
+Compare matched `omni-bench` runs with and without `--hexagon`; separate
 prefill from single-token decode and setup from steady-state execution.
 
 This is an independent implementation of techniques described by Zixu Hao et
