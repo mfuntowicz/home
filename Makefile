@@ -4,7 +4,7 @@ OPTIMIZE ?= ReleaseSafe
 TARGET ?=
 CPU ?=
 
-.PHONY: dnsd dnsd-cortex-a55
+.PHONY: dnsd dnsd-cortex-a55 check-warnings
 
 # Native/generic dnsd. Override TARGET/CPU for an explicit cross build, e.g.
 # make dnsd TARGET=aarch64-linux-gnu CPU=baseline+dotprod+fullfp16
@@ -17,3 +17,8 @@ dnsd-cortex-a55:
 	$(ZIG) build dnsd -Doptimize=$(OPTIMIZE) -Dtarget=aarch64-linux-gnu -Dcpu=cortex_a55 --prefix $(PREFIX)/cortex-a55
 	install -d $(PREFIX)/bin
 	install -m 0755 $(PREFIX)/cortex-a55/bin/dnsd $(PREFIX)/bin/dnsd-cortex-a55
+
+# ZIG and ZLS overrides on the command line are exported to the checker.
+check-warnings:
+	python3 tools/check_zig_warnings.py
+	cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
