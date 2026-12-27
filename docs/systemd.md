@@ -137,7 +137,8 @@ The LAN template selects FDN DoH (`ns0.fdn.fr`, `80.67.169.12:443`) with
 certificate verification; do not configure a cleartext fallback. `dnsd.service`
 runs as `dnsd:dnsd`, is allowed `CAP_NET_BIND_SERVICE` only so listener port
 `53` can bind after the UID drop, and allows only `AF_UNIX AF_INET AF_INET6`
-(`AF_UNIX` is for the readiness notification). The unit also enables systemd
+(`AF_UNIX` carries readiness and the [optional DNS query log](#optional-dns-query-log)).
+The unit also enables systemd
 sandboxing: `MemoryDenyWriteExecute`, `ProtectProc=invisible` / `ProcSubset=pid`,
 `ProtectClock`, `ProtectHostname`, `RestrictRealtime`, and a syscall allow-list
 of `@system-service` plus explicit `io_uring_setup`, `io_uring_enter` and
@@ -355,6 +356,60 @@ After pairing and owner enrollment, check that each service can read its own
 mode-0600 state, restart the services, then verify offline login and the paired
 inventory without re-enrolling. Do not print secret files or enrollment codes.
 
+### Optional DNS query log
+
+**Off by default.** Client names or IPs and requested domains reveal household
+activity. Treat this as sensitive local data, not diagnostics. There is no UI.
+Only enable it if you trust everyone with journal read access (including root,
+`systemd-journal` and users granted access by ACL). Exclude `dnsd-queries`
+from log collectors, exports and support bundles.
+
+On Ubuntu with systemd 255, install the namespace policy **before** enabling
+`--query-log`. The drop-in replaces `ExecStart` for the supplied single-listener
+unit. If you have a custom command, merge the flag into it instead, preserving
+all listener IDs and other flags as well as the drop-in's `Wants` and `After`.
+
+```sh
+sudo install -m 0644 deploy/systemd/journald@dnsd-queries.conf /etc/systemd/journald@dnsd-queries.conf &&
+sudo install -D -m 0644 deploy/systemd/dnsd-query-log.conf /etc/systemd/system/dnsd.service.d/dnsd-query-log.conf &&
+sudo systemctl daemon-reload &&
+sudo systemctl try-restart systemd-journald@dnsd-queries.service &&
+sudo systemctl restart dnsd.service
+```
+
+Send a query to the configured listener, then follow the info-level entries:
+
+```sh
+sudo journalctl --namespace=dnsd-queries -u dnsd.service -p info -t dnsd-query -o cat -f
+```
+
+```text
+origin=kitchen type=AAAA domain=example.org cache=hit duration_us=75 outcome=cached
+```
+
+`origin` uses a validated name from an existing lease or PTR record, or a
+local address label, otherwise the client IP. Logging makes no extra PTR
+lookups. `duration_us` measures each client's query through response handoff
+in microseconds, not the client's round-trip time.
+
+Each entry costs formatting and a nonblocking datagram. An unavailable or
+full socket or journald rate limits can drop entries without blocking DNS.
+The separate volatile journal uses an 8 MiB budget, 1 MiB files and 15-minute
+retention applied at file rotation, not an exact per-entry expiry. It does
+not forward to syslog, the kernel log, console or wall. Ordinary service
+diagnostics stay in the default journal.
+
+To disable, remove the drop-in (or undo your custom changes), restart `dnsd`
+and stop the namespace. Leave its storage policy in place. Stopping does not
+erase existing entries; reboot clears the volatile journal.
+
+```sh
+sudo rm /etc/systemd/system/dnsd.service.d/dnsd-query-log.conf &&
+sudo systemctl daemon-reload &&
+sudo systemctl restart dnsd.service &&
+sudo systemctl stop systemd-journald@dnsd-queries.socket systemd-journald@dnsd-queries.service
+```
+
 ## 5. Socket permissions and groups
 
 `homed` creates `/run/homed` via `RuntimeDirectory=homed` (mode 0750, owner
@@ -394,7 +449,7 @@ The units use:
   no writable paths and reads only `/etc/dnsd` and the system CA bundle.
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`; `homed` also allows
   `AF_NETLINK` (no raw Bluetooth or packet sockets; BLE uses the system bus).
-  `dnsd` permits `AF_UNIX` only for the `Type=notify` readiness datagram.
+  `dnsd` uses `AF_UNIX` for `Type=notify` readiness and optional query logging.
 - `homed`: `PrivateDevices=yes` (disable unnecessary devices); grant a device
   node explicitly only if a driver genuinely needs one. `UMask=0027`.
 - `dnsd.service` uses `Type=notify` and `ExecStartPre=... validate-config`, so

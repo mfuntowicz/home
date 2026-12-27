@@ -889,6 +889,36 @@ test "N03 self-targets are rejected and forwarding loops terminate with recovery
     try testing.expectEqual(types.Outcome.forwarded, recovered.meta.outcome);
 }
 
+test "N03 canonical names distinguish a router's unrelated miss from reentry" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    const router = server.QueryInput{ .listener_id = 1, .source = fromTypesIp(env.cluster.r20.endpoint.address), .source_port = 5353 };
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_iot, 1, .a, "av.iot.home.arpa."));
+
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submitWith("Tv.IoT.Home.Arpa.", .a, router, 2));
+    var unrelated = try env.pop();
+    defer unrelated.deinit();
+    try testing.expectEqual(@as(u16, 2), responseId(&unrelated));
+    try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&unrelated));
+    try testing.expectEqual(types.Outcome.forwarded, unrelated.meta.outcome);
+
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submitWith("aV.IoT.Home.Arpa.", .a, router, 3));
+    var saw_original = false;
+    var saw_loop = false;
+    while (env.driver.popReply()) |value| {
+        var reply = value;
+        defer reply.deinit();
+        try testing.expectEqual(types.ResponseCode.servfail, try responseRcode(&reply));
+        if (responseId(&reply) == 1) saw_original = true;
+        if (responseId(&reply) == 3) saw_loop = true;
+    }
+    try testing.expect(saw_original and saw_loop);
+    try testing.expectEqual(@as(usize, 2), env.cluster.r20.packetCount());
+    try env.deliverLatePending();
+    try expectNoReply(env);
+}
+
 test "N04 negative answers failure budgets and authorized failover" {
     const env = try TestEnv.create(testing.allocator, &.{});
     defer env.destroy();
@@ -1054,6 +1084,37 @@ test "N05 route and visibility changes are transactional with warm and in-flight
     var one = try env.pop();
     defer one.deinit();
     try testing.expectEqual(types.ResponseCode.noerror, try responseRcode(&one));
+}
+
+test "N05 canonical names preserve question case without sharing warm answers across grants" {
+    const env = try TestEnv.create(testing.allocator, &.{.{
+        .scope = .{ .kind = .vlan, .id = harness.view_iot },
+        .source = .vlan,
+        .domain = "IoT.Home.Arpa",
+        .subtree = true,
+        .action = .deny,
+    }});
+    defer env.destroy();
+    var cold = try expectSingle(env, harness.view_home, .a, "tv.iot.home.arpa.", .noerror);
+    defer cold.deinit();
+
+    const mixed = "Tv.IoT.HOME.Arpa.";
+    var query: [64]u8 = undefined;
+    const len = try harness.buildQuery(&query, 0x8101, .a, mixed);
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 0x8101, .a, mixed));
+    var hit = try env.pop();
+    defer hit.deinit();
+    try testing.expectEqual(types.Outcome.cached, hit.meta.outcome);
+    try testing.expectEqual(@as(u16, 0x8101), responseId(&hit));
+    try testing.expect(try responseQuestionEqual(&hit, query[0..len]));
+
+    var blocked = try expectSingle(env, harness.view_iot, .a, mixed, .refused);
+    defer blocked.deinit();
+    try testing.expectEqual(types.Outcome.blocked, blocked.meta.outcome);
+    var denied = try expectSingle(env, harness.view_guest, .a, mixed, .refused);
+    defer denied.deinit();
+    try testing.expectEqual(types.Outcome.denied, denied.meta.outcome);
+    try testing.expectEqual(@as(usize, 1), env.cluster.totalPackets());
 }
 
 test "N06 direct and proxy identity ignores client subnet claims and isolates reassigned pauses" {
@@ -2432,6 +2493,186 @@ test "latency is opt-in and separates cached rendering, sink work and upstream w
     try testing.expectEqual(0, recorder.cached_at_or_above_100us);
     try testing.expect(recorder.total.summary().max_ns >= std.time.ns_per_s);
     try testing.expect(recorder.cached_total.summary().max_ns < std.time.ns_per_s);
+}
+
+const QueryCapture = struct {
+    events: [4]server.QueryEvent = undefined,
+    names: [4][2][types.max_wire_name]u8 = undefined,
+    count: usize = 0,
+
+    fn attach(self: *QueryCapture, env: *TestEnv) void {
+        env.driver.service.options.query_log = .{ .ptr = self, .emit_fn = emit };
+    }
+
+    fn save(buf: []u8, text: []const u8) []const u8 {
+        @memcpy(buf[0..text.len], text);
+        return buf[0..text.len];
+    }
+
+    fn emit(ptr: ?*anyopaque, event: *const server.QueryEvent) void {
+        const self: *QueryCapture = @ptrCast(@alignCast(ptr.?));
+        const i = self.count;
+        self.count += 1;
+        if (i >= self.events.len) return;
+        self.events[i] = event.*;
+        self.events[i].domain = save(&self.names[i][0], event.domain);
+        if (event.origin_name) |name| self.events[i].origin_name = save(&self.names[i][1], name);
+    }
+};
+
+test "query log names denied queries only for a live matching lease" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    var log: QueryCapture = .{};
+    log.attach(env);
+    const guest = viewSource(harness.view_guest);
+    var hint = "tablet.guest.home.arpa.".*;
+    try env.driver.observeLease(.{
+        .view_id = harness.view_guest,
+        .listener_id = 1,
+        .source = guest,
+        .lease_epoch = 7,
+        .observed_at_ms = env.clock.nowBoottime(),
+        .valid_until_ms = env.clock.nowBoottime() + 25,
+        .hostname_hint = &hint,
+    });
+    @memset(&hint, 'x');
+    const cases = [_]struct { source: routes.IpAddress, epoch: u32, advance_ms: u64 = 0, name: ?[]const u8 = null }{
+        .{ .source = guest, .epoch = 7, .name = "tablet.guest.home.arpa." },
+        .{ .source = ip("192.168.30.51"), .epoch = 7 },
+        .{ .source = guest, .epoch = 8 },
+        .{ .source = guest, .epoch = 7, .advance_ms = 25 },
+    };
+    for (cases, 0..) |case, i| {
+        env.clock.advanceBoottime(case.advance_ms);
+        _ = try env.submitWith("Tv.Iot.Home.Arpa.", .a, .{ .listener_id = 1, .source = case.source, .lease_epoch = case.epoch }, @intCast(i + 1));
+        var reply = try env.pop();
+        defer reply.deinit();
+        try testing.expectEqual(types.ResponseCode.refused, try responseRcode(&reply));
+        try testing.expectEqual(i + 1, log.count);
+        try testing.expectEqualDeep(server.QueryEvent{
+            .source = case.source,
+            .origin_name = case.name,
+            .qtype = 1,
+            .domain = "tv.iot.home.arpa.",
+            .outcome = .denied,
+            .cache_hit = false,
+            .elapsed_ns = 0,
+        }, log.events[i]);
+    }
+    try testing.expectEqual(0, env.cluster.totalPackets());
+}
+
+test "query log times each coalesced miss from admission and reports the next hit once" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    var log: QueryCapture = .{};
+    log.attach(env);
+    var latency_ns = harness.FakeClock.init(1_000_000, 0);
+    env.driver.service.options.latency_clock = .{ .ptr = &latency_ns, .now_fn = clockNow };
+    const a = viewSource(harness.view_home);
+    const b = ip("192.168.10.51");
+    const name = "www.example.com.";
+    env.transport.hold_next = true;
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .aaaa, "Www.Example.Com."));
+    latency_ns.advanceBoottime(3_001);
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submitWith(name, .aaaa, .{ .listener_id = 1, .source = b, .client_tag = 2 }, 2));
+    try testing.expectEqual(0, log.count);
+    latency_ns.advanceBoottime(7_002);
+    try env.deliverPending();
+    try testing.expectEqual(2, env.driver.pendingReplies());
+    env.drain();
+    try testing.expectEqual(2, log.count);
+    const leader: usize = if (log.events[0].source.eql(a)) 0 else 1;
+    try testing.expectEqualDeep(server.QueryEvent{
+        .source = a,
+        .qtype = 28,
+        .domain = name,
+        .outcome = .forwarded,
+        .cache_hit = false,
+        .elapsed_ns = 10_003,
+    }, log.events[leader]);
+    try testing.expectEqualDeep(server.QueryEvent{
+        .source = b,
+        .qtype = 28,
+        .domain = name,
+        .outcome = .coalesced,
+        .cache_hit = false,
+        .elapsed_ns = 7_002,
+    }, log.events[1 - leader]);
+
+    var hit = try expectSingle(env, harness.view_home, .aaaa, name, .noerror);
+    defer hit.deinit();
+    try testing.expectEqual(types.Outcome.cached, hit.meta.outcome);
+    try testing.expectEqual(1, env.cluster.totalPackets());
+    try testing.expectEqual(3, log.count);
+    try testing.expectEqualDeep(server.QueryEvent{
+        .source = a,
+        .qtype = 28,
+        .domain = name,
+        .outcome = .cached,
+        .cache_hit = true,
+        .elapsed_ns = 0,
+    }, log.events[2]);
+}
+
+test "query log records the timeout reply but not malformed input or a canceled waiter" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    var log: QueryCapture = .{};
+    log.attach(env);
+    const source = viewSource(harness.view_home);
+    try testing.expectEqual(server.SubmitStatus.malformed, env.driver.submit(.{ .listener_id = 1, .source = source, .wire = "\x01" }));
+    env.transport.hold_next = true;
+    const name = "timeout.example.com.";
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, name));
+    try testing.expectEqual(server.SubmitStatus.pending, try env.submitWith(name, .a, .{
+        .listener_id = 1,
+        .source = source,
+        .client_tag = 2,
+        .deadline_ms = env.clock.nowBoottime() + 7,
+    }, 2));
+    try testing.expect(env.driver.cancelTag(1));
+    try expectNoReply(env);
+    try testing.expectEqual(0, log.count);
+    env.clock.advanceBoottime(7);
+    env.driver.tick();
+    try env.deliverLatePending();
+    var reply = try env.pop();
+    defer reply.deinit();
+    try testing.expectEqual(types.ResponseCode.servfail, try responseRcode(&reply));
+    try testing.expectEqual(1, log.count);
+    try testing.expectEqualDeep(server.QueryEvent{
+        .source = source,
+        .qtype = 1,
+        .domain = name,
+        .outcome = .failed,
+        .cache_hit = false,
+        .elapsed_ns = 7 * std.time.ns_per_ms,
+    }, log.events[0]);
+}
+
+test "query log borrows an authorized PTR hint without logging the enrichment lookup" {
+    const env = try TestEnv.create(testing.allocator, &.{});
+    defer env.destroy();
+    env.config.enrichment_enabled = true;
+    try env.driver.swapConfig(env.config, env.clock.nowBoottime());
+    var log: QueryCapture = .{};
+    log.attach(env);
+    var first = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
+    defer first.deinit();
+    try testing.expectEqual(1, log.count);
+    try testing.expect(log.events[0].origin_name == null);
+    env.transport.hold_next = true;
+    env.driver.tick();
+    try env.deliverPending();
+    try testing.expectEqual(1, log.count);
+    var next = try expectSingle(env, harness.view_home, .a, "www.example.com.", .noerror);
+    defer next.deinit();
+    try testing.expectEqual(2, log.count);
+    try testing.expectEqualStrings("tv.home.home.arpa.", log.events[1].origin_name orelse return error.MissingPtrHint);
+    try testing.expectEqual(1, env.cluster.r10.packetCount());
+    try testing.expectEqual(2, env.cluster.totalPackets());
 }
 
 test "C01 cache hit TTL prefetch returns cached wire reply and refreshes before expiry" {

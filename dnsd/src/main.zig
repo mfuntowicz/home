@@ -497,6 +497,78 @@ fn sendNotify(environ_map: *const std.process.Environ.Map, state: []const u8) !v
     if (sent != state.len) return error.NotifyShortWrite;
 }
 
+/// Opt-in local data only. Keep the sender unconnected so the next query
+/// can reach a restarted namespace without retrying or buffering old data.
+const QueryJournal = struct {
+    fd: linux.fd_t,
+    address: linux.sockaddr.un,
+    address_len: linux.socklen_t,
+    dropped: u64 = 0,
+
+    fn init() !QueryJournal {
+        const path = "/run/systemd/journal.dnsd-queries/socket";
+        var address = std.mem.zeroes(linux.sockaddr.un);
+        address.family = linux.AF.UNIX;
+        @memcpy(address.path[0..path.len], path);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.QueryJournalSocketFailed;
+        return .{
+            .fd = @intCast(rc),
+            .address = address,
+            .address_len = @offsetOf(linux.sockaddr.un, "path") + path.len + 1,
+        };
+    }
+
+    fn deinit(self: *QueryJournal) void {
+        _ = linux.close(self.fd);
+    }
+
+    fn onQuery(ptr: ?*anyopaque, event: *const server.QueryEvent) void {
+        const self: *QueryJournal = @ptrCast(@alignCast(ptr.?));
+        self.emit(event);
+    }
+
+    fn emit(self: *QueryJournal, event: *const server.QueryEvent) void {
+        self.send(event) catch {
+            self.dropped +|= 1;
+        };
+    }
+
+    fn writeName(out: *std.Io.Writer, name: []const u8) !void {
+        const text = if (name.len > 1 and name[name.len - 1] == '.') name[0 .. name.len - 1] else name;
+        // Percent-encode everything outside the unreserved ASCII set, including
+        // whitespace, '=' and '%' itself. A name cannot introduce another field.
+        try std.Uri.Component.formatEscaped(.{ .raw = text }, out);
+    }
+
+    fn send(self: *const QueryJournal, event: *const server.QueryEvent) !void {
+        // Two fully escaped DNS names plus the fixed fields and numeric values.
+        var buffer: [2 * 3 * types.max_text_name + 160]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        try out.writeAll("PRIORITY=6\nSYSLOG_IDENTIFIER=dnsd-query\nMESSAGE=origin=");
+        if (event.origin_name) |name| {
+            try writeName(&out, name);
+        } else {
+            const ip = try formatIp(out.unusedCapacitySlice(), event.source);
+            out.advance(ip.len);
+        }
+        try out.writeAll(" type=");
+        if (std.enums.tagName(types.QType, types.QType.fromU16(event.qtype))) |tag| {
+            _ = std.ascii.upperString(try out.writableSlice(tag.len), tag);
+        } else {
+            try out.print("TYPE{d}", .{event.qtype});
+        }
+        try out.writeAll(" domain=");
+        try writeName(&out, event.domain);
+        try out.print(" cache={s} duration_us={d} outcome={s}\n", .{
+            if (event.cache_hit) "hit" else "miss", event.elapsed_ns / std.time.ns_per_us, @tagName(event.outcome),
+        });
+        const packet = out.buffered();
+        const sent = linux.sendto(self.fd, packet.ptr, packet.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, @ptrCast(&self.address), self.address_len);
+        if (sent != packet.len) return error.QueryJournalSendFailed;
+    }
+};
+
 fn writeOut(io: std.Io, text: []const u8) !void {
     try std.Io.File.stdout().writeStreamingAll(io, text);
 }
@@ -509,8 +581,9 @@ fn usage(io: std.Io) !void {
     try writeOut(io, "dnsd - bounded DNS caching/filtering forwarder\n" ++
         "  dnsd validate-config --config FILE\n" ++
         "  dnsd explain-route --config FILE --source IP --qname NAME [--qtype TYPE] [--listener-id ID] [--lease-epoch N]\n" ++
-        "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...] [--latency-report PATH]\n" ++
+        "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...] [--latency-report PATH] [--query-log]\n" ++
         "    --latency-report PATH writes aggregate stage timings as JSON on graceful shutdown.\n" ++
+        "    --query-log logs client names or IPs and domains at INFO in the local dnsd-queries journal only (off by default).\n" ++
         "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits, blocklist_path.\n" ++
         "public_upstream requires address (IP), port and tls_server_name; optional transport: tls/dot (default) or doh; optional path: /dns-query (default).\n" ++
         "No listener is created unless serve names configured listener ids explicitly.\n");
@@ -1536,6 +1609,7 @@ const RuntimeState = struct {
     service: server.Service = undefined,
     service_ready: bool = false,
     latency_report: ?*LatencyReport = null,
+    query_journal: ?QueryJournal = null,
     listeners: [max_listener_specs]Listener = @splat(Listener{}),
     listener_count: usize = 0,
     connections: []TcpConnection = &.{},
@@ -1666,6 +1740,15 @@ const RuntimeState = struct {
         self.service.options.latency_clock = .{ .ptr = self, .now_fn = realNowNs };
     }
 
+    fn enableQueryLog(self: *RuntimeState) void {
+        self.query_journal = QueryJournal.init() catch {
+            writeErr(self.io, "dnsd: warning: cannot create query journal socket; query logging disabled\n") catch {};
+            return;
+        };
+        self.service.options.query_log = .{ .ptr = &self.query_journal.?, .emit_fn = QueryJournal.onQuery };
+        self.service.options.latency_clock = .{ .ptr = self, .now_fn = realNowNs };
+    }
+
     fn deinit(self: *RuntimeState) void {
         if (self.service_ready) self.service.shutdown();
         // Stop and join blocking-upstream workers before tearing down the
@@ -1701,6 +1784,10 @@ const RuntimeState = struct {
         self.udp_buffer = &.{};
         if (self.service_ready) self.service.deinit();
         self.service_ready = false;
+        if (self.query_journal) |*journal| {
+            journal.deinit();
+            if (journal.dropped != 0) errorText(self.io, "dnsd: dropped {d} query journal entries\n", .{journal.dropped}) catch {};
+        }
         if (self.latency_report) |report| {
             report.output.deinit(self.io);
             self.allocator.destroy(report);
@@ -1742,6 +1829,7 @@ const RuntimeState = struct {
             .accept => .{ .op = .accept, .fd = self.listeners[tag].tcp_fd, .tag = tag },
             .recvfrom => .{
                 .op = .recvfrom,
+                .defer_recvfrom = true,
                 .fd = self.listeners[tag / self.config.limits.udp_batch_limit].udp_fd,
                 .buffer = self.udpSlice(tag),
                 .tag = tag,
@@ -2169,6 +2257,7 @@ fn runServe(
     path: []const u8,
     selected_ids: []const u16,
     latency_report_path: ?[]const u8,
+    query_log: bool,
 ) !u8 {
     if (selected_ids.len == 0) {
         try errorText(io, "dnsd: serve requires at least one explicit --listen LISTENER_ID\n", .{});
@@ -2210,6 +2299,7 @@ fn runServe(
         try errorText(io, "dnsd: systemd readiness notification failed: {s}\n", .{@errorName(err)});
         return 1;
     };
+    if (query_log) state.enableQueryLog();
     serveRuntime(state) catch |err| {
         try errorText(io, "dnsd: listener stopped: {s}\n", .{@errorName(err)});
         return 1;
@@ -2324,10 +2414,19 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const st
     var selected: [max_listener_specs]u16 = undefined;
     var selected_count: usize = 0;
     var latency_report_path: ?[]const u8 = null;
+    var query_log = false;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--config")) {
             index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[index], "--query-log")) {
+            if (query_log) {
+                try errorText(io, "dnsd: --query-log may be specified only once\n", .{});
+                return 2;
+            }
+            query_log = true;
             continue;
         }
         if (std.mem.eql(u8, args[index], "--latency-report")) {
@@ -2361,7 +2460,7 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const st
         try errorText(io, "dnsd: unexpected argument '{s}'\n", .{args[index]});
         return 2;
     }
-    return runServe(allocator, io, environ_map, path, selected[0..selected_count], latency_report_path);
+    return runServe(allocator, io, environ_map, path, selected[0..selected_count], latency_report_path, query_log);
 }
 
 fn run(init: std.process.Init) !u8 {
@@ -2487,6 +2586,120 @@ fn testLocalAddress(fd: i32) !linux.sockaddr.in {
     return local;
 }
 
+const TestQueryPeer = struct {
+    const header = "PRIORITY=6\nSYSLOG_IDENTIFIER=dnsd-query\nMESSAGE=origin=";
+
+    fd: linux.fd_t,
+    packet: [1024]u8 = undefined,
+
+    fn init(journal: *QueryJournal) !TestQueryPeer {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        // A private abstract address, left unbound until the receiver is ready.
+        journal.address = std.mem.zeroes(linux.sockaddr.un);
+        journal.address.family = linux.AF.UNIX;
+        testing.io.random(journal.address.path[1..]);
+        journal.address_len = @sizeOf(linux.sockaddr.un);
+        return .{ .fd = @intCast(rc) };
+    }
+
+    fn bind(self: *const TestQueryPeer, journal: *const QueryJournal) !void {
+        const rc = linux.bind(self.fd, @ptrCast(&journal.address), journal.address_len);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    }
+
+    fn receive(self: *TestQueryPeer) ![]const u8 {
+        const n = linux.recvfrom(self.fd, &self.packet, self.packet.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+        try testing.expect(n <= self.packet.len);
+        return self.packet[0..n];
+    }
+};
+
+test "query journal emits readable info datagrams without injected fields" {
+    var journal = try QueryJournal.init();
+    defer journal.deinit();
+    var peer = try TestQueryPeer.init(&journal);
+    defer _ = linux.close(peer.fd);
+    try peer.bind(&journal);
+
+    var event = server.QueryEvent{
+        .source = try routes.IpAddress.parse("192.0.2.7"),
+        .origin_name = "kitchen.",
+        .qtype = 28,
+        .domain = "example.org.",
+        .cache_hit = true,
+        .elapsed_ns = 75_999,
+        .outcome = .cached,
+    };
+    const tail = " cache=hit duration_us=75 outcome=cached\n";
+    journal.emit(&event);
+    try testing.expectEqualStrings(TestQueryPeer.header ++ "kitchen type=AAAA domain=example.org" ++ tail, try peer.receive());
+
+    event.origin_name = "kitchen\tbad name\nPRIORITY=0";
+    event.domain = "bad name\r\nMESSAGE=x\x00.";
+    journal.emit(&event);
+    const packet = try peer.receive();
+    try testing.expect(std.mem.startsWith(u8, packet, TestQueryPeer.header));
+    try testing.expect(std.mem.endsWith(u8, packet, tail));
+    var names = std.mem.splitSequence(u8, packet[TestQueryPeer.header.len .. packet.len - tail.len], " type=AAAA domain=");
+    for (0..2) |_| {
+        const name = names.next() orelse return error.MissingName;
+        try testing.expect(name.len != 0);
+        for (name) |c| try testing.expect(c > ' ' and c != '=' and c != 0x7f);
+    }
+    try testing.expect(names.next() == null);
+
+    event.origin_name = null;
+    event.domain = ".";
+    event.qtype = 65432;
+    event.cache_hit = false;
+    event.elapsed_ns = 999;
+    event.outcome = .forwarded;
+    journal.emit(&event);
+    try testing.expectEqualStrings(TestQueryPeer.header ++ "192.0.2.7 type=TYPE65432 domain=. cache=miss duration_us=0 outcome=forwarded\n", try peer.receive());
+    try testing.expectEqual(0, journal.dropped);
+}
+
+test "query journal counts drops without blocking and recovers after missing and busy receivers" {
+    var journal = try QueryJournal.init();
+    defer journal.deinit();
+    var peer = try TestQueryPeer.init(&journal);
+    defer _ = linux.close(peer.fd);
+
+    // Fail before filling a blocking sender. Bound the queue even on hosts with a high max_dgram_qlen.
+    const flags = linux.fcntl(journal.fd, linux.F.GETFL, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(flags));
+    try testing.expect(flags & linux.SOCK.NONBLOCK != 0);
+    try testing.expectEqual(linux.FD_CLOEXEC, linux.fcntl(journal.fd, linux.F.GETFD, 0));
+    const size = std.mem.asBytes(&@as(i32, 4096));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(journal.fd, linux.SOL.SOCKET, linux.SO.SNDBUF, size, size.len)));
+
+    var event = server.QueryEvent{
+        .source = try routes.IpAddress.parse("2001:db8::7"),
+        .qtype = 1,
+        .domain = "queued.test.",
+        .cache_hit = false,
+        .elapsed_ns = 12_000,
+        .outcome = .local,
+    };
+    journal.emit(&event);
+    try testing.expectEqual(1, journal.dropped);
+    try peer.bind(&journal);
+    const queued = for (0..64) |n| {
+        journal.emit(&event);
+        if (journal.dropped != 1) break n;
+    } else return error.ExpectedBackpressure;
+    try testing.expect(queued > 0);
+    try testing.expectEqual(2, journal.dropped);
+    for (0..queued) |_| _ = try peer.receive();
+
+    event.domain = "resumed.test.";
+    journal.emit(&event);
+    try testing.expectEqualStrings(TestQueryPeer.header ++ "2001:db8:0:0:0:0:0:7 type=A domain=resumed.test cache=miss duration_us=12 outcome=local\n", try peer.receive());
+    try testing.expectEqual(2, journal.dropped);
+}
+
 test "latency report rejects input paths and publishes only on successful shutdown" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2578,6 +2791,74 @@ test "UDP replies copy ephemeral bytes, drop excess and count failed sends while
     try testing.expectEqual(0, state.udp_replies);
     try testing.expectEqual(2, state.output_drops);
     try testing.expectEqual(2, state.receiver.probe().ops[@backingInt(home_io.OpKind.sendto)].completed);
+}
+
+test "UDP listener rearms across interleaved replies, send failure and shutdown" {
+    const Client = struct {
+        port: u16,
+        query: []const u8,
+
+        fn receive(self: @This(), state: *RuntimeState, tag: usize) !void {
+            for (state.receiver.slots, 0..) |*slot, i| {
+                if (slot.state != .active or slot.op != .recvfrom or slot.tag != tag) continue;
+                var peer: linux.sockaddr.storage = undefined;
+                const len = setSockaddr(loopback, self.port, &peer);
+                return state.receiver.testComplete(.{ .index = @intCast(i), .generation = slot.generation }, .{
+                    .datagram = .{ .data = self.query, .peer = std.mem.asBytes(&peer)[0..len] },
+                });
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn expectReply(self: @This(), state: *RuntimeState) !home_io.Slot {
+            for (state.receiver.slots, 0..) |*slot, i| {
+                if (slot.state != .active or slot.op != .sendto) continue;
+                const peer = decodeSockaddr(@ptrCast(&slot.addr), slot.addr_len) orelse return error.TestUnexpectedResult;
+                if (peer.port != self.port) continue;
+                try testing.expect(peer.address.eql(loopback));
+                // No trusted view: immediate REFUSED, echoing the ID and original question.
+                try testing.expectEqual(self.query.len, slot.buffer.len);
+                try testing.expectEqualSlices(u8, self.query[0..2], slot.buffer[0..2]);
+                try testing.expectEqualSlices(u8, "\x81\x85", slot.buffer[2..4]);
+                try testing.expectEqualSlices(u8, self.query[4..], slot.buffer[4..]);
+                return .{ .index = @intCast(i), .generation = slot.generation };
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    const header = "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+    const a = Client{ .port = 40_001, .query = "\x12\x34" ++ header ++ "\x01A\x00\x00\x01\x00\x01" };
+    const b = Client{ .port = 40_002, .query = "\x56\x78" ++ header ++ "\x01b\x00\x00\x1c\x00\x01" };
+    const c = Client{ .port = 40_003, .query = "\x9a\xbc" ++ header ++ "\x03New\x00\x00\x01\x00\x01" };
+    const state = try testReceiverWithBatch(true, 2);
+    defer state.deinit();
+    _ = try prepareReceiver(state);
+    try a.receive(state, 1);
+    try b.receive(state, 0);
+    try pollReceiver(state, 0, false);
+    const first = try a.expectReply(state);
+    const second = try b.expectReply(state);
+
+    // Only the second credit returns. Reuse the first receive buffer while its send is live.
+    try state.receiver.testComplete(second, .{ .err = .io });
+    try c.receive(state, 1);
+    try pollReceiver(state, 0, false);
+    try testing.expectEqual(1, state.output_drops);
+    try testing.expectEqual(2, state.udp_replies);
+    try testing.expect(first.eql(try a.expectReply(state)));
+    const third = try c.expectReply(state);
+
+    state.service.shutdown();
+    try state.receiver.testComplete(third, .{ .ok = c.query.len });
+    try b.receive(state, 0);
+    try state.receiver.testComplete(state.wake.slot.?, .{ .data = "w" });
+    try a.receive(state, 1);
+    try state.receiver.testComplete(first, .{ .ok = a.query.len });
+    try pollReceiver(state, 0, true);
+    try testing.expect(state.wake.slot == null);
+    try testing.expectEqual(0, state.udp_replies);
+    try testing.expectEqual(1, state.output_drops);
+    try testing.expectEqual(1, state.receiver.activeCount()); // Only accept; no new receives or replies.
 }
 
 test "a pending UDP burst cannot consume the cache hit reply window" {

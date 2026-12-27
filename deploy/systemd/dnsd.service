@@ -51,7 +51,7 @@ SystemCallFilter=@system-service io_uring_setup io_uring_enter io_uring_register
 SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# AF_UNIX is required for the sd_notify readiness datagram only.
+# AF_UNIX carries sd_notify readiness and, if enabled, query journal datagrams.
 
 [Install]
 WantedBy=multi-user.target

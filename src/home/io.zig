@@ -122,6 +122,9 @@ pub const Request = struct {
     /// Keep the buffer stable until final completion, including after cancel.
     /// recvfrom always borrows; read, write and sendto otherwise stage a copy.
     borrow_buffer: bool = false,
+    /// Listener recvfrom only: borrow now, but allow submission to share
+    /// the next ring enter, at latest on poll (even with a zero timeout).
+    defer_recvfrom: bool = false,
     /// Caller identifier returned unchanged even when a slot is reused.
     tag: usize = 0,
     offset: ?u64 = null,
@@ -922,6 +925,7 @@ pub const IoService = struct {
         }
 
         const index = self.allocateSlot(request.priority) orelse {
+            self.ringFlush(0);
             self.probe_info.queue_full += 1;
             self.probe_info.submissions_failed += 1;
             return error.QueueFull;
@@ -975,8 +979,7 @@ pub const IoService = struct {
             },
             .linux_io_uring => {
                 if (self.queueUringOp(index)) {
-                    self.ring_dirty = true;
-                    self.ringFlush();
+                    if (request.op != .recvfrom or !request.defer_recvfrom) self.ringFlush(0);
                 } else {
                     slot.state = .pending_submit;
                     if (!self.appendPendingSubmit(slot_id)) {
@@ -996,6 +999,16 @@ pub const IoService = struct {
     }
 
     fn queueUringOp(self: *IoService, index: usize) bool {
+        if (!self.tryQueueUringOp(index)) {
+            // A batch must not push an immediate submission behind a full SQ.
+            self.ringFlush(0);
+            if (!self.tryQueueUringOp(index)) return false;
+        }
+        self.ring_dirty = true;
+        return true;
+    }
+
+    fn tryQueueUringOp(self: *IoService, index: usize) bool {
         const ring = if (self.uring) |*r| r else return false;
         const slot = &self.slots[index];
         const slot_id = Slot{ .index = @intCast(index), .generation = slot.generation };
@@ -1041,44 +1054,43 @@ pub const IoService = struct {
         if (self.trySendCancelSqe(slot)) {
             entry.cancel_sqe_sent = true;
             self.ring_dirty = true;
-            self.ringFlush();
+            self.ringFlush(0);
             return;
         }
-        self.ringFlush();
+        self.ringFlush(0);
         if (self.trySendCancelSqe(slot)) {
             entry.cancel_sqe_sent = true;
             self.ring_dirty = true;
-            self.ringFlush();
+            self.ringFlush(0);
             return;
         }
         _ = self.appendPendingCancel(slot);
     }
 
-    fn ringFlush(self: *IoService) void {
+    fn ringFlush(self: *IoService, flags: u32) void {
+        if (!self.ring_dirty and flags == 0) return;
         const ring = if (self.uring) |*r| r else return;
-        if (!self.ring_dirty and ring.sq.sqe_head == ring.sq.sqe_tail and ring.sq_ready() == 0) return;
         while (true) {
-            _ = ring.submit() catch |err| switch (err) {
+            // No SQPOLL: flush_sq includes the unconsumed suffix after a
+            // short or interrupted enter. Never rebuild those SQEs.
+            const queued = if (self.ring_dirty) ring.flush_sq() else 0;
+            const submitted = ring.enter(queued, 0, flags) catch |err| switch (err) {
                 error.SignalInterrupt => {
                     self.probe_info.interrupts += 1;
-                    if (self.shutting_down) {
-                        self.ring_dirty = true;
-                        return;
-                    }
+                    if (self.shutting_down) return;
                     continue;
                 },
-                else => {
-                    self.ring_dirty = true;
-                    return;
-                },
+                else => return,
             };
-            self.ring_dirty = false;
-            return;
+            self.ring_dirty = submitted < queued;
+            if (!self.ring_dirty or submitted == 0) return;
         }
     }
 
     fn flushPending(self: *IoService) void {
         if (self.uring == null) return;
+        // With no backlog, let drainRingCqes combine rearms with GETEVENTS.
+        if (self.pending_cancel_len == 0 and self.pending_submit_len == 0) return;
         var index: usize = 0;
         while (index < self.pending_cancel_len) {
             const slot_id = self.pending_cancels[index];
@@ -1120,10 +1132,9 @@ pub const IoService = struct {
             }
             if (!self.queueUringOp(slot_id.index)) break;
             entry.state = .active;
-            self.ring_dirty = true;
             self.removePendingSubmitAt(index);
         }
-        if (self.ring_dirty) self.ringFlush();
+        self.ringFlush(0);
     }
 
     fn expireDeadlines(self: *IoService, now_ms: u64) ?u64 {
@@ -1276,8 +1287,7 @@ pub const IoService = struct {
         if (slot.generation != slot_id.generation or slot.state != .active) return;
         slot.cancel_sqe_sent = false;
         if (self.queueUringOp(slot_id.index)) {
-            self.ring_dirty = true;
-            self.ringFlush();
+            self.ringFlush(0);
         } else {
             slot.state = .pending_submit;
             _ = self.appendPendingSubmit(slot_id);
@@ -1286,11 +1296,9 @@ pub const IoService = struct {
 
     fn drainRingCqes(self: *IoService) void {
         const ring = if (self.uring) |*r| r else return;
-        if (ring.cq_ready() == 0 and
-            ((ring.flags & linux.IORING_SETUP_DEFER_TASKRUN) != 0 or ring.cq_ring_needs_flush()))
-        {
-            _ = ring.enter(0, 0, linux.IORING_ENTER_GETEVENTS) catch {};
-        }
+        const get_events = ring.cq_ready() == 0 and
+            ((ring.flags & linux.IORING_SETUP_DEFER_TASKRUN) != 0 or ring.cq_ring_needs_flush());
+        self.ringFlush(if (get_events) linux.IORING_ENTER_GETEVENTS else 0);
         while (ring.cq_ready() > 0) {
             const head = ring.cq.head.* & ring.cq.mask;
             const cqe = ring.cq.cqes[head];
@@ -2382,6 +2390,59 @@ test "recvfrom preserves the UDP peer and reports full datagram length on trunca
         svc.shutdown();
         try testing.expectEqual(0, svc.activeCount());
     }
+}
+
+test "recvfrom cancellation and expiry at first poll leave the next datagram for the rearmed slot" {
+    var local: linux.sockaddr.in = undefined;
+    const fd = try bindLoopbackDatagram(&local);
+    defer closeFd(fd);
+
+    for ([_]BackendPreference{ .fallback, .auto }) |backend| for ([_]bool{ false, true }) |deferred| {
+        var clock = FakeClock{};
+        var retired = "ab".*;
+        var buffer: [3]u8 = undefined;
+        var svc = try IoService.init(testing.allocator, .{
+            .backend = backend,
+            .clock = clock.clock(),
+            .max_inflight = 2,
+            .reserved_control = 0,
+        });
+        defer svc.deinit();
+        var request = Request{ .op = .recvfrom, .fd = fd, .buffer = retired[0..1], .defer_recvfrom = deferred };
+        const cancelled = try svc.submit(request);
+        request.buffer = retired[1..];
+        request.deadline_mono_ms = clock.now + 1;
+        const expired = try svc.submit(request);
+        try svc.cancel(cancelled);
+        clock.now += 1;
+
+        var out: [2]Completion = undefined;
+        const n = try svc.poll(&out, 0);
+        try testing.expectEqual(1, svc.probe().timeouts);
+        _ = try collectCompletions(&svc, out[n..], out.len - n, 500);
+        const i: usize = if (out[0].slot.eql(cancelled)) 0 else 1;
+        try testing.expect(out[i].slot.eql(cancelled) and out[i].result == .cancelled);
+        try testing.expect(out[1 - i].slot.eql(expired) and out[1 - i].result == .timeout);
+
+        request.buffer = &buffer;
+        request.deadline_mono_ms = null;
+        const next = try svc.submit(request);
+        const old = if (next.index == cancelled.index) cancelled else expired;
+        try testing.expect(next.index == old.index and next.generation != old.generation);
+        try testing.expectError(error.NotFound, svc.cancel(old));
+        try testing.expectEqual(3, linux.sendto(fd, "dns", 3, 0, @ptrCast(&local), @sizeOf(linux.sockaddr.in)));
+        if (try svc.poll(out[0..1], 0) == 0) _ = try collectCompletions(&svc, &out, 1, 500);
+        try testing.expect(out[0].slot.eql(next) and out[0].result.ok == 3);
+        try testing.expectEqualStrings("dns", &buffer);
+        try testing.expectEqualStrings("ab", &retired);
+        try testing.expectEqual(0, try svc.poll(&out, 0));
+        try testing.expectEqual(0, svc.activeCount());
+
+        _ = try svc.submit(request);
+        svc.shutdown();
+        try testing.expectEqual(0, svc.activeCount());
+        try testing.expectEqualStrings("dns", &buffer);
+    };
 }
 
 test "sendto stages the UDP payload and destination on fallback and io_uring" {

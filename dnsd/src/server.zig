@@ -694,6 +694,23 @@ pub const OutputSink = struct {
     }
 };
 
+/// Private query data, not a diagnostic event. Both names are borrowed only
+/// for the call to emit_fn. The origin is a display hint, never an identity.
+pub const QueryEvent = struct {
+    source: routes.IpAddress,
+    origin_name: ?[]const u8 = null,
+    qtype: u16,
+    domain: []const u8,
+    outcome: types.Outcome,
+    cache_hit: bool,
+    elapsed_ns: u64,
+};
+
+pub const QueryLog = struct {
+    ptr: ?*anyopaque = null,
+    emit_fn: *const fn (?*anyopaque, *const QueryEvent) void,
+};
+
 pub const HookError = error{ Failed, Disconnected, Overloaded };
 
 pub const HealthEventKind = enum(u8) {
@@ -734,8 +751,9 @@ pub const ServiceOptions = struct {
     sink: OutputSink = .{ .deliver_fn = discardOutput },
     random: ?RandomSource = null,
     hooks: ControlHooks = .{},
-    /// Borrowed, single-owner recorder. With no recorder the service never
-    /// samples the latency clock. Tests may omit it to use boottime in ns.
+    query_log: ?QueryLog = null,
+    /// Borrowed, single-owner recorder. The optional query log shares its
+    /// nanosecond clock, falling back to boottime when no clock is provided.
     latency: ?*timing.Recorder = null,
     latency_clock: ?Clock = null,
     /// Borrowed for the service lifetime; runtime installs replace only the active view.
@@ -899,6 +917,7 @@ const IdentityBinding = struct {
     registry_id: ?u64 = null,
     group_count: u8 = 0,
     groups: [max_identity_groups]u32 = @splat(0),
+    query_name: ?[]const u8 = null,
 };
 
 const ResolvedIdentity = struct {
@@ -908,6 +927,7 @@ const ResolvedIdentity = struct {
     groups: []const u32 = &.{},
     scope_id: u64 = 0,
     lease_epoch: u32 = 0,
+    binding_index: ?u16 = null,
     valid_until_ms: u64 = std.math.maxInt(u64),
 };
 
@@ -931,6 +951,71 @@ const ClientQuestion = struct {
     deadline_ms: u64 = 0,
     ingress: routes.Ingress = .{ .source = .{ .v4 = .{ 0, 0, 0, 0 } } },
     view_id: types.ViewId = 0,
+    query: ?LoggedQuery = null,
+};
+
+// Keep only admission stamps across pending lookups. The question already
+// owns the DNS name; neither a callback nor a borrowed hint follows a waiter.
+const LoggedQuery = struct {
+    started_ns: u64,
+    config_generation: u64,
+    observed_at_ms: u64,
+    lease_epoch: u32,
+    binding_index: ?u16,
+    failure_hit: bool = false,
+
+    fn origin(self: *const LoggedQuery, service: *const Service, client: *const ClientQuestion, explanation: *const DecisionExplanation) ?[]const u8 {
+        const snapshot = service.current;
+        if (client.view_id == 0 or explanation.identity_mode == .proxy_aggregate or
+            snapshot.generation != self.config_generation) return null;
+
+        const now_ms = service.options.clock.now();
+        if (self.binding_index) |index| {
+            const lease = &service.bindings[index];
+            if (!lease.used or lease.view_id != client.view_id or !lease.ip.eql(client.source) or
+                lease.lease_epoch != self.lease_epoch or lease.observed_at_ms != self.observed_at_ms or
+                now_ms < lease.observed_at_ms or now_ms >= lease.valid_until_ms) return null;
+            if (lease.query_name) |name| return name;
+        } else {
+            // An unmatched epoch or the retained post-expiry incarnation is
+            // not an unbound address. Nor can a new lease name an old query.
+            if (client.ingress.lease_epoch != 0 or explanation.host_key.provisional.epoch != 0) return null;
+            if (service.bindings[0].lease_epoch != 0 and
+                !service.host_dir.resolve(client.view_id, toTypesIp(client.source), now_ms).eql(explanation.host_key)) return null;
+        }
+
+        if (snapshot.config.enrichment_enabled) {
+            for (service.enrichment) |*entry| {
+                if (!entry.active or !entry.complete or entry.view_id != client.view_id or
+                    entry.ingress.lease_epoch != self.lease_epoch or !entry.ingress.source.eql(client.source) or
+                    entry.decision.generation != snapshot.generation or
+                    now_ms >= @min(entry.valid_until_ms, entry.deadline_ms)) continue;
+                return entry.query_name;
+            }
+        }
+        return localOriginName(snapshot.config.local_records[0..snapshot.local_span], client.source);
+    }
+
+    fn emit(self: *const LoggedQuery, service: *const Service, client: *const ClientQuestion, reply: *const ClientReply, end_ns: u64) void {
+        const log = service.options.query_log orelse return;
+        // The callback can itself replace a lease, retire an enrichment or
+        // publish a configuration. Borrow only stack-owned data across it.
+        var buf: [types.max_wire_name]u8 = undefined;
+        var origin_name: ?[]const u8 = null;
+        if (self.origin(service, client, &reply.explanation)) |name| {
+            @memcpy(buf[0..name.len], name);
+            origin_name = buf[0..name.len];
+        }
+        log.emit_fn(log.ptr, &.{
+            .source = client.source,
+            .origin_name = origin_name,
+            .qtype = client.qtype,
+            .domain = client.canonical_name.asSlice(),
+            .outcome = reply.outcome,
+            .cache_hit = reply.explanation.cached or self.failure_hit,
+            .elapsed_ns = end_ns -| self.started_ns,
+        });
+    }
 };
 
 // Each submission owns its timestamps, including across reentrant transport
@@ -971,17 +1056,22 @@ const DeliveryTicket = struct {
         if (sample.render_ns == null) sample.render_ns = service.latencyNow();
     }
 
-    fn deliver(self: DeliveryTicket, service: *Service, reply: *ClientReply) void {
+    fn deliver(self: DeliveryTicket, service: *Service, client: *const ClientQuestion, reply: *ClientReply) void {
         reply.from_pending = self.from_pending;
-        const recorder = service.options.latency orelse return service.options.sink.deliver(reply);
-        const start = service.latencyNow();
+        const logging = client.query != null;
+        const recorder = service.options.latency;
+        if (!logging and recorder == null) return service.options.sink.deliver(reply);
+        const start = if (recorder != null) service.latencyNow() else 0;
         service.options.sink.deliver(reply);
         const end = service.latencyNow();
-        if (self.latency) |sample| {
-            sample.sink_ns = start;
-            sample.cached = reply.outcome == .cached;
+        if (recorder) |metrics| {
+            if (self.latency) |sample| {
+                sample.sink_ns = start;
+                sample.cached = reply.outcome == .cached;
+            }
+            metrics.sink.record(end -| start);
         }
-        recorder.sink.record(end -| start);
+        if (logging) client.query.?.emit(service, client, reply, end);
     }
 };
 
@@ -1042,6 +1132,7 @@ const EnrichmentEntry = struct {
     attempt_deadline_ms: u64 = 0,
     decision: routes.Decision = .{},
     complete: bool = false,
+    query_name: ?[]const u8 = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -1204,6 +1295,9 @@ pub const Service = struct {
         self.host_dir.deinit();
         if (self.pending.len > 0) self.allocator.free(self.pending);
         if (self.waiters.len > 0) self.allocator.free(self.waiters);
+        for (self.bindings) |*binding| {
+            if (binding.query_name) |name| self.allocator.free(name);
+        }
         if (self.bindings.len > 0) self.allocator.free(self.bindings);
         if (self.enrichment.len > 0) self.allocator.free(self.enrichment);
         if (self.health_events.len > 0) self.allocator.free(self.health_events);
@@ -1395,6 +1489,53 @@ fn findLocalRecord(slots: []const LocalRecordSlot, canonical: []const u8, qtype:
     return match;
 }
 
+fn localOriginName(slots: []const LocalRecordSlot, source: routes.IpAddress) ?[]const u8 {
+    var ptr: ?*const routes.DomainName = null;
+    var forward: ?*const routes.DomainName = null;
+    var ambiguous = false;
+    for (slots) |*slot| {
+        if (!slot.used) continue;
+        const record = &slot.record;
+        switch (record.data) {
+            .ptr => |*target| {
+                const address = routes.decodeReverseName(record.name.slice()) catch continue;
+                if (!address.eql(source)) continue;
+                if (ptr) |other| if (!other.eql(target)) return null;
+                ptr = target;
+                continue;
+            },
+            .a => |address| if (!source.eql(.{ .v4 = address })) continue,
+            .aaaa => |address| if (!source.eql(.{ .v6 = address })) continue,
+            else => continue,
+        }
+        if (forward) |other| {
+            if (!other.eql(&record.name)) ambiguous = true;
+        }
+        forward = &record.name;
+    }
+    if (ptr) |target| return target.slice();
+    if (ambiguous) return null;
+    return if (forward) |name| name.slice() else null;
+}
+
+// Only an opted-in service owns hints, at most one bounded name per binding
+// or enrichment slot. Missing memory loses only the display name.
+fn saveQueryName(self: *Service, value: ?[]const u8) ?[]const u8 {
+    const name = routes.DomainName.parse(value orelse return null) catch return null;
+    return self.allocator.dupe(u8, name.slice()) catch null;
+}
+
+fn enrichmentQueryName(self: *Service, records: []const wire.Record) ?[]const u8 {
+    var target: ?[]const u8 = null;
+    for (records) |*record| {
+        if (record.rtype != wire.type_ptr) continue;
+        const name = record.data.ptr.asSlice();
+        if (target) |other| if (!std.ascii.eqlIgnoreCase(other, name)) return null;
+        target = name;
+    }
+    return saveQueryName(self, target);
+}
+
 fn routeQuestionFromClient(question: *const ClientQuestion) routes.Question {
     return .{
         .name = question.canonical_name.asSlice(),
@@ -1474,7 +1615,7 @@ fn resolveIdentity(
         }
     }
 
-    for (self.bindings) |*lease| {
+    for (self.bindings, 0..) |*lease, index| {
         // First-free insertion leaves a virgin tail. Pruning keeps the epoch
         // nonzero, so an expired hole never hides a later live binding.
         if (lease.lease_epoch == 0) break;
@@ -1485,6 +1626,7 @@ fn resolveIdentity(
         identity.device_id = lease.device_id;
         identity.groups = lease.groups[0..@as(usize, lease.group_count)];
         identity.lease_epoch = lease.lease_epoch;
+        identity.binding_index = @intCast(index);
         identity.valid_until_ms = lease.valid_until_ms;
         identity.scope_id = if (lease.device_id) |device|
             0x1000_0000 | @as(u64, device)
@@ -1887,7 +2029,7 @@ fn finishAndDeliver(
     };
     reply.explanation.outcome = outcome;
     reply.explanation.response_code = typeResponseCode(@intCast(status.forClient(false).toU12()));
-    ticket.deliver(self, &reply);
+    ticket.deliver(self, client, &reply);
 }
 
 // home.arpa is protected local namespace, not a public DNSSEC delegation.
@@ -2110,7 +2252,7 @@ fn deliverEncodedReply(
         .explanation = explanation.*,
     };
     reply.explanation.outcome = outcome;
-    ticket.deliver(self, &reply);
+    ticket.deliver(self, client, &reply);
 }
 
 /// Only for owned, re-encoded answers with upstream OPT and additionals
@@ -2262,11 +2404,12 @@ fn findReentry(self: *Service, client: *const ClientQuestion, destination: route
         if (!slot.active) continue;
         if (slot.question.view_id != client.view_id) continue;
         if (slot.question.qtype != client.qtype or slot.question.qclass != client.qclass) continue;
+        if (!slot.question.canonical_name.eql(&client.canonical_name)) continue;
         const current = &slot.current_endpoint.address;
         const original = &slot.decision.destination.?.endpoint.address;
         if (!current.eql(client.source) and !original.eql(client.source)) continue;
         if (!current.eql(destination) and !original.eql(destination)) continue;
-        if (slot.question.canonical_name.eql(&client.canonical_name)) return slot.lookup_id;
+        return slot.lookup_id;
     }
     return null;
 }
@@ -2331,6 +2474,14 @@ fn abortPendingLookup(
         if (!waiter.active or waiter.lookup_id != lookup_id) continue;
         const ticket = waiter.ticket;
         const stats_ticket = waiter.stats_ticket;
+        // A reentrant sink may immediately reuse this slot. Only the query
+        // log reads the question after the sink returns.
+        var snapshot: ClientQuestion = undefined;
+        var client = &waiter.question;
+        if (client.query != null) {
+            snapshot = client.*;
+            client = &snapshot;
+        }
         var final_explanation = waiter.explanation;
         final_explanation.response_code = rcode;
         final_explanation.allowed = false;
@@ -2342,7 +2493,7 @@ fn abortPendingLookup(
             .denied => .{ .access_denied = true, .lookup = .failed },
             .blocked => .{ .filter_blocked = true, .lookup = .failed },
         };
-        deliverSynthetic(self, .{ .stats_ticket = stats_ticket, .from_pending = true }, &waiter.question, rcode, terminal, final_explanation, false);
+        deliverSynthetic(self, .{ .stats_ticket = stats_ticket, .from_pending = true }, client, rcode, terminal, final_explanation, false);
     }
 }
 
@@ -3090,6 +3241,10 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
         self.worker.recordDropped();
         return .shutting_down;
     }
+    const query_start: ?u64 = if (self.options.query_log != null)
+        if (latency) |sample| sample.started_ns else self.latencyNow()
+    else
+        null;
     var config_ref = self.acquireConfig();
     defer config_ref.release();
     const config = &config_ref.ptr.config;
@@ -3129,6 +3284,15 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
     client.view_id = if (decision.view) |*view| config.viewIdForName(view.slice()) orelse 0 else 0;
     const identity = resolveIdentity(self, config_ref.ptr, &client, now_ms);
     const host_key = admissionHostKey(self, &client, &identity, now_ms);
+    if (query_start) |start| {
+        client.query = .{
+            .started_ns = start,
+            .config_generation = config_ref.ptr.generation,
+            .observed_at_ms = if (identity.binding_index) |index| self.bindings[index].observed_at_ms else 0,
+            .lease_epoch = identity.lease_epoch,
+            .binding_index = identity.binding_index,
+        };
+    }
     const stats_ticket = DeliveryTicket{
         .stats_ticket = self.worker.admit(host_key, client.view_id, now_ms) catch return .dropped,
         .latency = latency,
@@ -3276,15 +3440,14 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
     };
     if (latency) |sample| sample.lookup_end_ns = self.latencyNow();
     if (maybe_cached) |*cached| {
+        // Only a .noerror decision for a named view has a destination. With
+        // the same retained table, ingress and question, recheckAttempt for
+        // that very primary would repeat decide. Aliases still need routing.
         const peer = decision.destination.?.endpoint;
-        const recheck = config_ref.ptr.table.recheckAttempt(client.ingress, routeQuestionFromClient(&client), decision, peer);
-        if (!recheck.valid) {
-            explanation.response_code = .refused;
-            explanation.allowed = false;
-            deliverSynthetic(self, stats_ticket, &client, .refused, .{ .access_denied = true, .lookup = .failed }, explanation, false);
-            return .replied;
-        }
         if (cached.kind == .failure) {
+            // Failure suppression is a cache hit for the query log, but not
+            // a successful cached answer in resolver statistics.
+            if (client.query) |*query| query.failure_hit = true;
             explanation.allowed = false;
             deliverSynthetic(self, stats_ticket, &client, .servfail, .{ .lookup = .failed }, explanation, false);
             return .replied;
@@ -3612,7 +3775,11 @@ fn finishBlocklistInstall(self: *Service, outcome: blocklist.InstallOutcome) blo
 fn pruneBindings(self: *Service, now_ms: u64) void {
     if (self.host_dir.pruneExpired(now_ms) == 0) return;
     for (self.bindings) |*binding| {
-        if (binding.used and now_ms >= binding.valid_until_ms) binding.used = false;
+        if (binding.used and now_ms >= binding.valid_until_ms) {
+            binding.used = false;
+            if (binding.query_name) |name| self.allocator.free(name);
+            binding.query_name = null;
+        }
     }
 }
 
@@ -3664,6 +3831,7 @@ fn serviceObserveLease(self: *Service, observation: LeaseObservation) !void {
     // fences and incarnation allocation; the remaining commit cannot fail.
     const result = try self.host_dir.observeLeaseAt(evidence, now_ms);
     const superseded = result != .renewed or !same_policy or binding.lease_epoch != observation.lease_epoch;
+    if (binding.query_name) |name| self.allocator.free(name);
     binding.* = .{
         .used = true,
         .view_id = observation.view_id,
@@ -3676,6 +3844,9 @@ fn serviceObserveLease(self: *Service, observation: LeaseObservation) !void {
         .group_count = @intCast(observation.group_ids.len),
     };
     if (observation.group_ids.len > 0) @memcpy(binding.groups[0..observation.group_ids.len], observation.group_ids);
+    if (self.options.query_log != null) {
+        binding.query_name = saveQueryName(self, observation.hostname_hint) orelse saveQueryName(self, observation.ptr_hint);
+    }
     if (config_ref.ptr.config.enrichment_enabled) {
         if (superseded) {
             for (self.enrichment) |*entry| {
@@ -3697,6 +3868,8 @@ fn cancelEnrichmentAttempt(self: *Service, entry: *EnrichmentEntry) void {
 
 fn retireEnrichment(self: *Service, entry: *EnrichmentEntry) void {
     entry.active = false;
+    if (entry.query_name) |name| self.allocator.free(name);
+    entry.query_name = null;
     cancelEnrichmentAttempt(self, entry);
 }
 
@@ -3836,6 +4009,9 @@ fn handleEnrichmentResponse(self: *Service, entry: *EnrichmentEntry, meta: Respo
         const lifetime_ms = @min(@as(u64, ttl) * 1_000, config_ref.ptr.config.limits.enrichment_backoff_max_ms);
         entry.complete = true;
         entry.deadline_ms = clampAdd(now_ms, lifetime_ms);
+        if (self.options.query_log != null and lifetime_ms != 0) {
+            entry.query_name = enrichmentQueryName(self, message.answers);
+        }
         self.enrichment_counters.positive +|= 1;
         if (lifetime_ms == 0) retireEnrichment(self, entry);
     } else {
