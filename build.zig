@@ -715,12 +715,71 @@ pub fn build(b: *std.Build) void {
         .use_llvm = engine_llvm,
         .use_lld = engine_llvm,
     });
-    b.step("build-omni", "Compile omni-bench without running it").dependOn(&omni_bench_exe.step);
+    const omni_infer_mod = b.createModule(.{
+        .root_source_file = b.path("src/ai/omni_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = if (omni_dynamic_libc) true else null,
+    });
+    omni_infer_mod.addImport("omni", omni_mod);
+    omni_infer_mod.addImport("ai", ai_mod);
+    omni_infer_mod.addImport("engine", engine_mod);
+    omni_infer_mod.addAnonymousImport("g0_manifest", .{ .root_source_file = b.path("config/ai/g0-manifest.json") });
+    const omni_infer_exe = b.addExecutable(.{
+        .name = "omni-infer",
+        .root_module = omni_infer_mod,
+        .linkage = if (omni_dynamic_libc) .dynamic else null,
+        .use_llvm = engine_llvm,
+        .use_lld = engine_llvm,
+    });
+    const omni_build = b.step("build-omni", "Compile the local Omni inference worker and benchmark");
+    omni_build.dependOn(&omni_infer_exe.step);
+    omni_build.dependOn(&omni_bench_exe.step);
+    const omni_infer_run = b.addRunArtifact(omni_infer_exe);
+    omni_infer_run.addPassthruArgs();
+    omni_infer_run.stdio = .inherit;
+    b.step("infer-omni", "Complete one local stdin request with LFM3-Omni (CPU or --hexagon)").dependOn(&omni_infer_run.step);
     const omni_bench_run = b.addRunArtifact(omni_bench_exe);
     omni_bench_run.addPassthruArgs();
     omni_bench_run.stdio = .inherit;
     const omni_bench_step = b.step("bench-omni", "Run LFM3-Omni CPU, GPU or --hexagon benchmarks (env: HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ, HOME_LFM3_TOKENIZER)");
     omni_bench_step.dependOn(&omni_bench_run.step);
+
+    const omni_pack_exe = b.addExecutable(.{
+        .name = "omni-pack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/omni_pack.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = engine_llvm,
+        .use_lld = engine_llvm,
+    });
+    const omni_pack_run = b.addRunArtifact(omni_pack_exe);
+    omni_pack_run.addPassthruArgs();
+    omni_pack_run.stdio = .inherit;
+    b.step("pack-omni", "Prepack optional native weights (-- input.gguf output.hmx)").dependOn(&omni_pack_run.step);
+
+    const omni_install = b.step("install-omni", "Install the local Omni worker, benchmark and offline packer");
+    for ([_]*std.Build.Step.Compile{ omni_infer_exe, omni_bench_exe, omni_pack_exe }) |tool|
+        omni_install.dependOn(&b.addInstallArtifact(tool, .{}).step);
+
+    // Cross-build the DSP separately from the Linux target and only on
+    // demand. Always use the selected external Hexagon LLVM toolchain.
+    const dsp_build = b.addSystemCommand(&.{"sh"});
+    dsp_build.addFileArg(b.path("tools/ai/build_hexagon_omni.sh"));
+    dsp_build.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    dsp_build.has_side_effects = true;
+    const dsp_out = dsp_build.addOutputDirectoryArg("hexagon-omni");
+    if (b.option(bool, "hexagon", "Include the V75 DSP image in install-omni") orelse false) {
+        const skel = "libhome_omni_skel.so";
+        omni_install.dependOn(&b.addInstallLibFile(dsp_out.path(b, skel), skel).step);
+    }
+    const dsp_tests = b.addSystemCommand(&.{"sh"});
+    dsp_tests.addFileArg(b.path("tools/ai/test_hexagon_omni.sh"));
+    dsp_tests.addDirectoryArg(dsp_out);
+    dsp_tests.has_side_effects = true;
+    b.step("test-hexagon", "Build V75 operators and run their host numerical fixtures").dependOn(&dsp_tests.step);
 
     // dnsd shares one module instance per source file across executables and
     // tests. In particular, named `types` imports in different test roots must
@@ -1109,7 +1168,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(archive_tests).step);
 
     const ai_unit_tests = b.addTest(.{ .name = "ai_unit_tests", .root_module = ai_mod });
-    test_step.dependOn(&b.addRunArtifact(ai_unit_tests).step);
+    const ai_test_step = b.step("test-ai", "Run AI adapter, worker and service tests");
+    ai_test_step.dependOn(&b.addRunArtifact(ai_unit_tests).step);
 
     const ai_test_module = b.createModule(.{
         .root_source_file = b.path("tests/ai_test.zig"),
@@ -1119,7 +1179,18 @@ pub fn build(b: *std.Build) void {
     ai_test_module.addImport("home", home_mod);
     ai_test_module.addImport("ai", ai_mod);
     const ai_tests = b.addTest(.{ .name = "ai_tests", .root_module = ai_test_module });
-    test_step.dependOn(&b.addRunArtifact(ai_tests).step);
+    ai_test_step.dependOn(&b.addRunArtifact(ai_tests).step);
+    const omni_tests = b.addTest(.{
+        .name = "omni_tests",
+        .root_module = omni_mod,
+        .use_llvm = engine_llvm,
+        .use_lld = engine_llvm,
+    });
+    const omni_test_run = b.addRunArtifact(omni_tests);
+    omni_test_run.setCwd(b.path("."));
+    omni_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
+    ai_test_step.dependOn(&omni_test_run.step);
+    test_step.dependOn(ai_test_step);
 
     const voice_test_module = b.createModule(.{
         .root_source_file = b.path("tests/voice_test.zig"),
@@ -1161,7 +1232,10 @@ pub fn build(b: *std.Build) void {
     engine_test_run.addFileInput(b.path("tests/fixtures/silero-vad-ref.json"));
     for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ", "HOME_SILERO_VAD" }) |key| {
         const path = b.graph.environ_map.get(key) orelse continue;
-        engine_test_run.addFileInput(if (std.fs.path.isAbsolute(path)) b.graph.cwdRelativePath(path) else b.path(path));
+        const source = if (std.fs.path.isAbsolute(path)) b.graph.cwdRelativePath(path) else b.path(path);
+        engine_test_run.addFileInput(source);
+        if (std.mem.eql(u8, key, "HOME_LFM3_TOKENIZER") or std.mem.eql(u8, key, "HOME_LFM3_BACKBONE"))
+            omni_test_run.addFileInput(source);
     }
     const engine_test_step = b.step("test-engine", "Run engine, LFM3 text and audio, and Silero VAD tests");
     engine_test_step.dependOn(&engine_test_run.step);
@@ -1219,7 +1293,9 @@ pub fn build(b: *std.Build) void {
     runtime_test_module.addImport("archive", archive_mod);
     runtime_test_module.addImport("ai", ai_mod);
     const runtime_tests = b.addTest(.{ .name = "runtime_tests", .root_module = runtime_test_module });
-    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+    const runtime_test_step = b.step("test-runtime", "Run runtime integration tests with the fixture registry");
+    runtime_test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+    test_step.dependOn(runtime_test_step);
 
     // Comptime contract tests. Each fixture must fail compilation, and the expected
     // diagnostic must name the offending integration and field.
