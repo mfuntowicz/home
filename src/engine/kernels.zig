@@ -4,63 +4,50 @@
 //! (one column per example) and output[m,n]. A matvec is the n=1 case.
 //! GGUF rows are contiguous whole blocks, with no row padding or alignment
 //! requirement. Output must be disjoint from all operands, including bias.
-//! Public products reduce each cell left-to-right on one worker. Model-only
-//! Batch projections can use Q8 activations on dotprod CPUs. On any failure
-//! discard the entire output: even cancelled jobs have drained, but can be partial.
+//! Model-only Batch projections use token-major activations. They can use
+//! Q8 activations on dotprod CPUs or packed INT4 weights on Hexagon. On any
+//! failure discard the entire output: cancelled jobs drain but can be partial.
 const std = @import("std");
 const workers = @import("threadpool.zig");
 const DataType = @import("tensor.zig").DataType;
 const quant = @import("quant.zig");
 const ops = @import("ops.zig");
+const omni = @import("lfm3_omni_config.zig");
+const model = @import("hexagon/model.zig");
+const epilogue = @import("hexagon/epilogue.zig");
 const Q4 = quant.Layout(.Q4_0);
 const Q6 = quant.Layout(.Q6_K);
 const Q8 = quant.Layout(.Q8_0);
 
-pub const hexagon = @import("hexagon/fastrpc.zig");
-pub const hmx = @import("hexagon/hmx.zig");
+pub const hexagon = @import("hexagon/backend.zig");
 pub const profile = @import("profile.zig");
-const hmx_prefill = @import("hmx_prefill.zig");
 pub const vulkan = @import("vulkan/backend.zig");
-pub const Error = workers.RunError || hexagon.Error || hmx.Error || vulkan.Error;
-pub const Shape = hexagon.Shape;
-
-pub const Q8Fallback = union(enum) {
-    fail,
-    /// Record the reason for using the strict CPU kernel. The caller owns
-    /// this slot; each configured Q8 product resets it before dispatch.
-    cpu: *?hexagon.Error,
-};
+pub const Error = workers.RunError || hexagon.Error || vulkan.Error;
+pub const Shape = model.Shape;
 
 pub const GpuFallback = union(enum) {
     fail,
-    /// Record the reason for continuing to the next configured backend.
+    /// Record the reason for continuing on CPU.
     cpu: *?vulkan.Error,
 };
 
 pub const Execution = struct {
     pool: ?*workers.Pool = null,
     cancel: ?*const workers.CancelToken = null,
-    /// Cached weights must stay immutable until clearWeights() or close().
-    q8_backend: ?*hexagon.Backend = null,
-    q8_fallback: Q8Fallback = .fail,
-    /// Approximate W8A8 for explicitly prepacked long model projections only.
-    hmx_backend: ?*hmx.Backend = null,
+    /// Native graph projections, FFNs and attention. Never fall back on failure.
+    hexagon_backend: ?*hexagon.Backend = null,
     gpu_backend: ?*vulkan.Backend = null,
     gpu_fallback: GpuFallback = .fail,
     /// Borrowed by the synchronous graph caller, never by pool workers.
     profile: ?*profile.Profiler = null,
-    /// Only graph projections may quantize the activations. Public matvec,
-    /// matmul and dot always use f32 activations on CPU.
+    /// Strict graph projections bypass Hexagon and CPU activation packing.
+    /// Public products never use either optimization.
     model_precision: enum { native, strict } = .native,
+
+    pub fn hexagonBackend(self: Execution) ?*hexagon.Backend {
+        return if (self.model_precision == .native) self.hexagon_backend else null;
+    }
 };
-
-/// Amortize RPC and weight staging over at least two 64-token HMX tiles.
-pub const hmx_min_tokens: usize = 128;
-
-fn hmxEligible(exec: Execution, n: usize, dtype: DataType) bool {
-    return exec.model_precision == .native and n >= hmx_min_tokens and exec.hmx_backend != null and
-        (dtype == .Q4_0 or dtype == .Q8_0);
-}
 
 // Bound work between cancellation checks; keep SIMD row groups intact.
 pub const parallel_min_macs = 32 * 1024;
@@ -206,7 +193,6 @@ fn Product(comptime dtype: DataType) type {
 
         fn run(exec: Execution, lhs: []const Weight, rhs: []const f32, output: []f32, shape: Shape, bias: ?[]const f32) Error!profile.Path {
             if (exec.gpu_backend != null and exec.gpu_fallback == .cpu) exec.gpu_fallback.cpu.* = null;
-            if (dtype == .Q8_0 and exec.q8_backend != null and exec.q8_fallback == .cpu) exec.q8_fallback.cpu.* = null;
             if (shape.m == 0 or shape.k == 0 or shape.n == 0) return error.InvalidShape;
             const stride = if (dtype == .F32) shape.k else try quant.Layout(dtype).rowBytes(shape.k);
             const left_count = try std.math.mul(usize, shape.m, stride);
@@ -240,19 +226,6 @@ fn Product(comptime dtype: DataType) type {
                         .cpu => |reason| reason.* = err,
                     },
                     else => return err,
-                }
-            }
-            if (dtype == .Q8_0) {
-                if (exec.q8_backend) |backend| {
-                    if (backend.matmulCancelable(lhs, rhs, output, shape, exec.cancel)) |_| {
-                        return .hvx;
-                    } else |err| switch (err) {
-                        error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (exec.q8_fallback) {
-                            .fail => return err,
-                            .cpu => |reason| reason.* = err,
-                        },
-                        else => return err,
-                    }
                 }
             }
             var job = Self{ .lhs = lhs, .rhs = rhs, .output = output, .bias = bias, .stride = stride, .n = shape.n };
@@ -366,7 +339,7 @@ fn Product(comptime dtype: DataType) type {
 }
 
 pub const Matrix = struct { dtype: DataType, data: []const u8 };
-const GraphError = Error || ops.Error;
+pub const GraphError = Error || ops.Error;
 
 pub const Linear = struct {
     weight: Matrix,
@@ -380,9 +353,94 @@ pub const Linear = struct {
     }
 };
 
-/// Shared static layer schedule for the causal LFM graphs. Project a whole
-/// token tile at once, but append and attend in position order: appending the
-/// whole tile first could evict keys needed by its earliest sliding windows.
+pub fn attentionKind(comptime spec: type, window: ?usize) Error!model.Attention {
+    if (spec == omni.Text and window == null) return .text;
+    if (spec == omni.Text and window == omni.Text.window) return .sliding;
+    if (spec == omni.Audio and window == omni.Audio.window) return .audio;
+    if (spec == omni.Codec and window == omni.Codec.window) return .codec;
+    return error.UnsupportedShape;
+}
+
+pub fn weightOf(matrix: anytype) hexagon.Weight {
+    return .{ .dtype = matrix.dtype, .data = matrix.data };
+}
+
+pub fn prefillBlocks(matrix: anytype) Error!?[]const u8 {
+    const MatrixType = switch (@typeInfo(@TypeOf(matrix))) {
+        .pointer => |ptr| ptr.child,
+        else => @TypeOf(matrix),
+    };
+    const panels: ?[]const u8 = if (@hasField(MatrixType, "prefill_blocks")) matrix.prefill_blocks else null;
+    if (panels != null and matrix.dtype != .Q4_0 and matrix.dtype != .Q8_0) return error.InvalidShape;
+    return panels;
+}
+
+fn recordProjection(timer: profile.Scope, shape: Shape, dtype: DataType, path: profile.Path) Error!void {
+    if (timer.profiler) |p| {
+        try p.recordProjection(.{
+            .m = shape.m,
+            .k = shape.k,
+            .n = shape.n,
+            .dtype = dtype,
+            .path = path,
+            .wall_ns = p.since(timer.start),
+        });
+    }
+}
+
+/// False selects the ordinary CPU/Vulkan graph. Once Hexagon is selected, the
+/// normalized branch is both input and destination; expanded rows stay on DSP.
+pub fn hexagonFfn(exec: Execution, layer: anytype, branch: []f32, n: usize, comptime width: usize, comptime ffn_width: usize) Error!bool {
+    const backend = exec.hexagonBackend() orelse return false;
+    var timer = profile.Scope.begin(exec.profile);
+    try backend.ffn(
+        weightOf(layer.up),
+        weightOf(layer.gate),
+        weightOf(layer.down),
+        branch,
+        .{ .m = ffn_width, .k = width, .n = n },
+        exec.cancel,
+    );
+    timer.stage(.hexagon_ffn);
+    return true;
+}
+
+// Only after Flash succeeded (including validation of the ring, disjoint KV
+// sources, position arithmetic and finite FP16 staging) and the gated reply
+// passed its checks. No token before this suffix can survive.
+pub fn appendFlashKv(cache: *ops.KVCache, k: []const f32, v: []const f32) void {
+    const stride = omni.Text.kv_width;
+    const end = cache.next_position + k.len / stride;
+    const keep = @min(k.len, cache.keys.len);
+    const start = ((end - keep / stride) % cache.capacity) * stride;
+    const split = @min(keep, cache.keys.len - start);
+    inline for (.{ cache.keys, cache.values }, .{ k, v }) |bank, panel| {
+        const suffix = panel[panel.len - keep ..];
+        @memcpy(bank[start..][0..split], suffix[0..split]);
+        if (split < keep) @memcpy(bank[0 .. keep - split], suffix[split..]);
+    }
+    cache.next_position = end;
+}
+
+const DecodeAttention = struct {
+    cache: *const ops.KVCache,
+    query: []const f32,
+    position: usize,
+    scale: f32,
+    window: ?usize,
+    output: []f32,
+    scores: [omni.Text.kv_heads][]f32,
+    failures: [omni.Text.kv_heads]?ops.Error = @splat(null),
+
+    fn tile(raw: *anyopaque, _: usize, head: usize, _: usize) void {
+        const job: *DecodeAttention = @ptrCast(@alignCast(raw));
+        job.cache.attentionKv(head, job.query, job.position, job.scale, job.window, job.scores[head], job.output) catch |err| {
+            job.failures[head] = err;
+        };
+    }
+};
+
+/// Shared static layer schedule for the causal LFM graphs.
 pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_width: usize, comptime score_count: usize) type {
     return struct {
         const Self = @This();
@@ -394,7 +452,10 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
         else
             1;
         const score_groups = @min(@max(query_group, 1), 4);
-        batch: Batch(capacity, max_width),
+        const ScoreStripe = [score_count * score_groups]f32;
+        const ExtraScores = if (spec == omni.Text) [spec.kv_heads - 1]ScoreStripe else void;
+
+        batch: ProjectionBatch(capacity, max_width, ExtraScores),
         branch: [capacity * width]f32,
         work: union {
             conv: struct { bcx: [capacity * 3 * width]f32, y: [capacity * width]f32 },
@@ -405,68 +466,215 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
                 gates: [capacity * spec.heads]f32,
                 // Keep one run per KV-grouped query head so long-context
                 // attention can share KV reads without a second buffer.
-                scores: [score_count * score_groups]f32,
+                scores: ScoreStripe,
                 attended: [capacity * width]f32,
             },
             ffn: struct { up: [capacity * spec.ffn_width]f32, gate: [capacity * spec.ffn_width]f32 },
         },
 
+        fn attendParallel(self: *Self, exec: Execution, cache: *const ops.KVCache, position: usize, scale: f32, window: ?usize) GraphError!bool {
+            const pool = exec.pool orelse return false;
+            if (pool.spawned == 0 or cache.kv_heads != spec.kv_heads or cache.head_dim != dim) return false;
+            const range = try cache.window(position, window);
+            const count = range.end - range.first;
+            if (count < 128 or count > score_count) return false;
+            // Group zero uses the serial stripe. The Q/K/V/gate binding is
+            // dead until output projection, so overlay the other stripes there.
+            try quant.disjoint(cache.keys, std.mem.asBytes(&self.batch.work));
+            try quant.disjoint(cache.values, std.mem.asBytes(&self.batch.work));
+            self.batch.work = .{ .scores = undefined };
+            const w = &self.work.attention;
+            var job = DecodeAttention{
+                .cache = cache,
+                .query = w.q[0..width],
+                .position = position,
+                .scale = scale,
+                .window = window,
+                .output = w.attended[0..width],
+                .scores = undefined,
+            };
+            job.scores[0] = &w.scores;
+            for (job.scores[1..], &self.batch.work.scores) |*scores, *stripe| scores.* = stripe;
+            // Even a cancelled run has joined all workers. Report a kernel
+            // failure in serial KV order before a late cancellation.
+            const done = pool.run(job.scores.len, 1, &job, DecodeAttention.tile, exec.cancel);
+            for (job.failures) |failure| if (failure) |err| return err;
+            try done;
+            return true;
+        }
+
+        fn attend(self: *Self, exec: Execution, n: usize, comptime gated: bool, cache: *ops.KVCache, rope: ops.Rope, table: ops.Rope.Table, window: ?usize) GraphError!void {
+            if (cache.next_position != table.first) return error.PositionUnavailable;
+            const w = &self.work.attention;
+            const device = exec.hexagonBackend();
+            for (0..n) |t| {
+                if (exec.cancel) |cancel| try cancel.check();
+                const position = table.first + t;
+                const query = w.q[t * width ..][0..width];
+                const key = w.k[t * kv ..][0..kv];
+                for (0..spec.heads) |i| try rope.apply(query[i * dim ..][0..dim], position, table);
+                for (0..spec.kv_heads) |i| try rope.apply(key[i * dim ..][0..dim], position, table);
+                // CPU attention includes the just-appended position. Appending
+                // more than one at a time could evict keys from its window.
+                if (device == null) {
+                    const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
+                    _ = try cache.append(key, w.v[t * kv ..][0..kv]);
+                    if (spec == omni.Text and n == 1 and exec.model_precision == .native and exec.gpu_backend == null) {
+                        if (try self.attendParallel(exec, cache, position, scale, window)) continue;
+                    }
+                    try cache.attention(query, position, scale, window, &w.scores, w.attended[t * width ..][0..width]);
+                }
+            }
+            if (device) |backend| {
+                // Flash consumes the unmodified prefix and the entire rotated
+                // panel, even when the panel itself is longer than the ring.
+                const kind = try attentionKind(spec, window);
+                const q = w.q[0 .. n * width];
+                const k = w.k[0 .. n * kv];
+                const v = w.v[0 .. n * kv];
+                // A single text query can still stage two full history banks.
+                // Panel conversion decides whether the live span merits a job.
+                const pool = if (spec == omni.Text and n == 1) exec.pool else null;
+                try backend.flash(kind, cache, q, k, v, w.attended[0 .. n * width], pool, exec.cancel);
+            }
+            if (gated) {
+                for (w.gates[0 .. n * spec.heads], 0..) |gate, i| {
+                    const head = w.attended[i * dim ..][0..dim];
+                    const multiplier = try ops.sigmoid(gate);
+                    for (head) |*value| value.* *= multiplier;
+                }
+            }
+            if (device != null) {
+                if (exec.cancel) |cancel| try cancel.check();
+                for (0..n) |t| _ = try cache.append(w.k[t * kv ..][0..kv], w.v[t * kv ..][0..kv]);
+            }
+        }
+
         pub fn runLayer(self: *Self, exec: Execution, hidden: []f32, layer: anytype, state: anytype, rope: ops.Rope, table: ops.Rope.Table, window: ?usize) GraphError!void {
+            return self.executeLayer(exec, hidden, layer, state, rope, table, window, null, true, null);
+        }
+
+        /// A panel carries the next normalized input across layer boundaries.
+        /// The null specialization never instantiates the text-only kernels.
+        pub fn runTextLayer(self: *Self, exec: Execution, panel: ?*hexagon.TextPanel, hidden: []f32, layers: anytype, index: usize, state: anytype, rope: ops.Rope, table: ops.Rope.Table, window: ?usize) GraphError!void {
+            const layer = &layers[index];
+            const lease = panel orelse return self.runLayer(exec, hidden, layer, state, rope, table, window);
+            errdefer lease.discardInput();
+            if (hidden.len == 0 or hidden.len % width != 0 or hidden.len > self.branch.len) return error.InvalidShape;
+            if (lease.n != hidden.len / width) return error.InvalidShape;
+            return self.executeLayer(exec, hidden, layer, state, rope, table, window, lease, index == 0, layers[index + 1 ..]);
+        }
+
+        fn projectText(exec: Execution, panel: *hexagon.TextPanel, matrix: anytype, comptime m: usize) Error![]const f16 {
+            const timer = profile.Scope.begin(exec.profile);
+            if (m > max_width or width > max_width) return error.InvalidShape;
+            _ = try prefillBlocks(matrix);
+            const reply = try panel.project(weightOf(matrix), m);
+            try recordProjection(timer, .{ .m = m, .k = width, .n = panel.n }, matrix.dtype, .hmx);
+            return reply;
+        }
+
+        fn executeLayer(self: *Self, exec: Execution, hidden: []f32, layer: anytype, state: anytype, rope: ops.Rope, table: ops.Rope.Table, window: ?usize, panel: anytype, first: bool, following: anytype) GraphError!void {
+            const native = @TypeOf(panel) == *hexagon.TextPanel;
             var timer = profile.Scope.begin(exec.profile);
             const n = hidden.len / width;
             const branch = self.branch[0..hidden.len];
-            try ops.rmsNorm(hidden, branch, width, layer.ln1);
-            timer.stage(.layer_norm);
-            switch (layer.op) {
-                .conv => |*conv| {
-                    self.work = .{ .conv = undefined };
-                    const bcx = self.work.conv.bcx[0 .. 3 * hidden.len];
-                    const y = self.work.conv.y[0..hidden.len];
-                    try self.batch.project(exec, n, conv.input, branch, bcx);
-                    timer.restart();
-                    try state.conv.glu(bcx, y);
-                    timer.stage(.short_conv);
-                    try self.batch.project(exec, n, conv.output, y, branch);
+            const ctx = epilogue.Context{ .pool = exec.pool, .cancel = exec.cancel };
+            if (first) {
+                if (native)
+                    try epilogue.sandwich(ctx, hidden, null, try panel.input(), null, layer.ln1)
+                else
+                    try ops.rmsNorm(hidden, branch, width, layer.ln1);
+                timer.stage(.layer_norm);
+            }
+            const output = switch (layer.op) {
+                .conv => |*conv| blk: {
+                    if (native) {
+                        const bcx = try projectText(exec, panel, &conv.input, 3 * width);
+                        timer.restart();
+                        // Only the last row feeds logits. A full tap window
+                        // also reconstructs all live history from this tile.
+                        if (following.len == 0 and n >= omni.Text.taps)
+                            try epilogue.gluLast(ctx, &state.conv, bcx, try panel.input(), branch)
+                        else
+                            try epilogue.glu(ctx, &state.conv, bcx, try panel.input(), branch);
+                        timer.stage(.short_conv);
+                    } else {
+                        self.work = .{ .conv = undefined };
+                        const bcx = self.work.conv.bcx[0 .. 3 * hidden.len];
+                        const y = self.work.conv.y[0..hidden.len];
+                        try self.batch.project(exec, n, conv.input, branch, bcx);
+                        timer.restart();
+                        try state.conv.glu(bcx, y);
+                        timer.stage(.short_conv);
+                        try self.batch.project(exec, n, conv.output, y, branch);
+                    }
+                    break :blk &conv.output;
                 },
-                .attention => |*a| {
+                .attention => |*a| blk: {
                     self.work = .{ .attention = undefined };
                     const w = &self.work.attention;
                     const q = w.q[0..hidden.len];
                     const k = w.k[0 .. n * kv];
                     const v = w.v[0 .. n * kv];
-                    const attended = w.attended[0..hidden.len];
+                    const gated = @hasField(@TypeOf(a.*), "gate");
+                    const gates = w.gates[0 .. n * spec.heads];
+                    if (native) {
+                        const outputs = [4][]f32{ q, k, v, gates };
+                        const cache = &state.attention;
+                        const reply = try panel.qkvgFlash(.{
+                            .weights = try @TypeOf(self.batch).qkvgWeights(&self.batch, exec.cancel, n, a, outputs),
+                            .scratch = outputs,
+                            .kind = try attentionKind(spec, window),
+                            .cache = cache,
+                            .qw = a.q_norm,
+                            .kw = a.k_norm,
+                            .rope = rope,
+                            .table = table,
+                        }, &timer);
+                        // Validate every head before publishing KV. Only W8
+                        // can narrow the final group; FP16 keeps every row.
+                        const shrink = following.len == 1 and n > hexagon.TextPanel.terminal_rows and panel.useInt8();
+                        const dest: []f16 = if (shrink) @as([]f16, @ptrCast(q))[0..q.len] else try panel.input();
+                        try epilogue.gateHeads(ctx, reply, gates, dest);
+                        if (shrink) {
+                            const suffix = try panel.terminalInput();
+                            @memcpy(suffix, dest[dest.len - suffix.len ..]);
+                        }
+                        if (exec.cancel) |cancel| try cancel.check();
+                        appendFlashKv(cache, k, v);
+                        timer.stage(.attention_core);
+                        break :blk &a.output;
+                    }
                     const x = try self.batch.bind(exec, n, a.q.dtype, branch);
                     try x.project(a.q, q);
                     try x.project(a.k, k);
                     try x.project(a.v, v);
-                    const gated = @hasField(@TypeOf(a.*), "gate");
-                    if (gated) try x.project(a.gate, w.gates[0 .. n * spec.heads]);
+                    if (gated) try x.project(a.gate, gates);
                     timer.restart();
                     try ops.rmsNorm(q, q, dim, a.q_norm);
                     try ops.rmsNorm(k, k, dim, a.k_norm);
                     timer.stage(.layer_norm);
-                    const cache = &state.attention;
-                    const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
-                    for (0..n) |t| {
-                        if (exec.cancel) |cancel| try cancel.check();
-                        const position = table.first + t;
-                        const query = q[t * width ..][0..width];
-                        const key = k[t * kv ..][0..kv];
-                        for (0..spec.heads) |i| try rope.apply(query[i * dim ..][0..dim], position, table);
-                        for (0..spec.kv_heads) |i| try rope.apply(key[i * dim ..][0..dim], position, table);
-                        if (try cache.append(key, v[t * kv ..][0..kv]) != position) return error.PositionUnavailable;
-                        const y = attended[t * width ..][0..width];
-                        try cache.attention(query, position, scale, window, &w.scores, y);
-                        if (gated) {
-                            for (w.gates[t * spec.heads ..][0..spec.heads], 0..) |gate, i| {
-                                const multiplier = try ops.sigmoid(gate);
-                                for (y[i * dim ..][0..dim]) |*value| value.* *= multiplier;
-                            }
-                        }
-                    }
+                    try self.attend(exec, n, gated, &state.attention, rope, table, window);
                     timer.stage(.attention_core);
-                    try self.batch.project(exec, n, a.output, attended, branch);
+                    try self.batch.project(exec, n, a.output, w.attended[0..hidden.len], branch);
+                    break :blk &a.output;
                 },
+            };
+            if (native) {
+                const active = hidden[hidden.len - panel.n * width ..];
+                const reply = try projectText(exec, panel, output, width);
+                timer.restart();
+                // Consume each reply before the next submission. The input
+                // area is distinct, so fused residuals need no branch copy.
+                try epilogue.sandwich(ctx, active, reply, try panel.input(), layer.post_attention, layer.ln2);
+                timer.stage(.layer_norm);
+                const down = try panel.ffn(weightOf(layer.up), weightOf(layer.gate), weightOf(layer.down));
+                timer.stage(.hexagon_ffn);
+                const next = if (following.len == 0) null else following[0].ln1;
+                try epilogue.sandwich(ctx, active, down, if (next != null) try panel.input() else null, layer.post_ffn, next);
+                timer.stage(.layer_norm);
+                return;
             }
             timer.restart();
             if (spec.sandwich_norm) {
@@ -477,16 +685,18 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
             timer.stage(.add);
             try ops.rmsNorm(hidden, branch, width, layer.ln2);
             timer.stage(.layer_norm);
-            self.work = .{ .ffn = undefined };
-            const up = self.work.ffn.up[0 .. n * spec.ffn_width];
-            const gate = self.work.ffn.gate[0..up.len];
-            const x = try self.batch.bind(exec, n, layer.up.dtype, branch);
-            try x.project(layer.up, up);
-            try x.project(layer.gate, gate);
-            timer.restart();
-            try ops.swiGlu(up, gate);
-            timer.stage(.swiglu);
-            try self.batch.project(exec, n, layer.down, up, branch);
+            if (!try hexagonFfn(exec, layer, branch, n, width, spec.ffn_width)) {
+                self.work = .{ .ffn = undefined };
+                const up = self.work.ffn.up[0 .. n * spec.ffn_width];
+                const gate = self.work.ffn.gate[0..up.len];
+                const x = try self.batch.bind(exec, n, layer.up.dtype, branch);
+                try x.project(layer.up, up);
+                try x.project(layer.gate, gate);
+                timer.restart();
+                try ops.swiGlu(up, gate);
+                timer.stage(.swiglu);
+                try self.batch.project(exec, n, layer.down, up, branch);
+            }
             timer.restart();
             if (spec.sandwich_norm) {
                 try ops.rmsNorm(branch, branch, width, layer.post_ffn);
@@ -502,17 +712,22 @@ pub fn CausalBatch(comptime spec: type, comptime capacity: usize, comptime max_w
 /// once for a fan-out (Q/K/V, up/gate); a new bind invalidates that binding.
 /// The backend receives immutable original weights, never a transient copy.
 pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
+    return ProjectionBatch(max_tokens, max_width, void);
+}
+
+fn ProjectionBatch(comptime max_tokens: usize, comptime max_width: usize, comptime ExtraScores: type) type {
     return struct {
         const Self = @This();
         const max_blocks = max_width / 32;
+        const packed_tokens: usize = @min(max_tokens, quant.Prefill.full_tokens);
+        const tail_tokens: usize = @min(packed_tokens, 3);
         work: union {
             dense: struct { rhs: [max_tokens * max_width]f32, out: [max_tokens * max_width]f32 },
+            scores: ExtraScores,
             sdot: struct {
-                groups: [(max_tokens / 4) * max_blocks]quant.Quartet,
-                tail: [@min(max_tokens, 3) * max_blocks]quant.Activation,
+                groups: [(packed_tokens / 4) * max_blocks]quant.Quartet,
+                tail: [tail_tokens * max_blocks]quant.Activation,
                 pairs: [max_blocks / 2]quant.DecodePair,
-                native: [@min(max_tokens, hexagon.native_max_tokens) * max_blocks * hexagon.native_block_bytes]u8,
-                native_out: [@min(max_tokens, hexagon.native_max_tokens) * max_width]f32,
             },
         },
 
@@ -529,26 +744,15 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             if (k > max_width) return error.InvalidShape;
             try quant.disjoint(@constCast(input), std.mem.asBytes(self));
             if (exec.cancel) |cancel| try cancel.check();
+            var bound: Bound = .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype };
+            // Hexagon consumes the graph's token-major layout directly.
+            if (exec.hexagonBackend() != null) return bound;
             const packable = quant.has_dotprod and exec.model_precision == .native and exec.gpu_backend == null and
-                n <= hexagon.native_max_tokens and input.len / 32 <= hexagon.max_native_input / hexagon.native_block_bytes;
-            const native_requested = packable and dtype == .Q8_0 and k % 32 == 0 and
-                exec.q8_backend != null and exec.q8_backend.?.supportsNative();
-            const native_bytes: ?usize = if (native_requested) blk: {
-                break :blk hexagon.nativeInputBytes(k, n) catch |err| switch (err) {
-                    error.UnsupportedShape => null,
-                    else => return err,
-                };
+                n <= quant.Prefill.full_tokens and input.len / 32 <= PackedJob.max_input_blocks;
+            const packed_stride: ?usize = if (packable) switch (dtype) {
+                inline .Q4_0, .Q6_K, .Q8_0 => |kind| try quant.Layout(kind).rowBytes(k),
+                else => null,
             } else null;
-            const packed_stride: ?usize = if (packable)
-                switch (dtype) {
-                    .Q4_0 => try Q4.rowBytes(k),
-                    .Q6_K => try Q6.rowBytes(k),
-                    .Q8_0 => if (exec.q8_backend == null or native_bytes != null) try Q8.rowBytes(k) else null,
-                    else => null,
-                }
-            else
-                null;
-            var prepared: ?PackedJob.Input = null;
             if (quant.has_dotprod and packed_stride != null) {
                 const blocks = k / 32;
                 self.work = .{ .sdot = undefined };
@@ -570,9 +774,8 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                 const tail = input[groups * 4 * k + pairs * 64 ..];
                 const packed_tail = self.work.sdot.tail[0 .. tail.len / 32];
                 for (packed_tail, 0..) |*block, i| block.* = try quant.Activation.pack(tail[i * 32 ..][0..32]);
-                // The row kernel and all activation spans are shared by the
-                // whole fan-out, including any native-backend CPU fallback.
-                prepared = .{
+                // Share the row kernel and activation spans across the fan-out.
+                bound.prepared = .{
                     .stride = packed_stride.?,
                     .kernel = switch (dtype) {
                         inline .Q4_0, .Q6_K, .Q8_0 => |kind| PackedJob.tile(kind, max_tokens, n, k),
@@ -582,16 +785,36 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                     .pairs = packed_pairs,
                     .tail = packed_tail,
                 };
-            } else if (n > 1 and !hmxEligible(exec, n, dtype)) {
+            } else if (n > 1) {
                 self.work = .{ .dense = undefined };
                 transpose(input, self.work.dense.rhs[0..input.len], n, k);
             }
-            var native_input: ?[]const u8 = null;
-            if (native_bytes) |bytes| {
-                try hexagon.packNativeInput(input, n, self.work.sdot.native[0..bytes]);
-                native_input = self.work.sdot.native[0..bytes];
+            return bound;
+        }
+
+        // Paired panels have dedicated QKVG storage and no Batch workspace.
+        pub fn qkvgWeights(batch: ?*const Self, token: ?*const workers.CancelToken, n: usize, a: anytype, outputs: [4][]f32) Error![4]hexagon.Weight {
+            const text = omni.Text;
+            if (n == 0 or n > max_tokens or text.width > max_width) return error.InvalidShape;
+            if (token) |cancel| try cancel.check();
+            var weights: [4]hexagon.Weight = undefined;
+            const rows = [_]usize{ text.width, text.kv_width, text.kv_width, text.heads };
+            inline for (.{ a.q, a.k, a.v, a.gate }, rows, 0..) |matrix, m, i| {
+                if (outputs[i].len != m * n) return error.InvalidShape;
+                _ = try validate(batch, a.q.dtype, n, matrix, outputs[i]);
+                weights[i] = weightOf(matrix);
             }
-            return .{ .batch = self, .exec = exec, .input = input, .n = n, .k = k, .dtype = dtype, .prepared = prepared, .native_input = native_input };
+            return weights;
+        }
+
+        inline fn validate(batch: ?*const Self, dtype: DataType, n: usize, matrix: anytype, output: []f32) Error!?[]const u8 {
+            if (matrix.dtype != dtype or output.len == 0 or output.len % n != 0) return error.InvalidShape;
+            if (n > 1 and output.len / n > max_width) return error.InvalidShape;
+            try quant.disjoint(output, matrix.data);
+            if (batch) |b| try quant.disjoint(output, std.mem.asBytes(b));
+            const panels = try prefillBlocks(matrix);
+            if (panels) |bytes| try quant.disjoint(output, bytes);
+            return panels;
         }
 
         const Bound = struct {
@@ -601,76 +824,23 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
             n: usize,
             k: usize,
             dtype: DataType,
-            prepared: ?PackedJob.Input,
-            native_input: ?[]const u8,
+            prepared: ?PackedJob.Input = null,
 
             pub fn project(self: *const Bound, matrix: anytype, output: []f32) Error!void {
                 const timer = profile.Scope.begin(self.exec.profile);
-                if (matrix.dtype != self.dtype or output.len == 0 or output.len % self.n != 0) return error.InvalidShape;
+                const panels = try Self.validate(self.batch, self.dtype, self.n, matrix, output);
+                try quant.disjoint(output, std.mem.sliceAsBytes(self.input));
                 const m = output.len / self.n;
-                const path = try self.dispatch(matrix, output, m);
-                if (timer.profiler) |p| {
-                    const wall_ns = p.since(timer.start);
-                    try p.recordProjection(.{
-                        .m = m,
-                        .k = self.k,
-                        .n = self.n,
-                        .dtype = self.dtype,
-                        .path = path,
-                        .wall_ns = wall_ns,
-                        .hmx = if (path == .hmx) self.exec.hmx_backend.?.takeLastDetail() else null,
-                    });
-                }
+                const path = try self.dispatch(matrix, output, m, panels);
+                try recordProjection(timer, .{ .m = m, .k = self.k, .n = self.n }, self.dtype, path);
             }
 
-            fn dispatch(self: *const Bound, matrix: anytype, output: []f32, m: usize) Error!profile.Path {
-                if (self.n > 1 and m > max_width) return error.InvalidShape;
+            fn dispatch(self: *const Bound, matrix: anytype, output: []f32, m: usize, panels: ?[]const u8) Error!profile.Path {
                 const weights: []const u8 = matrix.data;
-                try quant.disjoint(output, std.mem.sliceAsBytes(self.input));
-                try quant.disjoint(output, weights);
-                try quant.disjoint(output, std.mem.asBytes(self.batch));
-                const MatrixType = switch (@typeInfo(@TypeOf(matrix))) {
-                    .pointer => |ptr| ptr.child,
-                    else => @TypeOf(matrix),
-                };
-                const panels: ?[]const u8 = if (@hasField(MatrixType, "prefill_blocks")) matrix.prefill_blocks else null;
-                if (panels) |bytes| {
-                    if (self.dtype != .Q4_0 and self.dtype != .Q8_0) return error.InvalidShape;
-                    try quant.disjoint(output, bytes);
-                }
                 const shape: Shape = .{ .m = m, .k = self.k, .n = self.n };
-                const hmx_w8: ?[]const u8 = if (@hasField(MatrixType, "hmx_w8")) matrix.hmx_w8 else null;
-                if (hmx_w8) |bytes| try quant.disjoint(output, bytes);
-                if (hmxEligible(self.exec, self.n, self.dtype)) {
-                    if (hmx_w8) |bytes| {
-                        const stride = try hmx_prefill.rowBytes(self.dtype, self.k);
-                        if (weights.len != try std.math.mul(usize, m, stride) or
-                            bytes.len != try hmx_prefill.byteLen(self.dtype, self.k, weights.len)) return error.InvalidShape;
-                        if (self.exec.cancel) |cancel| try cancel.check();
-                        try self.exec.hmx_backend.?.matmulW8(self.dtype, bytes, self.input, output, shape);
-                        if (self.exec.cancel) |cancel| try cancel.check();
-                        return .hmx;
-                    }
-                    // A binding can fan out to unpacked matrices too. Delay the
-                    // dense transpose until such a projection actually needs it.
-                    self.batch.work = .{ .dense = undefined };
-                    transpose(self.input, self.batch.work.dense.rhs[0..self.input.len], self.n, self.k);
-                }
-                if (self.dtype == .Q8_0 and self.exec.q8_backend != null and self.exec.q8_fallback == .cpu)
-                    self.exec.q8_fallback.cpu.* = null;
-                if (self.native_input) |native| {
-                    const backend = self.exec.q8_backend.?;
-                    const native_out = if (self.n == 1) output else self.batch.work.sdot.native_out[0..output.len];
-                    if (backend.matmulNativeCancelable(weights, native, native_out, shape, self.exec.cancel)) |_| {
-                        if (self.n > 1) transpose(native_out, output, m, self.n);
-                        return .hvx;
-                    } else |err| switch (err) {
-                        error.Unavailable, error.UnsupportedShape, error.RpcFailure, error.RpcTimeout, error.InvalidReply => switch (self.exec.q8_fallback) {
-                            .fail => return err,
-                            .cpu => |reason| reason.* = err,
-                        },
-                        else => return err,
-                    }
+                if (self.exec.hexagonBackend()) |backend| {
+                    try backend.project(self.dtype, weights, self.input, output, shape, self.exec.cancel);
+                    return .hmx;
                 }
                 if (quant.has_dotprod and self.prepared != null) {
                     const input = &self.prepared.?;
@@ -685,8 +855,7 @@ pub fn Batch(comptime max_tokens: usize, comptime max_width: usize) type {
                         .pairs = input.pairs,
                     };
                     // The panel kernel consumes exactly the existing quartets
-                    // and tail. Keep the original dtype for binding, device
-                    // dispatch (including Q8 fallback), and folded Q4 decode.
+                    // and tail. Keep the original dtype for folded Q4 decode.
                     var kernel = input.kernel;
                     if (self.n > 1 and panels != null) {
                         if (panels.?.len != try quant.Prefill.byteLen(self.dtype, self.k, weights.len)) return error.InvalidShape;
@@ -743,56 +912,216 @@ test "profile keeps only completed fan-out projections from the last capture and
         try std.testing.expectEqual(2 - i, event.m);
         try std.testing.expectEqual(3, event.k);
         try std.testing.expectEqual(2, event.n);
-        try std.testing.expect(event.dtype == .F32 and event.path == .cpu and event.hmx == null);
+        try std.testing.expect(event.dtype == .F32 and event.path == .cpu);
     }
 }
 
-test "HMX long bindings validate packed and original shapes, preserve CPU-only fanout and fail closed" {
-    const n = hmx_min_tokens;
-    var batch: Batch(n, 32) = undefined;
-    var backend: hmx.Backend = .{};
-    var cancel: workers.CancelToken = .{};
-    const input: [n * 32]f32 = @splat(1);
-    var output: [n]f32 = undefined;
-    var data: [34]u8 = @splat(1);
-    std.mem.writeInt(u16, data[0..2], 0x3c00, .little);
-    var bytes: [1280]u8 align(4) = undefined;
-    try hmx_prefill.pack(.Q8_0, 32, &data, &bytes);
-    var matrix: struct { dtype: DataType, data: []const u8, hmx_w8: ?[]const u8 = null } = .{ .dtype = .Q8_0, .data = &data };
-    const exec: Execution = .{ .hmx_backend = &backend, .cancel = &cancel };
-    const x = try batch.bind(exec, n, .Q8_0, &input);
-    try x.project(matrix, &output);
-    try std.testing.expect(std.mem.allEqual(f32, &output, 32));
-    matrix.hmx_w8 = bytes[1..];
-    try std.testing.expectError(error.InvalidShape, x.project(matrix, &output));
-    matrix.hmx_w8 = &bytes;
-    var wrong_rows: [2 * n]f32 = undefined;
-    try std.testing.expectError(error.InvalidShape, x.project(matrix, &wrong_rows));
-    try std.testing.expectError(error.AliasedOutput, x.project(matrix, @ptrCast(bytes[0 .. n * 4])));
-    try std.testing.expectError(error.Unavailable, x.project(matrix, &output));
-    try batch.project(exec, n - 1, matrix, input[0 .. (n - 1) * 32], output[0 .. n - 1]);
-    try std.testing.expect(std.mem.allEqual(f32, output[0 .. n - 1], 32));
-    const next = try batch.bind(exec, n, .Q8_0, &input);
-    cancel.cancel();
-    try std.testing.expectError(error.Cancelled, next.project(matrix, &output));
+test "native Hexagon graph projections fail closed and observe cancellation after bind; strict stays on CPU" {
+    const k = omni.Codec.width;
+    const m = omni.Codec.heads;
+    const weights: [m * k]f32 = @splat(1);
+    const matrix: Matrix = .{ .dtype = .F32, .data = std.mem.sliceAsBytes(&weights) };
+    const input: [2 * k]f32 = @splat(1);
+    var output: [2 * m]f32 = @splat(-7);
+    var batch: Batch(2, k) = undefined;
+    var backend: hexagon.Backend = .{};
+    for (1..3) |n| {
+        var cancel: workers.CancelToken = .{};
+        const x = try batch.bind(.{ .hexagon_backend = &backend, .cancel = &cancel }, n, .F32, input[0 .. n * k]);
+        try std.testing.expectError(error.Unavailable, x.project(matrix, output[0 .. n * m]));
+        cancel.cancel();
+        try std.testing.expectError(error.Cancelled, x.project(matrix, output[0 .. n * m]));
+        try std.testing.expect(std.mem.allEqual(f32, &output, -7));
+    }
+    try batch.project(.{ .hexagon_backend = &backend, .model_precision = .strict }, 2, matrix, &input, &output);
+    try std.testing.expect(std.mem.allEqual(f32, &output, @floatFromInt(k)));
 }
 
-test "HMX packed long projections honor strict CPU precision with an unavailable backend" {
-    const n = hmx_min_tokens;
-    var batch: Batch(n, 32) = undefined;
-    var backend: hmx.Backend = .{};
-    var data: [18]u8 = @splat(0x99);
-    std.mem.writeInt(u16, data[0..2], 0x3c00, .little);
-    var bytes: [1280]u8 = undefined;
-    try hmx_prefill.pack(.Q4_0, 32, &data, &bytes);
-    const matrix = .{ .dtype = DataType.Q4_0, .data = &data, .hmx_w8 = &bytes };
-    var input: [n * 32]f32 = undefined;
-    for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 29)) / 32;
-    var expected: [n]f32 = undefined;
-    var output: [n]f32 = undefined;
-    try batch.project(.{ .model_precision = .strict }, n, matrix, &input, &expected);
-    try batch.project(.{ .model_precision = .strict, .hmx_backend = &backend }, n, matrix, &input, &output);
-    try std.testing.expectEqualSlices(f32, &expected, &output);
+test "native text QKVG rejects malformed fan-out and cancellation without publishing events" {
+    const spec = omni.Text;
+    const n = 2;
+    var graph: CausalBatch(spec, n, spec.width, n) = undefined;
+    const Projections = @TypeOf(graph.batch);
+    var cancel: workers.CancelToken = .{};
+    var profiler: profile.Profiler = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer profiler.deinit();
+    profiler.beginCapture();
+    var q: [n * spec.width]f32 = @splat(-7);
+    var k: [n * spec.kv_width]f32 = @splat(-7);
+    var v = k;
+    var gates: [n * spec.heads]f32 = @splat(-7);
+    const outputs = [4][]f32{ &q, &k, &v, &gates };
+    const Weight = struct { dtype: DataType = .Q4_0, data: []const u8 = &.{}, prefill_blocks: ?[]const u8 = null };
+    var a: struct {
+        q: Weight = .{},
+        k: Weight = .{},
+        v: Weight = .{},
+        gate: Weight = .{},
+    } = .{};
+    var short = outputs;
+    short[3] = gates[1..];
+    try std.testing.expectError(error.InvalidShape, Projections.qkvgWeights(&graph.batch, &cancel, n, &a, short));
+    a.gate.dtype = .Q8_0;
+    try std.testing.expectError(error.InvalidShape, Projections.qkvgWeights(&graph.batch, &cancel, n, &a, outputs));
+    a.gate.dtype = .Q4_0;
+    a.v.prefill_blocks = std.mem.sliceAsBytes(&v);
+    try std.testing.expectError(error.AliasedOutput, Projections.qkvgWeights(&graph.batch, &cancel, n, &a, outputs));
+    a.v.prefill_blocks = null;
+
+    // A failed host epilogue may have already filled part of the next
+    // mapped input. It must not be possible to submit that input later.
+    var backend: hexagon.Backend = .{ .state = .active, .image_count = 1 };
+    var arena: [16 * 1024]u8 align(128) = @splat(0);
+    var worker: @TypeOf(backend.transport.worker.?.*) = .{ .timeout_ms = 1, .epoch = 1 };
+    worker.buffers[0].bytes = &arena;
+    backend.transport = .{ .phase = .active, .worker = &worker };
+    var panel = try backend.beginText(n, &cancel);
+    defer panel.end();
+    const exec: Execution = .{ .cancel = &cancel, .profile = &profiler, .hexagon_backend = &backend };
+    const norm: [spec.width]f32 = @splat(1);
+    var layers: [2]CausalTestLayer = undefined;
+    layers[0].ln1 = &norm;
+    layers[1].op = .{ .attention = undefined };
+    var state: union(enum) { conv: ops.ShortConv, attention: ops.KVCache } = .{ .attention = undefined };
+    var hidden: [n * spec.width]f32 = @splat(1);
+    hidden[hidden.len - 1] = std.math.inf(f32);
+    try std.testing.expectError(error.NonFinite, graph.runTextLayer(exec, &panel, &hidden, &layers, 0, &state, undefined, undefined, null));
+    try std.testing.expectError(error.InvalidShape, panel.project(.{ .dtype = .Q4_0, .data = &.{} }, 16));
+    hidden[hidden.len - 1] = 1;
+    @memset(try panel.input(), 1);
+    cancel.cancel();
+    try std.testing.expectError(error.Cancelled, graph.runTextLayer(exec, &panel, &hidden, &layers, 1, &state, undefined, undefined, null));
+    try std.testing.expectError(error.Cancelled, Projections.qkvgWeights(&graph.batch, &cancel, n, &a, outputs));
+    for (outputs) |out| try std.testing.expect(std.mem.allEqual(f32, out, -7));
+    try std.testing.expectEqual(0, profiler.events.items.len);
+}
+
+test "cancelled native Hexagon FFN preserves the normalized panel and strict execution bypasses it" {
+    const spec = omni.Codec;
+    const n = 2;
+    const matrix: Matrix = .{ .dtype = .Q8_0, .data = &.{} };
+    const layer = .{ .up = matrix, .gate = matrix, .down = matrix };
+    var branch: [n * spec.width]f32 = @splat(-7);
+    var backend: hexagon.Backend = .{};
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    var exec: Execution = .{ .hexagon_backend = &backend, .cancel = &cancel };
+    try std.testing.expectError(error.Cancelled, hexagonFfn(exec, &layer, &branch, n, spec.width, spec.ffn_width));
+    try std.testing.expect(std.mem.allEqual(f32, &branch, -7));
+    exec.model_precision = .strict;
+    try std.testing.expect(!try hexagonFfn(exec, &layer, &branch, n, spec.width, spec.ffn_width));
+}
+
+test "four-worker text decode keeps GQA scores disjoint across full and wrapped attention" {
+    const text = omni.Text;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, text.head_dim));
+    // At one token, 1281 is just past the dense scratch boundary (20481 at 16).
+    const slots = 1281;
+    const allocator = std.testing.allocator;
+    const graph = try allocator.create(CausalBatch(text, 1, text.ffn_width, slots));
+    defer allocator.destroy(graph);
+    graph.work = .{ .attention = undefined };
+    const w = &graph.work.attention;
+    for (&w.q, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 23)) / 13 - 1;
+    const keys = try allocator.alloc(f32, slots * text.kv_width);
+    defer allocator.free(keys);
+    const values = try allocator.alloc(f32, keys.len);
+    defer allocator.free(values);
+    var cache = try ops.KVCache.init(text.kv_heads, text.head_dim, keys, values);
+    var pool: workers.Pool = undefined;
+    try pool.init(std.testing.io, 4);
+    defer pool.deinit();
+    const exec: Execution = .{ .pool = &pool };
+
+    for ([_]?usize{ null, 257 }, [_]usize{ slots, slots + 13 }) |window, end| {
+        for (cache.next_position..end) |t| {
+            for (&w.k, &w.v, 0..) |*k, *v, i| {
+                k.* = @as(f32, @floatFromInt((t * 7 + i) % 29)) / 17 - 1;
+                v.* = @as(f32, @floatFromInt((t * 11 + i) % 31)) / 19 - 1;
+            }
+            _ = try cache.append(&w.k, &w.v);
+        }
+        const position = end - 1;
+        const count = window orelse end;
+        var scratch: [slots]f32 = undefined;
+        const scores = scratch[0..count]; // Force the checked single-head path.
+        var expected: [text.width]f32 = undefined;
+        try cache.attention(&w.q, position, scale, window, scores, &expected);
+        if (window != null) {
+            const last = (position % slots + 1) * text.kv_width - 1;
+            const saved = values[last];
+            values[last] = std.math.nan(f32);
+            try std.testing.expectError(error.NonFinite, graph.attendParallel(exec, &cache, position, scale, window));
+            values[last] = saved;
+            var token: workers.CancelToken = .{};
+            token.cancel();
+            try std.testing.expectError(error.Cancelled, graph.attendParallel(.{ .pool = &pool, .cancel = &token }, &cache, position, scale, window));
+        }
+        @memset(&w.attended, std.math.nan(f32));
+        try std.testing.expect(try graph.attendParallel(exec, &cache, position, scale, window));
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&w.attended));
+
+        // Reuse the same workers and cache span with different scores and values.
+        for (&w.q) |*q| q.* = -q.*;
+        const latest = (position % slots) * text.kv_width;
+        for (values[latest..][0..text.kv_width]) |*v| v.* += 1;
+        try cache.attention(&w.q, position, scale, window, scores, &expected);
+        @memset(&w.attended, std.math.nan(f32));
+        try std.testing.expect(try graph.attendParallel(exec, &cache, position, scale, window));
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&w.attended));
+    }
+}
+
+test "native Flash commits only the visible KV suffix across wrap and multi-ring panels" {
+    const text = omni.Text;
+    const kv = text.kv_width;
+    const slots = 5;
+    var keys: [slots * kv]f32 = @splat(-1);
+    var values: [slots * kv]f32 = @splat(-2);
+    var cache = try ops.KVCache.init(text.kv_heads, text.head_dim, &keys, &values);
+    var ref_keys = keys;
+    var ref_values = values;
+    var reference = try ops.KVCache.init(text.kv_heads, text.head_dim, &ref_keys, &ref_values);
+    var k: [12 * kv]f32 = undefined;
+    var v: [k.len]f32 = undefined;
+    for ([_]usize{ 4, 3, 12, 5 }) |n| {
+        for (0..n * kv) |i| {
+            k[i] = @floatFromInt(cache.next_position * kv + i);
+            v[i] = -1 - k[i];
+        }
+        for (0..n) |i| _ = try reference.append(k[i * kv ..][0..kv], v[i * kv ..][0..kv]);
+        appendFlashKv(&cache, k[0 .. n * kv], v[0 .. n * kv]);
+        try std.testing.expectEqual(reference.next_position, cache.next_position);
+        try std.testing.expectEqualSlices(f32, &ref_keys, &keys);
+        try std.testing.expectEqualSlices(f32, &ref_values, &values);
+    }
+}
+
+test "failed Hexagon attention does not evict a wrapped causal prefix" {
+    const spec = omni.Codec;
+    const n = 2;
+    const Graph = CausalBatch(spec, n, spec.ffn_width, spec.window);
+    var graph: Graph = undefined;
+    graph.work = .{ .attention = undefined };
+    const w = &graph.work.attention;
+    @memset(&w.q, 1);
+    @memset(&w.k, 2);
+    @memset(&w.v, 3);
+    @memset(&w.gates, 0);
+    var keys: [spec.window * spec.kv_width]f32 = undefined;
+    var values: [keys.len]f32 = undefined;
+    var cache = try ops.KVCache.init(spec.kv_heads, spec.head_dim, &keys, &values);
+    const key: [spec.kv_width]f32 = @splat(4);
+    const value: [spec.kv_width]f32 = @splat(5);
+    for (0..spec.window + 1) |_| _ = try cache.append(&key, &value);
+    const rope: ops.Rope = .{ .n_rot = spec.head_dim, .theta = spec.rope_theta, .layout = omni.rope_layout };
+    var phases: [n * (spec.head_dim / 2)]ops.Rope.Phase = undefined;
+    const table = try rope.precompute(cache.next_position, &phases);
+    var backend: hexagon.Backend = .{};
+    try std.testing.expectError(error.Unavailable, graph.attend(.{ .hexagon_backend = &backend }, n, true, &cache, rope, table, spec.window));
+    try std.testing.expectEqual(spec.window + 1, cache.next_position);
+    try std.testing.expect(std.mem.allEqual(f32, &keys, 4));
+    try std.testing.expect(std.mem.allEqual(f32, &values, 5));
 }
 
 test "model Q8 activation products recover signed integer rows across packed token quartets" {
@@ -831,10 +1160,10 @@ test "model Q8 activation products recover signed integer rows across packed tok
     }
 }
 
-test "Batch Q8 native attempt falls back to CPU packed products when the NPU is unavailable" {
+test "Q8 CPU batches beyond the packed token limit retain strict precision" {
     if (!quant.has_dotprod) return error.SkipZigTest;
     const m = 5;
-    const n = 5;
+    const n = quant.Prefill.full_tokens + 1;
     const k = 64;
     var batch: Batch(n, k) = undefined;
     var input: [n * k]f32 = undefined;
@@ -848,73 +1177,16 @@ test "Batch Q8 native attempt falls back to CPU packed products when the NPU is 
     }
     const matrix: Matrix = .{ .dtype = .Q8_0, .data = weights };
     var reference: [n * m]f32 = undefined;
-    try batch.project(.{ .model_precision = .native }, n, matrix, &input, &reference);
-    var backend: hexagon.Backend = .{};
-    var exec: Execution = .{ .q8_backend = &backend };
-    var actual: [n * m]f32 = @splat(42);
-    try std.testing.expectError(error.Unavailable, batch.project(exec, n, matrix, &input, &actual));
-    try std.testing.expectEqualSlices(f32, &.{ 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42 }, &actual);
-    var reason: ?hexagon.Error = null;
-    exec.q8_fallback = .{ .cpu = &reason };
-    try batch.project(exec, n, matrix, &input, &actual);
-    try std.testing.expectEqual(error.Unavailable, reason.?);
+    try batch.project(.{ .model_precision = .strict }, n, matrix, &input, &reference);
+    var actual: [n * m]f32 = undefined;
+    try batch.project(.{}, n, matrix, &input, &actual);
     try std.testing.expectEqualSlices(f32, &reference, &actual);
-
-    var wide_batch: Batch(17, k) = undefined;
-    var wide_input: [17 * k]f32 = undefined;
-    for (&wide_input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
-    var wide_output: [17 * m]f32 = @splat(7);
-    const fail_exec: Execution = .{ .q8_backend = &backend };
-    try std.testing.expectError(error.Unavailable, wide_batch.project(fail_exec, 17, matrix, &wide_input, &wide_output));
-    const untouched: [17 * m]f32 = @splat(7);
-    try std.testing.expectEqualSlices(f32, &untouched, &wide_output);
-    var wide_reference: [17 * m]f32 = undefined;
-    try wide_batch.project(.{ .model_precision = .strict }, 17, matrix, &wide_input, &wide_reference);
-    try wide_batch.project(.{}, 17, matrix, &wide_input, &wide_output);
-    try std.testing.expectEqualSlices(f32, &wide_reference, &wide_output);
-}
-
-test "optional cDSP Batch Q8 native and scalar backend paths match CPU" {
-    if (!quant.has_dotprod) return error.SkipZigTest;
-    if (std.testing.environ.getPosix("HOME_TEST_HVX") == null) return error.SkipZigTest;
-    const m = 5;
-    const n = 5;
-    const k = 64;
-    var input: [n * k]f32 = undefined;
-    for (&input, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 13 + i / 47) % 97)) - 39) / 17;
-    var storage: [1 + m * 2 * q8_block_bytes]u8 align(4) = undefined;
-    const weights = storage[1..];
-    for (weights, 0..) |*b, i| b.* = @truncate(i * 19 + i / 7);
-    for (0..m * 2) |i| {
-        const scales = [_]u16{ 0xbc01, 0, 1, 0x3555, 0x4bad };
-        std.mem.writeInt(u16, weights[i * q8_block_bytes ..][0..2], scales[i % scales.len], .little);
-    }
-    const matrix: Matrix = .{ .dtype = .Q8_0, .data = weights };
-
-    var native_batch: Batch(n, k) = undefined;
-    var native_ref: [n * m]f32 = undefined;
-    try native_batch.project(.{ .model_precision = .native }, n, matrix, &input, &native_ref);
-    {
-        var backend = try hexagon.Backend.open(.{});
-        defer backend.close() catch {};
-        var actual: [n * m]f32 = undefined;
-        try native_batch.project(.{ .q8_backend = &backend }, n, matrix, &input, &actual);
-        try std.testing.expectEqualSlices(f32, &native_ref, &actual);
-    }
-
-    var strict_batch: Batch(n, k) = undefined;
-    var strict_ref: [n * m]f32 = undefined;
-    try strict_batch.project(.{ .model_precision = .strict }, n, matrix, &input, &strict_ref);
-    {
-        var backend = try hexagon.Backend.open(.{ .mode = .scalar });
-        defer backend.close() catch {};
-        var actual: [n * m]f32 = undefined;
-        try strict_batch.project(.{ .q8_backend = &backend }, n, matrix, &input, &actual);
-        try std.testing.expectEqualSlices(f32, &strict_ref, &actual);
-    }
 }
 
 const PackedJob = struct {
+    // Keep the CPU's four MiB activation-packing threshold, in 32-value blocks.
+    const max_input_blocks = (4 << 20) / @sizeOf(quant.Quartet) * 4;
+
     const Input = struct {
         stride: usize,
         kernel: workers.Kernel,
@@ -950,7 +1222,7 @@ const PackedJob = struct {
                 if (k == width) return kernel(dtype, 1, width);
             }
         }
-        const limit: usize = @min(max_tokens, hexagon.native_max_tokens);
+        const limit: usize = @min(max_tokens, quant.Prefill.full_tokens);
         inline for (1..limit + 1) |tokens| {
             if (n == tokens) return kernel(dtype, tokens, 0);
         }
@@ -958,7 +1230,7 @@ const PackedJob = struct {
     }
 
     fn panelTile(comptime max_tokens: usize, n: usize) workers.Kernel {
-        const limit: usize = @min(max_tokens, hexagon.native_max_tokens);
+        const limit: usize = @min(max_tokens, quant.Prefill.full_tokens);
         inline for (1..limit + 1) |tokens| {
             if (tokens > 1 and n == tokens) return struct {
                 fn compute(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
@@ -1157,11 +1429,8 @@ test "native projections preserve block rounding across odd K, row and token tai
             var panels: [8 * blocks * q8_block_bytes]u8 = undefined;
             try quant.Prefill.pack(dtype, k, weights, &panels);
             const cached = .{ .dtype = dtype, .data = weights, .prefill_blocks = &panels };
-            // A Q8-only backend must not see the expanded Q4 representation.
-            var backend: hexagon.Backend = .{};
-            const exec: Execution = if (dtype == .Q4_0) .{ .q8_backend = &backend } else .{};
             for (1..n + 1) |count| {
-                try batch.project(exec, count, cached, input[0 .. count * k], output[0 .. count * m]);
+                try batch.project(.{}, count, cached, input[0 .. count * k], output[0 .. count * m]);
                 try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0 .. count * m]), std.mem.sliceAsBytes(output[0 .. count * m]));
             }
         }
@@ -1255,10 +1524,9 @@ test "native Q6_K projections combine signed subscales before each Q8 activation
     try std.testing.expectError(error.NonFinite, batch.project(.{}, 9, matrix, input[0 .. 9 * k], output[0 .. 9 * m]));
 }
 
-test "GPU fallback is explicit, preserves bias and precedes Q8 NPU fallback" {
+test "GPU fallback is explicit and preserves bias and quantized products" {
     var gpu: vulkan.Backend = .{};
-    var npu: hexagon.Backend = .{};
-    var exec: Execution = .{ .gpu_backend = &gpu, .q8_backend = &npu };
+    var exec: Execution = .{ .gpu_backend = &gpu };
     var out = [_]f32{19};
     try std.testing.expectError(error.Unavailable, matvecF32(exec, &.{2}, &.{3}, &out));
     try std.testing.expectEqual(19.0, out[0]);
@@ -1269,15 +1537,11 @@ test "GPU fallback is explicit, preserves bias and precedes Q8 NPU fallback" {
     try std.testing.expectEqual(error.Unavailable, reason.?);
     const weights: [q8_block_bytes]u8 = @splat(0);
     const x: [32]f32 = @splat(1);
-    try std.testing.expectError(error.Unavailable, matvecQ8_0(exec, &weights, &x, &out));
-    var npu_reason: ?hexagon.Error = null;
-    exec.q8_fallback = .{ .cpu = &npu_reason };
     try matvecQ8_0(exec, &weights, &x, &out);
     try std.testing.expectEqual(error.Unavailable, reason.?);
-    try std.testing.expectEqual(error.Unavailable, npu_reason.?);
     try std.testing.expectEqual(0.0, out[0]);
     try std.testing.expectError(error.InvalidShape, matvecQ8_0(exec, weights[1..], &x, &out));
-    try std.testing.expect(reason == null and npu_reason == null);
+    try std.testing.expect(reason == null);
 }
 
 test "batched graph projections match individual rows through token and output tails" {
@@ -1313,30 +1577,23 @@ test "batched graph projections match individual rows through token and output t
     }
 }
 
-test "Q8 offload requires explicit CPU fallback and reports placement failures" {
+test "public Q8 products stay on CPU with a graph Hexagon backend" {
     var backend: hexagon.Backend = .{};
-    var exec: Execution = .{ .q8_backend = &backend };
+    var exec: Execution = .{ .hexagon_backend = &backend };
     var weights: [q8_block_bytes]u8 = @splat(0);
     weights[1] = 0xbc;
     weights[2] = 0x80;
     const input: [32]f32 = @splat(2);
     var output = [_]f32{17};
-    try std.testing.expectError(error.Unavailable, matvecQ8_0(exec, &weights, &input, &output));
-    try std.testing.expectEqual(17.0, output[0]);
-    var reason: ?hexagon.Error = null;
-    exec.q8_fallback = .{ .cpu = &reason };
     try matvecQ8_0(exec, &weights, &input, &output);
-    try std.testing.expectEqual(error.Unavailable, reason.?);
     try std.testing.expectEqual(256.0, output[0]);
     var cancel: workers.CancelToken = .{};
     cancel.cancel();
     exec.cancel = &cancel;
     try std.testing.expectError(error.Cancelled, matvecQ8_0(exec, &weights, &input, &output));
-    try std.testing.expect(reason == null);
     exec.cancel = null;
     weights[1] = 0x7c;
     try std.testing.expectError(error.NonFinite, matvecQ8_0(exec, &weights, &input, &output));
-    try std.testing.expect(reason == null);
     try std.testing.expectEqual(256.0, output[0]);
 }
 

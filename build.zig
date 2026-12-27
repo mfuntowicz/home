@@ -493,6 +493,15 @@ pub fn build(b: *std.Build) void {
     engine_mod.addImport("zztok", createZztokModule(b, target, optimize));
     // LLVM/LLD preserve zztok's weak Linux pthread references without linking libc.
     const engine_llvm: ?bool = if (target.result.os.tag == .linux) true else null;
+    // The local worker can import the engine. The control process imports
+    // only ai, so it never needs FastRPC, the tokenizer, or model access.
+    const omni_mod = b.addModule("omni", .{
+        .root_source_file = b.path("src/ai/omni.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    omni_mod.addImport("ai", ai_mod);
+    omni_mod.addImport("engine", engine_mod);
     const discovery_mod = b.addModule("discovery", .{
         .root_source_file = b.path("src/discovery/root.zig"),
         .target = target,
@@ -689,7 +698,7 @@ pub fn build(b: *std.Build) void {
     const engine_bench_step = b.step("bench-engine", "Run engine CPU microbenchmarks");
     engine_bench_step.dependOn(&engine_bench_run.step);
 
-    // Linux FastRPC is loaded at runtime through libc, only for --q8-npu.
+    // Linux FastRPC is resolved at runtime only on explicit Hexagon placement.
     const omni_dynamic_libc = target.result.os.tag == .linux;
     const omni_bench_mod = b.createModule(.{
         .root_source_file = b.path("src/engine/omni_bench.zig"),
@@ -698,6 +707,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (omni_dynamic_libc) true else null,
     });
     omni_bench_mod.addImport("engine", engine_mod);
+    omni_bench_mod.addImport("omni", omni_mod);
     const omni_bench_exe = b.addExecutable(.{
         .name = "omni-bench",
         .root_module = omni_bench_mod,
@@ -709,7 +719,7 @@ pub fn build(b: *std.Build) void {
     const omni_bench_run = b.addRunArtifact(omni_bench_exe);
     omni_bench_run.addPassthruArgs();
     omni_bench_run.stdio = .inherit;
-    const omni_bench_step = b.step("bench-omni", "Run LFM3-Omni CPU or --q8-npu benchmarks (env: HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ, HOME_LFM3_TOKENIZER)");
+    const omni_bench_step = b.step("bench-omni", "Run LFM3-Omni CPU, GPU or --hexagon benchmarks (env: HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ, HOME_LFM3_TOKENIZER)");
     omni_bench_step.dependOn(&omni_bench_run.step);
 
     // dnsd shares one module instance per source file across executables and

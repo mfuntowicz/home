@@ -8,9 +8,9 @@ const chat_templates = @import("chat_templates.zig");
 const gguf = @import("gguf.zig");
 const tensor = @import("tensor.zig");
 const kernels = @import("kernels.zig");
+const paired = @import("hexagon/paired.zig");
 const ops = @import("ops.zig");
 const quant = @import("quant.zig");
-const hmx_prefill = @import("hmx_prefill.zig");
 const disjoint = quant.disjoint;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -316,63 +316,167 @@ test "LFM3 pinned backbone audio span prefill matches three calls and rejects th
     try testing.expectEqual(0, counter.deallocations);
 }
 
-test "LFM3 HMX panels avoid a short final projection across split boundaries" {
-    for ([_]struct { count: usize, lengths: []const usize }{
-        .{ .count = 128, .lengths = &.{128} },
-        .{ .count = 129, .lengths = &.{129} },
-        .{ .count = 512, .lengths = &.{512} },
-        .{ .count = 513, .lengths = &.{ 384, 129 } },
-        .{ .count = 639, .lengths = &.{ 384, 255 } },
-        .{ .count = 640, .lengths = &.{ 512, 128 } },
-        .{ .count = 1024, .lengths = &.{ 512, 512 } },
-        .{ .count = 1025, .lengths = &.{ 512, 384, 129 } },
-        .{ .count = 1664, .lengths = &.{ 512, 512, 512, 128 } },
-    }) |case| {
-        var remaining = case.count;
-        for (case.lengths) |expected| {
-            const n = panelLength(panel_size, remaining);
-            try testing.expectEqual(expected, n);
-            try testing.expect(n >= kernels.hmx_min_tokens);
-            remaining -= n;
+test "native Hexagon reset erases the entire turn despite cancellation or a busy pool" {
+    const workers = @import("threadpool.zig");
+    // Only the layer kinds, windows and convolution kernels are needed to
+    // allocate real cache views. Keep this independent of the GGUF and DSP.
+    const kernel: [width * taps]f32 = @splat(1);
+    var model: Model = undefined;
+    model.hexagon_enabled = true;
+    for (&model.layers, spec.layers) |*layer, kind| {
+        if (kind == .conv) {
+            layer.op = .{ .conv = .{ .input = undefined, .kernel = &kernel, .output = undefined } };
+        } else {
+            layer.op = .{ .attention = undefined };
+            layer.op.attention.window = if (kind == .sliding) sliding_window else null;
         }
-        try testing.expectEqual(0, remaining);
     }
-    try testing.expectEqual(tile_size, panelLength(tile_size, tile_size + 1));
-    try testing.expectEqual(1, panelLength(tile_size, 1));
+    var session = try Session.init(testing.allocator, &model, 3);
+    defer session.deinit();
+    var pool: workers.Pool = undefined;
+    try pool.init(testing.io, 2);
+    defer pool.deinit();
+    pool.hot_enabled = true; // Exercise the same dispatch on non-Arm hosts.
+    var backend: kernels.hexagon.Backend = .{};
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    session.exec = .{ .pool = &pool, .cancel = &cancel, .hexagon_backend = &backend };
+
+    for ([_]bool{ false, true }) |busy| {
+        // Only row zero is live. Poison all rows, including unused capacity.
+        @memset(session.storage, 42);
+        @memset(std.mem.asBytes(session.scratch), 0xaa);
+        session.next_position = 1;
+        for (&session.states) |*state| switch (state.*) {
+            .conv => {},
+            .attention => |*cache| cache.next_position = 1,
+        };
+        if (busy) pool.gate.lockUncancelable(testing.io);
+        defer if (busy) pool.gate.unlock(testing.io);
+        session.reset();
+        try testing.expectEqual(0, session.next_position);
+        for (&session.states) |*state| switch (state.*) {
+            .conv => {},
+            .attention => |*cache| try testing.expectEqual(0, cache.next_position),
+        };
+        try testing.expect(std.mem.allEqual(u8, std.mem.sliceAsBytes(session.storage), 0));
+        try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.scratch), 0));
+        try testing.expectError(error.Cancelled, cancel.check());
+    }
 }
 
-test "LFM3 HMX panel rejects aliases and wipes the turn on an unavailable backend" {
-    if (testing.environ.getPosix("HOME_TEST_HMX_ENGINE") == null) return error.SkipZigTest;
+test "LFM3 native Hexagon panels reject aliases and wipe the turn on an unavailable backend" {
     const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
     const allocator = testing.allocator;
-    var model = try Model.init(allocator, testing.io, path, .{});
+    var model = try Model.initHexagon(allocator, testing.io, path, .{});
     defer model.deinit();
-    try model.enableHmxW8(allocator);
-    var session = try Session.init(allocator, &model, panel_size);
+    try testing.expect(model.prefill == null);
+    var session = try Session.init(allocator, &model, panel_size + 1);
     defer session.deinit();
-    var backend: kernels.hmx.Backend = .{};
-    session.exec.hmx_backend = &backend;
     const logits = try allocator.alloc(f32, vocab_size);
     defer allocator.free(logits);
     const tokens: [panel_size]u32 = @splat(124894);
     try testing.expect(session.panel != null);
     const panel = session.panel.?;
+    var pool: @import("threadpool.zig").Pool = undefined;
+    try pool.init(testing.io, 2);
+    defer pool.deinit();
+    pool.hot_enabled = true;
+    var backend: kernels.hexagon.Backend = .{};
+    session.exec = .{ .pool = &pool, .hexagon_backend = &backend };
     @memset(std.mem.asBytes(panel), 0xaa);
     session.reset();
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(panel), 0));
+    session.exec = .{};
 
     try session.prefill(tokens[0..1], logits);
-    try testing.expectError(error.AliasedOutput, session.prefill(tokens[1..], panel.hidden[0..vocab_size]));
+    // Keep an existing CPU prefix. Strict precision still uses CPU tiles
+    // with an attached backend, while native admits even a one-row tail.
+    session.exec.hexagon_backend = &backend;
+    session.exec.model_precision = .strict;
+    try testing.expectEqual(2 * projections_per_tile + 1, session.prefillProjectionCount(tile_size + 1));
+    session.exec.model_precision = .native;
+    // Every native tile records QKVG as one projection per attention layer.
+    const grouped = 2 * block_count;
+    try testing.expectEqual(grouped + 1, session.prefillProjectionCount(1));
+    try testing.expectEqual(grouped + 1, session.prefillProjectionCount(2));
+    try testing.expectEqual(grouped + 1, session.prefillProjectionCount(tile_size + 1));
+    try testing.expectEqual(grouped + 1, session.prefillProjectionCount(65));
+    try testing.expectEqual(grouped + 1, session.prefillProjectionCount(panel_size));
+    try testing.expectError(error.AliasedOutput, session.prefill(&tokens, panel.hidden[0..vocab_size]));
+    try testing.expectError(error.AliasedOutput, session.forwardToken(tokens[0], 1, panel.hidden[0..vocab_size]));
     try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(panel.hidden[0..width], logits));
-    const cached = floats(model.hmx.?.storage[0 .. width * @sizeOf(f32)]);
-    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(cached, logits));
+    try testing.expectError(error.AliasedOutput, session.prefillEmbeddings(panel.hidden[(panel_size - 1) * width ..], logits));
     try testing.expectEqual(1, session.next_position);
-    try testing.expectError(error.Unavailable, session.prefill(tokens[1..], logits));
+    try testing.expectError(error.Unavailable, session.prefill(tokens[0..1], logits));
     try testing.expectEqual(0, session.next_position);
     try testing.expect(std.mem.allEqual(f32, session.storage, 0));
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(session.scratch), 0));
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(panel), 0));
     try testing.expect(std.mem.allEqual(f32, logits, 0));
+    try testing.expectEqual(2 * grouped + 1, session.prefillProjectionCount(panel_size + 1));
+    try testing.expectEqual(2 * grouped + 1, session.prefillProjectionCount(panel_size + 2));
+    try testing.expectError(error.Unavailable, session.prefill(&tokens, logits));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(panel), 0));
+    // Failure to acquire a panel must also release the backend for decode.
+    try testing.expectError(error.Unavailable, session.forwardToken(tokens[0], 0, logits));
+    try testing.expectEqual(0, session.next_position);
+    try testing.expect(std.mem.allEqual(f32, logits, 0));
+}
+
+test "LFM3 native Hexagon profiling counts live W8 panels, pairs and decode tails" {
+    // Reservation only consults the backend, panel availability and position.
+    // Exercise it without requiring a mapped backbone or a connected DSP.
+    var backend: kernels.hexagon.Backend = .{};
+    var session: Session = undefined;
+    session.exec = .{ .hexagon_backend = &backend, .model_precision = .native };
+    session.panel = try testing.allocator.create(Scratch(panel_size));
+    defer testing.allocator.destroy(session.panel.?);
+    session.next_position = 0;
+    const grouped = 2 * block_count;
+    try testing.expectEqual(grouped + 1, session.prefillProjectionCount(1));
+    try testing.expectEqual(2 * grouped + 1, session.prefillProjectionCount(513));
+    try testing.expectEqual(2 * grouped + 1, session.prefillProjectionCount(577));
+    try testing.expectEqual(3 * grouped + 1, session.prefillProjectionCount(1025));
+
+    backend.int8_prefill = true;
+    for (1..512) |n| try testing.expectEqual(grouped + 1, session.prefillProjectionCount(n));
+    // The first 512 rows can run as two 256-row panels. A 65- or
+    // 257-row suffix needs one more panel, not a separate decode event.
+    try testing.expectEqual(2 * grouped + 1, session.prefillProjectionCount(512));
+    try testing.expectEqual(3 * grouped + 1, session.prefillProjectionCount(513));
+    try testing.expectEqual(3 * grouped + 1, session.prefillProjectionCount(577));
+    try testing.expectEqual(3 * grouped + 1, session.prefillProjectionCount(769));
+    try testing.expectEqual(2 * grouped + 1, session.prefillProjectionCount(1024));
+    try testing.expectEqual(3 * grouped + 1, session.prefillProjectionCount(1025));
+    try testing.expectEqual(4 * grouped + 1, session.prefillProjectionCount(1536));
+    // At the narrow bank limit even one stale row would under-reserve.
+    session.next_position = 1;
+    try testing.expectEqual(40 * grouped + 1, session.prefillProjectionCount(19968));
+    try testing.expectEqual(41 * grouped + 1, session.prefillProjectionCount(20992));
+    session.next_position = 0;
+    session.exec.model_precision = .strict;
+    try testing.expectEqual(5 * projections_per_tile + 1, session.prefillProjectionCount(65));
+}
+
+test "W8 prompt pairs respect the second bank's full-attention prefix limit" {
+    const Case = struct { first: usize, rows: usize, wide: usize, narrow: bool };
+    for ([_]Case{
+        .{ .first = 0, .rows = 511, .wide = 0, .narrow = false },
+        .{ .first = 0, .rows = 512, .wide = 0, .narrow = true },
+        .{ .first = 0, .rows = 513, .wide = 0, .narrow = true },
+        .{ .first = 0, .rows = 1023, .wide = 0, .narrow = true },
+        .{ .first = 0, .rows = 1024, .wide = 1, .narrow = false },
+        .{ .first = 0, .rows = 1536, .wide = 1, .narrow = true },
+        .{ .first = 18432, .rows = 1536, .wide = 1, .narrow = true },
+        .{ .first = 18433, .rows = 1024, .wide = 0, .narrow = false },
+        .{ .first = 19456, .rows = 512, .wide = 0, .narrow = true },
+        .{ .first = 19457, .rows = 512, .wide = 0, .narrow = false },
+    }) |case| {
+        const plan = PairPlan.init(case.first, case.rows);
+        try testing.expectEqual(case.wide, plan.wide);
+        try testing.expectEqual(case.narrow, plan.narrow);
+    }
 }
 
 test "LFM3 full attention uses split halves, full frequency spacing and a masked tail" {
@@ -645,7 +749,6 @@ const Matrix = struct {
     data: []const u8,
     columns: usize,
     prefill_blocks: ?[]const u8 = null,
-    hmx_w8: ?[]const u8 = null,
 
     // Only the selected row of the tied vocabulary matrix is decoded.
     fn embed(self: Matrix, id: u32, output: *[width]f32) Error!void {
@@ -754,48 +857,44 @@ const Loader = struct {
     }
 };
 
-// One immutable allocation shared by all sessions. Only validated block
+// The CPU prefill cache holds every matrix, including all three FFN projections.
+const projections_per_tile = 2 * spec.conv_count + 5 * spec.attention_count + 3 * block_count;
+
+// One immutable CPU allocation shared by all sessions. Only validated block
 // projections participate: never expand the tied vocabulary or fixed tensors.
-const PrefillCache = ProjectionCache(quant.Prefill, "prefill_blocks", 64);
-const HmxCache = ProjectionCache(hmx_prefill, "hmx_w8", 128);
-const projections_per_tile = 5 * spec.conv_count + 8 * spec.attention_count;
+const PrefillCache = struct {
+    allocator: Allocator,
+    storage: []align(64) const u8,
 
-fn ProjectionCache(comptime Layout: type, comptime field: []const u8, comptime alignment: usize) type {
-    return struct {
-        allocator: Allocator,
-        storage: []align(alignment) const u8,
-
-        fn init(allocator: Allocator, layers: *[block_count]Layer) Error!@This() {
-            var buffer: [projections_per_tile]*Matrix = undefined;
-            var matrices: std.ArrayList(*Matrix) = .initBuffer(&buffer);
-            for (layers) |*layer| {
-                matrices.appendSliceAssumeCapacity(&.{ &layer.gate, &layer.up, &layer.down });
-                switch (layer.op) {
-                    .conv => |*c| matrices.appendSliceAssumeCapacity(&.{ &c.input, &c.output }),
-                    .attention => |*a| matrices.appendSliceAssumeCapacity(&.{ &a.q, &a.k, &a.v, &a.gate, &a.output }),
-                }
+    fn init(allocator: Allocator, layers: *[block_count]Layer) Error!PrefillCache {
+        var buffer: [projections_per_tile]*Matrix = undefined;
+        var matrices: std.ArrayList(*Matrix) = .initBuffer(&buffer);
+        for (layers) |*layer| {
+            matrices.appendSliceAssumeCapacity(&.{ &layer.gate, &layer.up, &layer.down });
+            switch (layer.op) {
+                .conv => |*c| matrices.appendSliceAssumeCapacity(&.{ &c.input, &c.output }),
+                .attention => |*a| matrices.appendSliceAssumeCapacity(&.{ &a.q, &a.k, &a.v, &a.gate, &a.output }),
             }
-            var total: usize = 0;
-            for (matrices.items) |matrix| {
-                if (Layout == hmx_prefill and matrix.dtype != buffer[0].dtype) return error.TensorMismatch;
-                total = try std.math.add(usize, total, try Layout.byteLen(matrix.dtype, matrix.columns, matrix.data.len));
-            }
-            const storage = try allocator.alignedAlloc(u8, .fromByteUnits(alignment), total);
-            errdefer {
-                for (matrices.items) |matrix| @field(matrix, field) = null;
-                allocator.free(storage);
-            }
-            var remaining: []u8 = storage;
-            for (matrices.items) |matrix| {
-                const len = try Layout.byteLen(matrix.dtype, matrix.columns, matrix.data.len);
-                try Layout.pack(matrix.dtype, matrix.columns, matrix.data, remaining[0..len]);
-                @field(matrix, field) = remaining[0..len];
-                remaining = remaining[len..];
-            }
-            return .{ .allocator = allocator, .storage = storage };
         }
-    };
-}
+        var total: usize = 0;
+        for (matrices.items) |matrix| {
+            total = try std.math.add(usize, total, try quant.Prefill.byteLen(matrix.dtype, matrix.columns, matrix.data.len));
+        }
+        const storage = try allocator.alignedAlloc(u8, .fromByteUnits(64), total);
+        errdefer {
+            for (matrices.items) |matrix| matrix.prefill_blocks = null;
+            allocator.free(storage);
+        }
+        var remaining: []u8 = storage;
+        for (matrices.items) |matrix| {
+            const len = try quant.Prefill.byteLen(matrix.dtype, matrix.columns, matrix.data.len);
+            try quant.Prefill.pack(matrix.dtype, matrix.columns, matrix.data, remaining[0..len]);
+            matrix.prefill_blocks = remaining[0..len];
+            remaining = remaining[len..];
+        }
+        return .{ .allocator = allocator, .storage = storage };
+    }
+};
 
 pub const Model = struct {
     file: gguf.Model,
@@ -806,11 +905,21 @@ pub const Model = struct {
     full_schedule: FullSchedule,
     sliding_schedule: SlidingSchedule,
     prefill: ?PrefillCache = null,
-    hmx: ?HmxCache = null,
+    hexagon_enabled: bool = false,
 
     /// Supply the immutable release's size and digest through options for
     /// activation. Graph checks alone do not authenticate model bytes.
     pub fn init(allocator: Allocator, io: std.Io, path: []const u8, options: gguf.LoadOptions) Error!Model {
+        return initForBackend(allocator, io, path, options, false);
+    }
+
+    /// Hexagon stages its own packed weights. Keep the GGUF for embeddings
+    /// and strict execution without constructing a second CPU prefill layout.
+    pub fn initHexagon(allocator: Allocator, io: std.Io, path: []const u8, options: gguf.LoadOptions) Error!Model {
+        return initForBackend(allocator, io, path, options, true);
+    }
+
+    fn initForBackend(allocator: Allocator, io: std.Io, path: []const u8, options: gguf.LoadOptions, comptime use_hexagon: bool) Error!Model {
         var checked = options;
         if (options.required_architecture) |arch| {
             if (!std.mem.eql(u8, arch, "lfm3")) return error.ArchitectureMismatch;
@@ -839,26 +948,15 @@ pub const Model = struct {
             .embedding_length = width,
             .embedding_dtype = model.token_embd.dtype,
         };
-        model.prefill = if (quant.has_dotprod and (loader.dtype == .Q4_0 or loader.dtype == .Q8_0))
+        model.prefill = if (!use_hexagon and quant.has_dotprod and (loader.dtype == .Q4_0 or loader.dtype == .Q8_0))
             try PrefillCache.init(allocator, &model.layers)
         else
             null;
-        model.hmx = null;
+        model.hexagon_enabled = use_hexagon;
         return model;
     }
 
-    /// Opt in before creating sessions. The original weights and CPU cache
-    /// remain available for short prompts, decode and the tied vocabulary.
-    pub fn enableHmxW8(self: *Model, allocator: Allocator) Error!void {
-        if (self.hmx == null) self.hmx = try HmxCache.init(allocator, &self.layers);
-    }
-
-    pub fn hmxPackedBytes(self: *const Model) usize {
-        return if (self.hmx) |cache| cache.storage.len else 0;
-    }
-
     pub fn deinit(self: *Model) void {
-        if (self.hmx) |cache| cache.allocator.free(cache.storage);
         if (self.prefill) |cache| cache.allocator.free(cache.storage);
         self.file.deinit();
         self.* = undefined;
@@ -870,17 +968,27 @@ const State = union(enum) { conv: ops.ShortConv, attention: ops.KVCache };
 // Bound scratch independently of context length. The tile spans ordinary
 // short prompts; longer turns carry exactly the same KV and bx state across it.
 const tile_size = 16;
-// Eight native 64-token tiles amortize staging with bounded session scratch
-// (~69 MiB), independent of the prompt length and only for opted-in models.
+// Hexagon accepts the actual number of rows in each panel, including the tail.
 const panel_size = 512;
+const pair_size = 2 * panel_size;
 
-fn panelLength(capacity: usize, remaining: usize) usize {
-    // Keep a full HMX-eligible final panel rather than forcing a short
-    // remainder into the dense CPU path of the large scratch.
-    if (capacity == panel_size and remaining > capacity and remaining - capacity < kernels.hmx_min_tokens)
-        return capacity - kernels.hmx_min_tokens;
-    return @min(capacity, remaining);
-}
+const PairPlan = struct {
+    wide: usize,
+    narrow: bool,
+
+    fn init(first: usize, count: usize) PairPlan {
+        // Bank B must fit the entire prefix (including A) and its own panel.
+        const wide_end = 18944 + panel_size;
+        const narrow_end = 19712 + panel_size / 2;
+        const wide = @min(count, wide_end -| first) / pair_size;
+        const used = wide * pair_size;
+        const remaining = count - used;
+        return .{
+            .wide = wide,
+            .narrow = remaining >= panel_size and remaining < pair_size and first + used <= narrow_end - panel_size,
+        };
+    }
+};
 
 fn Scratch(comptime capacity: usize) type {
     return struct {
@@ -930,13 +1038,14 @@ pub const Session = struct {
                 .attention => .{ .attention = try ops.KVCache.init(kv_heads, head_dim, data[0 .. len / 2], data[len / 2 ..]) },
             };
         }
-        if (model.hmx != null and capacity >= kernels.hmx_min_tokens)
+        if (model.hexagon_enabled and capacity > tile_size)
             session.panel = try allocator.create(Scratch(panel_size));
         return session;
     }
 
     pub fn deinit(self: *Session) void {
-        self.reset();
+        // The borrowed execution context may already be gone.
+        self.wipe(null);
         if (self.panel) |panel| self.allocator.destroy(panel);
         self.allocator.destroy(self.scratch);
         self.allocator.free(self.storage);
@@ -944,14 +1053,53 @@ pub const Session = struct {
     }
 
     pub fn reset(self: *Session) void {
-        for (&self.states) |*state| switch (state.*) {
-            .conv => |*conv| conv.reset(),
-            .attention => |*cache| cache.reset(),
+        const pool = if (self.exec.hexagonBackend() != null) self.exec.pool else null;
+        self.wipe(pool);
+    }
+
+    fn wipe(self: *Session, pool: ?*@import("threadpool.zig").Pool) void {
+        // All convolution histories and both halves of every KV cache are
+        // views into storage. Erase the allocation once, not just live rows.
+        var job: Wipe = .{
+            .storage = std.mem.sliceAsBytes(self.storage),
+            .scratch = std.mem.asBytes(self.scratch),
+            .panel = if (self.panel) |panel| std.mem.asBytes(panel) else &.{},
         };
-        std.crypto.secureZero(u8, std.mem.asBytes(self.scratch));
-        if (self.panel) |panel| std.crypto.secureZero(u8, std.mem.asBytes(panel));
+        const total = job.storage.len + job.scratch.len + job.panel.len;
+        if (pool != null and pool.?.supportsHotJobs()) {
+            // Erasure outlives turn cancellation. runHot drains all workers
+            // before returning, so a rejected dispatch can be done in place.
+            pool.?.runHot(total, 64 * 1024, &job, Wipe.tile, null, 1600 * std.time.ns_per_us) catch
+                Wipe.tile(&job, 0, 0, total);
+        } else {
+            Wipe.tile(&job, 0, 0, total);
+        }
+        for (&self.states) |*state| switch (state.*) {
+            .conv => {},
+            .attention => |*cache| cache.next_position = 0,
+        };
         self.next_position = 0;
     }
+
+    const Wipe = struct {
+        storage: []u8,
+        scratch: []u8,
+        panel: []u8,
+
+        // Treat the three allocations as one byte stream. Clip each tile
+        // at allocation boundaries, including an unaligned final fragment.
+        fn tile(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+            const job: *const Wipe = @ptrCast(@alignCast(raw));
+            if (begin < job.storage.len)
+                @memset(job.storage[begin..@min(end, job.storage.len)], 0);
+            if (end <= job.storage.len) return;
+            const panel_start = job.storage.len + job.scratch.len;
+            if (begin < panel_start)
+                std.crypto.secureZero(u8, job.scratch[begin -| job.storage.len .. @min(end, panel_start) - job.storage.len]);
+            if (end > panel_start)
+                std.crypto.secureZero(u8, job.panel[begin -| panel_start .. end - panel_start]);
+        }
+    };
 
     /// Positions are absolute and contiguous, starting at zero after reset.
     pub fn forwardToken(self: *Session, token_id: u32, position: usize, logits_out: []f32) Error!void {
@@ -994,17 +1142,26 @@ pub const Session = struct {
         try self.checkExternal(logits_out);
     }
 
-    fn prefillPanel(self: *const Session, count: usize) ?*Scratch(panel_size) {
-        if (self.exec.model_precision == .native and self.exec.hmx_backend != null and count >= kernels.hmx_min_tokens)
-            return self.panel;
-        return null;
+    fn prefillPanel(self: *const Session) ?*Scratch(panel_size) {
+        return if (self.exec.hexagonBackend() != null) self.panel else null;
     }
 
-    /// For a valid prefill, panelLength redistributes a short tail without
-    /// changing the tile count. Only the final tile projects the vocabulary.
+    /// Hexagon reports FFNs as stages and QKVG as one projection per layer.
+    /// Only the last tile projects the vocabulary.
+    /// Reserve an upper bound even before reset. A long prefix may force
+    /// ordinary panels instead of pairs, losing the terminal-row savings.
     pub fn prefillProjectionCount(self: *const Session, count: usize) usize {
-        const capacity: usize = if (self.prefillPanel(count) != null) panel_size else tile_size;
-        return ((count + capacity - 1) / capacity) * projections_per_tile + 1;
+        const backend = self.exec.hexagonBackend() orelse
+            return ((count + tile_size - 1) / tile_size) * projections_per_tile + 1;
+        const capacity: usize = if (self.panel != null) panel_size else tile_size;
+        const grouped = 2 * block_count;
+        var projections = ((count + capacity - 1) / capacity) * grouped + 1;
+        // A pair records 93 projections: 22 layers twice, two final QKVGs
+        // and three suffix projections. Budget two complete panels (96);
+        // a narrow pair can split one more panel at the bank boundary.
+        if (capacity == panel_size and backend.int8_prefill and PairPlan.init(0, count).narrow)
+            projections += grouped;
+        return projections;
     }
 
     fn prefillParts(self: *Session, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
@@ -1028,31 +1185,82 @@ pub const Session = struct {
 
         errdefer self.abortPrefill(logits_out);
         if (total.profiler) |p| p.recordStage(.other, p.since(total.start));
-        if (self.prefillPanel(count)) |panel| return self.prefillTiles(panel, count, prefix, embeddings, suffix, logits_out);
+        if (self.prefillPanel()) |panel| return self.prefillTiles(panel, count, prefix, embeddings, suffix, logits_out);
         return self.prefillTiles(self.scratch, count, prefix, embeddings, suffix, logits_out);
     }
 
+    const Prompt = struct {
+        prefix: []const u32,
+        media: []const f32,
+        suffix: []const u32,
+
+        const Embed = struct {
+            table: *const Matrix,
+            tokens: []const u32,
+            hidden: []f32,
+            failures: [@import("threadpool.zig").Pool.max_threads]?Error = @splat(null),
+
+            fn rows(job: *const Embed, begin: usize, end: usize) Error!void {
+                for (job.tokens[begin..end], begin..) |id, i|
+                    try job.table.embed(id, job.hidden[i * width ..][0..width]);
+            }
+
+            fn tile(raw: *anyopaque, worker: usize, begin: usize, end: usize) void {
+                const job: *Embed = @ptrCast(@alignCast(raw));
+                if (job.failures[worker] != null) return;
+                job.rows(begin, end) catch |err| {
+                    job.failures[worker] = err;
+                };
+            }
+        };
+
+        fn fillTokens(session: *const Session, tokens: []const u32, hidden: []f32) Error!void {
+            if (tokens.len == 0) return;
+            var job = Embed{ .table = &session.model.token_embd, .tokens = tokens, .hidden = hidden };
+            const pool = session.exec.pool;
+            if (tokens.len < 64 or pool == null or !pool.?.supportsHotJobs()) return job.rows(0, tokens.len);
+            // Only token decoding fans out. Join before advancing the prompt
+            // cursor or returning an error to the turn-wide wipe.
+            try pool.?.runHot(tokens.len, 8, &job, Embed.tile, session.exec.cancel, 1600 * std.time.ns_per_us);
+            for (job.failures) |failure| if (failure) |err| return err;
+        }
+
+        // Consume one panel in order, copying contiguous media rows in bulk.
+        fn fill(self: *Prompt, session: *const Session, hidden: []f32) Error!void {
+            const n = hidden.len / width;
+            const p = @min(n, self.prefix.len);
+            const m = @min((n - p) * width, self.media.len);
+            const s = n - p - m / width;
+            try fillTokens(session, self.prefix[0..p], hidden[0 .. p * width]);
+            if (m != 0) @memcpy(hidden[p * width ..][0..m], self.media[0..m]);
+            try fillTokens(session, self.suffix[0..s], hidden[p * width + m ..]);
+            self.prefix = self.prefix[p..];
+            self.media = self.media[m..];
+            self.suffix = self.suffix[s..];
+        }
+    };
+
     fn prefillTiles(self: *Session, scratch: anytype, count: usize, prefix: []const u32, embeddings: []const f32, suffix: []const u32, logits_out: []f32) Error!void {
         const capacity = scratch.hidden.len / width;
-        var before = prefix;
-        var media = embeddings;
-        var after = suffix;
+        var prompt: Prompt = .{ .prefix = prefix, .media = embeddings, .suffix = suffix };
         var remaining = count;
+        if (capacity == panel_size and self.exec.hexagonBackend().?.int8_prefill) {
+            const plan = PairPlan.init(self.next_position, count);
+            inline for (.{ panel_size, panel_size / 2 }) |n| {
+                const runs = if (n == panel_size) plan.wide else @intFromBool(plan.narrow);
+                for (0..runs) |_| {
+                    const last_panel = try self.runPair(n, scratch, &prompt);
+                    remaining -= 2 * n;
+                    if (remaining == 0) return self.projectLast(last_panel, logits_out);
+                }
+            }
+        }
         while (remaining != 0) {
             var timer = kernels.profile.Scope.begin(self.exec.profile);
             if (self.exec.cancel) |cancel| try cancel.check();
-            const n = panelLength(capacity, remaining);
+            const n: usize = @min(capacity, remaining);
             const hidden = scratch.hidden[0 .. n * width];
-            // Split once per tile. Consecutive audio rows are one bulk copy.
-            const p = @min(n, before.len);
-            const m = @min((n - p) * width, media.len);
-            const s = n - p - m / width;
-            for (before[0..p], 0..) |id, i| try self.model.token_embd.embed(id, hidden[i * width ..][0..width]);
-            if (m != 0) @memcpy(hidden[p * width ..][0..m], media[0..m]);
-            for (after[0..s], n - s..) |id, i| try self.model.token_embd.embed(id, hidden[i * width ..][0..width]);
-            before = before[p..];
-            media = media[m..];
-            after = after[s..];
+            try prompt.fill(self, hidden);
             timer.stage(.embedding);
             try self.runTile(scratch, hidden);
             remaining -= n;
@@ -1080,12 +1288,31 @@ pub const Session = struct {
         try disjoint(buffer, std.mem.asBytes(self.model));
         try disjoint(buffer, self.model.file.mapping);
         if (self.model.prefill) |cache| try disjoint(buffer, cache.storage);
-        if (self.model.hmx) |cache| try disjoint(buffer, cache.storage);
     }
 
     fn abortPrefill(self: *Session, logits_out: []f32) void {
-        self.reset();
+        self.wipe(null);
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(logits_out));
+    }
+
+    fn runPair(self: *Session, comptime n: usize, panel: *Scratch(panel_size), prompt: *Prompt) Error![]f32 {
+        // No single-panel values are live here. The caller consumes the last
+        // hidden row (if needed) before reusing the allocation for another tile.
+        comptime {
+            std.debug.assert(@sizeOf(paired.Scratch(n)) <= @sizeOf(Scratch(panel_size)));
+            std.debug.assert(@alignOf(paired.Scratch(n)) <= @alignOf(Scratch(panel_size)));
+        }
+        const s: *paired.Scratch(n) = @ptrCast(std.mem.asBytes(panel));
+        var timer = kernels.profile.Scope.begin(self.exec.profile);
+        for (&s.hidden) |*hidden| {
+            if (self.exec.cancel) |cancel| try cancel.check();
+            try prompt.fill(self, hidden);
+            timer.stage(.embedding);
+        }
+        try paired.run(n, s, self.exec, self.model, &self.states, self.next_position, full_rope, sliding_rope);
+        self.next_position += 2 * n;
+        // Earlier outputs of the terminal convolution are dead.
+        return s.hidden[1][(n - 1) * width ..];
     }
 
     fn runTile(self: *Session, s: anytype, hidden: []f32) Error!void {
@@ -1094,12 +1321,23 @@ pub const Session = struct {
         const full = try self.model.full_schedule.precompute(self.next_position, s.full[0 .. n * pairs]);
         const sliding = try self.model.sliding_schedule.precompute(self.next_position, s.sliding[0 .. n * pairs]);
         timer.stage(.schedule);
-        for (&self.model.layers, &self.states) |*layer, *state| {
+        var lease: ?kernels.hexagon.TextPanel = null;
+        if (self.exec.hexagonBackend()) |backend| {
+            lease = try backend.beginText(n, self.exec.cancel);
+            lease.?.pool = self.exec.pool;
+            timer.stage(.batch_bind);
+        }
+        const panel = if (lease) |*p| p else null;
+        defer if (panel) |p| p.end();
+        for (&self.model.layers, &self.states, 0..) |*layer, *state, index| {
             const window = switch (layer.op) {
                 .attention => |*a| a.window,
                 .conv => null,
             };
-            try s.graph.runLayer(self.exec, hidden, layer, state, if (window == null) full_rope else sliding_rope, if (window == null) full else sliding, window);
+            // The final convolution needs only the suffix retained by the
+            // preceding attention. Position and KV still cover the whole tile.
+            const active = if (panel) |p| hidden[hidden.len - p.n * width ..] else hidden;
+            try s.graph.runTextLayer(self.exec, panel, active, &self.model.layers, index, state, if (window == null) full_rope else sliding_rope, if (window == null) full else sliding, window);
         }
         self.next_position += n;
     }

@@ -552,10 +552,16 @@ const Attention = struct {
         var scores: [codebooks]f32 = undefined;
         const out = self.attended[position * width ..][0..width];
         try cache.attention(self.query[position * width ..][0..width], codebooks - 1, scale, null, &scores, out);
+        try self.applyGate(position);
+    }
+
+    fn applyGate(self: *Attention, position: usize) Error!void {
+        @setFloatMode(.strict);
+        const out = self.attended[position * width ..][0..width];
         for (self.gate[position * heads ..][0..heads], 0..) |gate, h| {
             const V = @Vector(head_dim, f32);
             const row = out[h * head_dim ..][0..head_dim];
-            // The bank checked all sums. The sigmoid only attenuates them.
+            // Attention checked all sums. The sigmoid only attenuates them.
             row.* = @as(V, row.*) * @as(V, @splat(try ops.sigmoid(gate)));
         }
     }
@@ -587,12 +593,16 @@ const GateJob = struct {
 
 const HeadBatch = kernels.Batch(1, width);
 
+fn cpuOnly(exec: kernels.Execution) bool {
+    return exec.gpu_backend == null and exec.hexagonBackend() == null;
+}
+
 // CPU matvecs only read the bound activation. Split the odd-sized vocabulary
 // bank across workers without packing the same hidden row for each slice.
 fn projectHeads(exec: kernels.Execution, batches: *[codebooks]HeadBatch, embd: Matrix, hidden: *const [codebooks * width]f32, logits: [][vocab_size]f32) Error!void {
-    const pool = if (exec.gpu_backend == null and exec.q8_backend == null) exec.pool else null;
+    const pool = if (cpuOnly(exec)) exec.pool else null;
     if (pool == null) {
-        // Preserve the accelerator's whole banks, order and fallback slots.
+        // Hexagon identifies each complete book by its original GGUF span.
         for (batches, 0..) |*batch, cb| {
             try batch.project(exec, 1, embd.book(cb), hidden[cb * width ..][0..width], &logits[cb]);
         }
@@ -702,11 +712,10 @@ const Storage = struct {
 
     fn canReuse(self: *const Storage, model: *const Model, exec: kernels.Execution, input: []const f32, mask: *const Mask) bool {
         const cached = &self.conditioning;
-        const cpu = exec.gpu_backend == null and exec.q8_backend == null;
         const native = exec.model_precision == .native;
         // An entirely masked request starts a new frame. Never suppress an
         // accelerator call or its fallback reporting, even for equal inputs.
-        return cpu and cached.model == model and cached.native == native and
+        return cpuOnly(exec) and cached.model == model and cached.native == native and
             !std.mem.allEqual(f32, mask, 0) and std.mem.eql(u8, std.mem.asBytes(&cached.input), std.mem.sliceAsBytes(input));
     }
 
@@ -715,7 +724,7 @@ const Storage = struct {
         cached.model = null;
         try self.batch.project(exec, 1, model.projection, input, &cached.projected);
         try ops.add(&cached.projected, model.bias);
-        if (exec.gpu_backend == null and exec.q8_backend == null) {
+        if (cpuOnly(exec)) {
             @memcpy(&cached.input, input);
             cached.native = exec.model_precision == .native;
             cached.model = model;
@@ -736,17 +745,30 @@ const Storage = struct {
         try norm.project(layer.attn_gate, &a.gate);
         try ops.rmsNorm(cache.keys, cache.keys, head_dim, layer.k_norm);
         for (&a.keys, 0..) |*key, pos| try rotate(key, pos, table);
-        try eachBook(exec.pool, exec.cancel, QueryJob{ .attention = a, .cache = &cache, .norm = layer.q_norm, .table = table });
+        if (exec.hexagonBackend()) |backend| {
+            // One bidirectional panel: every query sees all twelve books.
+            try ops.rmsNorm(&a.query, &a.query, head_dim, layer.q_norm);
+            for (0..codebooks) |pos| {
+                if (exec.cancel) |cancel| try cancel.check();
+                try rotate(a.query[pos * width ..][0..width], pos, table);
+            }
+            try backend.flash(.depth, null, &a.query, cache.keys, cache.values, &a.attended, null, exec.cancel);
+            for (0..codebooks) |pos| try a.applyGate(pos);
+        } else {
+            try eachBook(exec.pool, exec.cancel, QueryJob{ .attention = a, .cache = &cache, .norm = layer.q_norm, .table = table });
+        }
         try self.batch.project(exec, codebooks, layer.attn_out, &a.attended, &self.normalized);
         try ops.add(&self.hidden, &self.normalized);
         try ops.rmsNorm(&self.hidden, &self.normalized, width, layer.ln2);
-        self.work = .{ .ffn = undefined };
-        const f = &self.work.ffn;
-        const x = try self.batch.bind(exec, codebooks, layer.up.dtype, &self.normalized);
-        try x.project(layer.up, &f.up);
-        try x.project(layer.gate, &f.gate);
-        try eachBook(exec.pool, exec.cancel, GateJob{ .up = &f.up, .gate = &f.gate });
-        try self.batch.project(exec, codebooks, layer.down, &f.up, &self.normalized);
+        if (!try kernels.hexagonFfn(exec, layer, &self.normalized, codebooks, width, ffn_width)) {
+            self.work = .{ .ffn = undefined };
+            const f = &self.work.ffn;
+            const x = try self.batch.bind(exec, codebooks, layer.up.dtype, &self.normalized);
+            try x.project(layer.up, &f.up);
+            try x.project(layer.gate, &f.gate);
+            try eachBook(exec.pool, exec.cancel, GateJob{ .up = &f.up, .gate = &f.gate });
+            try self.batch.project(exec, codebooks, layer.down, &f.up, &self.normalized);
+        }
         try ops.add(&self.hidden, &self.normalized);
     }
 };

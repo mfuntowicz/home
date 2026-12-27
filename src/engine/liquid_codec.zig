@@ -766,7 +766,11 @@ pub const Session = struct {
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(pcm));
         }
         const batch = &s.graph.batch;
-        try self.model.quant_proj.forward(batch, self.exec, 1, fsq, projected);
+        // The fixed F32 FSQ affine is not a quantized transformer projection.
+        // Keep it on CPU (or the explicitly selected Vulkan path), not Hexagon.
+        var fsq_exec = self.exec;
+        fsq_exec.hexagon_backend = null;
+        try self.model.quant_proj.forward(batch, fsq_exec, 1, fsq, projected);
         try self.model.input.forward(batch, self.exec, 1, projected, s.hidden[0..width]);
         // Repeat the projected input, not the decoder output. The stack is
         // one causal tile; only the overlap-add synthesis must stream out.

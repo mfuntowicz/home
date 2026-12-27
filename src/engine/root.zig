@@ -31,6 +31,11 @@ test {
     _ = quant;
     _ = kernels;
     _ = kernels.hexagon;
+    _ = @import("hexagon/fastrpc.zig");
+    _ = @import("hexagon/session.zig");
+    _ = @import("omni_packing_test.zig");
+    _ = @import("omni_image_test.zig");
+    _ = @import("omni_wire_test.zig");
     _ = vulkan;
     _ = ops;
     _ = tokenizer;

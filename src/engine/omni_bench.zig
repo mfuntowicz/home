@@ -1,18 +1,17 @@
 //! CPU stage benchmark: --warmup 1 --iterations 3 --threads 4.
-//! Opt into Q8_0 cDSP products with --q8-npu. Set DSP_LIBRARY_PATH to
-//! the trusted directory containing libhome_q8_skel.so before launch.
-//! --hmx-q4 / --hmx-q8 use libhome_hmx_probe.so for approximate long prefill.
+//! --hexagon runs GGUF projections and attention on the cDSP; --hexagon-int8
+//! opts into W8A8 text prefill. Weights are packed on load unless supplied. Set
+//! DSP_LIBRARY_PATH to the trusted directory containing libhome_omni_skel.so.
 //! --gpu requires hardware Vulkan; --gpu-software permits a CPU ICD for
 //! validation. No benchmark silently falls back on accelerator failure.
 //! Set HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ and/or HOME_LFM3_TOKENIZER
 //! to local model files. Unset paths skip only the dependent stages.
 //! Use --json for a single record consumable by tools/ai/bench_compare.py.
-//! --profile-out PATH records the last timed long text prefill and actual
-//! HMX packs across all loads of the same backbone.
+//! --prefill-lengths N,... runs only independent text prompts through logits.
+//! --profile-out PATH records the last timed long text prefill.
 const std = @import("std");
 const engine = @import("engine");
-const hexagon = engine.kernels.hexagon;
-const hmx = engine.kernels.hmx;
+const omni = @import("omni");
 const vulkan = engine.vulkan;
 const tokenizer = engine.tokenizer;
 const text = engine.lfm3_text;
@@ -20,12 +19,23 @@ const mel = engine.mel;
 const audio = engine.lfm3_audio;
 const depth = engine.lfm3_depth;
 const codec = engine.liquid_codec;
-const omni = engine.lfm3_omni_config;
+const graph = engine.lfm3_omni_config.graph;
 const allocator = std.heap.smp_allocator;
-// Covers the pinned Q8_0 text working set, including the 281.25 MiB
-// HVX-packed output projection, without repeated repacking.
-const default_cache_mb = 2048;
-const max_cache_mb = hexagon.max_cache_bytes >> 20;
+const HexagonMode = enum {
+    none,
+    fp16,
+    int8,
+
+    fn name(self: HexagonMode) []const u8 {
+        return switch (self) {
+            .none => "cpu",
+            .fp16 => "cpu+hexagon-int4-fp16",
+            .int8 => "cpu+hexagon-int4-w8a8-fp16",
+        };
+    }
+};
+const DeviceTimes = engine.kernels.hexagon.DeviceTimes;
+const max_prefill_lengths = 64;
 
 // Pinned no-BOS tokenizer fixture. The backbone can run without a tokenizer.
 const prompt = "Éteins la lumière de la cuisine.";
@@ -52,6 +62,32 @@ pub fn main(init: std.process.Init) u8 {
 
 const ModelStage = enum { tokenizer, lfm3_text, lfm3_audio, lfm3_depth, liquid_codec };
 const ModelInfo = struct { load_ns: u64, dtype: ?[]const u8 };
+const HexagonStats = struct { prepare_ns: u64, projections: usize, attentions: usize };
+
+// Paired prefill/decode samples share a loop, not an attribution window.
+const Work = struct { commands: usize = 0, int8_commands: usize = 0 };
+const Timer = struct { start: std.Io.Timestamp, work: Work };
+const Sample = struct {
+    ns: u64,
+    hexagon: HexagonMode,
+    device: ?DeviceTimes = null,
+
+    fn lessThan(_: void, a: Sample, b: Sample) bool {
+        return a.ns < b.ns;
+    }
+};
+
+// Keep device times paired with the wall-clock observation(s) that select
+// the median. An independent median of each device counter can mix runs.
+fn selectedDeviceTimes(lo: Sample, hi: Sample) ?DeviceTimes {
+    var times = lo.device orelse return null;
+    inline for (@typeInfo(DeviceTimes).@"struct".field_names) |key| {
+        const a = @field(times, key);
+        const b = @field(hi.device.?, key);
+        @field(times, key) = @min(a, b) + (@max(a, b) - @min(a, b)) / 2;
+    }
+    return times;
+}
 
 fn writeFields(json: *std.json.Stringify, fields: anytype) !void {
     inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |key| {
@@ -70,13 +106,16 @@ const Bench = struct {
     decode_tokens: usize = 32,
     long_prefill: usize = 32,
     long_decode: usize = 0,
+    prefill_lengths: [max_prefill_lengths]usize = undefined,
+    prefill_count: usize = 0,
     profile_out: ?[]const u8 = null,
-    hmx_dtype: ?engine.tensor.DataType = null,
-    hmx_prepack_ns: ?u64 = null,
+    hexagon: HexagonMode = .none,
+    measured_hexagon: bool = false,
+    resident: ?omni.Models = null,
     long_prefill_top_token: ?u32 = null,
     audio_seconds: [7]u8 = @splat(0),
     audio_count: usize = 0,
-    times: []u64 = undefined,
+    times: []Sample = undefined,
     current: []const u8 = "options",
     current_buffer: [64]u8 = undefined,
     measured: usize = 0,
@@ -95,15 +134,12 @@ const Bench = struct {
         defer args.deinit();
         _ = args.next();
         var placement: engine.threadpool.Pool.Placement = .highest_capacity;
-        var q8_npu = false;
-        var pre_map = false;
         var gpu = false;
         var gpu_config: vulkan.Config = .{};
         var gpu_options = false;
         var matmul = false;
         var shapes = false;
-        var cache_mb: ?usize = null;
-        var q8_threads: ?u8 = null;
+        var text_options = false;
         // All fields are fixed benchmark metadata, never file paths or prompts.
         // Keep the entire object private until all measurements succeed.
         // Heap allocation keeps --shapes plus seven audio durations well below
@@ -132,18 +168,11 @@ const Bench = struct {
                 placement = .default;
                 continue;
             }
-            if (std.mem.eql(u8, arg, "--q8-npu")) {
-                q8_npu = true;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--hmx-q4") or std.mem.eql(u8, arg, "--hmx-q8")) {
-                const dtype: engine.tensor.DataType = if (std.mem.eql(u8, arg, "--hmx-q4")) .Q4_0 else .Q8_0;
-                if (self.hmx_dtype != null and self.hmx_dtype != dtype) return error.ConflictingAccelerators;
-                self.hmx_dtype = dtype;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--q8-pre-map")) {
-                pre_map = true;
+            const int8_prefill = std.mem.eql(u8, arg, "--hexagon-int8");
+            if (int8_prefill or std.mem.eql(u8, arg, "--hexagon")) {
+                const mode: HexagonMode = if (int8_prefill) .int8 else .fp16;
+                if (self.hexagon != .none and self.hexagon != mode) return error.ConflictingAccelerators;
+                self.hexagon = mode;
                 continue;
             }
             if (std.mem.eql(u8, arg, "--gpu") or std.mem.eql(u8, arg, "--gpu-software")) {
@@ -175,6 +204,21 @@ const Bench = struct {
                 shapes = true;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--prefill-lengths")) {
+                if (self.prefill_count != 0) return error.InvalidPrefillLengths;
+                const value = args.next() orelse return error.MissingValue;
+                var parts = std.mem.splitScalar(u8, value, ',');
+                while (parts.next()) |part| {
+                    if (part.len == 0 or self.prefill_count == self.prefill_lengths.len) return error.InvalidPrefillLengths;
+                    for (part) |c| if (!std.ascii.isDigit(c)) return error.InvalidPrefillLengths;
+                    const n = std.fmt.parseInt(usize, part, 10) catch return error.InvalidPrefillLengths;
+                    if (n == 0 or n > text.max_seq) return error.InvalidPrefillLengths;
+                    if (std.mem.findScalar(usize, self.prefill_lengths[0..self.prefill_count], n) != null) return error.InvalidPrefillLengths;
+                    self.prefill_lengths[self.prefill_count] = n;
+                    self.prefill_count += 1;
+                }
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--audio-seconds-list")) {
                 const value = args.next() orelse return error.MissingValue;
                 if (value.len == 0) return error.InvalidAudioSecondsList;
@@ -192,83 +236,86 @@ const Bench = struct {
                 }
                 continue;
             }
-            if (std.mem.eql(u8, arg, "--q8-cache-mb")) {
-                const value = args.next() orelse return error.MissingValue;
-                const mb = std.fmt.parseInt(usize, value, 10) catch return error.InvalidQ8CacheMB;
-                if (mb == 0 or mb > max_cache_mb) return error.InvalidQ8CacheMB;
-                cache_mb = mb;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--q8-threads")) {
-                const value = args.next() orelse return error.MissingValue;
-                const threads = std.fmt.parseInt(u8, value, 10) catch return error.InvalidQ8Threads;
-                if (threads > 4) return error.InvalidQ8Threads;
-                q8_threads = threads;
-                continue;
-            }
             const option = if (std.mem.eql(u8, arg, "--warmup"))
                 &self.warmup
             else if (std.mem.eql(u8, arg, "--iterations"))
                 &self.iterations
             else if (std.mem.eql(u8, arg, "--threads"))
                 &self.threads
-            else if (std.mem.eql(u8, arg, "--decode-tokens"))
-                &self.decode_tokens
-            else if (std.mem.eql(u8, arg, "--long-prefill"))
-                &self.long_prefill
-            else if (std.mem.eql(u8, arg, "--long-decode"))
-                &self.long_decode
-            else
+            else blk: {
+                text_options = true;
+                if (std.mem.eql(u8, arg, "--decode-tokens")) break :blk &self.decode_tokens;
+                if (std.mem.eql(u8, arg, "--long-prefill")) break :blk &self.long_prefill;
+                if (std.mem.eql(u8, arg, "--long-decode")) break :blk &self.long_decode;
                 return error.UnknownOption;
+            };
             const value = args.next() orelse return error.MissingValue;
             option.* = try std.fmt.parseInt(u16, value, 10);
         }
         if (help) {
             const usage = std.fmt.comptimePrint(
                 \\Options: --warmup N (1) --iterations N (3) --threads N (4) --no-placement --json
-                \\         --q8-npu [--q8-cache-mb N] [--q8-pre-map] [--q8-threads N]
-                \\           (q8 cache 1..{d} MiB, default {d}; q8 threads 0..4, default 0 auto; adds q8_0_native_matvec/matmul)
-                \\         --hmx-q4 | --hmx-q8 (approximate W8A8 for matching text weights, >= {d} tokens)
-                \\           set DSP_LIBRARY_PATH to the directory containing libhome_hmx_probe.so
-                \\           e.g. --hmx-q4 --long-prefill 512; short prompts and decode remain on CPU
-                \\           hmx_prepack_ns is per text model, summed across model loads in JSON
+                \\         --hexagon (CPU+Hexagon INT4/FP16; requires HOME_LFM3_BACKBONE or HOME_LFM3_MMPROJ)
+                \\         --hexagon-int8 (W8A8 text prefill panels; requires HOME_LFM3_BACKBONE and 8 MiB VTCM)
+                \\           choose one Hexagon mode; incompatible with GPU options
+                \\           optional prepacks: HOME_LFM3_BACKBONE_HMX HOME_LFM3_MMPROJ_HMX
+                \\           set DSP_LIBRARY_PATH for libhome_omni_skel.so
+                \\           synthetic products remain on CPU in either Hexagon mode
                 \\         --gpu [--gpu-cache-mb N] [--gpu-timeout-ms N] (Vulkan hardware only)
                 \\         --gpu-software permits a software ICD when no GPU is visible
                 \\         --matmul adds Q8_0, Q4_0, Q6_K and F32 256x2048x8 products
                 \\         --shapes adds Q8_0/Q4_0 projections at 2048x2048, 7680x2048 and 2048x7680
                 \\           matmul n=1,8,16; native CPU Batch n=9,16 plus 2048x2048x1
+                \\         --prefill-lengths N1,N2,.. (1..{d} unique lengths, each 1..{d})
+                \\           only independent text prefills through final logits; requires HOME_LFM3_BACKBONE
+                \\           CPU or either Hexagon mode; no GPU, synthetic, audio, decode or --long-prefill options
+                \\           floor = minimum tokens_per_s across lengths, from each wall-time median
+                \\           --profile-out captures the last timed sample of the last length
                 \\         --decode-tokens N (32, 1..{d}) after 9 tokens: lfm3_text_decode_loop (fixed IDs)
                 \\           and lfm3_text_decode_loop_greedy (finite check and argmax)
                 \\         --long-prefill P (32, 1..{d}) tokens for lfm3_text_prefill_long
                 \\         --profile-out PATH writes the last timed long prefill to separate JSON
-                \\           (requires HOME_LFM3_BACKBONE; HMX requires profiling method 14)
+                \\           (requires HOME_LFM3_BACKBONE)
                 \\         --long-decode N (0, 0..{d}, P + N <= {d}) adds lfm3_text_decode_after_prefill
                 \\           (fixed IDs after P tokens; prefill excluded from timing)
                 \\         --audio-seconds-list D1,D2,.. (optional, each 1..7; default none) adds
                 \\           mel_<D>s, lfm3_audio_<D>s, lfm3_text_prefill_audio_<D>s (text model
                 \\           over cached audio rows), and lfm3_speech_output_<D>s (nominal seconds,
                 \\           rounded up to complete 80 ms codec frames; exact samples in metrics)
-                \\For Q8_0 cDSP: set DSP_LIBRARY_PATH to the directory containing libhome_q8_skel.so
                 \\Optional files: HOME_LFM3_BACKBONE HOME_LFM3_MMPROJ HOME_LFM3_TOKENIZER
-            , .{ max_cache_mb, default_cache_mb, engine.kernels.hmx_min_tokens, max_decode_tokens, text.max_seq, max_decode_tokens, text.max_seq });
+            , .{ max_prefill_lengths, text.max_seq, max_decode_tokens, text.max_seq, max_decode_tokens, text.max_seq });
             if (self.json == null) return self.line("{s}", .{usage});
             try json.write(.{ .schema_version = 1, .help = usage });
             try out.writeByte('\n');
             return std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
         }
         if (self.iterations == 0) return error.InvalidIterations;
+        const prefill_only = self.prefill_count != 0;
+        if (prefill_only and (gpu or gpu_options or matmul or shapes or self.audio_count != 0 or text_options))
+            return error.ConflictingPrefillOptions;
         if (self.decode_tokens == 0 or self.decode_tokens > max_decode_tokens) return error.InvalidDecodeTokens;
         if (self.long_prefill == 0 or self.long_prefill > text.max_seq) return error.InvalidLongPrefill;
         if (self.long_decode > max_decode_tokens or self.long_decode > text.max_seq - self.long_prefill) return error.InvalidLongDecode;
-        if (cache_mb != null and !q8_npu) return error.Q8CacheRequiresQ8Npu;
-        if (pre_map and !q8_npu) return error.PreMapRequiresQ8Npu;
-        if (q8_threads != null and !q8_npu) return error.Q8ThreadsRequiresQ8Npu;
         if (gpu_options and !gpu) return error.GpuOptionRequiresGpu;
-        if ((gpu and q8_npu) or (self.hmx_dtype != null and (gpu or q8_npu))) return error.ConflictingAccelerators;
-        const backbone_path = modelPath(init, "HOME_LFM3_BACKBONE");
+        const use_hexagon = self.hexagon != .none;
+        if (gpu and use_hexagon) return error.ConflictingAccelerators;
+        const backbone = try modelAsset(init, "HOME_LFM3_BACKBONE", use_hexagon);
+        if (prefill_only and backbone == null) {
+            self.current = "--prefill-lengths requires HOME_LFM3_BACKBONE";
+            return error.PrefillRequiresBackbone;
+        }
+        if (self.hexagon == .int8 and backbone == null) {
+            self.current = "--hexagon-int8 requires HOME_LFM3_BACKBONE";
+            return error.PrefillRequiresBackbone;
+        }
+        const mmproj = if (prefill_only) null else try modelAsset(init, "HOME_LFM3_MMPROJ", use_hexagon);
+        if (use_hexagon and backbone == null and mmproj == null) {
+            self.current = "--hexagon requires HOME_LFM3_BACKBONE or HOME_LFM3_MMPROJ";
+            return error.HexagonRequiresModel;
+        }
         var profiler: engine.kernels.profile.Profiler = .{ .allocator = allocator, .io = self.io };
         if (self.profile_out != null) {
-            if (backbone_path == null) return error.ProfileRequiresBackbone;
+            if (backbone == null) return error.ProfileRequiresBackbone;
             self.exec.profile = &profiler;
         }
         defer if (self.profile_out != null) {
@@ -278,27 +325,16 @@ const Bench = struct {
         try self.pool.initConfig(self.io, .{ .threads = self.threads, .placement = placement });
         defer self.pool.deinit();
         self.exec.pool = &self.pool;
-        const config: hexagon.Config = .{
-            .mode = .hvx128,
-            .cache_bytes = (cache_mb orelse default_cache_mb) << 20,
-            .timeout_ms = 30_000,
-            .pre_map = pre_map,
-            .threads = q8_threads orelse 0,
-        };
-        var backend: hexagon.Backend = .{};
-        if (q8_npu) {
-            self.current = "--q8-npu open cDSP (check libcdsprpc.so.1 and DSP_LIBRARY_PATH for libhome_q8_skel.so)";
-            backend = try hexagon.Backend.open(config);
-            self.exec.q8_backend = &backend;
+        if (backbone != null or mmproj != null) {
+            self.current = if (use_hexagon) "Hexagon load and prepare models" else "load models";
+            self.resident = try omni.Models.init(allocator, self.io, .{
+                .placement = if (use_hexagon) .hexagon else .cpu,
+                .int8_prefill = self.hexagon == .int8,
+                .backbone = backbone,
+                .mmproj = mmproj,
+            });
         }
-        errdefer if (self.exec.q8_backend) |q8| q8.close() catch {};
-        var hmx_backend: hmx.Backend = .{};
-        if (self.hmx_dtype != null) {
-            self.current = "HMX open cDSP (check libcdsprpc.so.1 and DSP_LIBRARY_PATH for libhome_hmx_probe.so)";
-            hmx_backend = try hmx.Backend.open(.{ .profiler = self.exec.profile });
-            self.exec.hmx_backend = &hmx_backend;
-        }
-        errdefer if (self.exec.hmx_backend) |accelerator| accelerator.close() catch {};
+        errdefer if (self.resident) |*models| models.deinit() catch {};
         var gpu_backend: vulkan.Backend = .{};
         if (gpu) {
             self.current = "Vulkan open (check libvulkan.so.1, ICD and render permissions)";
@@ -309,13 +345,10 @@ const Bench = struct {
         const gpu_caps = gpu_backend.capabilities();
         const backend_name: []const u8 = if (gpu_caps) |info|
             (if (info.software) "cpu+vulkan-software" else "cpu+vulkan")
-        else if (self.hmx_dtype) |dtype|
-            (if (dtype == .Q4_0) "cpu+hmx-w8a8-q4" else "cpu+hmx-w8a8-q8")
-        else if (q8_npu) "cpu+q8-cdsp" else "cpu";
-        const caps = backend.capabilities();
-        const q8_effective_threads = backend.effectiveThreads();
+        else
+            self.hexagon.name();
         self.current = "benchmark setup";
-        self.times = try allocator.alloc(u64, self.warmup + self.iterations);
+        self.times = try allocator.alloc(Sample, self.warmup + self.iterations);
         defer allocator.free(self.times);
         if (self.json != null) {
             try json.beginObject();
@@ -329,49 +362,69 @@ const Bench = struct {
                 .warmup = self.warmup,
                 .iterations = self.iterations,
             });
-            if (caps) |capabilities| try writeFields(&json, .{
-                .q8_npu = .{
-                    .mode = config.mode,
-                    .threads = config.threads,
-                    .effective_threads = q8_effective_threads,
-                    .cache_bytes = config.cache_bytes,
-                    .timeout_ms = config.timeout_ms,
-                    .pre_map = config.pre_map,
-                    .capabilities = capabilities,
-                },
-            });
             if (gpu_caps) |capabilities| try writeFields(&json, .{
                 .gpu = .{ .config = gpu_config, .capabilities = capabilities },
             });
             try json.objectField("stages");
             try json.beginArray();
         } else {
-            try self.line("LFM3-Omni backend={s} threads={d} warmup={d} iterations={d} placement={s}", .{
-                backend_name,                                                                                                   self.threads, self.warmup, self.iterations,
+            try self.line("LFM3-Omni {s}={s} threads={d} warmup={d} iterations={d} placement={s}", .{
+                if (use_hexagon) "requested_backend" else "backend",                                                            backend_name, self.threads, self.warmup, self.iterations,
                 if (self.pool.placementApplied()) "highest_capacity" else if (placement == .default) "default" else "fallback",
-            });
-            if (caps) |capabilities| try self.line("q8_mode={s} q8_threads={d} q8_effective_threads={d} cache_bytes={d} timeout_ms={d} pre_map={} unsigned_pd={} hvx128_units={d} async_invoke_supported={} static_mapping_supported={}", .{
-                @tagName(config.mode),     config.threads,            q8_effective_threads,        config.cache_bytes, config.timeout_ms, config.pre_map, capabilities.unsigned_pd,
-                capabilities.hvx128_units, capabilities.async_invoke, capabilities.static_mapping,
             });
             if (gpu_caps) |info| try self.line("vulkan_device={s} software={} vendor={x} device={x} api={x} driver={x} queue={d} cache_bytes={d} timeout_ms={d}", .{
                 info.device_name, info.software, info.vendor_id, info.device_id, info.api_version, info.driver_version, info.queue_family, gpu_config.cache_bytes, gpu_config.timeout_ms,
             });
         }
 
-        // Each stage releases its own mapping before opening the next one.
-        // The backbone is loaded locally for text stages, then released for
-        // mel/audio measurements. Combined audio prefill loads the text model
-        // only after audio-duration timings, reading cached projected rows.
+        if (self.resident) |*models| {
+            const loads = models.load_ns;
+            if (models.text) |*model| try self.recordLoad(.lfm3_text, loads.text, @tagName(model.layers[0].up.dtype));
+            if (models.audio) |*model| try self.recordLoad(.lfm3_audio, loads.audio, @tagName(model.pre_encode.weight.dtype));
+            if (models.depth) |*model| try self.recordLoad(.lfm3_depth, loads.depth, @tagName(model.out_embd.dtype));
+            if (models.codec) |*model| try self.recordLoad(.liquid_codec, loads.codec, @tagName(model.input.weight.dtype));
+        }
+        const stats = if (prefill_only) blk: {
+            try benchPrefillSweep(self);
+            break :blk try self.closeModels();
+        } else try self.benchSuite(init, backbone, mmproj, matmul, shapes);
+        if (self.json != null) try json.endArray();
+        if (self.exec.gpu_backend) |vk| {
+            self.current = "gpu_close";
+            try vk.close();
+            self.exec.gpu_backend = null;
+        }
+        if (stats) |counts| {
+            if (self.json != null) {
+                try writeFields(&json, .{ .hexagon = counts });
+            } else try self.line("hexagon_prepare_ns={d} hexagon_projections={d} hexagon_attentions={d}", .{
+                counts.prepare_ns, counts.projections, counts.attentions,
+            });
+        }
+        if (self.profile_out) |path| {
+            self.current = "profile_out";
+            try profiler.writeJson(path);
+        }
+        if (self.json != null) {
+            self.current = "json";
+            try writeFields(&json, .{
+                .models = self.models,
+                .long_prefill_top_token = self.long_prefill_top_token,
+                .summary = .{ .measured = self.measured, .skipped = self.skipped, .statistic = "median" },
+            });
+            try json.endObject();
+            try out.writeByte('\n');
+            try std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
+        } else try self.line("SUMMARY measured={d} skipped={d} statistic=median iterations={d}", .{ self.measured, self.skipped, self.iterations });
+    }
+
+    fn benchSuite(self: *Bench, init: std.process.Init, backbone: ?omni.Asset, mmproj: ?omni.Asset, matmul: bool, shapes: bool) !?HexagonStats {
         if (modelPath(init, "HOME_LFM3_TOKENIZER")) |path| {
             try benchTokenizer(self, path);
         } else try self.skip("HOME_LFM3_TOKENIZER", &.{"tokenizer"});
 
-        const mmproj_path = modelPath(init, "HOME_LFM3_MMPROJ");
-        if (backbone_path) |path| {
-            var model = try self.load(text.Model, .lfm3_text, path);
-            defer model.deinit();
-            try self.finishWeights(benchText(self, &model));
+        if (backbone != null) {
+            try self.finishWeights(benchText(self));
         } else {
             try self.skip("HOME_LFM3_BACKBONE", &.{
                 "lfm3_text_prefill", "lfm3_text_decode", "lfm3_text_decode_loop", "lfm3_text_decode_loop_greedy", "lfm3_text_prefill_long",
@@ -403,97 +456,43 @@ const Bench = struct {
             try benchMelDuration(self, &tables, d);
         }
 
-        if (mmproj_path) |path| {
-            if (self.audio_count == 0) {
-                try self.benchModel(audio.Model, .lfm3_audio, path, benchAudio, .{features});
-                try self.benchModel(depth.Model, .lfm3_depth, path, benchDepth, .{});
-                try self.benchModel(codec.Model, .liquid_codec, path, benchCodec, .{});
-            } else {
-                {
-                    var audio_outputs: [7]?[]f32 = .{ null, null, null, null, null, null, null };
-                    defer {
-                        for (&audio_outputs) |*output| {
-                            if (output.*) |values| allocator.free(values);
-                        }
-                    }
-                    {
-                        var audio_model = try self.load(audio.Model, .lfm3_audio, path);
-                        defer audio_model.deinit();
-                        try self.finishWeights(benchAudioSweep(self, &audio_model, &tables, features, backbone_path != null, &audio_outputs));
-                    }
-                    if (backbone_path) |text_path| {
-                        var text_model = try self.load(text.Model, .lfm3_text, text_path);
-                        defer text_model.deinit();
-                        try self.finishWeights(benchCombinedAudio(self, &text_model, &audio_outputs));
+        if (mmproj != null) {
+            {
+                var audio_outputs: [7]?[]f32 = @splat(null);
+                defer {
+                    for (audio_outputs) |output| {
+                        if (output) |values| allocator.free(values);
                     }
                 }
-                {
-                    var depth_model = try self.load(depth.Model, .lfm3_depth, path);
-                    defer depth_model.deinit();
-                    try self.finishWeights(benchDepth(self, &depth_model));
-                    {
-                        var codec_model = try self.load(codec.Model, .liquid_codec, path);
-                        defer codec_model.deinit();
-                        try self.finishWeights(benchCodec(self, &codec_model));
-                        try self.finishWeights(benchSpeech(self, &depth_model, &codec_model));
-                    }
+                try self.finishWeights(benchAudioSweep(self, &tables, features, backbone != null, &audio_outputs));
+                if (backbone != null and self.audio_count != 0) {
+                    try self.finishWeights(benchCombinedAudio(self, &audio_outputs));
                 }
             }
+            try self.finishWeights(benchDepth(self));
+            try self.finishWeights(benchCodec(self));
+            if (self.audio_count != 0) try self.finishWeights(benchSpeech(self));
         } else {
             try self.skip("HOME_LFM3_MMPROJ", &.{ "lfm3_audio", "lfm3_depth_pass", "lfm3_depth_feedback", "liquid_codec" });
             for (self.audio_seconds[0..self.audio_count]) |d| {
                 var stage_buffer: [48]u8 = undefined;
                 try self.skipOne("HOME_LFM3_MMPROJ", try std.fmt.bufPrint(&stage_buffer, "lfm3_audio_{d}s", .{d}));
                 try self.skipOne("HOME_LFM3_MMPROJ", try std.fmt.bufPrint(&stage_buffer, "lfm3_speech_output_{d}s", .{d}));
-                if (backbone_path != null) {
+                if (backbone != null) {
                     try self.skipOne("HOME_LFM3_MMPROJ", try std.fmt.bufPrint(&stage_buffer, "lfm3_text_prefill_audio_{d}s", .{d}));
                 }
             }
         }
+        // Release model memory before synthetic products, which use only
+        // the base execution and never the resident model device.
+        const stats = try self.closeModels();
         try benchProduct(self, .Q8_0, 1);
         try benchProduct(self, .Q4_0, 1);
         if (matmul) {
             inline for (.{ .Q8_0, .Q4_0, .Q6_K, .F32 }) |dtype| try benchProduct(self, dtype, 8);
         }
         if (shapes) try benchShapes(self);
-        if (q8_npu) {
-            try benchNativeProduct(self, 1);
-            try benchNativeProduct(self, 8);
-        }
-        if (self.exec.gpu_backend) |vk| {
-            self.current = "gpu_close";
-            try vk.close();
-            self.exec.gpu_backend = null;
-        }
-        if (self.exec.q8_backend) |q8| {
-            self.current = "q8_npu_close";
-            self.exec.q8_backend = null;
-            try q8.close();
-        }
-        if (self.exec.hmx_backend) |accelerator| {
-            self.current = "hmx_close";
-            self.exec.hmx_backend = null;
-            try accelerator.close();
-        }
-        // Only benchText captures prefill timings. Wait for any combined-audio
-        // reload of the same backbone before exporting its conversion history.
-        if (self.profile_out) |path| {
-            self.current = "profile_out";
-            try profiler.writeJson(path);
-        }
-        if (self.json != null) {
-            self.current = "json";
-            try json.endArray();
-            try writeFields(&json, .{
-                .models = self.models,
-                .hmx_prepack_ns = self.hmx_prepack_ns,
-                .long_prefill_top_token = self.long_prefill_top_token,
-                .summary = .{ .measured = self.measured, .skipped = self.skipped, .statistic = "median" },
-            });
-            try json.endObject();
-            try out.writeByte('\n');
-            try std.Io.File.stdout().writeStreamingAll(self.io, out.buffered());
-        } else try self.line("SUMMARY measured={d} skipped={d} statistic=median iterations={d}", .{ self.measured, self.skipped, self.iterations });
+        return stats;
     }
 
     fn line(self: *const Bench, comptime fmt: []const u8, args: anytype) !void {
@@ -517,99 +516,99 @@ const Bench = struct {
         for (stages) |stage| try self.skipOne(key, stage);
     }
 
-    fn start(self: *Bench, stage: []const u8) std.Io.Timestamp {
+    fn workCount(self: *const Bench) Work {
+        if (self.resident) |*models| {
+            if (models.device) |*device| return .{
+                .commands = device.projections + device.attentions,
+                .int8_commands = device.int8_commands,
+            };
+        }
+        return .{};
+    }
+
+    fn start(self: *Bench, stage: []const u8) Timer {
         self.current = stage;
-        return std.Io.Clock.awake.now(self.io);
+        const work = self.workCount();
+        return .{ .start = std.Io.Clock.awake.now(self.io), .work = work };
     }
 
-    fn elapsed(self: *const Bench, begin: std.Io.Timestamp) !u64 {
-        const ns = begin.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
-        return std.math.cast(u64, ns) orelse error.InvalidClock;
-    }
-
-    /// The model owns one immutable packed cache. Idempotent enable requests
-    /// add no bytes and are not conversions.
-    fn packHmxWeights(model: *text.Model) !usize {
-        const before = model.hmxPackedBytes();
-        try model.enableHmxW8(allocator);
-        return model.hmxPackedBytes() - before;
-    }
-
-    fn prepackHmx(self: *Bench, model: *text.Model, tokens: usize) !void {
-        const dtype = self.hmx_dtype orelse return;
-        self.current = "hmx_prepack";
-        if (model.layers[0].up.dtype != dtype) return error.HmxWeightTypeMismatch;
-        if (tokens < engine.kernels.hmx_min_tokens) return;
-        const begin = self.start("hmx_prepack");
-        const bytes = try packHmxWeights(model);
-        if (bytes == 0) return;
-        const ns = try self.elapsed(begin);
-        if (self.exec.profile) |p| try p.recordConversion(bytes, ns);
-        self.hmx_prepack_ns = (self.hmx_prepack_ns orelse 0) + ns;
-        if (self.json == null) try self.line("hmx_prepack_ns={d}", .{ns});
-    }
-
-    fn load(self: *Bench, comptime T: type, comptime stage: ModelStage, path: []const u8) !T {
-        const name = @tagName(stage);
-        const begin = self.start(name ++ "_load");
-        var model = if (T == tokenizer.Tokenizer) blk: {
-            const source = try std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .limited(tokenizer.max_model_bytes));
-            defer allocator.free(source);
-            break :blk try T.init(allocator, source);
-        } else try T.init(allocator, self.io, path, .{});
-        errdefer model.deinit();
-        const ns = try self.elapsed(begin);
-        @field(self.models, name) = .{
-            .load_ns = ns,
-            .dtype = switch (stage) {
-                .tokenizer => null,
-                .lfm3_text => @tagName(model.layers[0].up.dtype),
-                .lfm3_audio => @tagName(model.pre_encode.weight.dtype),
-                .lfm3_depth => @tagName(model.out_embd.dtype),
-                .liquid_codec => @tagName(model.input.weight.dtype),
-            },
+    fn elapsed(self: *const Bench, begin: Timer) !Sample {
+        const ns = begin.start.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds;
+        const work = self.workCount();
+        return .{
+            .ns = std.math.cast(u64, ns) orelse return error.InvalidClock,
+            .hexagon = if (work.int8_commands > begin.work.int8_commands)
+                .int8
+            else if (work.commands != begin.work.commands)
+                .fp16
+            else
+                .none,
         };
-        if (self.json == null) try self.line("load={s} ns={d}", .{ name, ns });
+    }
+
+    fn closeModels(self: *Bench) !?HexagonStats {
+        const models = if (self.resident) |*owner| owner else return null;
+        defer self.resident = null;
+        self.current = "close models";
+        // Successful calls include warmup and untimed context preparation.
+        const stats: ?HexagonStats = if (models.device) |*device| .{
+            .prepare_ns = models.prepare_ns,
+            .projections = device.projections,
+            .attentions = device.attentions,
+        } else null;
+        try models.deinit();
+        if (self.hexagon != .none and !self.measured_hexagon) return error.NoHexagonWork;
+        return stats;
+    }
+
+    fn recordLoad(self: *Bench, comptime stage: ModelStage, ns: u64, dtype: ?[]const u8) !void {
+        const name = @tagName(stage);
         self.current = name;
-        return model;
+        @field(self.models, name) = .{ .load_ns = ns, .dtype = dtype };
+        if (self.json == null) try self.line("load={s} ns={d}", .{ name, ns });
     }
 
-    fn benchModel(self: *Bench, comptime T: type, comptime stage: ModelStage, path: []const u8, comptime measure: anytype, args: anytype) !void {
-        var model = try self.load(T, stage, path);
-        defer model.deinit();
-        try self.finishWeights(@call(.auto, measure, .{ self, &model } ++ args));
-    }
-
-    // Clear on success and on failure, before the owning defer releases the
-    // mapping. Preserve the measurement error if it also disabled the backend.
+    // Keep Vulkan cache boundaries identical for model and synthetic stages.
+    // Preserve the measurement error if it also disabled the backend.
     fn finishWeights(self: *Bench, result: anytype) !void {
-        const cleared = if (self.exec.q8_backend) |q8| q8.clearWeights() else {};
         const gpu_cleared = if (self.exec.gpu_backend) |vk| vk.clearWeights() else {};
         try result;
-        cleared catch |err| {
-            self.current = "q8_npu_clear_weights";
-            return err;
-        };
         gpu_cleared catch |err| {
             self.current = "gpu_clear_weights";
             return err;
         };
     }
 
-    fn report(self: *Bench, name: []const u8, times: []u64, comptime model: ?ModelStage, metrics: anytype) !void {
+    fn report(self: *Bench, name: []const u8, times: []Sample, comptime model: ?ModelStage, metrics: anytype) !void {
         const samples = times[self.warmup..];
-        std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+        std.mem.sort(Sample, samples, {}, Sample.lessThan);
         const lo = samples[(samples.len - 1) / 2];
         const hi = samples[samples.len / 2];
-        const median = lo + (hi - lo) / 2;
+        const median = lo.ns + (hi.ns - lo.ns) / 2;
         if (median == 0) return error.InsufficientClockResolution;
         const rss = rssBytes(self.io);
+        const stage_backend: ?[]const u8 = if (self.hexagon != .none) blk: {
+            const mode = samples[0].hexagon;
+            for (samples[1..]) |sample| {
+                if (sample.hexagon != mode) return error.InconsistentBackend;
+            }
+            if (mode != .none) self.measured_hexagon = true;
+            break :blk mode.name();
+        } else if (self.prefill_count != 0) "cpu" else null;
+        const tokens_per_s: ?f64 = if (model == .lfm3_text and self.prefill_count != 0)
+            @as(f64, @floatFromInt(metrics.tokens)) * std.time.ns_per_s / @as(f64, @floatFromInt(median))
+        else
+            null;
+        const device = selectedDeviceTimes(lo, hi);
         if (self.json) |json| {
             try json.write(.{
                 .name = name,
                 .status = "measured",
                 .model = model,
+                .backend = stage_backend,
                 .median_ns = median,
+                .tokens_per_s = tokens_per_s,
+                .device = device,
                 .metrics = metrics,
                 .rss_bytes = rss,
             });
@@ -617,9 +616,12 @@ const Bench = struct {
             var buffer: [512]u8 = undefined;
             var out = std.Io.Writer.fixed(&buffer);
             try out.print("bench={s} ns={d} statistic=median", .{ name, median });
+            if (stage_backend) |backend| try out.print(" backend={s}", .{backend});
             if (model == .lfm3_text) {
                 try out.print(" tokens={d} ffn_dtype={s}", .{ metrics.tokens, self.models.lfm3_text.?.dtype.? });
             }
+            if (tokens_per_s) |rate| try out.print(" tokens_per_s={d:.3}", .{rate});
+            if (device) |d| try out.print(" projection_us={d} ffn_us={d} attention_us={d}", .{ d.projection_us, d.ffn_us, d.attention_us });
             inline for (@typeInfo(@TypeOf(metrics)).@"struct".field_names) |key| {
                 if (comptime (model == .lfm3_text and std.mem.eql(u8, key, "tokens"))) continue;
                 const value = @field(metrics, key);
@@ -639,6 +641,15 @@ fn modelPath(init: std.process.Init, key: []const u8) ?[]const u8 {
     return if (path.len == 0) null else path;
 }
 
+fn modelAsset(init: std.process.Init, comptime key: []const u8, use_hexagon: bool) !?omni.Asset {
+    const packed_path = if (use_hexagon) init.environ_map.get(key ++ "_HMX") else null;
+    const path = modelPath(init, key) orelse {
+        if (packed_path != null) return error.PrepackRequiresModel;
+        return null;
+    };
+    return .{ .path = path, .packed_path = packed_path };
+}
+
 fn rssBytes(io: std.Io) ?usize {
     if (@import("builtin").os.tag != .linux) return null;
     var buffer: [256]u8 = undefined;
@@ -654,8 +665,14 @@ fn checkFinite(values: []const f32) !void {
 }
 
 fn benchTokenizer(b: *Bench, path: []const u8) !void {
-    var tok = try b.load(tokenizer.Tokenizer, .tokenizer, path);
+    const load_begin = b.start("tokenizer_load");
+    var tok = blk: {
+        const source = try std.Io.Dir.cwd().readFileAlloc(b.io, path, allocator, .limited(tokenizer.max_model_bytes));
+        defer allocator.free(source);
+        break :blk try tokenizer.Tokenizer.init(allocator, source);
+    };
     defer tok.deinit();
+    try b.recordLoad(.tokenizer, (try b.elapsed(load_begin)).ns, null);
     var buffer: [prompt.len]u8 = undefined;
     for (b.times) |*ns| {
         const begin = b.start("tokenizer");
@@ -667,15 +684,66 @@ fn benchTokenizer(b: *Bench, path: []const u8) !void {
     try b.report("tokenizer", b.times, .tokenizer, .{ .operation = "encode_decode", .tokens = prompt_ids.len });
 }
 
-fn benchText(b: *Bench, model: *text.Model) !void {
-    try b.prepackHmx(model, b.long_prefill);
-    const capacity = @max(base_tokens.len + b.decode_tokens, b.long_prefill + b.long_decode);
-    var session = try text.Session.init(allocator, model, capacity);
+fn promptTokens(capacity: usize) ![]u32 {
+    const tokens = try allocator.alloc(u32, capacity);
+    tokens[0] = base_tokens[0];
+    for (tokens[1..], 0..) |*token, i| token.* = prompt_ids[i % prompt_ids.len];
+    return tokens;
+}
+
+fn benchPrefillSweep(b: *Bench) !void {
+    b.current = "lfm3_text_prefill";
+    const lengths = b.prefill_lengths[0..b.prefill_count];
+    var capacity: usize = 0;
+    for (lengths) |n| capacity = @max(capacity, n);
+    var session = try b.resident.?.textSession(allocator, capacity, b.exec);
     defer session.deinit();
-    session.exec = b.exec;
-    const logits = try allocator.alloc(f32, model.config.vocab_size);
+    const device = session.exec.hexagonBackend();
+    if ((b.hexagon != .none) != (device != null)) return error.InconsistentBackend;
+    const tokens = try promptTokens(capacity);
+    defer allocator.free(tokens);
+    const logits = try allocator.alloc(f32, b.resident.?.text.?.config.vocab_size);
     defer allocator.free(logits);
-    const decode_times = try allocator.alloc(u64, b.times.len);
+
+    for (lengths, 0..) |n, index| {
+        const name = try b.formatStage("lfm3_text_prefill_{d}", .{n});
+        b.current = name;
+        const profiler = if (index + 1 == lengths.len) b.exec.profile else null;
+        if (profiler) |p| try p.reserveProjections(session.prefillProjectionCount(n));
+        for (b.times, 0..) |*sample, iteration| {
+            session.reset();
+            const before = if (device) |d| d.deviceTimes() else null;
+            {
+                const capture = if (iteration + 1 == b.times.len) profiler else null;
+                if (capture) |p| p.beginCapture();
+                defer if (capture) |p| p.endCapture();
+                const begin = b.start(name);
+                try session.prefill(tokens[0..n], logits);
+                sample.* = try b.elapsed(begin);
+            }
+            if (device) |d| {
+                if (sample.hexagon == .none) return error.NoHexagonWork;
+                var delta = d.deviceTimes();
+                inline for (@typeInfo(DeviceTimes).@"struct".field_names) |key| {
+                    @field(delta, key) = try std.math.sub(u64, @field(delta, key), @field(before.?, key));
+                }
+                sample.device = delta;
+            }
+            if (session.next_position != n) return error.UnexpectedPositionCount;
+            try checkFinite(logits);
+        }
+        try b.report(name, b.times, .lfm3_text, .{ .tokens = n });
+    }
+}
+
+fn benchText(b: *Bench) !void {
+    b.current = "lfm3_text";
+    const capacity = @max(base_tokens.len + b.decode_tokens, b.long_prefill + b.long_decode);
+    var session = try b.resident.?.textSession(allocator, capacity, b.exec);
+    defer session.deinit();
+    const logits = try allocator.alloc(f32, b.resident.?.text.?.config.vocab_size);
+    defer allocator.free(logits);
+    const decode_times = try allocator.alloc(Sample, b.times.len);
     defer allocator.free(decode_times);
     for (b.times, decode_times) |*prefill_ns, *decode_ns| {
         session.reset();
@@ -692,10 +760,8 @@ fn benchText(b: *Bench, model: *text.Model) !void {
     try b.report("lfm3_text_prefill", b.times, .lfm3_text, .{ .tokens = base_tokens.len });
     try b.report("lfm3_text_decode", decode_times, .lfm3_text, .{ .tokens = 1, .context_tokens = base_tokens.len });
 
-    const tokens = try allocator.alloc(u32, capacity);
+    const tokens = try promptTokens(capacity);
     defer allocator.free(tokens);
-    tokens[0] = base_tokens[0];
-    for (tokens[1..], 0..) |*token, i| token.* = prompt_ids[i % prompt_ids.len];
 
     // Match llama-bench's fixed-ID generation scope separately from greedy sampling.
     inline for (.{ false, true }) |greedy| {
@@ -799,10 +865,10 @@ fn benchMelDuration(b: *Bench, tables: *const mel.Tables, seconds: u8) !void {
     });
 }
 
-fn benchAudio(b: *Bench, model: *const audio.Model, features: mel.Features) !void {
-    var session = try audio.Session.init(allocator, model, features.frames);
+fn benchAudio(b: *Bench, features: mel.Features) !void {
+    b.current = "lfm3_audio";
+    var session = try b.resident.?.audioSession(allocator, features.frames, b.exec);
     defer session.deinit();
-    session.exec = b.exec;
     const count = audio.positionCount(features.frames);
     const output = try allocator.alloc(f32, count * audio.embedding_length);
     defer allocator.free(output);
@@ -816,7 +882,9 @@ fn benchAudio(b: *Bench, model: *const audio.Model, features: mel.Features) !voi
     try b.report("lfm3_audio", b.times, .lfm3_audio, .{ .frames = features.frames, .positions = count });
 }
 
-fn benchAudioDuration(b: *Bench, model: *const audio.Model, tables: *const mel.Tables, seconds: u8, keep_output: bool) !?[]f32 {
+fn benchAudioDuration(b: *Bench, tables: *const mel.Tables, seconds: u8, keep_output: bool) !?[]f32 {
+    const audio_name = try b.formatStage("lfm3_audio_{d}s", .{seconds});
+    b.current = audio_name;
     const shape = audioShape(seconds);
     const pcm = try allocator.alloc(f32, shape.samples);
     defer allocator.free(pcm);
@@ -829,10 +897,8 @@ fn benchAudioDuration(b: *Bench, model: *const audio.Model, tables: *const mel.T
     if (duration_features.frames != shape.frames) return error.UnexpectedFrameCount;
     try checkFinite(duration_features.values);
 
-    var session = try audio.Session.init(allocator, model, duration_features.frames);
+    var session = try b.resident.?.audioSession(allocator, duration_features.frames, b.exec);
     defer session.deinit();
-    session.exec = b.exec;
-    const audio_name = try b.formatStage("lfm3_audio_{d}s", .{seconds});
     for (b.times) |*ns| {
         const begin = b.start(audio_name);
         const encoded = try session.encode(duration_features, output);
@@ -853,27 +919,24 @@ fn benchAudioDuration(b: *Bench, model: *const audio.Model, tables: *const mel.T
     return output;
 }
 
-fn benchAudioSweep(b: *Bench, model: *const audio.Model, tables: *const mel.Tables, features: mel.Features, keep_outputs: bool, outputs: *[7]?[]f32) !void {
-    try benchAudio(b, model, features);
+fn benchAudioSweep(b: *Bench, tables: *const mel.Tables, features: mel.Features, keep_outputs: bool, outputs: *[7]?[]f32) !void {
+    try benchAudio(b, features);
     for (b.audio_seconds[0..b.audio_count], 0..) |seconds, index| {
-        outputs[index] = try benchAudioDuration(b, model, tables, seconds, keep_outputs);
+        outputs[index] = try benchAudioDuration(b, tables, seconds, keep_outputs);
     }
 }
 
-// Combined prefill reads the projected rows cached by the audio-duration
-// sweep, so the text model is loaded only after those timings and the audio
-// model has been released.
-fn benchCombinedAudio(b: *Bench, model: *text.Model, outputs: *const [7]?[]f32) !void {
+// Only cached audio rows enter the text prefill timing.
+fn benchCombinedAudio(b: *Bench, outputs: *const [7]?[]f32) !void {
+    b.current = "lfm3_text_prefill_audio";
     var max_positions: usize = 0;
     for (b.audio_seconds[0..b.audio_count]) |seconds| {
         max_positions = @max(max_positions, audioShape(seconds).positions);
     }
     const capacity = audio_prefix.len + max_positions + audio_suffix.len;
-    try b.prepackHmx(model, capacity);
-    var session = try text.Session.init(allocator, model, capacity);
+    var session = try b.resident.?.textSession(allocator, capacity, b.exec);
     defer session.deinit();
-    session.exec = b.exec;
-    const logits = try allocator.alloc(f32, model.config.vocab_size);
+    const logits = try allocator.alloc(f32, b.resident.?.text.?.config.vocab_size);
     defer allocator.free(logits);
     for (b.audio_seconds[0..b.audio_count], 0..) |seconds, index| {
         const shape = audioShape(seconds);
@@ -896,10 +959,10 @@ fn benchCombinedAudio(b: *Bench, model: *text.Model, outputs: *const [7]?[]f32) 
     }
 }
 
-fn benchDepth(b: *Bench, model: *const depth.Model) !void {
-    var session = try depth.Session.init(allocator, model);
+fn benchDepth(b: *Bench) !void {
+    b.current = "lfm3_depth";
+    var session = try b.resident.?.depthSession(allocator, b.exec);
     defer session.deinit();
-    session.exec = b.exec;
     var hidden: [depth.embedding_length]f32 = undefined;
     fillInput(&hidden);
     const codes: depth.Codes = @splat(0);
@@ -923,10 +986,10 @@ fn benchDepth(b: *Bench, model: *const depth.Model) !void {
     try b.report("lfm3_depth_feedback", b.times, .lfm3_depth, .{ .codebooks = depth.codebooks });
 }
 
-fn benchCodec(b: *Bench, model: *const codec.Model) !void {
-    var session = try codec.Session.init(allocator, model);
+fn benchCodec(b: *Bench) !void {
+    b.current = "liquid_codec";
+    var session = try b.resident.?.codecSession(allocator, b.exec);
     defer session.deinit();
-    session.exec = b.exec;
     const codes: codec.Codes12 = frame;
     var pcm: [2 * codec.samples_per_frame]f32 = undefined;
     for (b.times) |*ns| {
@@ -941,9 +1004,14 @@ fn benchCodec(b: *Bench, model: *const codec.Model) !void {
     try b.report("liquid_codec", b.times, .liquid_codec, .{ .frames = 2, .flush = true, .samples = pcm.len });
 }
 
-fn benchSpeech(b: *Bench, depth_model: *const depth.Model, codec_model: *const codec.Model) !void {
+fn benchSpeech(b: *Bench) !void {
+    b.current = "lfm3_speech_output";
+    var depth_session = try b.resident.?.depthSession(allocator, b.exec);
+    defer depth_session.deinit();
+    var codec_session = try b.resident.?.codecSession(allocator, b.exec);
+    defer codec_session.deinit();
     for (b.audio_seconds[0..b.audio_count]) |seconds| {
-        try benchSpeechDuration(b, depth_model, codec_model, seconds);
+        try benchSpeechDuration(b, &depth_session, &codec_session, seconds);
     }
 }
 
@@ -956,18 +1024,13 @@ fn benchSpeech(b: *Bench, depth_model: *const depth.Model, codec_model: *const c
 // It does not include text backbone conditioning: the initial hidden row is a
 // fixed synthetic input and subsequent rows come from depth feedback.
 // Playback queues, sampling and tokenizer/backbone work are excluded.
-fn benchSpeechDuration(b: *Bench, depth_model: *const depth.Model, codec_model: *const codec.Model, seconds: u8) !void {
+fn benchSpeechDuration(b: *Bench, depth_session: *depth.Session, codec_session: *codec.Session, seconds: u8) !void {
+    const stage_name = try b.formatStage("lfm3_speech_output_{d}s", .{seconds});
+    b.current = stage_name;
     const frame_count = speechFrameCount(seconds);
     const sample_count = frame_count * codec.samples_per_frame;
     const pcm = try allocator.alloc(f32, sample_count);
     defer allocator.free(pcm);
-    const stage_name = try b.formatStage("lfm3_speech_output_{d}s", .{seconds});
-    var depth_session = try depth.Session.init(allocator, depth_model);
-    defer depth_session.deinit();
-    depth_session.exec = b.exec;
-    var codec_session = try codec.Session.init(allocator, codec_model);
-    defer codec_session.deinit();
-    codec_session.exec = b.exec;
     var hidden: [depth.embedding_length]f32 = undefined;
     var initial_hidden: [depth.embedding_length]f32 = undefined;
     fillInput(&initial_hidden);
@@ -983,7 +1046,7 @@ fn benchSpeechDuration(b: *Bench, depth_model: *const depth.Model, codec_model: 
         for (0..frame_count) |frame_index| {
             var mask: depth.Mask = @splat(0);
             var revealed: usize = 0;
-            for (omni.graph.depth.maskgit_schedule) |count| {
+            for (graph.depth.maskgit_schedule) |count| {
                 try depth_session.pass(&hidden, &codes, &mask, &logits);
                 const end = revealed + count;
                 for (revealed..end) |cb| mask[cb] = 1;
@@ -1011,9 +1074,9 @@ fn benchSpeechDuration(b: *Bench, depth_model: *const depth.Model, codec_model: 
         .samples = sample_count,
         .tail_samples = codec.tail_samples,
         .codebooks = depth.codebooks,
-        .maskgit_passes = omni.graph.depth.maskgit_schedule.len,
-        .depth_dtype = @tagName(depth_model.out_embd.dtype),
-        .codec_dtype = @tagName(codec_model.input.weight.dtype),
+        .maskgit_passes = graph.depth.maskgit_schedule.len,
+        .depth_dtype = b.models.lfm3_depth.?.dtype.?,
+        .codec_dtype = b.models.liquid_codec.?.dtype.?,
     });
 }
 
@@ -1067,38 +1130,6 @@ fn benchShapedProduct(b: *Bench, comptime dtype: engine.tensor.DataType, comptim
         };
     }
     try b.finishWeights(measureProduct(b, dtype, name, weights, shape, path));
-}
-
-fn benchNativeProduct(b: *Bench, comptime n: usize) !void {
-    const name = if (n == 1) "q8_0_native_matvec" else "q8_0_native_matmul";
-    const shape: engine.kernels.Shape = .{ .m = 256, .k = 2048, .n = n };
-    b.current = name;
-    const stride = try engine.quant.Layout(.Q8_0).rowBytes(shape.k);
-    const weights = try allocator.alloc(u8, shape.m * stride);
-    defer allocator.free(weights);
-    for (weights, 0..) |*byte, i| byte.* = switch (i % engine.quant.Layout(.Q8_0).block_bytes) {
-        0 => 0,
-        1 => 0x28, // little-endian binary16 scale 1/32
-        else => @truncate(i),
-    };
-    try b.finishWeights(measureNativeProduct(b, name, weights, shape, n));
-}
-
-fn measureNativeProduct(b: *Bench, name: []const u8, weights: []const u8, shape: engine.kernels.Shape, comptime n: usize) !void {
-    const backend = b.exec.q8_backend orelse return error.Unavailable;
-    var input: [2048 * n]f32 = undefined;
-    fillInput(&input);
-    const bytes = try hexagon.nativeInputBytes(shape.k, n);
-    var native_input: [2048 / 32 * 8 * hexagon.native_block_bytes]u8 align(4) = undefined;
-    try hexagon.packNativeInput(&input, n, native_input[0..bytes]);
-    var output: [256 * n]f32 = undefined;
-    for (b.times) |*ns| {
-        const begin = b.start(name);
-        try backend.matmulNativeCancelable(weights, native_input[0..bytes], &output, shape, null);
-        ns.* = try b.elapsed(begin);
-        try checkFinite(&output);
-    }
-    try b.report(name, b.times, null, shape);
 }
 
 fn measureProduct(b: *Bench, comptime dtype: engine.tensor.DataType, name: []const u8, weights: anytype, comptime shape: engine.kernels.Shape, comptime path: ProductPath) !void {

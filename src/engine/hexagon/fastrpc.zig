@@ -1,12 +1,13 @@
-//! Q8_0 products on the unsigned cDSP. Set DSP_LIBRARY_PATH to the absolute,
-//! trusted directory containing libhome_q8_skel.so before starting the process.
-//! The system FastRPC library owns registration and cache maintenance. No
-//! transient DSP virtual address crosses a call boundary.
+//! One unsigned cDSP session. Only registration and teardown use FastRPC;
+//! inference uses a single coherent rpcmem mailbox and borrowed FP16 spans.
+//! DSP_LIBRARY_PATH must name the trusted directory containing libhome_omni_skel.so.
 const std = @import("std");
 const builtin = @import("builtin");
 const quant = @import("../quant.zig");
 const workers = @import("../threadpool.zig");
-const Q8 = quant.Layout(.Q8_0);
+const Image = @import("image.zig").Image;
+const model = @import("model.zig");
+const wire = @import("wire.zig");
 const Atomic = std.atomic.Value;
 const Io = std.Io;
 
@@ -18,161 +19,31 @@ pub const Error = quant.Error || workers.CancelError || error{
     RpcTimeout,
     InvalidReply,
 };
-pub const Shape = struct { m: usize, k: usize, n: usize };
-pub const Mode = enum(u32) { scalar = 0, hvx128 = 1 };
-pub const max_cache_bytes = 3 << 30;
-pub const native_block_bytes = 36;
-pub const native_max_tokens = 16;
-pub const max_native_input = 4 << 20;
-pub const Config = struct {
-    mode: Mode = .hvx128,
-    /// LRU budget for up to 256 packed DMA buffers, charged in 4 KiB pages.
-    /// Default covers the pinned Q8_0 text working set, including the
-    /// 281.25 MiB HVX-packed 128000x2048 output projection. Each matrix is limited to
-    /// 512 MiB. This is not a reservation: the DMA heap or cDSP session may
-    /// run out sooner, especially with static maps. Input/output scratch is
-    /// separate from this budget.
-    cache_bytes: usize = 2048 << 20,
-    timeout_ms: u32 = 5000,
-    /// Require persistent STATIC mappings for both weights and I/O scratch.
-    pre_map: bool = false,
-    /// Use native callback jobs only on drivers advertising async support.
-    async_invoke: bool = false,
-    /// cDSP threads including the RPC thread. Auto (0) uses the advertised
-    /// HVX128 unit count clamped to 1..4. Explicit counts over the device
-    /// limit return UnsupportedShape; counts above 4 return InvalidShape
-    /// before opening. Scalar mode always uses one thread.
-    threads: u8 = 0,
-};
-
-const max_threads = 4;
-
-fn resolveThreads(requested: u8, mode: Mode, hvx_units: u32) Error!u8 {
-    if (requested > max_threads) return error.InvalidShape;
-    if (mode == .scalar) return 1;
-    if (requested == 0) return @intCast(std.math.clamp(hvx_units, 1, max_threads));
-    if (requested > hvx_units) return error.UnsupportedShape;
-    return requested;
-}
-
+pub const Shape = model.Shape;
 pub const Capabilities = struct {
     unsigned_pd: bool,
     hvx128_units: u32,
-    async_invoke: bool,
-    static_mapping: bool,
+    async_invoke: bool = false,
+    delayed_mapping: bool = true,
 };
 
 const supported = builtin.os.tag == .linux and !builtin.single_threaded and
     builtin.link_libc and builtin.link_mode == .dynamic and @sizeOf(usize) == 8 and
     builtin.cpu.arch.endian() == .little;
 const domain = 3;
-const uri = "file:///libhome_q8_skel.so?home_q8_skel_handle_invoke&_modver=1.0&_dom=cdsp";
-const product_sc = 0x02030100;
-const resident_sc = 0x03030200;
-const drain_sc = 0x04010100;
-const resident_id = 0x34534552;
-const guard_bytes = 128;
-const version = 4;
-const max_weights = 512 << 20;
-const max_floats = 16 << 20;
-const max_macs = 1 << 32;
-const page = 4096;
-const hvx_tile_bytes = 9 * 128;
+const uri = "file:///libhome_omni_skel.so?home_omni_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+const control_sc = 0x02010100;
+const fd_delayed = 3; // FASTRPC_MAP_FD_DELAYED, paired with HAP_mmap on cDSP.
+const max_segments = 8;
+const max_segment_bytes = 256 << 20;
+const max_weight_bytes = 1536 << 20;
 
-// Keep in sync with dsp/hexagon/home_q8.h. These are native remote_arg
-// buffers, not remote_arg64: size_t and the pointer are both 32 bits on DSP.
+// Native host remote_arg, not remote_arg64: FastRPC translates pointer and
+// size_t to the DSP ABI. Neither contains a tensor address on the wire.
 const BufferArg = extern struct { pv: *anyopaque, nLen: usize };
 const RemoteArg = extern union { buf: BufferArg, h64: u64 };
-const Request = extern struct {
-    version: u32,
-    flags: u32,
-    sequence: u32,
-    m: u32,
-    k: u32,
-    n: u32,
-    threads: u32,
-};
-const Reply = extern struct { version: u32, flags: u32, sequence: u32, status: u32 };
-const ResidentRequest = extern struct {
-    epoch: u64,
-    generation: u64,
-    product: Request,
-    peek_rc: u32,
-    peek_count: u32,
-    faults: u32,
-};
-const sleeping = 1;
-const reader_failed = 3;
-const lost = 4;
-const stopped = 6;
-const Report = extern struct {
-    epoch: u64,
-    submitted: u64,
-    executions: u64,
-    completed: u64,
-    wakes: u64,
-    peek_attempts: u64,
-    peek_errors: u64,
-    stale_rejected: u64,
-    kernel_id: u32,
-    tid: u32,
-    starts: u32,
-    last_peek_rc: u32,
-    held_resources: u32,
-    guard_bad: u32,
-    phase: u32,
-    sequence: u32,
-};
-
-pub const ReaderFault = struct {
-    peek_rc: u32 = 0,
-    count: u32 = 0,
-    stale: bool = false,
-    lose: bool = false,
-};
-
-pub const ResidentStats = struct {
-    epoch: u64 = 0,
-    submitted: u64 = 0,
-    executions: u64 = 0,
-    completed: u64 = 0,
-    failed: u64 = 0,
-    wakes: u64 = 0,
-    peek_attempts: u64 = 0,
-    peek_errors: u64 = 0,
-    stale_rejected: u64 = 0,
-    kernel_id: u32 = 0,
-    tid: u32 = 0,
-    starts: u32 = 0,
-    last_peek_rc: u32 = 0,
-    held_resources: u32 = 0,
-    guard_bad: u32 = 0,
-    slots: u32 = 0,
-    quarantined: u32 = 0,
-    sleeping: bool = false,
-    reader_lost: bool = false,
-    teardown_confirmed: bool = false,
-};
-
 const Unsigned = extern struct { domain: i32, enable: i32 };
 const Capability = extern struct { domain: u32, attribute_id: u32, capability: u32 };
-const Descriptor = extern struct {
-    notification: c_int,
-    job_id: u64,
-    cb: extern struct {
-        function: *const fn (u64, *anyopaque, c_int) callconv(.c) void,
-        context: *anyopaque,
-    },
-};
-
-comptime {
-    if (@sizeOf(Request) != 28 or @sizeOf(Reply) != 16 or
-        @sizeOf(ResidentRequest) != 56 or @offsetOf(ResidentRequest, "peek_rc") != 44 or
-        @sizeOf(Report) != 96 or @offsetOf(Report, "phase") != 88 or
-        (supported and (@sizeOf(RemoteArg) != 16 or @sizeOf(Descriptor) != 32)))
-        @compileError("invalid Q8 FastRPC ABI");
-}
-
 const Control = *const fn (u32, *anyopaque, u32) callconv(.c) c_int;
 const Api = struct {
     remote_session_control: Control,
@@ -182,383 +53,167 @@ const Api = struct {
     remote_handle64_close: *const fn (u64) callconv(.c) c_int,
     rpcmem_alloc2: *const fn (c_int, u32, usize) callconv(.c) ?*anyopaque,
     rpcmem_free: *const fn (*anyopaque) callconv(.c) void,
+    rpcmem_to_fd: *const fn (*anyopaque) callconv(.c) c_int,
+    fastrpc_mmap: *const fn (c_int, c_int, *anyopaque, c_int, usize, c_int) callconv(.c) c_int,
+    fastrpc_munmap: *const fn (c_int, c_int, *anyopaque, usize) callconv(.c) c_int,
+
+    fn bind(lib: *std.DynLib) Error!Api {
+        var api: Api = undefined;
+        inline for (@typeInfo(Api).@"struct".field_names) |name| {
+            @field(api, name) = lib.lookup(@TypeOf(@field(api, name)), name) orelse return error.Unavailable;
+        }
+        return api;
+    }
 
     fn query(self: *const Api, id: u32) u32 {
         var q: Capability = .{ .domain = domain, .attribute_id = id, .capability = 0 };
         if (self.remote_handle_control(2, &q, @sizeOf(Capability)) != 0) return 0;
         return q.capability;
     }
-};
-const Mapping = struct {
-    rpcmem_to_fd: *const fn (*anyopaque) callconv(.c) c_int,
-    fastrpc_mmap: *const fn (c_int, c_int, *anyopaque, c_int, usize, c_int) callconv(.c) c_int,
-    fastrpc_munmap: *const fn (c_int, c_int, *anyopaque, usize) callconv(.c) c_int,
-};
-const Async = struct {
-    remote_handle64_invoke_async: *const fn (u64, *Descriptor, u32, [*]RemoteArg) callconv(.c) c_int,
-    fastrpc_release_async_job: *const fn (u64) callconv(.c) c_int,
-};
 
-fn bind(comptime T: type, lib: *std.DynLib) ?T {
-    var api: T = undefined;
-    inline for (@typeInfo(T).@"struct".field_names) |name| {
-        @field(api, name) = lib.lookup(@TypeOf(@field(api, name)), name) orelse return null;
-    }
-    return api;
-}
-
-const WeightKey = struct {
-    address: usize,
-    m: usize,
-    k: usize,
-
-    fn init(src: []const u8, s: Shape) WeightKey {
-        return .{ .address = @intFromPtr(src.ptr), .m = s.m, .k = s.k };
-    }
-
-    fn eql(a: WeightKey, b: WeightKey) bool {
-        return a.address == b.address and a.m == b.m and a.k == b.k;
-    }
-};
-
-const Sizes = struct {
-    weights: usize,
-    input: usize,
-    output: usize,
-
-    fn tiledBytes(s: Shape) usize {
-        return (std.mem.alignForward(usize, s.m, 32) / 32) * (s.k / 32) * hvx_tile_bytes;
-    }
-
-    fn checked(weights: []const u8, input: []const f32, output: []f32, s: Shape, mode: Mode) Error!Sizes {
-        if (s.m == 0 or s.n == 0) return error.InvalidShape;
-        const w = try std.math.mul(usize, s.m, try Q8.rowBytes(s.k));
-        const x = try std.math.mul(usize, s.k, s.n);
-        const y = try std.math.mul(usize, s.m, s.n);
-        const macs = try std.math.mul(usize, y, s.k);
-        if (weights.len != w or input.len != x or output.len != y) return error.InvalidShape;
-        if (w > max_weights or x > max_floats or y > max_floats or @as(u64, macs) > max_macs)
-            return error.UnsupportedShape;
-        try quant.disjoint(output, weights);
-        try quant.disjoint(output, std.mem.sliceAsBytes(input));
-        const bytes = if (mode == .scalar) w else tiledBytes(s);
-        if (bytes > max_weights) return error.UnsupportedShape;
-        return .{ .weights = bytes, .input = x * 4, .output = @sizeOf(Reply) + y * 4 };
-    }
-
-    fn checkedNative(weights: []const u8, input: []const u8, output: []f32, s: Shape) Error!Sizes {
-        if (s.m == 0 or s.k == 0 or s.k % 32 != 0) return error.InvalidShape;
-        const w = try std.math.mul(usize, s.m, try Q8.rowBytes(s.k));
-        const input_bytes = try nativeInputBytes(s.k, s.n);
-        // The native byte limit also bounds K*N, since 32 elements take
-        // 36 bytes. nativeInputBytes has already enforced it.
-        comptime std.debug.assert(max_native_input <= max_floats);
-        const y = try std.math.mul(usize, s.m, s.n);
-        const macs = try std.math.mul(usize, y, s.k);
-
-        if (weights.len != w or input.len != input_bytes or output.len != y) return error.InvalidShape;
-        if (w > max_weights or y > max_floats or @as(u64, macs) > max_macs)
-            return error.UnsupportedShape;
-        try quant.disjoint(output, weights);
-        try quant.disjoint(output, input);
-        const bytes = tiledBytes(s);
-        if (bytes > max_weights) return error.UnsupportedShape;
-        return .{ .weights = bytes, .input = input_bytes, .output = @sizeOf(Reply) + y * 4 };
-    }
-};
-
-fn validateScales(src: []const u8) Error!void {
-    var i: usize = 1;
-    while (i < src.len) : (i += Q8.block_bytes) {
-        if (src[i] & 0x7c == 0x7c) return error.NonFinite;
-    }
-}
-
-// Keep validation separate from the final copy: never publish partial
-// caller output on a bad reply. NaNs and infinities have larger absolute
-// IEEE bit patterns than every finite value, including subnormals.
-fn validateFloats(values: []const f32) Error!void {
-    const U = @Vector(4, u32);
-    var peak: U = @splat(0);
-    var i: usize = 0;
-    while (i + 4 <= values.len) : (i += 4) {
-        const v: @Vector(4, f32) = values[i..][0..4].*;
-        peak = @max(peak, @as(U, @bitCast(v)) & @as(U, @splat(0x7fff_ffff)));
-    }
-    if (@reduce(.Max, peak) >= 0x7f80_0000) return error.NonFinite;
-    for (values[i..]) |x| if (!std.math.isFinite(x)) return error.NonFinite;
-}
-
-fn validateNativeScales(input: []const u8) Error!void {
-    var peak: u32 = 0;
-    var offset: usize = native_block_bytes - @sizeOf(f32);
-    while (offset < input.len) : (offset += native_block_bytes) {
-        const bits = std.mem.readInt(u32, input[offset..][0..@sizeOf(f32)], .little);
-        peak = @max(peak, bits & 0x7fff_ffff);
-    }
-    if (peak >= 0x7f80_0000) return error.NonFinite;
-}
-
-// Transpose four source rows at a time into contiguous 16-byte writes.
-// Each word is four opaque signed codes; no arithmetic or alignment
-// assumption on the possibly unaligned GGUF source. Decode and prefill
-// share these exact tiles, even across a strict/native mode change.
-fn packWeightQuad(tile: *[hvx_tile_bytes]u8, lane: usize, src: []const u8, stride: usize) void {
-    const Words = @Vector(4, u32);
-    const lo = @Vector(4, i32){ 0, -1, 1, -2 };
-    const hi = @Vector(4, i32){ 2, -3, 3, -4 };
-    var codes: [4][2]Words = undefined;
-    inline for (0..4) |j| {
-        const block = src[j * stride ..][0..Q8.block_bytes];
-        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
-        std.mem.writeInt(u32, tile[(lane + j) * 4 ..][0..4], @bitCast(d), .little);
-        codes[j][0] = @bitCast(block[2..18].*);
-        codes[j][1] = @bitCast(block[18..34].*);
-    }
-    inline for (0..2) |part| {
-        const ac0 = @shuffle(u32, codes[0][part], codes[2][part], lo);
-        const ac1 = @shuffle(u32, codes[0][part], codes[2][part], hi);
-        const bd0 = @shuffle(u32, codes[1][part], codes[3][part], lo);
-        const bd1 = @shuffle(u32, codes[1][part], codes[3][part], hi);
-        const columns = [4]Words{
-            @shuffle(u32, ac0, bd0, lo), @shuffle(u32, ac0, bd0, hi),
-            @shuffle(u32, ac1, bd1, lo), @shuffle(u32, ac1, bd1, hi),
+    fn invoke(self: *const Api, handle: u64, command: wire.Control) Error!void {
+        var request = command;
+        var reply: wire.Control = undefined;
+        @memset(std.mem.asBytes(&reply), 0xff);
+        var args = [_]RemoteArg{
+            .{ .buf = .{ .pv = &request, .nLen = @sizeOf(wire.Control) } },
+            .{ .buf = .{ .pv = &reply, .nLen = @sizeOf(wire.Control) } },
         };
-        inline for (columns, 0..) |words, i| {
-            const offset = (1 + 4 * part + i) * 128 + lane * 4;
-            tile[offset..][0..16].* = @bitCast(words);
-        }
+        if (self.remote_handle64_invoke(handle, control_sc, &args) != 0) return error.RpcFailure;
+        if (!std.meta.eql(request, command)) return error.InvalidReply;
+        try checkControl(command, reply);
     }
-}
+};
 
-fn packWeights(dst: []u8, src: []const u8, s: Shape, mode: Mode) void {
-    if (mode == .scalar) {
-        @memcpy(dst, src);
-        return;
-    }
-    const blocks = s.k / 32;
-    const stride = blocks * Q8.block_bytes;
-    var row: usize = 0;
-    while (row < s.m) : (row += 32) {
-        const count: usize = @min(32, s.m - row);
-        for (0..blocks) |b| {
-            const tile = dst[(row / 32 * blocks + b) * hvx_tile_bytes ..][0..hvx_tile_bytes];
-            const start = row * stride + b * Q8.block_bytes;
-            var lane: usize = 0;
-            while (lane + 4 <= count) : (lane += 4)
-                packWeightQuad(tile, lane, src[start + lane * stride ..], stride);
-            for (lane..count) |j| {
-                const block = src[start + j * stride ..][0..Q8.block_bytes];
-                const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
-                std.mem.writeInt(u32, tile[j * 4 ..][0..4], @bitCast(d), .little);
-                inline for (0..8) |i| {
-                    tile[(i + 1) * 128 + j * 4 ..][0..4].* = block[2 + 4 * i ..][0..4].*;
-                }
-            }
-            if (count < 32) {
-                inline for (0..9) |v| @memset(tile[v * 128 + count * 4 ..][0 .. (32 - count) * 4], 0);
-            }
-        }
-    }
-}
-
-pub fn nativeInputBytes(k: usize, n: usize) Error!usize {
-    if (k == 0 or k % 32 != 0 or n == 0 or n > native_max_tokens) return error.InvalidShape;
-    const bytes = try std.math.mul(usize, try std.math.mul(usize, k / 32, n), native_block_bytes);
-    if (bytes > max_native_input) return error.UnsupportedShape;
-    return bytes;
-}
-
-/// Pack a token-major `input[n, k]` activation matrix into DSP-native Q8
-/// blocks. The destination is block-major and token-minor: each 36-byte
-/// block holds 32 signed codes in K order followed by a little-endian f32
-/// activation scale.
-pub fn packNativeInput(input: []const f32, n: usize, dst: []u8) Error!void {
-    if (n == 0 or n > native_max_tokens) return error.InvalidShape;
-    if (input.len % n != 0) return error.InvalidShape;
-    const k = input.len / n;
-    if (dst.len != try nativeInputBytes(k, n)) return error.InvalidShape;
-    const blocks = k / 32;
-    for (0..blocks) |b| {
-        for (0..n) |t| {
-            const activation = try quant.Activation.pack(input[t * k + b * 32 ..][0..32]);
-            const out = dst[(b * n + t) * native_block_bytes ..][0..native_block_bytes];
-            @memcpy(out[0..32], std.mem.asBytes(&activation.codes));
-            std.mem.writeInt(u32, out[32..][0..4], @bitCast(activation.d), .little);
-        }
+fn checkControl(command: wire.Control, reply: wire.Control) Error!void {
+    var expected = command;
+    expected.status = reply.status;
+    if (!std.meta.eql(reply, expected)) return error.InvalidReply;
+    switch (reply.status) {
+        0 => {},
+        1 => return error.InvalidShape,
+        2 => return error.Unavailable,
+        3 => return error.NonFinite,
+        4 => return error.RpcFailure,
+        else => return error.InvalidReply,
     }
 }
 
 const Buffer = struct {
-    bytes: []u8 = &.{},
+    bytes: []align(128) u8 = &.{},
     fd: c_int = -1,
+    mapped: bool = false,
 
-    fn allocate(self: *Buffer, w: *Worker, size: usize, pre_map: bool) Error!void {
-        const len = std.mem.alignForward(usize, size, page);
-        const base = w.api.rpcmem_alloc2(25, 1, len) orelse return error.Unavailable;
-        errdefer w.api.rpcmem_free(base);
-        if (@intFromPtr(base) % 128 != 0) return error.Unavailable;
-        if (pre_map) {
-            const map = w.mapping.?;
-            const fd = map.rpcmem_to_fd(base);
-            // STATIC (0) retains FastRPC's normal buffer translation and
-            // cache maintenance. Do not use delayed/no-map modes with
-            // pointer arguments, or force persistent maps on small PDs.
-            if (fd < 0 or map.fastrpc_mmap(domain, fd, base, 0, len, 0) != 0) return error.RpcFailure;
-            self.fd = fd;
-        }
-        self.bytes = @as([*]u8, @ptrCast(base))[0..len];
+    fn allocate(self: *Buffer, api: *const Api, len: usize) Error!void {
+        // System heap, default rpcmem flags. The mailbox requires a coherent
+        // host mapping; DSP-side cache maintenance is explicit in the skel.
+        const base = api.rpcmem_alloc2(25, 1, len) orelse return error.Unavailable;
+        errdefer api.rpcmem_free(base);
+        if (@intFromPtr(base) % @max(4096, std.heap.pageSize()) != 0) return error.Unavailable;
+        const fd = api.rpcmem_to_fd(base);
+        if (fd < 0) return error.RpcFailure;
+        self.* = .{ .bytes = @as([*]align(128) u8, @ptrCast(@alignCast(base)))[0..len], .fd = fd };
     }
 
-    fn unmap(self: *Buffer, w: *Worker) Error!void {
-        if (self.fd == -1) return;
-        if (w.mapping.?.fastrpc_munmap(domain, self.fd, self.bytes.ptr, self.bytes.len) != 0)
+    fn map(self: *Buffer, api: *const Api) Error!void {
+        if (api.fastrpc_mmap(domain, self.fd, self.bytes.ptr, 0, self.bytes.len, fd_delayed) != 0)
             return error.RpcFailure;
-        self.fd = -1;
+        self.mapped = true;
     }
 
-    fn free(self: *Buffer, w: *Worker) void {
-        if (self.bytes.len != 0) w.api.rpcmem_free(self.bytes.ptr);
+    fn unmap(self: *Buffer, api: *const Api) Error!void {
+        if (!self.mapped) return;
+        if (api.fastrpc_munmap(domain, self.fd, self.bytes.ptr, self.bytes.len) != 0)
+            return error.RpcFailure;
+        self.mapped = false;
+    }
+
+    fn free(self: *Buffer, api: *const Api) void {
+        if (self.bytes.len != 0) api.rpcmem_free(self.bytes.ptr);
         self.* = .{};
     }
+};
 
-    fn grow(self: *Buffer, w: *Worker, size: usize) Error!void {
-        if (self.bytes.len >= size) return;
-        try self.unmap(w);
-        self.free(w);
-        try self.allocate(w, size, w.config.pre_map);
+const Mailbox = extern struct {
+    request: wire.Request,
+    padding: [128 - @sizeOf(wire.Request)]u8,
+    reply: wire.Reply,
+
+    fn publish(self: *Mailbox, q: wire.Request, previous: u32) Error!void {
+        // Neither endpoint clears sequence. A pre-existing 'completion' for
+        // this ticket is corruption, not permission to read the old output.
+        if (@atomicLoad(u32, &self.request.sequence, .acquire) != previous or
+            @atomicLoad(u32, &self.reply.sequence, .acquire) != previous) return error.InvalidReply;
+        const dst: *volatile wire.Request = &self.request;
+        dst.epoch = q.epoch;
+        dst.op = q.op;
+        dst.id = q.id;
+        dst.n = q.n;
+        dst.past = q.past;
+        dst.slot = q.slot;
+        dst.offset = q.offset;
+        // Publish the input and all seven metadata words in one handoff.
+        @atomicStore(u32, &self.request.sequence, q.sequence, .release);
     }
 
-    fn arg(self: Buffer, size: usize) RemoteArg {
-        return .{ .buf = .{ .pv = self.bytes.ptr, .nLen = size } };
+    fn receive(self: *const Mailbox, previous: u32) ?wire.Reply {
+        const sequence = @atomicLoad(u32, &self.reply.sequence, .acquire);
+        if (sequence == previous) return null;
+        const src: *const volatile wire.Reply = &self.reply;
+        return .{
+            .sequence = sequence,
+            .epoch = src.epoch,
+            .status = src.status,
+            .op = src.op,
+            .id = src.id,
+            .n = src.n,
+            .produced = src.produced,
+            .elapsed_us = src.elapsed_us,
+        };
     }
 };
 
-const Cache = struct {
-    const Entry = struct { key: WeightKey, buffer: Buffer, stamp: u64 };
-    entries: [256]Entry = undefined,
-    count: usize = 0,
-    next: usize = 0,
-    clock: u64 = 0,
-    bytes: usize = 0,
+comptime {
+    if (@sizeOf(wire.Control) != 32 or @sizeOf(wire.Request) != 32 or @sizeOf(wire.Reply) != 32 or
+        @offsetOf(Mailbox, "reply") != 128 or @offsetOf(wire.Request, "sequence") != 0 or
+        @offsetOf(wire.Reply, "sequence") != 0 or (supported and @sizeOf(RemoteArg) != 16))
+        @compileError("invalid Hexagon FastRPC ABI");
+}
 
-    fn touch(self: *Cache, slot: usize) void {
-        self.clock +%= 1;
-        self.entries[slot].stamp = self.clock;
-        self.next = if (slot + 1 < self.count) slot + 1 else 0;
-    }
-
-    fn find(self: *Cache, key: WeightKey) ?usize {
-        // Decode revisits the same projections in insertion order. Predict
-        // the next slot, without assuming that order after an eviction.
-        var i = self.next;
-        for (0..self.count) |_| {
-            if (self.entries[i].key.eql(key)) {
-                self.touch(i);
-                return i;
-            }
-            i = if (i + 1 < self.count) i + 1 else 0;
-        }
-        return null;
-    }
-
-    fn oldest(self: *const Cache) usize {
-        var index: usize = 0;
-        for (self.entries[0..self.count], 0..) |entry, i| {
-            if (self.clock -% entry.stamp > self.clock -% self.entries[index].stamp) index = i;
-        }
-        return index;
-    }
-
-    fn evict(self: *Cache, w: *Worker, index: usize) Error!void {
-        const buf = &self.entries[index].buffer;
-        try buf.unmap(w);
-        self.bytes -= buf.bytes.len;
-        buf.free(w);
-        self.count -= 1;
-        if (index != self.count) self.entries[index] = self.entries[self.count];
-        self.next = 0;
-    }
-
-    fn insert(self: *Cache, w: *Worker, key: WeightKey, size: usize) Error!usize {
-        const len = std.mem.alignForward(usize, size, page);
-        // matmulCancelable checks the page-rounded matrix fits before DMA.
-        // Subtract first so the admission check cannot overflow.
-        const remaining = w.config.cache_bytes - len;
-        while (self.count == self.entries.len or self.bytes > remaining) {
-            const victim = self.oldest();
-            if (self.entries[victim].buffer.bytes.len == len) {
-                // Keep the evicted page span and its STATIC mapping. The
-                // previous invocation has drained, and the owner repacks
-                // every wire byte (including padding) before submission.
-                self.entries[victim].key = key;
-                self.touch(victim);
-                return victim;
-            }
-            try self.evict(w, victim);
-        }
-        const slot = self.count;
-        var buffer: Buffer = .{};
-        try buffer.allocate(w, len, w.config.pre_map);
-        self.entries[slot] = .{ .key = key, .buffer = buffer, .stamp = undefined };
-        self.bytes += len;
-        self.count += 1;
-        self.touch(slot);
-        return slot;
-    }
-};
-
-// A single worker owns the entire lifetime of the driver's blocking calls,
-// including setup and teardown. No caller slice or Io survives a timeout.
-// The process-wide lease also bounds a stuck driver to one worker and one
-// cache: a late completion must drain and close before another open succeeds.
+// One detached worker owns every possibly blocking driver call, including
+// load, allocation and shutdown. Its own reference and the process lease
+// outlive the caller on timeout. A failed teardown pins both permanently.
 var claimed: Atomic(bool) = .init(false);
-var last_epoch: u64 = 0; // protected by the process lease
+var last_epoch: u32 = 0; // Protected by the process lease and owner exclusion.
 const Worker = struct {
-    const Command = enum { prepare, invoke, resident, clear };
-    epoch: u64,
-    resident_request: ResidentRequest = undefined,
-    report: Report = undefined,
-    reader_lost: Atomic(bool) = .init(false),
-    resident_state: enum { none, unacknowledged, active } = .none,
-    pinned: bool = false,
-    config: Config,
+    const Command = enum(u32) { idle, allocate, activate, stop, shutdown };
+
+    timeout_ms: u32,
     refs: Atomic(u32) = .init(2),
-    stopping: Atomic(bool) = .init(false),
-    // Only monotonic time and futex operations; no tasks or signal handlers.
     sync: Io.Threaded = .init_single_threaded,
     ready: Io.Event = .unset,
     done: Io.Event = .unset,
     finished: Io.Event = .unset,
-    command: Command = undefined,
+    command: Atomic(Command) = .init(.idle),
     response: Error!void = {},
     close_result: Error!void = {},
+    pinned: bool = false,
     lib: if (supported) std.DynLib else void = undefined,
     api: Api = undefined,
-    mapping: ?Mapping = null,
-    callbacks: ?Async = null,
     caps: Capabilities = undefined,
-    effective_threads: u8 = undefined,
     handle: u64 = 0,
-    cache: Cache = .{},
-    input: Buffer = .{},
-    initialized_input: usize = 0,
-    output: Buffer = .{},
-    sizes: Sizes = undefined,
-    key: WeightKey = undefined,
-    slot: ?usize = null,
-    request: Request = undefined,
-    sequence: u32 = 0,
-    callback_done: Io.Event = .unset,
-    callback_result: c_int = undefined,
+    epoch: u32 = 0,
+    needs_stop: bool = false,
+    count: usize = 0,
+    sizes: [max_segments]usize = undefined,
+    buffers: [1 + max_segments]Buffer = @splat(.{}),
 
-    fn start(config: Config) Error!*Worker {
+    fn spawn(timeout_ms: u32) Error!*Worker {
         if (claimed.swap(true, .acq_rel)) return error.Busy;
         errdefer claimed.store(false, .release);
         const w = std.heap.page_allocator.create(Worker) catch return error.Unavailable;
         errdefer std.heap.page_allocator.destroy(w);
-        last_epoch = try std.math.add(u64, last_epoch, 1);
-        w.* = .{ .config = config, .epoch = last_epoch };
+        w.* = .{ .timeout_ms = timeout_ms };
         // Match threadpool: the benchmark binary's static TLS exceeds 512 KiB.
         const thread = std.Thread.spawn(.{ .stack_size = 2 << 20 }, run, .{w}) catch return error.Unavailable;
         thread.detach();
@@ -569,133 +224,103 @@ const Worker = struct {
         if (self.refs.fetchSub(1, .acq_rel) == 1) std.heap.page_allocator.destroy(self);
     }
 
-    fn stop(self: *Worker) void {
-        self.stopping.store(true, .release);
+    fn deadline(self: *Worker) Io.Clock.Timestamp {
+        return .fromNow(self.sync.io(), .{ .clock = .awake, .raw = .fromMilliseconds(self.timeout_ms) });
+    }
+
+    fn wait(self: *Worker, event: *Io.Event, until: Io.Clock.Timestamp) Error!void {
+        event.waitTimeout(self.sync.io(), .{ .deadline = until }) catch |err| return switch (err) {
+            error.Timeout => error.RpcTimeout,
+            error.Canceled => error.Cancelled,
+        };
+    }
+
+    fn schedule(self: *Worker, cmd: Command) void {
+        // Shutdown can supersede an unconsumed command after a timeout.
+        self.command.store(cmd, .release);
         self.ready.set(self.sync.io());
     }
 
     fn load(self: *Worker) Error!void {
         self.lib = std.DynLib.open("libcdsprpc.so.1") catch return error.Unavailable;
         errdefer self.lib.close();
-        self.api = bind(Api, &self.lib) orelse return error.Unavailable;
+        self.api = try Api.bind(&self.lib);
         // This must precede every other FastRPC call, even capability queries.
         var unsigned: Unsigned = .{ .domain = domain, .enable = 1 };
         if (self.api.remote_session_control(2, &unsigned, @sizeOf(Unsigned)) != 0) return error.Unavailable;
-        self.mapping = bind(Mapping, &self.lib);
-        self.callbacks = bind(Async, &self.lib);
-        self.caps = .{
-            .unsigned_pd = self.api.query(1) != 0,
-            .hvx128_units = self.api.query(3),
-            .async_invoke = self.callbacks != null and self.api.query(9) != 0,
-            .static_mapping = self.mapping != null,
-        };
-        if (!self.caps.unsigned_pd or (self.config.async_invoke and !self.caps.async_invoke) or
-            (self.config.pre_map and !self.caps.static_mapping)) return error.Unavailable;
-        self.effective_threads = try resolveThreads(self.config.threads, self.config.mode, self.caps.hvx128_units);
-        // An explicit over-cap request fails above, even for zero units.
-        // Auto cannot enable HVX on a device with no advertised support.
-        if (self.config.mode == .hvx128 and self.caps.hvx128_units == 0) return error.Unavailable;
+        self.caps = .{ .unsigned_pd = self.api.query(1) != 0, .hvx128_units = self.api.query(3) };
+        // The poller and three persistent helpers each need an HVX context.
+        // HMX access is granted by HAP at START, not by the legacy query bits.
+        if (!self.caps.unsigned_pd or self.caps.hvx128_units < 4) return error.Unavailable;
         if (self.api.remote_handle64_open(uri, &self.handle) != 0) return error.Unavailable;
     }
 
-    fn drain(self: *Worker) Error!void {
-        var args = [_]RemoteArg{
-            .{ .buf = .{ .pv = &self.epoch, .nLen = @sizeOf(u64) } },
-            .{ .buf = .{ .pv = &self.report, .nLen = @sizeOf(Report) } },
-        };
-        if (self.api.remote_handle64_invoke(self.handle, drain_sc, &args) != 0) return error.RpcFailure;
-        const ack = &self.report;
-        if (ack.epoch != self.epoch or ack.phase != stopped or ack.held_resources != 0)
-            return error.InvalidReply;
-    }
-
-    fn freeBuffers(self: *Worker) void {
-        for (self.cache.entries[0..self.cache.count]) |*entry| entry.buffer.free(self);
-        self.input.free(self);
-        self.output.free(self);
-        self.lib.close();
-    }
-
-    fn unload(self: *Worker) Error!void {
-        // Never unload executable code, unmap DMA or grant a new lease on
-        // an ambiguous resident teardown. At most this one owner is pinned.
-        if (self.resident_state == .unacknowledged) {
-            // First invoke failed: even support for the drain method is
-            // unknown. Require actual session close before touching mappings.
-            if (self.api.remote_handle64_close(self.handle) != 0) {
-                self.pinned = true;
-                return error.RpcFailure;
+    fn allocate(self: *Worker) Error!void {
+        for (self.buffers[0 .. self.count + 1], 0..) |*buf, slot| {
+            if (self.command.load(.acquire) == .shutdown) return error.RpcTimeout;
+            const len = if (slot == 0) wire.io_bytes else self.sizes[slot - 1];
+            try buf.allocate(&self.api, len);
+            for (self.buffers[0..slot]) |previous| {
+                const a = @intFromPtr(buf.bytes.ptr);
+                const b = @intFromPtr(previous.bytes.ptr);
+                if (buf.fd == previous.fd or (if (a < b) b - a < len else a - b < previous.bytes.len)) {
+                    // Even freeing one of two aliased grants is unsafe.
+                    self.pinned = true;
+                    return error.RpcFailure;
+                }
             }
-            return self.freeBuffers();
         }
-        if (self.resident_state == .active) self.drain() catch |err| {
-            self.pinned = true;
+    }
+
+    fn activate(self: *Worker) Error!void {
+        for (self.buffers[0 .. self.count + 1], 0..) |*buf, slot| {
+            if (self.command.load(.acquire) == .shutdown) return error.RpcTimeout;
+            try buf.map(&self.api);
+            // Even an ambiguous first MAP may have installed a DSP mapping.
+            self.needs_stop = true;
+            try self.api.invoke(self.handle, .{
+                .op = 1,
+                .epoch = self.epoch,
+                .slot = @intCast(slot),
+                .fd = @intCast(buf.fd),
+                .bytes = @intCast(buf.bytes.len),
+            });
+        }
+        if (self.command.load(.acquire) == .shutdown) return error.RpcTimeout;
+        try self.api.invoke(self.handle, .{ .op = 2, .epoch = self.epoch });
+    }
+
+    fn teardown(self: *Worker, closing: bool) Error!void {
+        // No unmap before an exact STOP ack, no free until *all* host unmaps
+        // and, when closing, the driver close are confirmed. Never retry a
+        // failed teardown: even successful earlier unmaps may be partial.
+        errdefer self.pinned = true;
+        if (self.needs_stop) {
+            try self.api.invoke(self.handle, .{ .op = 3, .epoch = self.epoch });
+            self.needs_stop = false;
+        }
+        var i = self.count + 1;
+        while (i != 0) {
+            i -= 1;
+            try self.buffers[i].unmap(&self.api);
+        }
+        if (closing and self.api.remote_handle64_close(self.handle) != 0) return error.RpcFailure;
+        for (self.buffers[0 .. self.count + 1]) |*buf| buf.free(&self.api);
+        self.count = 0;
+        if (closing) self.lib.close();
+    }
+
+    fn execute(self: *Worker, cmd: Command) Error!void {
+        const result = switch (cmd) {
+            .allocate => self.allocate(),
+            .activate => self.activate(),
+            .stop => return self.teardown(false),
+            .idle, .shutdown => unreachable,
+        };
+        result catch |err| {
+            if (!self.pinned) try self.teardown(false);
             return err;
         };
-        var failed = false;
-        self.input.unmap(self) catch {
-            failed = true;
-        };
-        self.output.unmap(self) catch {
-            failed = true;
-        };
-        for (self.cache.entries[0..self.cache.count]) |*entry| {
-            entry.buffer.unmap(self) catch {
-                failed = true;
-            };
-        }
-        // Session teardown also removes any mapping the driver did not unmap.
-        if (self.api.remote_handle64_close(self.handle) != 0) failed = true;
-        self.freeBuffers();
-        if (failed) return error.RpcFailure;
-    }
-
-    fn prepare(self: *Worker) Error!void {
-        if (self.input.bytes.len < self.sizes.input) self.initialized_input = 0;
-        try self.input.grow(self, self.sizes.input);
-        try self.output.grow(self, self.sizes.output);
-        if (self.slot == null) self.slot = try self.cache.insert(self, self.key, self.sizes.weights);
-    }
-
-    fn clear(self: *Worker) Error!void {
-        while (self.cache.count != 0) try self.cache.evict(self, self.cache.count - 1);
-    }
-
-    fn completed(_: u64, ctx: *anyopaque, result: c_int) callconv(.c) void {
-        const w: *Worker = @ptrCast(@alignCast(ctx));
-        w.callback_result = result;
-        w.callback_done.set(w.sync.io());
-    }
-
-    fn invoke(self: *Worker, resident: bool) Error!void {
-        var args = [_]RemoteArg{
-            .{ .buf = .{ .pv = &self.request, .nLen = @sizeOf(Request) } },
-            self.cache.entries[self.slot.?].buffer.arg(self.sizes.weights),
-            self.input.arg(self.sizes.input),
-            self.output.arg(self.sizes.output),
-            undefined,
-        };
-        const method: u32 = if (resident) resident_sc else product_sc;
-        if (resident) {
-            if (self.resident_state == .none) self.resident_state = .unacknowledged;
-            self.report.phase = 0;
-            args[0] = .{ .buf = .{ .pv = &self.resident_request, .nLen = @sizeOf(ResidentRequest) } };
-            args[4] = .{ .buf = .{ .pv = &self.report, .nLen = @sizeOf(Report) } };
-        }
-        if (self.config.async_invoke) {
-            const api = self.callbacks.?;
-            var desc: Descriptor = .{ .notification = 1, .job_id = 0, .cb = .{ .function = completed, .context = self } };
-            self.callback_done.reset();
-            if (api.remote_handle64_invoke_async(self.handle, &desc, method, &args) != 0) return error.RpcFailure;
-            // Only the owner waits with a deadline. The worker must not free
-            // the job, unload the driver or touch DMA until actual completion.
-            self.callback_done.waitUncancelable(self.sync.io());
-            if (api.fastrpc_release_async_job(desc.job_id) != 0 or self.callback_result != 0) return error.RpcFailure;
-        } else if (self.api.remote_handle64_invoke(self.handle, method, &args) != 0) return error.RpcFailure;
-        if (resident) {
-            self.resident_state = .active;
-            if (self.report.phase == lost) self.reader_lost.store(true, .release);
-        }
     }
 
     fn run(self: *Worker) void {
@@ -714,712 +339,899 @@ const Worker = struct {
         while (true) {
             self.ready.waitUncancelable(io);
             self.ready.reset();
-            if (self.stopping.load(.acquire)) break;
-            self.response = switch (self.command) {
-                .prepare => self.prepare(),
-                .invoke, .resident => self.invoke(self.command == .resident),
-                .clear => self.clear(),
-            };
-            // A reader-exit notification publishes telemetry only. There
-            // is no completion to signal and no safe way to replay the job.
-            // Sleep until close; the owner's own deadline/cancel still runs.
-            if (self.reader_lost.load(.acquire)) continue;
+            const cmd = self.command.swap(.idle, .acq_rel);
+            if (cmd == .shutdown) break;
+            self.response = self.execute(cmd);
+            if (self.pinned) self.close_result = self.response;
             self.done.set(io);
+            if (self.pinned) return;
         }
-        self.close_result = self.unload();
+        self.close_result = self.teardown(true);
     }
 
-    fn deadline(self: *Worker, cancel: ?*const workers.CancelToken) Io.Timeout {
-        var duration = Io.Duration.fromMilliseconds(self.config.timeout_ms);
-        if (cancel) |token| {
-            if (token.deadline) |d| {
-                const remaining = Io.Clock.awake.now(d.io).durationTo(d.at);
-                duration.nanoseconds = @min(duration.nanoseconds, remaining.nanoseconds);
-            }
-        }
-        return .{ .deadline = .fromNow(self.sync.io(), .{ .clock = .awake, .raw = duration }) };
+    fn mailbox(self: *Worker) *Mailbox {
+        return @ptrCast(self.buffers[0].bytes.ptr);
     }
 };
 
-/// One owning instance per process. Do not copy an open backend. Calls are
-/// synchronous; a timed-out session is quarantined, never reused or retried.
-/// Weights are borrowed immutable identities: clear before mutating, unmapping
-/// or recycling model storage. Scratch and caller output may be reused at once.
-pub const Backend = struct {
+// Lives only on the registering thread. The worker sees lengths during
+// allocation, then fully initialized, transport-owned buffers at activation.
+const Weights = union(enum) {
+    raw: []const []const u8,
+    images: []const Image,
+
+    fn measure(self: Weights, sizes: *[max_segments]usize) Error!usize {
+        var count: usize = 0;
+        switch (self) {
+            .raw => |segments| {
+                if (segments.len > max_segments) return error.InvalidShape;
+                for (segments, 0..) |segment, i| sizes[i] = segment.len;
+                count = segments.len;
+            },
+            .images => |images| {
+                if (images.len == 0) return error.InvalidShape;
+                for (images) |*image| {
+                    const lengths = image.sizes();
+                    if (lengths.len > max_segments - count) return error.InvalidShape;
+                    for (lengths) |len| {
+                        sizes[count] = len;
+                        count += 1;
+                    }
+                }
+            },
+        }
+        const page = @max(4096, std.heap.pageSize());
+        var total: usize = 0;
+        for (sizes[0..count]) |len| {
+            if (len == 0 or len % page != 0 or len > max_segment_bytes or len > max_weight_bytes - total)
+                return error.InvalidShape;
+            total += len;
+        }
+        return count;
+    }
+
+    fn stage(self: Weights, w: *Worker, until: Io.Clock.Timestamp) Error!void {
+        @memset(w.buffers[0].bytes[0..wire.input_offset], 0);
+        switch (self) {
+            .raw => |segments| for (segments, 1..) |segment, slot| {
+                var pos: usize = 0;
+                while (pos < segment.len) {
+                    if (until.durationFromNow(w.sync.io()).raw.nanoseconds <= 0) return error.RpcTimeout;
+                    const end = @min(pos + (8 << 20), segment.len);
+                    @memcpy(w.buffers[slot].bytes[pos..end], segment[pos..end]);
+                    pos = end;
+                }
+            },
+            .images => |images| {
+                var slot: usize = 1;
+                for (images) |*image| {
+                    for (0..image.sizes().len) |index| {
+                        if (until.durationFromNow(w.sync.io()).raw.nanoseconds <= 0) return error.RpcTimeout;
+                        try image.stage(index, w.buffers[slot].bytes);
+                        slot += 1;
+                    }
+                }
+            },
+        }
+    }
+};
+
+const SpinWindow = struct { start_ns: u64, end_ns: u64 };
+
+// Only successful, matching completions in this epoch can train the next
+// wait. DSP time can trim scheduler oversleep, never extend the host deadline.
+const WaitSample = struct {
+    n: u32 = 0,
+    us: u32 = 0,
+
+    fn record(self: *WaitSample, n: u32, host_us: u32, dsp_us: u32) void {
+        self.* = .{ .n = n, .us = if (dsp_us == 0) host_us else @min(host_us, dsp_us) };
+    }
+
+    fn window(self: WaitSample, n: u32, bulk: bool) SpinWindow {
+        const expected: u64 = if (self.n == n) self.us else 0;
+        // Allow for kernel variation on large prefill GEMMs but cap even
+        // the longest spin at two milliseconds. Keep decode's short window.
+        const lead: u64 = if (bulk) @min(1000, 256 + expected / 16) else 160;
+        const start = expected -| lead;
+        const span = if (bulk) 2 * lead else 256;
+        return .{ .start_ns = start * std.time.ns_per_us, .end_ns = (start + span) * std.time.ns_per_us };
+    }
+};
+
+/// One owning instance per process; do not copy it while open. The caller
+/// serializes the whole input/stage/submit/consume transaction. The per-call
+/// guard also excludes stop and close while the owner is polling.
+pub const Transport = struct {
+    const Ticket = struct {
+        request: wire.Request,
+        bank: u1,
+        output: usize,
+        until: Io.Clock.Timestamp,
+        cancel: ?*const workers.CancelToken,
+        sample: *WaitSample,
+        bulk: bool,
+    };
+
     worker: ?*Worker = null,
     busy: Atomic(bool) = .init(false),
-    retired: ?*Worker = null,
-    stats: ResidentStats = .{},
-    fault: ReaderFault = .{},
+    phase: enum { idle, active, quarantined, retired } = .idle,
+    sequence: u32 = 0,
+    staged: usize = 0,
+    staged_bank: ?u1 = null,
+    pending: ?Ticket = null,
+    projection_wait: [model.projections.len]WaitSample = @splat(.{}),
+    ffn_wait: [model.projections.len]WaitSample = @splat(.{}),
+    attention_wait: [@typeInfo(model.Attention).@"enum".field_names.len]WaitSample = @splat(.{}),
+    qkvg_wait: WaitSample = .{},
+    int8_wait: struct {
+        projection: WaitSample = .{},
+        conv: WaitSample = .{},
+        ffn: WaitSample = .{},
+        qkvg: WaitSample = .{},
+    } = .{},
+    // Like the output span, only consume this after a successful completion.
+    last_elapsed_us: u32 = 0,
 
-    pub fn open(config: Config) Error!Backend {
-        if (config.threads > max_threads) return error.InvalidShape;
+    pub fn open(timeout_ms: u32) Error!Transport {
+        if (timeout_ms == 0 or timeout_ms > 120_000) return error.InvalidShape;
         if (!supported) return error.Unavailable;
-        if (config.cache_bytes < page or config.cache_bytes > max_cache_bytes or
-            config.timeout_ms == 0 or config.timeout_ms > 120_000) return error.InvalidShape;
-        const w = try Worker.start(config);
-        var self: Backend = .{ .worker = w };
-        try self.waitDone(w.deadline(null), null);
-        return self;
-    }
-
-    pub fn available(self: *const Backend) bool {
-        return self.worker != null;
-    }
-
-    pub fn capabilities(self: *const Backend) ?Capabilities {
-        return if (self.worker) |w| w.caps else null;
-    }
-
-    pub fn supportsNative(self: *const Backend) bool {
-        return if (self.worker) |w| w.config.mode != .scalar else true;
-    }
-
-    /// Effective cDSP HVX worker count resolved from Config.threads once
-    /// capabilities loaded: 1..4 for an open backend (scalar resolves to 1),
-    /// or 0 when no backend is open. The DSP may use fewer workers for
-    /// small products or underfilled 32-row tile grids.
-    pub fn effectiveThreads(self: *const Backend) u8 {
-        return if (self.worker) |w| w.effective_threads else 0;
-    }
-
-    pub fn close(self: *Backend) Error!void {
-        if (self.busy.swap(true, .acq_rel)) return error.Busy;
-        defer self.busy.store(false, .release);
-        const w = self.worker orelse self.retired orelse return;
-        self.retired = null;
-        self.worker = null;
-        defer w.release();
-        w.stop();
-        w.finished.waitTimeout(w.sync.io(), w.deadline(null)) catch |err| return switch (err) {
-            error.Timeout => error.RpcTimeout,
-            error.Canceled => error.Cancelled,
-        };
-        try w.close_result;
-        self.stats.teardown_confirmed = true;
-        self.stats.slots = 0;
-        self.stats.quarantined = 0;
-        self.stats.sleeping = false;
-        if (w.resident_state == .active) {
-            self.stats.held_resources = w.report.held_resources;
-            self.stats.guard_bad = @max(self.stats.guard_bad, w.report.guard_bad);
+        const w = try Worker.spawn(timeout_ms);
+        errdefer {
+            w.schedule(.shutdown);
+            w.release();
         }
-    }
-
-    fn abandon(self: *Backend) void {
-        const w = self.worker.?;
-        self.worker = null;
-        w.stop();
-        w.release();
-    }
-
-    fn waitDone(self: *Backend, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
-        const w = self.worker.?;
-        errdefer self.abandon();
-        return waitResponse(w, timeout, cancel);
-    }
-
-    fn waitResponse(w: *Worker, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
-        const io = w.sync.io();
-        while (true) {
-            // A cancellation flag cannot wake a blocking FastRPC call. Only
-            // cancellable callers need a bounded poll; leave DMA with the
-            // quarantined worker until the real invocation has drained.
-            const poll = cancel != null and timeout.toDurationFromNow(io).?.raw.nanoseconds > 2_000_000;
-            const interval: Io.Timeout = if (poll)
-                .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) } }
-            else
-                timeout;
-            w.done.waitTimeout(io, interval) catch |err| {
-                if (cancel) |token| try token.check();
-                if (err == error.Canceled) return error.Cancelled;
-                if (poll) {
-                    if (timeout.toDurationFromNow(io).?.raw.nanoseconds <= 0) return error.RpcTimeout;
-                    continue;
-                }
-                return error.RpcTimeout;
-            };
-            break;
-        }
+        try w.wait(&w.done, w.deadline());
         w.done.reset();
+        try w.response;
+        return .{ .worker = w };
+    }
+
+    pub fn capabilities(self: *const Transport) ?Capabilities {
+        const w = self.worker orelse return null;
+        return if (self.phase == .retired) null else w.caps;
+    }
+
+    fn enter(self: *Transport) Error!void {
+        if (self.busy.swap(true, .acq_rel)) return error.Busy;
+    }
+
+    fn retire(self: *Transport, w: *Worker) void {
+        self.phase = .retired;
+        w.schedule(.shutdown);
+    }
+
+    fn dispatch(self: *Transport, w: *Worker, cmd: Worker.Command, until: Io.Clock.Timestamp) Error!void {
+        if (until.durationFromNow(w.sync.io()).raw.nanoseconds <= 0) {
+            self.retire(w);
+            return error.RpcTimeout;
+        }
+        w.schedule(cmd);
+        w.wait(&w.done, until) catch |err| {
+            // No subsequent command may consume this command's late event.
+            self.retire(w);
+            return err;
+        };
+        w.done.reset();
+        if (w.pinned) self.phase = .retired;
         return w.response;
     }
 
-    /// Local owner snapshot; reading it never wakes the device.
-    pub fn residentStats(self: *const Backend) ResidentStats {
-        return self.stats;
+    /// Raw segments for the device probe, or none for an IO-only epoch.
+    pub fn start(self: *Transport, segments: []const []const u8) Error!void {
+        return self.register(.{ .raw = segments });
     }
 
-    /// One diagnostic injection, consumed only by the next accepted
-    /// resident submission. It cannot change a production inference call.
-    pub fn injectReaderFault(self: *Backend, fault: ReaderFault) Error!void {
-        if (!builtin.is_test) return error.Unavailable;
-        if (self.busy.swap(true, .acq_rel)) return error.Busy;
+    pub fn startModels(self: *Transport, images: []const Image) Error!void {
+        return self.register(.{ .images = images });
+    }
+
+    fn register(self: *Transport, weights: Weights) Error!void {
+        try self.enter();
         defer self.busy.store(false, .release);
         const w = self.worker orelse return error.Unavailable;
-        if (w.config.mode != .hvx128) return error.Unavailable;
-        if (self.fault.lose or self.fault.count != 0 or self.fault.stale) return error.Busy;
-        if ((fault.lose and (fault.count != 0 or fault.stale)) or
-            (fault.stale and self.stats.completed == 0) or
-            (if (fault.count == 0) fault.peek_rc != 0 else fault.peek_rc != 0x2f and fault.peek_rc != 0x8000042f))
-            return error.InvalidShape;
-        self.fault = fault;
+        if (self.phase == .retired) return error.Unavailable;
+        if (self.phase != .idle) return error.Busy;
+        const count = try weights.measure(&w.sizes);
+        last_epoch = try std.math.add(u32, last_epoch, 1);
+        w.epoch = last_epoch;
+        w.count = count;
+        const until = w.deadline();
+        try self.dispatch(w, .allocate, until);
+        try self.activate(w, weights, until);
     }
 
-    fn quarantine(self: *Backend) void {
-        self.retired = self.worker;
-        self.worker = null;
-        self.stats.failed += 1;
-        self.stats.slots = 1;
-        self.stats.quarantined = 1;
-        self.stats.sleeping = false;
-    }
-
-    fn snapshot(self: *Backend, w: *const Worker) Error!void {
-        const r = &w.report;
-        if (r.epoch != w.epoch or r.submitted != self.stats.submitted or r.sequence != w.sequence or
-            r.starts != 1 or r.tid == 0 or (self.stats.tid != 0 and self.stats.tid != r.tid) or
-            r.wakes != r.submitted) return error.InvalidReply;
-        self.stats = .{
-            .epoch = r.epoch,
-            .submitted = r.submitted,
-            .executions = r.executions,
-            .completed = r.completed,
-            .wakes = r.wakes,
-            .peek_attempts = r.peek_attempts,
-            .peek_errors = r.peek_errors,
-            .stale_rejected = r.stale_rejected,
-            .kernel_id = r.kernel_id,
-            .tid = r.tid,
-            .starts = r.starts,
-            .last_peek_rc = r.last_peek_rc,
-            .held_resources = r.held_resources,
-            .guard_bad = r.guard_bad,
-            .sleeping = r.phase == sleeping,
-            .reader_lost = r.phase == lost,
-        };
-    }
-
-    fn waitResident(self: *Backend, w: *Worker, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
-        self.stats.submitted = w.resident_request.generation;
-        self.fault = .{};
-        errdefer self.quarantine();
-        waitResponse(w, timeout, cancel) catch |err| {
-            // No reads of a potentially live DMA reply on a timeout. The
-            // worker publishes a lost-reader snapshot only after RPC return.
-            if (w.reader_lost.load(.acquire)) try self.snapshot(w);
+    fn activate(self: *Transport, w: *Worker, weights: Weights, until: Io.Clock.Timestamp) Error!void {
+        weights.stage(w, until) catch |err| {
+            // No MAP was sent. Release every allocation on the worker, or
+            // retire it for asynchronous shutdown if the deadline expired.
+            try self.dispatch(w, .stop, until);
             return err;
         };
-        try self.snapshot(w);
-        const r = &w.report;
-        if (r.phase == reader_failed) return error.RpcFailure;
-        if (r.phase != sleeping or r.kernel_id != resident_id or r.held_resources != 0 or
-            r.guard_bad != 0 or r.executions != r.submitted or r.completed != r.submitted)
+        try self.dispatch(w, .activate, until);
+        if (until.durationFromNow(w.sync.io()).raw.nanoseconds <= 0) {
+            self.retire(w);
+            return error.RpcTimeout;
+        }
+        self.sequence = 0;
+        self.staged = 0;
+        self.projection_wait = @splat(.{});
+        self.ffn_wait = @splat(.{});
+        self.attention_wait = @splat(.{});
+        self.qkvg_wait = .{};
+        self.int8_wait = .{};
+        self.last_elapsed_us = 0;
+        self.phase = .active;
+    }
+
+    /// Borrow until submit, replacement input, stop or close. A staging error
+    /// can be abandoned by asking for another span; no command is issued here.
+    pub fn input(self: *Transport, count: usize) Error![]f16 {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        if (self.phase != .active) return error.Unavailable;
+        if (self.pending != null or self.staged_bank != null) return error.Busy;
+        self.staged = 0;
+        return self.stage(null, count, wire.input_offset, wire.output_offset);
+    }
+
+    /// Only the opposite bank may be filled while a paired command is live.
+    pub fn pairInput(self: *Transport, bank: u1, count: usize) Error![]f16 {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        if (self.phase != .active) return error.Unavailable;
+        if (self.staged != 0) return error.Busy;
+        if (self.pending) |*ticket| {
+            if (ticket.bank == bank) return error.Busy;
+            if (ticket.request.sequence == std.math.maxInt(u32)) return error.Overflow;
+        }
+        return if (bank == 0)
+            self.stage(bank, count, wire.input_offset, wire.alt_input_offset)
+        else
+            self.stage(bank, count, wire.alt_input_offset, wire.output_offset);
+    }
+
+    /// Borrow just A's future Flash KV area. The staged count still describes
+    /// the normalized QKVG input; neither it nor B's ticket is consumed here.
+    pub fn pairHistory(self: *Transport, n: usize, past: usize) Error![]f16 {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        if (self.phase != .active) return error.Unavailable;
+        const ticket = if (self.pending) |*p| p else return error.InvalidShape;
+        const q = ticket.request;
+        if (!wire.pairRows(n) or q.n != n or ticket.bank != 1 or
+            q.op != (wire.int8_ffn | wire.bank_flag) or q.id != wire.text_ffn.up.id or
+            self.staged_bank != 0 or self.staged != n * wire.text_qkvg.q.k or
+            ticket.output != self.staged or past == 0) return error.InvalidShape;
+        if (q.epoch != self.worker.?.epoch or q.sequence == 0 or q.sequence - 1 != self.sequence)
             return error.InvalidReply;
-        const bytes = w.output.bytes[0..w.sizes.output];
-        if (!std.mem.allEqual(u8, bytes[@sizeOf(Reply)..][0..guard_bytes], 0xa5) or
-            !std.mem.allEqual(u8, bytes[bytes.len - guard_bytes ..], 0xa5))
-        {
-            self.stats.guard_bad += 1;
-            return error.InvalidReply;
+        if (q.sequence > std.math.maxInt(u32) - 2) return error.Overflow;
+        if (ticket.cancel) |token| try token.check();
+        const tail_offset = wire.input_offset + self.staged * @sizeOf(f16);
+        const row = 2 * wire.text_qkvg.kv.m;
+        if (past > (wire.alt_input_offset - tail_offset) / (@sizeOf(f16) * row) - n) return error.InvalidShape;
+        return self.inputSpan((past + n) * row, tail_offset, wire.alt_input_offset);
+    }
+
+    fn inputSpan(self: *Transport, count: usize, start_offset: usize, limit: usize) Error![]f16 {
+        const io = self.worker.?.buffers[0].bytes;
+        const end = @min(limit, io.len);
+        if (count == 0 or start_offset >= end or count > (end - start_offset) / @sizeOf(f16)) return error.InvalidShape;
+        return @alignCast(std.mem.bytesAsSlice(f16, io[start_offset..][0 .. count * @sizeOf(f16)]));
+    }
+
+    fn stage(self: *Transport, bank: ?u1, count: usize, start_offset: usize, end_offset: usize) Error![]f16 {
+        if (self.sequence == std.math.maxInt(u32)) return error.Overflow;
+        const span = try self.inputSpan(count, start_offset, end_offset);
+        self.staged = count;
+        self.staged_bank = bank;
+        return span;
+    }
+
+    fn poll(self: *Transport, w: *Worker, until: Io.Clock.Timestamp, spin: SpinWindow, cancel: ?*const workers.CancelToken) Error!wire.Reply {
+        const box = w.mailbox();
+        const io = w.sync.io();
+        const timeout_ns = @as(u64, w.timeout_ms) * std.time.ns_per_ms;
+        while (true) {
+            for (0..32) |_| {
+                if (box.receive(self.sequence)) |r| return r;
+                std.atomic.spinLoopHint();
+            }
+            if (cancel) |token| try token.check();
+            const remaining = until.durationFromNow(io).raw.nanoseconds;
+            if (remaining <= 0) return error.RpcTimeout;
+            const elapsed = timeout_ns - @as(u64, @intCast(remaining));
+            // Cold/short requests spin immediately. For longer ones sleep
+            // towards the window in cancellable steps. Never keep spinning
+            // on a late or lost completion, even with a long RPC timeout.
+            if (elapsed < spin.start_ns) {
+                io.sleep(.fromNanoseconds(@min(remaining, spin.start_ns - elapsed, 100_000)), .awake) catch return error.Cancelled;
+            } else if (elapsed >= spin.end_ns) {
+                io.sleep(.fromNanoseconds(@min(remaining, 25_000)), .awake) catch return error.Cancelled;
+            }
         }
     }
 
-    fn submit(self: *Backend, cmd: Worker.Command, timeout: Io.Timeout, cancel: ?*const workers.CancelToken) Error!void {
+    /// No driver calls. Only an acquired, matching completion permits reuse;
+    /// the returned output is borrowed until the next command, stop or close.
+    pub fn submit(self: *Transport, op: u32, id: u32, n: usize, past: usize, slot: u32, offset: u32, cancel: ?*const workers.CancelToken) Error![]const f16 {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        try self.publish(null, op, id, n, past, slot, offset, cancel);
+        return self.finishRequest();
+    }
+
+    /// Borrow cancel through completePair or discardPair. Only one ticket
+    /// owns the mailbox; the gate is released for opposite-bank staging.
+    pub fn issuePair(self: *Transport, bank: u1, op: u32, id: u32, n: usize, past: u32, slot: u32, offset: u32, cancel: ?*const workers.CancelToken) Error!void {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        try self.publish(bank, op, id, n, past, slot, offset, cancel);
+    }
+
+    /// Borrow until another issue on this bank, ordinary submit or teardown.
+    pub fn completePair(self: *Transport) Error![]const f16 {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        return self.finishRequest();
+    }
+
+    pub fn discardPair(self: *Transport) void {
+        // Lease cleanup cannot drop a ticket if another call holds the gate.
+        while (true) {
+            self.enter() catch {
+                std.atomic.spinLoopHint();
+                continue;
+            };
+            break;
+        }
+        defer self.busy.store(false, .release);
+        if (self.staged_bank != null) {
+            self.staged = 0;
+            self.staged_bank = null;
+        }
+        if (self.pending != null) _ = self.finishRequest() catch return;
+    }
+
+    fn publish(self: *Transport, bank: ?u1, op: u32, id: u32, n: usize, past: usize, slot: u32, offset: u32, cancel: ?*const workers.CancelToken) Error!void {
+        if (self.phase != .active) return error.Unavailable;
+        if (self.pending != null or (self.staged != 0 and self.staged_bank != bank)) return error.Busy;
+        const staged = self.staged;
+        self.staged = 0;
+        self.staged_bank = null;
+        if (cancel) |token| try token.check();
+        if (bank != null) {
+            // Bank zero has no wire tag to distinguish it from an ordinary submit.
+            if (!wire.pairRows(n)) return error.InvalidShape;
+            switch (op) {
+                wire.int8_projection, wire.int8_ffn, wire.int8_qkvg => {},
+                2 => if (id != @backingInt(model.Attention.text) and id != @backingInt(model.Attention.sliding))
+                    return error.UnsupportedShape,
+                else => return error.UnsupportedShape,
+            }
+        } else if (op & wire.bank_flag != 0) return error.UnsupportedShape;
         const w = self.worker.?;
-        if (cancel) |token| try token.check();
-        if (timeout.toDurationFromNow(w.sync.io()).?.raw.nanoseconds <= 0) return error.RpcTimeout;
-        w.command = cmd;
-        w.ready.set(w.sync.io());
-        if (cmd == .resident) return self.waitResident(w, timeout, cancel);
-        try self.waitDone(timeout, cancel);
-    }
-
-    /// Keys include the source address, not the contents. Call clearWeights()
-    /// before mutating, unmapping or recycling model storage between stages.
-    pub fn clearWeights(self: *Backend) Error!void {
-        if (self.busy.swap(true, .acq_rel)) return error.Busy;
-        defer self.busy.store(false, .release);
-        const w = self.worker orelse return error.Unavailable;
-        if (w.cache.count == 0) return;
-        try self.submit(.clear, w.deadline(null), null);
-    }
-
-    pub fn matvec(self: *Backend, weights: []const u8, input: []const f32, output: []f32) Error!void {
-        return self.matmul(weights, input, output, .{ .m = output.len, .k = input.len, .n = 1 });
-    }
-
-    pub fn matmul(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape) Error!void {
-        return self.matmulCancelable(weights, input, output, shape, null);
-    }
-
-    pub fn matmulCancelable(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
-        return self.strictProduct(weights, input, output, shape, cancel, false);
-    }
-
-    /// Explicit single-reader strict HVX route. The configured thread count
-    /// is a ceiling; no per-product helper or scalar fallback is used.
-    pub fn matmulResidentCancelable(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
-        return self.strictProduct(weights, input, output, shape, cancel, true);
-    }
-
-    fn strictProduct(self: *Backend, weights: []const u8, input: []const f32, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken, resident: bool) Error!void {
-        if (self.busy.swap(true, .acq_rel)) return error.Busy;
-        defer self.busy.store(false, .release);
-        if (cancel) |token| try token.check();
-        const mode = if (self.worker) |w| w.config.mode else Mode.hvx128;
-        if (resident and mode != .hvx128) return error.Unavailable;
-        var sizes = try Sizes.checked(weights, input, output, shape, mode);
-        if (resident) sizes.output += 2 * guard_bytes;
-        try validateFloats(input);
-        try self.product(weights, std.mem.sliceAsBytes(input), output, shape, sizes, @backingInt(mode), cancel, resident);
-    }
-
-    pub fn matmulNativeCancelable(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, cancel: ?*const workers.CancelToken) Error!void {
-        if (self.busy.swap(true, .acq_rel)) return error.Busy;
-        defer self.busy.store(false, .release);
-        if (cancel) |token| try token.check();
-        const mode = if (self.worker) |w| w.config.mode else Mode.hvx128;
-        if (mode == .scalar or shape.n < 1 or shape.n > native_max_tokens) return error.UnsupportedShape;
-        const sizes = try Sizes.checkedNative(weights, input, output, shape);
-        try validateNativeScales(input);
-        try self.product(weights, input, output, shape, sizes, 2, cancel, false);
-    }
-
-    fn product(self: *Backend, weights: []const u8, input: []const u8, output: []f32, shape: Shape, sizes: Sizes, flags: u32, cancel: ?*const workers.CancelToken, resident: bool) Error!void {
-        const key = WeightKey.init(weights, shape);
-        const cached = if (self.worker) |w| w.cache.find(key) else null;
-        if (cached == null) try validateScales(weights);
-        const w = self.worker orelse return error.Unavailable;
-        if (std.mem.alignForward(usize, sizes.weights, page) > w.config.cache_bytes) return error.UnsupportedShape;
-        const timeout = w.deadline(cancel);
-        w.key = key;
-        w.sizes = sizes;
-        w.slot = cached;
-        if (cached == null or w.input.bytes.len < sizes.input or w.output.bytes.len < sizes.output)
-            try self.submit(.prepare, timeout, cancel);
-        if (cached == null) packWeights(w.cache.entries[w.slot.?].buffer.bytes[0..sizes.weights], weights, shape, w.config.mode);
-        // Q/K/V and paired FFN projections can share activations, but
-        // callers may recycle the same address for new values. Compare
-        // the actual validated bytes, never borrow a caller pointer or
-        // read uninitialized pages after a scratch allocation.
-        const dma_input = w.input.bytes[0..sizes.input];
-        if (w.initialized_input != sizes.input or !std.mem.eql(u8, dma_input, input)) {
-            @memcpy(dma_input, input);
-            w.initialized_input = sizes.input;
-        }
-        w.sequence +%= 1;
-        w.request = .{
-            .version = version,
-            .flags = flags,
-            .sequence = w.sequence,
-            .m = @intCast(shape.m),
-            .k = @intCast(shape.k),
-            .n = @intCast(shape.n),
-            .threads = if (resident) 1 else w.effective_threads,
+        if (n > std.math.maxInt(u32) or past > std.math.maxInt(u32)) return error.InvalidShape;
+        const next = try std.math.add(u32, self.sequence, 1);
+        const q: wire.Request = .{
+            .sequence = next,
+            .epoch = w.epoch,
+            .op = if (bank == 1) op | wire.bank_flag else op,
+            .id = id,
+            .n = @intCast(n),
+            .past = @intCast(past),
+            .slot = slot,
+            .offset = offset,
         };
-        if (resident) {
-            w.resident_request = .{
-                .epoch = w.epoch,
-                .generation = try std.math.add(u64, self.stats.submitted, 1),
-                .product = w.request,
-                .peek_rc = self.fault.peek_rc,
-                .peek_count = self.fault.count,
-                .faults = @as(u32, @intFromBool(self.fault.stale)) | (@as(u32, @intFromBool(self.fault.lose)) << 1),
-            };
+        const sizes = try wire.validate(q, w.epoch, next, w.sizes[0..w.count]);
+        if (staged != sizes.input) return error.InvalidShape;
+        if (bank) |b| {
+            const capacity = if (b == 0) wire.alt_output_offset - wire.output_offset else wire.io_bytes - wire.alt_output_offset;
+            if (sizes.output > capacity / @sizeOf(f16)) return error.InvalidShape;
         }
-        try self.submit(if (resident) .resident else .invoke, timeout, cancel);
+        // Only ops 1..3 index by validated one-based IDs. Both QKVG IDs
+        // are packed refs. Train integer timings separately from FP16.
+        const sample = switch (op) {
+            1 => &self.projection_wait[id - 1],
+            2 => &self.attention_wait[id - 1],
+            3 => &self.ffn_wait[id - 1],
+            4 => &self.qkvg_wait,
+            wire.int8_projection => if (id == wire.text_conv.id) &self.int8_wait.conv else &self.int8_wait.projection,
+            wire.int8_ffn => &self.int8_wait.ffn,
+            wire.int8_qkvg => &self.int8_wait.qkvg,
+            else => unreachable,
+        };
+        const bulk = q.n > 1 and switch (op) {
+            1 => model.projections[id - 1].k >= 2048,
+            3, 4, wire.int8_projection, wire.int8_ffn, wire.int8_qkvg => true,
+            else => false,
+        };
+        // Start the timeout at publication, not when the host resumes polling.
+        const until = w.deadline();
         if (cancel) |token| try token.check();
-        const reply: *const Reply = @ptrCast(@alignCast(w.output.bytes.ptr));
-        if (reply.version != version or reply.sequence != w.sequence or reply.flags != flags or reply.status > 2) {
-            if (resident) self.quarantine() else self.abandon();
-            return error.InvalidReply;
-        }
-        if (reply.status == 1) return error.NonFinite;
-        if (reply.status == 2) return error.Unavailable;
-        const guard: usize = if (resident) guard_bytes else 0;
-        const results = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(w.output.bytes[@sizeOf(Reply) + guard .. sizes.output - guard])));
-        try validateFloats(results);
-        if (resident) if (cancel) |token| try token.check();
-        @memcpy(output, results);
-        if (!resident) if (cancel) |token| try token.check();
+        errdefer self.phase = .quarantined;
+        try w.mailbox().publish(q, self.sequence);
+        self.pending = .{
+            .request = q,
+            .bank = bank orelse 0,
+            .output = sizes.output,
+            .until = until,
+            .cancel = cancel,
+            .sample = sample,
+            .bulk = bulk,
+        };
+    }
+
+    fn finishRequest(self: *Transport) Error![]const f16 {
+        const ticket = if (self.pending) |*p| p else return error.Unavailable;
+        defer self.pending = null;
+        const w = self.worker.?;
+        const q = ticket.request;
+        const spin = ticket.sample.window(q.n, ticket.bulk);
+        self.phase = .quarantined;
+        const r = try self.poll(w, ticket.until, spin, ticket.cancel);
+        const result = wire.check(q, r, ticket.output);
+        result catch |err| {
+            if (err == error.InvalidReply or err == error.RpcFailure) return err;
+        };
+        self.sequence = q.sequence;
+        self.phase = .active;
+        try result;
+        if (ticket.cancel) |token| try token.check();
+        const remaining = ticket.until.durationFromNow(w.sync.io()).raw.nanoseconds;
+        if (remaining <= 0) return error.RpcTimeout;
+        const elapsed = @as(u64, w.timeout_ms) * std.time.ns_per_ms - @as(u64, @intCast(remaining));
+        ticket.sample.record(q.n, @intCast(elapsed / std.time.ns_per_us), if (ticket.bulk) r.elapsed_us else 0);
+        self.last_elapsed_us = r.elapsed_us;
+        const start_offset = if (ticket.bank == 0) wire.output_offset else wire.alt_output_offset;
+        const bytes = w.buffers[0].bytes[start_offset..][0 .. ticket.output * @sizeOf(f16)];
+        return @alignCast(std.mem.bytesAsSlice(f16, bytes));
+    }
+
+    pub fn stop(self: *Transport) Error!void {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        if (self.pending != null) return error.Busy;
+        const w = self.worker orelse return;
+        if (self.phase == .idle) return;
+        if (self.phase == .retired) return error.Unavailable;
+        self.staged = 0;
+        self.staged_bank = null;
+        try self.dispatch(w, .stop, w.deadline());
+        self.phase = .idle;
+    }
+
+    pub fn close(self: *Transport) Error!void {
+        try self.enter();
+        defer self.busy.store(false, .release);
+        if (self.pending != null) return error.Busy;
+        const w = self.worker orelse return;
+        self.worker = null;
+        defer w.release();
+        if (self.phase != .retired) w.schedule(.shutdown);
+        self.phase = .idle;
+        self.staged = 0;
+        self.staged_bank = null;
+        try w.wait(&w.finished, w.deadline());
+        try w.close_result;
     }
 };
 
-test "invalid shapes, overlap and nonfinite source data fail before any DMA" {
-    var backend: Backend = .{};
-    var block: [34]u8 = @splat(0);
-    var input: [32]f32 = @splat(1);
-    var output = [_]f32{23};
-    try std.testing.expectError(error.InvalidShape, backend.matvec(block[1..], &input, &output));
-    try std.testing.expectError(error.InvalidShape, backend.matvec(&block, input[0..31], &output));
-    try std.testing.expectError(error.Overflow, backend.matmul(&block, &input, &output, .{ .m = std.math.maxInt(usize), .k = 32, .n = 2 }));
-    try std.testing.expectError(error.AliasedOutput, backend.matvec(&block, &input, input[31..]));
-    try std.testing.expectError(error.AliasedOutput, backend.matvec(std.mem.asBytes(&input)[0..34], &input, input[0..1]));
-    input[1] = std.math.nan(f32);
-    try std.testing.expectError(error.NonFinite, backend.matvec(&block, &input, &output));
-    input[1] = 1;
-    block[1] = 0xfc;
-    try std.testing.expectError(error.NonFinite, backend.matvec(&block, &input, &output));
-    try std.testing.expectEqual(23.0, output[0]);
+test "Hexagon expired registration retires allocated buffers before activation" {
+    var arena: [wire.input_offset]u8 align(128) = undefined;
+    var grant: [4096]u8 align(128) = @splat(1);
+    const raw: [4096]u8 = @splat(2);
+    var w: Worker = .{ .timeout_ms = 0, .count = 1 };
+    w.buffers[0].bytes = &arena;
+    w.buffers[1].bytes = &grant;
+    var t: Transport = .{ .worker = &w };
+    try std.testing.expectError(error.RpcTimeout, t.activate(&w, .{ .raw = &.{&raw} }, w.deadline()));
+    try std.testing.expectEqual(Worker.Command.shutdown, w.command.load(.acquire));
+    try std.testing.expect(std.mem.allEqual(u8, &grant, 1));
+    try std.testing.expectError(error.Unavailable, t.start(&.{}));
+    try std.testing.expectError(error.Unavailable, t.input(1));
 }
 
-test "HVX tiles preserve scale bits, signed codes, K order and partial rows" {
-    const shape = Shape{ .m = 35, .k = 64, .n = 1 };
-    var storage: [1 + 70 * 34]u8 align(4) = undefined;
-    const src = storage[1..];
-    const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
-    for (0..70) |b| {
-        std.mem.writeInt(u16, src[b * 34 ..][0..2], scales[b % scales.len], .little);
-        for (0..32) |i| src[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
-    }
-    var dst: [4 * 1152]u8 align(128) = @splat(0xa5);
-    packWeights(&dst, src, shape, .hvx128);
-    for (0..64) |r| {
-        for (0..2) |k| {
-            const offset = (r / 32 * 2 + k) * 1152 + r % 32 * 4;
-            const b = r * 2 + k;
-            const d: f32 = if (r < shape.m) @floatCast(@as(f16, @bitCast(scales[b % scales.len]))) else 0;
-            try std.testing.expectEqual(@as(u32, @bitCast(d)), std.mem.readInt(u32, dst[offset..][0..4], .little));
-            for (0..32) |i| {
-                const code = if (r < shape.m) src[b * 34 + 2 + i] else 0;
-                try std.testing.expectEqual(code, dst[offset + 128 * (1 + i / 4) + i % 4]);
-            }
-        }
-    }
+test "Hexagon default transport is closed and timeout bounds precede driver access" {
+    var t: Transport = .{};
+    try std.testing.expectError(error.InvalidShape, Transport.open(0));
+    try std.testing.expectError(error.InvalidShape, Transport.open(120_001));
+    try std.testing.expectError(error.Unavailable, t.start(&.{}));
+    try std.testing.expectError(error.Unavailable, t.input(1));
+    try t.stop();
+    try t.close();
 }
 
-test "optional cDSP HVX exact matvec and batched products across tiles" {
-    if (!supported) return error.SkipZigTest;
-    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
-    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
-    errdefer backend.close() catch {};
-    var w: [35 * 68]u8 = undefined;
-    for (0..70) |b| {
-        const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
-        std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
-        for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
+test "Hexagon stale or unsuccessful STOP does not acknowledge release" {
+    const stop: wire.Control = .{ .op = 3, .epoch = 17 };
+    inline for (.{ "version", "op", "epoch", "slot", "fd", "bytes", "reserved" }) |name| {
+        var bad = stop;
+        @field(bad, name) += 1;
+        try std.testing.expectError(error.InvalidReply, checkControl(stop, bad));
     }
-    errdefer backend.clearWeights() catch {};
-    inline for (.{ 1, 5 }) |n| {
-        var x: [64 * n]f32 = undefined;
-        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
-        var y: [35 * n]f32 = undefined;
-        try backend.matmul(&w, &x, &y, .{ .m = 35, .k = 64, .n = n });
-        for (y, 0..) |v, i| {
-            const row = w[i / n * 68 ..][0..68];
-            try std.testing.expectEqual(try strictDot(row, &x, i % n, n), v);
-        }
-    }
-    try backend.clearWeights();
-    try backend.close();
+    var failed = stop;
+    failed.status = 4;
+    try std.testing.expectError(error.RpcFailure, checkControl(stop, failed));
+    failed.status = 5;
+    try std.testing.expectError(error.InvalidReply, checkControl(stop, failed));
 }
 
-test "packNativeInput packs block-major token-minor Q8 activation blocks" {
-    const k = 64;
-    inline for (.{ 1, 5, 9, 16 }) |n| {
-        var input: [k * n]f32 = undefined;
-        for (0..n) |t| {
-            for (0..k) |i| {
-                const raw: f32 = @floatFromInt(@as(i32, @intCast((i * 17 + t * 29) % 53)) - 26);
-                input[t * k + i] = if (t == 0 and i < 32) 0 else if ((i + t) % 3 == 0) -raw / 7.0 else raw / 5.0;
-            }
-        }
-        const bytes = try nativeInputBytes(k, n);
-        try std.testing.expectEqual((k / 32) * n * native_block_bytes, bytes);
-        var dst: [k / 32 * n * native_block_bytes]u8 align(4) = undefined;
-        try packNativeInput(&input, n, dst[0..]);
-        for (0..k / 32) |b| {
-            for (0..n) |t| {
-                var block: [32]f32 = undefined;
-                for (0..32) |i| block[i] = input[t * k + b * 32 + i];
-                const expected = try quant.Activation.pack(&block);
-                const offset = (b * n + t) * native_block_bytes;
-                inline for (0..16) |i| {
-                    try std.testing.expectEqual(expected.codes[0][i], @as(i8, @bitCast(dst[offset + i])));
-                    try std.testing.expectEqual(expected.codes[1][i], @as(i8, @bitCast(dst[offset + 16 + i])));
-                }
-                try std.testing.expectEqual(@as(u32, @bitCast(expected.d)), std.mem.readInt(u32, dst[offset + 32 ..][0..4], .little));
-            }
-        }
-        input[0] = std.math.nan(f32);
-        try std.testing.expectError(error.NonFinite, packNativeInput(&input, n, dst[0..]));
-        input[0] = -std.math.inf(f32);
-        try std.testing.expectError(error.NonFinite, packNativeInput(&input, n, dst[0..]));
+test "Hexagon staging replacement, cancellation and exhausted tickets never publish stale input" {
+    var arena: [wire.input_offset + 3072 * 2]u8 align(128) = @splat(0);
+    var w: Worker = .{ .timeout_ms = 1, .epoch = 41 };
+    w.buffers[0].bytes = &arena;
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const text = @backingInt(model.Attention.text);
+    _ = try t.input(3072);
+    _ = try t.input(2048);
+    try std.testing.expectError(error.InvalidShape, t.submit(2, text, 1, 0, 0, 0, null));
+    _ = try t.input(3072);
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    try std.testing.expectError(error.Cancelled, t.submit(2, text, 1, 0, 0, 0, &cancel));
+    try std.testing.expectError(error.InvalidShape, t.submit(2, text, 1, 0, 0, 0, null));
+    t.sequence = std.math.maxInt(u32);
+    try std.testing.expectError(error.Overflow, t.input(3072));
+    try std.testing.expectError(error.Overflow, t.submit(2, text, 1, 0, 0, 0, null));
+    try std.testing.expectEqual(0, w.mailbox().request.sequence);
+}
+
+test "Hexagon unexpected completion before publication blocks the slot" {
+    var arena: [wire.input_offset + 3072 * 2]u8 align(128) = @splat(0);
+    var w: Worker = .{ .timeout_ms = 1, .epoch = 42 };
+    w.buffers[0].bytes = &arena;
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    _ = try t.input(3072);
+    w.mailbox().reply.sequence = 1;
+    try std.testing.expectError(error.InvalidReply, t.submit(2, @backingInt(model.Attention.text), 1, 0, 0, 0, null));
+    try std.testing.expectEqual(0, w.mailbox().request.sequence);
+    try std.testing.expectError(error.Unavailable, t.input(3072));
+}
+
+test "Hexagon late reply after a polling timeout cannot resurrect the mailbox" {
+    var arena: [wire.input_offset + 3072 * 2]u8 align(128) = @splat(0);
+    var w: Worker = .{ .timeout_ms = 1, .epoch = 43 };
+    w.buffers[0].bytes = &arena;
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const text = @backingInt(model.Attention.text);
+    _ = try t.input(3072);
+    try std.testing.expectError(error.RpcTimeout, t.submit(2, text, 1, 0, 0, 0, null));
+    const box = w.mailbox();
+    try std.testing.expectEqual(1, box.request.sequence);
+    box.reply = .{ .sequence = 1, .epoch = 43, .status = 0, .op = 2, .id = text, .n = 1, .produced = 2048, .elapsed_us = 0 };
+    try std.testing.expectError(error.Unavailable, t.input(3072));
+    try std.testing.expectError(error.Unavailable, t.submit(2, text, 1, 0, 0, 0, null));
+    try std.testing.expectEqual(1, box.request.sequence);
+}
+
+test "Hexagon QKVG packed Q reference cannot turn a stale completion into a new ticket" {
+    const count = 3 * 2048;
+    var arena: [wire.input_offset + count * 2]u8 align(128) = @splat(0);
+    var w: Worker = .{ .timeout_ms = 1, .epoch = 44, .count = 1 };
+    w.sizes[0] = 8 << 20;
+    w.buffers[0].bytes = &arena;
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    _ = try t.input(count);
+    const box = w.mailbox();
+    box.reply.sequence = 1;
+    try std.testing.expectError(error.InvalidReply, t.submit(4, wire.ref(1, 4 << 20), 3, wire.ref(1, 0), wire.ref(1, 1 << 20), wire.ref(1, 2 << 20), null));
+    try std.testing.expectEqual(0, box.request.sequence);
+    try std.testing.expectError(error.Unavailable, t.input(count));
+}
+
+test "Hexagon prefill poll window discounts host descheduling but never trusts a longer DSP duration" {
+    const testing = std.testing;
+    var sample: WaitSample = .{};
+    sample.record(512, 40_000, 3_000);
+    const window = sample.window(512, true);
+    try testing.expect(window.start_ns <= 3_000_000 and window.end_ns > 3_000_000);
+    try testing.expect(window.end_ns < 40_000_000);
+    try testing.expectEqual(0, sample.window(32, true).start_ns);
+    sample.record(512, 3_000, std.math.maxInt(u32));
+    const overstated = sample.window(512, true);
+    try testing.expect(overstated.start_ns <= 3_000_000 and overstated.end_ns > 3_000_000);
+}
+
+const PairMailbox = struct {
+    const text = @backingInt(model.Attention.text);
+    const hidden = 512 * 2048;
+    const flash = 512 * 3072;
+
+    fn init() !Worker {
+        // Raw pages avoid allocator poisoning of the entire IO reservation.
+        // Only the mailbox and individual input/output sentinels are touched.
+        const base = std.heap.page_allocator.rawAlloc(wire.io_bytes, .fromByteUnits(128), @returnAddress()) orelse return error.OutOfMemory;
+        var w: Worker = .{ .timeout_ms = 1000, .epoch = 45, .count = 1 };
+        w.sizes[0] = 32 << 20;
+        w.buffers[0].bytes = @alignCast(base[0..wire.io_bytes]);
+        @memset(std.mem.asBytes(w.mailbox()), 0);
+        return w;
     }
-}
 
-test "optional cDSP one-page LRU recycles mappings across different partial decode tiles" {
-    if (!supported) return error.SkipZigTest;
-    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
-    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static"), .cache_bytes = page });
-    errdefer backend.close() catch {};
-    var w: [95 * Q8.block_bytes]u8 = undefined;
-    for (0..95) |row| {
-        const block = w[row * Q8.block_bytes ..][0..Q8.block_bytes];
-        std.mem.writeInt(u16, block[0..2], 0x3c00, .little);
-        @memset(block[2..], @intCast(row + 1));
+    fn deinit(w: *Worker) void {
+        std.heap.page_allocator.rawFree(w.buffers[0].bytes, .fromByteUnits(128), @returnAddress());
     }
-    var input: [native_block_bytes]u8 = @splat(1);
-    std.mem.writeInt(u32, input[32..36], @bitCast(@as(f32, 1)), .little);
-    var output: [95]f32 = undefined;
-    errdefer backend.clearWeights() catch {};
-    for ([_]usize{ 95, 33, 65, 95 }) |m| {
-        const start = 95 - m;
-        try backend.matmulNativeCancelable(w[start * Q8.block_bytes ..], &input, output[0..m], .{ .m = m, .k = 32, .n = 1 }, null);
-        for (output[0..m], 0..) |actual, i| {
-            try std.testing.expectEqual(@as(f32, @floatFromInt(32 * (start + i + 1))), actual);
-        }
+
+    fn reply(box: *Mailbox, status: u32, produced: u32, elapsed_us: u32) void {
+        const q = box.request;
+        box.reply = .{
+            .sequence = q.sequence,
+            .epoch = q.epoch,
+            .status = status,
+            .op = q.op,
+            .id = q.id,
+            .n = q.n,
+            .produced = produced,
+            .elapsed_us = elapsed_us,
+        };
     }
-    try backend.clearWeights();
-    try backend.close();
-}
 
-test "optional cDSP native HVX matches CPU integer dot for n=1..16" {
-    if (!supported) return error.SkipZigTest;
-    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
-    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
-    errdefer backend.close() catch {};
-    var w: [35 * 68]u8 = undefined;
-    for (0..70) |b| {
-        const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
-        std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
-        for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
+    fn reject(result: anytype) !void {
+        _ = result catch return;
+        return error.TestUnexpectedResult;
     }
-    errdefer backend.clearWeights() catch {};
-    // Strict and native calls share the HVX-packed weight entry; the second
-    // call must hit the cache instead of repacking the same source bytes.
-    var x1: [64]f32 = undefined;
-    for (&x1, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
-    var y1: [35]f32 = undefined;
-    try backend.matmul(&w, &x1, &y1, .{ .m = 35, .k = 64, .n = 1 });
-    inline for (1..17) |n| {
-        var x: [64 * n]f32 = undefined;
-        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
-        var native_input: [2 * 16 * native_block_bytes]u8 align(4) = undefined;
-        try packNativeInput(&x, n, native_input[0 .. 2 * n * native_block_bytes]);
-        var y: [35 * n]f32 = undefined;
-        try backend.matmulNativeCancelable(&w, native_input[0 .. 2 * n * native_block_bytes], &y, .{ .m = 35, .k = 64, .n = n }, null);
-        for (y, 0..) |v, i| {
-            const row = w[i / n * 68 ..][0..68];
-            try std.testing.expectEqual(@as(u32, @bitCast(try nativeDot(row, &x, i % n, n))), @as(u32, @bitCast(v)));
-        }
-    }
-    try backend.clearWeights();
-    try backend.close();
-}
-
-fn nativeDot(row: []const u8, input: []const f32, col: usize, n: usize) !f32 {
-    _ = n;
-    @setFloatMode(.strict);
-    var sum: f32 = 0;
-    for (0..2) |b| {
-        const block = row[b * Q8.block_bytes ..][0..Q8.block_bytes];
-        var column: [32]f32 = undefined;
-        for (0..32) |i| column[i] = input[col * 64 + b * 32 + i];
-        const activation = try quant.Activation.pack(&column);
-        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
-        var dot: i32 = 0;
-        inline for (0..2) |half| {
-            inline for (0..16) |lane| {
-                dot += @as(i32, @as(i8, @bitCast(block[2 + half * 16 + lane]))) * @as(i32, activation.codes[half][lane]);
-            }
-        }
-        sum += @as(f32, @floatFromInt(dot)) * (d * activation.d);
-    }
-    return sum;
-}
-
-fn strictDot(row: []const u8, input: []const f32, col: usize, n: usize) !f32 {
-    @setFloatMode(.strict);
-    var weights: [64]f32 = undefined;
-    try Q8.dequantize(row, &weights);
-    var sum: f32 = 0;
-    for (weights, 0..) |d, i| sum += d * input[i * n + col];
-    return sum;
-}
-
-test "weight identity includes both matrix axes but not batch width" {
-    const data: [68]u8 = @splat(0);
-    var other: [68]u8 = @splat(0);
-    other[0] = 1;
-    const s: Shape = .{ .m = 2, .k = 32, .n = 1 };
-    const key = WeightKey.init(&data, s);
-    try std.testing.expect(key.eql(WeightKey.init(&data, .{ .m = 2, .k = 32, .n = 7 })));
-    try std.testing.expect(!key.eql(WeightKey.init(&data, .{ .m = 1, .k = 64, .n = 1 })));
-    try std.testing.expect(!key.eql(WeightKey.init(&other, s)));
-}
-
-test "Q8 thread resolution clamps auto, rejects over-cap and invalid counts" {
-    try std.testing.expectError(error.InvalidShape, Backend.open(.{ .threads = 5 }));
-    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(0, .scalar, 0));
-    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(4, .scalar, 1));
-    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(0, .hvx128, 1));
-    try std.testing.expectEqual(@as(u8, 2), try resolveThreads(0, .hvx128, 2));
-    try std.testing.expectEqual(@as(u8, 4), try resolveThreads(0, .hvx128, 8));
-    try std.testing.expectEqual(@as(u8, 2), try resolveThreads(2, .hvx128, 4));
-    try std.testing.expectEqual(@as(u8, 4), try resolveThreads(4, .hvx128, 4));
-    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(0, .hvx128, 0));
-    try std.testing.expectEqual(@as(u8, 1), try resolveThreads(1, .hvx128, 4));
-    try std.testing.expectEqual(@as(u8, 3), try resolveThreads(3, .hvx128, 4));
-    try std.testing.expectError(error.UnsupportedShape, resolveThreads(1, .hvx128, 0));
-    try std.testing.expectError(error.UnsupportedShape, resolveThreads(3, .hvx128, 2));
-    try std.testing.expectError(error.UnsupportedShape, resolveThreads(4, .hvx128, 1));
-    try std.testing.expectError(error.InvalidShape, resolveThreads(5, .hvx128, 4));
-    try std.testing.expectError(error.InvalidShape, resolveThreads(255, .scalar, 4));
-}
-
-const threaded_rows = 229;
-const threaded_max_k = 8224;
-const ThreadedInput = struct {
-    tokens: [native_max_tokens * threaded_max_k]f32,
-    blocks: [threaded_max_k / 32 * native_max_tokens * native_block_bytes]u8 align(4),
 };
 
-fn runThreadedShape(backend: *Backend, w: []const u8, shape: Shape, scratch: *ThreadedInput, strict_out: []f32, native_out: []f32) !void {
-    const input = scratch.tokens[0 .. shape.n * shape.k];
-    // Each mode compares only against its single-thread counterpart. Use
-    // the same fixture as [K,N] for strict and as [N,K] for native.
-    try backend.matmul(w, input, strict_out, shape);
-    const native_input = scratch.blocks[0..try nativeInputBytes(shape.k, shape.n)];
-    try packNativeInput(input, shape.n, native_input);
-    try backend.matmulNativeCancelable(w, native_input, native_out, shape, null);
+test "Hexagon one live ticket allows opposite input staging and preserves the previous bank result" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var w = try P.init();
+    defer P.deinit(&w);
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const box = w.mailbox();
+    const io = std.mem.bytesAsSlice(f16, w.buffers[0].bytes);
+    const out0 = io[(80 << 19)..][0 .. 512 * 6144];
+    const out1 = io[(88 << 19)..][0..P.hidden];
+    const conv = model.find(6144, 2048).?.id;
+    const max_flash = 512 * 2048 + 2 * 19456 * 512;
+
+    try testing.expectError(error.Unavailable, t.completePair());
+    const a = try t.pairInput(0, P.hidden);
+    try testing.expectEqual(P.hidden, a.len);
+    a[0] = 11;
+    try t.issuePair(0, 9, conv, 512, 0, 1, 128, null);
+    const first: wire.Request = .{ .sequence = 1, .epoch = 45, .op = 9, .id = conv, .n = 512, .past = 0, .slot = 1, .offset = 128 };
+    try testing.expectEqual(first, box.request);
+    try testing.expectError(error.Busy, t.pairInput(0, P.hidden));
+    try testing.expectError(error.Busy, t.stop());
+    try testing.expectError(error.Busy, t.close());
+    try P.reject(t.input(P.flash));
+    try P.reject(t.submit(2, P.text, 512, 0, 0, 0, null));
+    const b = try t.pairInput(1, max_flash);
+    try testing.expectEqual(max_flash, b.len);
+    b[0] = 22;
+    b[b.len - 1] = 23;
+    try testing.expectEqual(11, io[4096 / 2]);
+    try testing.expectEqual(22, io[40 << 19]);
+    try testing.expectEqual(23, io[(80 << 19) - 1]);
+    try testing.expectError(error.Busy, t.issuePair(1, 2, P.text, 512, 18944, 0, 0, null));
+    try testing.expectEqual(first, box.request);
+
+    out0[0] = 31;
+    out0[out0.len - 1] = 32;
+    P.reply(box, 0, out0.len, 37);
+    const result0 = try t.completePair();
+    try testing.expectEqual(out0.len, result0.len);
+    try testing.expectEqual(37, t.last_elapsed_us);
+    try testing.expectError(error.Unavailable, t.completePair());
+    try t.issuePair(1, 2, P.text, 512, 18944, 0, 0, null);
+    const second: wire.Request = .{ .sequence = 2, .epoch = 45, .op = 18, .id = P.text, .n = 512, .past = 18944, .slot = 0, .offset = 0 };
+    try testing.expectEqual(second, box.request);
+    try testing.expectError(error.Busy, t.pairInput(1, P.flash));
+    const next = try t.pairInput(0, P.hidden);
+    next[0] = 44;
+    out1[0] = 51;
+    out1[out1.len - 1] = 52;
+    try testing.expectEqual(31, result0[0]);
+    try testing.expectEqual(32, result0[result0.len - 1]);
+    P.reply(box, 0, out1.len, 73);
+    const result1 = try t.completePair();
+    try testing.expectEqual(out1.len, result1.len);
+    try testing.expectEqual(73, t.last_elapsed_us);
+    try testing.expectEqual(31, result0[0]);
+
+    try t.issuePair(0, 11, model.find(7680, 2048).?.id, 512, 1, (10 << 20) | 1, (20 << 20) | 1, null);
+    try testing.expectEqual(3, box.request.sequence);
+    try testing.expectEqual(11, box.request.op);
+    try testing.expectEqual(44, io[4096 / 2]);
+    out0[0] = 61;
+    try testing.expectEqual(51, result1[0]);
+    try testing.expectEqual(52, result1[result1.len - 1]);
+    _ = try t.pairInput(1, P.hidden);
+    P.reply(box, 0, P.hidden, 83);
+    t.discardPair();
+    t.discardPair();
+    try testing.expectError(error.Unavailable, t.completePair());
+    try P.reject(t.issuePair(1, 9, conv, 512, 0, 1, 128, null));
+    _ = try t.input(P.flash);
+    try testing.expectEqual(3, box.request.sequence);
 }
 
-fn checkThreadedParity(w: []const u8, k: usize, scratch: *ThreadedInput, pre_map: bool, comptime m: usize, comptime max_n: usize) !void {
-    var single_strict: [max_n][m * max_n]f32 = undefined;
-    var single_native: [max_n][m * max_n]f32 = undefined;
-    var backend = try Backend.open(.{ .pre_map = pre_map, .threads = 1 });
-    errdefer backend.close() catch {};
-    errdefer backend.clearWeights() catch {};
-    try std.testing.expectEqual(@as(u8, 1), backend.effectiveThreads());
-    const units = backend.capabilities().?.hvx128_units;
-    for (1..max_n + 1) |n| {
-        const shape: Shape = .{ .m = m, .k = k, .n = n };
-        try runThreadedShape(&backend, w, shape, scratch, single_strict[n - 1][0 .. m * n], single_native[n - 1][0 .. m * n]);
-    }
-    try backend.clearWeights();
-    try backend.close();
+test "Hexagon paired history borrows only A's bounded tail during the matching B FFN" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var w = try P.init();
+    defer P.deinit(&w);
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const box = w.mailbox();
+    const io = std.mem.bytesAsSlice(f16, w.buffers[0].bytes);
+    for ([_]usize{ 256, 512 }) |n| {
+        const hidden = n * 2048;
+        const max_past = (wire.alt_input_offset - wire.input_offset - hidden * 2) / (2 * 512 * 2) - n;
+        var cancel: workers.CancelToken = .{};
+        try testing.expectError(error.InvalidShape, t.pairHistory(n, 1024));
+        const b = try t.pairInput(1, hidden);
+        b[0] = 9;
+        try t.issuePair(1, wire.int8_ffn, wire.text_ffn.up.id, n, 1, (10 << 20) | 1, (20 << 20) | 1, &cancel);
+        _ = try t.pairInput(0, hidden - 1);
+        try testing.expectError(error.InvalidShape, t.pairHistory(n, 1024));
+        P.reply(box, 0, @intCast(hidden), 1);
+        t.discardPair();
 
-    // Also cover the non-power-of-two split when the device supports it.
-    for ([_]u8{ 3, 4 }) |threads| {
-        if (threads == 3 and units < 3) continue;
-        const config: Config = .{ .pre_map = pre_map, .threads = threads };
-        if (threads > units) {
-            backend = Backend.open(config) catch |err| {
-                try std.testing.expectEqual(error.UnsupportedShape, err);
-                return error.SkipZigTest;
-            };
-            return error.TestExpectedError;
-        }
-        backend = try Backend.open(config);
-        try std.testing.expectEqual(threads, backend.effectiveThreads());
-        var multi_strict: [m * max_n]f32 = undefined;
-        var multi_native: [m * max_n]f32 = undefined;
-        for (1..max_n + 1) |n| {
-            const shape: Shape = .{ .m = m, .k = k, .n = n };
-            const strict = multi_strict[0 .. m * n];
-            const native = multi_native[0 .. m * n];
-            try runThreadedShape(&backend, w, shape, scratch, strict, native);
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_strict[n - 1][0 .. m * n]), std.mem.sliceAsBytes(strict));
-            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_native[n - 1][0 .. m * n]), std.mem.sliceAsBytes(native));
-        }
-        try backend.clearWeights();
-        try backend.close();
+        _ = try t.pairInput(1, hidden);
+        try t.issuePair(1, wire.int8_ffn, wire.text_ffn.up.id, n, 1, (10 << 20) | 1, (20 << 20) | 1, &cancel);
+        const a = try t.pairInput(0, hidden);
+        a[hidden - 1] = 7;
+        try testing.expectError(error.InvalidShape, t.pairHistory(768 - n, 1024));
+        try testing.expectError(error.InvalidShape, t.pairHistory(n, max_past + 1));
+        try testing.expectError(error.InvalidShape, t.pairHistory(n, std.math.maxInt(usize)));
+        const tail = try t.pairHistory(n, max_past);
+        tail[0] = 3;
+        tail[tail.len - 1] = 4;
+        try testing.expectEqual(7, a[hidden - 1]);
+        try testing.expectEqual(3, io[wire.input_offset / 2 + hidden]);
+        try testing.expectEqual(4, io[wire.alt_input_offset / 2 - 1]);
+        try testing.expectEqual(9, io[wire.alt_input_offset / 2]);
+        try testing.expectEqual(hidden, t.staged);
+        P.reply(box, 0, @intCast(hidden), 1);
+        cancel.cancel();
+        try testing.expectError(error.Cancelled, t.pairHistory(n, 1024));
+        t.discardPair();
     }
 }
 
-test "optional cDSP HVX threads=1 and threads=4 match bitwise on partial tiles" {
-    if (!supported) return error.SkipZigTest;
-    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
-    const pre_map = std.mem.eql(u8, mapping, "static");
-    const allocator = std.testing.allocator;
-    const scratch = try allocator.create(ThreadedInput);
-    defer allocator.destroy(scratch);
-    for (&scratch.tokens, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 17;
-    const decode_rows = 485;
-    const count = decode_rows * (threaded_max_k / 32);
-    const w = try allocator.alloc(u8, count * Q8.block_bytes);
-    defer allocator.free(w);
-    for (0..count) |b| {
-        const scales = [_]u16{ 0x8000, 0xbc00, 1, 0x7bff, 0x3555 };
-        std.mem.writeInt(u16, w[b * 34 ..][0..2], scales[b % scales.len], .little);
-        for (0..32) |i| w[b * 34 + 2 + i] = @truncate(128 + b * 31 + i);
+test "Hexagon narrow paired Flash requires exact spans through the last bank-one element" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var w = try P.init();
+    defer P.deinit(&w);
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const box = w.mailbox();
+    const n = 256;
+    const hidden = n * 2048;
+    for ([_]u1{ 0, 1 }) |bank| {
+        const past: u32 = if (bank == 0) 19456 else 19712;
+        const count = hidden + 2 * (past + n) * 512;
+        _ = try t.pairInput(bank, count - 1);
+        try testing.expectError(error.InvalidShape, t.issuePair(bank, 2, P.text, n, past, 0, 0, null));
+        _ = try t.pairInput(bank, count);
+        try t.issuePair(bank, 2, P.text, n, past, 0, 0, null);
+        try testing.expectEqual(n, box.request.n);
+        try testing.expectEqual(past, box.request.past);
+        try testing.expectEqual(@as(u32, if (bank == 0) 2 else 18), box.request.op);
+        P.reply(box, 0, hidden, 37);
+        try testing.expectEqual(hidden, (try t.completePair()).len);
     }
-    // Keep eight tiles (3/3/2 for three prefill workers), including the
-    // N=16 correction boundary. Also exercise three/four decode workers
-    // with sixteen tiles and five live rows in the last one.
-    for ([_]usize{ 8192, threaded_max_k }) |k| {
-        try checkThreadedParity(w[0 .. threaded_rows * (k / 32) * Q8.block_bytes], k, scratch, pre_map, threaded_rows, native_max_tokens);
-        try checkThreadedParity(w[0 .. decode_rows * (k / 32) * Q8.block_bytes], k, scratch, pre_map, decode_rows, 1);
-    }
+    try testing.expectError(error.InvalidShape, t.pairInput(1, hidden + 2 * 19969 * 512));
+    try testing.expectEqual(2, box.request.sequence);
 }
 
-fn checkNativeEdges(backend: *Backend, m: usize, blocks: usize, widths: []const usize) !void {
-    @setFloatMode(.strict);
-    const allocator = std.testing.allocator;
-    const weights = try allocator.alloc(u8, m * blocks * Q8.block_bytes);
-    defer allocator.free(weights);
-    const input = try allocator.alloc(u8, blocks * native_max_tokens * native_block_bytes);
-    defer allocator.free(input);
-    const output = try allocator.alloc(f32, m * native_max_tokens);
-    defer allocator.free(output);
-    for (0..m) |row| {
-        for (0..blocks) |b| {
-            const block = weights[(row * blocks + b) * Q8.block_bytes ..][0..Q8.block_bytes];
-            const scales = [_]u16{ 0x3555, 0xbc01, 0x2cab, 0x423e, 0xb8cd };
-            std.mem.writeInt(u16, block[0..2], scales[(row + b) % scales.len], .little);
-            for (0..32) |j| block[2 + j] = @truncate(128 + row * 17 + b * 29 + j * (13 + 2 * b) + j * j * 3);
+test "Hexagon paired publication requires the exact bank, span and untagged text operation" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var w = try P.init();
+    defer P.deinit(&w);
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const box = w.mailbox();
+    const conv = model.find(6144, 2048).?.id;
+    for ([_]u1{ 0, 1 }) |bank| {
+        const capacity = ((40 << 20) - @as(usize, if (bank == 0) 4096 else 0)) / 2;
+        try testing.expectError(error.InvalidShape, t.pairInput(bank, 0));
+        try testing.expectError(error.InvalidShape, t.pairInput(bank, capacity + 1));
+        // These are legal ordinary integer spans, including on untagged bank zero.
+        // A paired denial must consume the stage without publishing it.
+        for ([_]usize{ 64, 128, 192, 320, 384, 448 }) |n| {
+            _ = try t.pairInput(bank, n * 2048);
+            try testing.expectError(error.InvalidShape, t.issuePair(bank, 9, conv, n, 0, 1, 0, null));
         }
+        _ = try t.pairInput(bank, P.hidden - 1);
+        try testing.expectError(error.InvalidShape, t.issuePair(bank, 9, conv, 512, 0, 1, 0, null));
+        _ = try t.pairInput(bank, P.hidden);
+        try P.reject(t.issuePair(bank ^ 1, 9, conv, 512, 0, 1, 0, null));
+        t.discardPair();
+        for ([_]u32{ 1, 25, 0x80000009 }) |op| {
+            _ = try t.pairInput(bank, P.hidden);
+            try P.reject(t.issuePair(bank, op, conv, 512, 0, 1, 0, null));
+            t.discardPair();
+        }
+        _ = try t.pairInput(bank, 512 * (768 + 2 * 384));
+        try P.reject(t.issuePair(bank, 2, @backingInt(model.Attention.audio), 512, 0, 0, 0, null));
+        t.discardPair();
     }
+    _ = try t.input(P.hidden);
+    try P.reject(t.issuePair(0, 9, conv, 512, 0, 1, 0, null));
+    t.discardPair();
+    _ = try t.input(1);
+    try testing.expectError(error.InvalidShape, t.submit(9, conv, 512, 0, 1, 0, null));
+    _ = try t.pairInput(0, P.hidden);
+    try P.reject(t.submit(9, conv, 512, 0, 1, 0, null));
+    t.discardPair();
+    var cancel: workers.CancelToken = .{};
+    cancel.cancel();
+    _ = try t.pairInput(1, P.flash);
+    try testing.expectError(error.Cancelled, t.issuePair(1, 2, P.text, 512, 0, 0, 0, &cancel));
+    try P.reject(t.issuePair(1, 2, P.text, 512, 0, 0, 0, null));
+    try testing.expectEqual(0, box.request.sequence);
+    try testing.expectError(error.Unavailable, t.completePair());
+}
 
-    errdefer backend.clearWeights() catch {};
-    for (widths, 0..) |n, pass| {
-        const x = input[0 .. blocks * n * native_block_bytes];
-        const y = output[0 .. m * n];
-        for (0..blocks) |b| {
-            for (0..n) |t| {
-                const block = x[(b * n + t) * native_block_bytes ..][0..native_block_bytes];
-                // Include -128 in both operands. On a repeated width change
-                // only the final block, reusing the same input address.
-                const delta = if (b + 1 == blocks) pass else 0;
-                for (0..32) |j| block[j] = @truncate(128 + b * 37 + t * 11 + j * (7 + 2 * t) + j * j * 5 + delta);
-                const scale = @as(f32, @floatFromInt(1 + (b * 17 + t * 11) % 29)) / 127.0;
-                std.mem.writeInt(u32, block[32..36], @bitCast(scale), .little);
+test "Hexagon paired matching numerical failure retires the ticket without exposing a result" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    var w = try P.init();
+    defer P.deinit(&w);
+    var t: Transport = .{ .worker = &w, .phase = .active };
+    const box = w.mailbox();
+    _ = try t.pairInput(1, P.hidden);
+    try t.issuePair(1, 12, (4 << 20) | 1, 512, 1, (1 << 20) | 1, (2 << 20) | 1, null);
+    try testing.expectEqual(28, box.request.op);
+    P.reply(box, 3, 0, 999);
+    try testing.expectError(error.NonFinite, t.completePair());
+    try testing.expectError(error.Unavailable, t.completePair());
+    _ = try t.pairInput(1, P.flash);
+    try t.issuePair(1, 2, P.text, 512, 0, 0, 0, null);
+    try testing.expectEqual(2, box.request.sequence);
+    P.reply(box, 0, P.hidden, 77);
+    _ = try t.completePair();
+    try testing.expectEqual(77, t.last_elapsed_us);
+    try P.reject(t.issuePair(1, 2, P.text, 512, 0, 0, 0, null));
+}
+
+test "Hexagon ambiguous paired completions quarantine both banks even after discard and late success" {
+    const testing = std.testing;
+    const P = PairMailbox;
+    const Fault = enum { stale, tag, epoch, sequence, rows, count, rpc, cancel, timeout, discard };
+    for ([_]Fault{ .stale, .tag, .epoch, .sequence, .rows, .count, .rpc, .cancel, .timeout, .discard }) |fault| {
+        var w = try P.init();
+        defer P.deinit(&w);
+        if (fault == .timeout) w.timeout_ms = 1;
+        var t: Transport = .{ .worker = &w, .phase = .active };
+        var cancel: workers.CancelToken = .{};
+        const box = w.mailbox();
+        _ = try t.pairInput(1, P.flash);
+        if (fault == .stale) {
+            box.reply.sequence = 1;
+            try testing.expectError(error.InvalidReply, t.issuePair(1, 2, P.text, 512, 0, 0, 0, null));
+            try testing.expectEqual(0, box.request.sequence);
+        } else {
+            try t.issuePair(1, 2, P.text, 512, 0, 0, 0, &cancel);
+            _ = try t.pairInput(0, P.flash);
+            if (fault != .cancel and fault != .timeout) P.reply(box, 0, P.hidden, 37);
+            switch (fault) {
+                .stale => unreachable,
+                .tag, .discard => box.reply.op = 2,
+                .epoch => box.reply.epoch += 1,
+                .sequence => box.reply.sequence += 1,
+                .rows => box.reply.n = 256,
+                .count => box.reply.produced -= 1,
+                .rpc => box.reply.status = 4,
+                .cancel => cancel.cancel(),
+                .timeout => {},
             }
-        }
-        try backend.matmulNativeCancelable(weights, x, y, .{ .m = m, .k = blocks * 32, .n = n }, null);
-        for (y, 0..) |value, i| {
-            var expected: f32 = 0;
-            for (0..blocks) |b| {
-                const w = weights[(i / n * blocks + b) * Q8.block_bytes ..][0..Q8.block_bytes];
-                const a = x[(b * n + i % n) * native_block_bytes ..][0..native_block_bytes];
-                var dot: i32 = 0;
-                for (0..32) |j| {
-                    const code: i8 = @bitCast(w[2 + j]);
-                    const activation: i8 = @bitCast(a[j]);
-                    dot += @as(i32, code) * activation;
-                }
-                const weight_scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, w[0..2], .little))));
-                const activation_scale: f32 = @bitCast(std.mem.readInt(u32, a[32..36], .little));
-                expected += @as(f32, @floatFromInt(dot)) * (weight_scale * activation_scale);
+            switch (fault) {
+                .discard => t.discardPair(),
+                .cancel => try testing.expectError(error.Cancelled, t.completePair()),
+                .timeout => try testing.expectError(error.RpcTimeout, t.completePair()),
+                .rpc => try testing.expectError(error.RpcFailure, t.completePair()),
+                else => try testing.expectError(error.InvalidReply, t.completePair()),
             }
-            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(value)));
+            P.reply(box, 0, P.hidden, 37);
         }
+        t.discardPair();
+        try testing.expectError(error.Unavailable, t.completePair());
+        try testing.expectError(error.Unavailable, t.pairInput(0, P.flash));
+        try testing.expectError(error.Unavailable, t.pairInput(1, P.flash));
+        try testing.expectError(error.Unavailable, t.input(P.flash));
+        try testing.expectError(error.Unavailable, t.submit(2, P.text, 512, 0, 0, 0, null));
     }
-    try backend.clearWeights();
-}
-
-test "optional cDSP native uneven worker ranges, reused RHS and oversized correction table" {
-    if (!supported) return error.SkipZigTest;
-    const mapping = std.testing.environ.getPosix("HOME_TEST_HVX") orelse return error.SkipZigTest;
-    var backend = try Backend.open(.{ .pre_map = std.mem.eql(u8, mapping, "static") });
-    errdefer backend.close() catch {};
-    // Four decode workers on 67 tiles, including a partial four-tile group;
-    // two decode and four prefill workers on 34 tiles.
-    try checkNativeEdges(&backend, 2113, 65, &.{1});
-    try checkNativeEdges(&backend, 1057, 65, &.{ 1, 8, 13, 16, 16 });
-    // One block over the K=8192 limit for the shared 16-token corrections.
-    try checkNativeEdges(&backend, 33, 257, &.{16});
-    try backend.close();
 }
