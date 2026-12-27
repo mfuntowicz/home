@@ -144,15 +144,14 @@ dnsd explain-route --config dnsd/docs/fdn-doh.config.json \
   --source 127.0.0.1 --listener-id 1 --qname example.org --qtype A
 ```
 
-DoH uses the vendored `httpx.zig` native TLS 1.3 client with ALPN `h2` and
-HTTP/2; the local patch in `vendor/httpx` adds ECDSA P-384 CertificateVerify
-verification required by FDN's certificate. If ALPN does not negotiate `h2`,
-the client retries once with the bounded HTTP/1.1 DoH path over authenticated
-std TLS; it never falls back after sending an HTTP/2 request or downgrades to
-cleartext. DoQ has contract and validation support only and fails closed at
-runtime because no QUIC stack is present. Raw UDP/TCP upstream I/O and TCP
-connects use the shared `home_io.IoService` (`io_uring` when probed and
-supported; bounded fallback otherwise); TLS record I/O remains library-managed.
+Choose a DoH resolver that supports TLS 1.3 and advertises `h2` via ALPN.
+`dnsd` verifies the server name against the system CA bundle, then sends one
+HTTP/2 POST. If `h2` is missing, negotiation fails before any DNS payload is
+sent. There is no retry over HTTP/1.1. Offline route checks do not test the
+live TLS handshake. If a resolver lacks HTTP/2, select another compatible
+resolver or configure DoT explicitly. DoQ fails closed because this build
+has no QUIC stack. Upstream sockets use `io_uring` when supported and the
+bounded socket fallback otherwise.
 Never configure a cleartext fallback for an encrypted public upstream.
 
 ## 5. Direct router and dnsd validation

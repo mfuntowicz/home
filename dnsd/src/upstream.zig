@@ -20,8 +20,8 @@
 //!   additional records.
 //! - The exchange engine is synchronous and uses fixed bounds: no spawned
 //!   tasks, threads or queues. The transport interface is deterministic and
-//!   test-injectable; `SystemTransport` is the production OS-safe facility and
-//!   uses `std.crypto.tls.Client` for certificate, SNI and hostname validation.
+//!   test-injectable. SystemTransport authenticates DoT with std TLS and
+//!   DoH with tls.zig, requiring HTTP/2 before handing the stream to nghttp2.
 //!
 //! Transport framing contract:
 //! - UDP datagrams and DoH HTTP bodies carry raw DNS requests and responses.
@@ -31,7 +31,8 @@
 //!   reports UnsupportedTransport rather than sending via another protocol.
 
 const std = @import("std");
-const httpx = @import("httpx");
+const tls = @import("tls");
+const doh_h2 = @import("doh_h2.zig");
 const home_io = @import("home_io");
 const types = @import("types");
 const wire = @import("wire");
@@ -1351,8 +1352,7 @@ pub const SystemEntropy = struct {
     }
 };
 
-/// One timer spans both authenticated connections if ALPN selects H1. Only
-/// publish setup work once DNS may have been sent. Stop before stream teardown.
+/// Publish setup only when DNS may have been sent. Stop before stream teardown.
 const SystemAttempt = struct {
     info: *ResponseInfo,
     started: std.Io.Timestamp,
@@ -1375,7 +1375,6 @@ pub const SystemTransport = struct {
     trust_anchor_id: []const u8,
     ca_bundle: *std.crypto.Certificate.Bundle,
     ca_lock: *std.Io.RwLock,
-    tls_client: ?httpx.tls.Client = null,
     raw_io: ?home_io.IoService = null,
 
     pub fn init(
@@ -1414,21 +1413,6 @@ pub const SystemTransport = struct {
     pub fn deinit(self: *SystemTransport) void {
         if (self.raw_io) |*service| service.deinit();
         self.raw_io = null;
-        if (self.tls_client) |*client| client.deinit();
-        self.tls_client = null;
-    }
-
-    fn ensureTlsClient(self: *SystemTransport) TransportError!*httpx.tls.Client {
-        if (self.tls_client) |*client| return client;
-        self.tls_client = httpx.tls.Client.init(self.gpa, self.io, .{
-            .verify = .caBundle,
-            .alpn = &.{ .h2, .@"http/1.1" },
-            .transport = .native,
-        }) catch {
-            return error.TlsTrustFailed;
-        };
-        if (self.tls_client) |*client| return client;
-        unreachable;
     }
 
     pub fn transport(self: *SystemTransport) Transport {
@@ -1485,8 +1469,7 @@ pub const SystemTransport = struct {
         const result = switch (request.transport) {
             .udp => self.exchangeUdp(request, address, out, &attempt, deadline),
             .tcp => self.exchangeTcp(request, address, out, &attempt, deadline),
-            .tls => self.exchangeTlsUntil(request, address, out, &attempt, deadline),
-            .doh => self.exchangeDoh(request, address, out, &attempt, deadline),
+            .tls, .doh => self.exchangeEncrypted(request, address, out, &attempt, deadline),
             .doq => unreachable,
         };
         if (isCancelled(request.cancel)) return error.Cancelled;
@@ -1656,130 +1639,7 @@ pub const SystemTransport = struct {
         return total;
     }
 
-    fn exchangeDoh(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        address: types.IpAddress,
-        out: []u8,
-        attempt: *SystemAttempt,
-        deadline: std.Io.Timestamp,
-    ) TransportError!usize {
-        const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
-        if (!validTlsIdentity(identity)) return error.TlsTrustFailed;
-        // Native httpx TLS verifies against the system trust store, so a DoH
-        // endpoint must name that anchor and match this transport's anchor.
-        if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id) or
-            !std.mem.eql(u8, identity.trust_anchor_id, system_trust_anchor_id))
-        {
-            return error.TlsTrustFailed;
-        }
-        if (out.len < wire.header_len) return error.ResponseTooLarge;
-        if (request.payload.len < wire.header_len or request.payload.len > wire.max_message_len) {
-            return error.MalformedFrame;
-        }
-        if (!validDohPath(request.endpoint.http_path)) return error.MalformedFrame;
-        if (isCancelled(request.cancel)) return error.Cancelled;
-
-        if (try self.exchangeDohH2(request, address, out, attempt, deadline, identity)) |n| return n;
-        // An authenticated peer selected HTTP/1.x before we sent any DNS.
-        // The replacement handshake does not renew the original deadline.
-        return self.exchangeTlsUntil(request, address, out, attempt, deadline);
-    }
-
-    fn exchangeDohH2(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        address: types.IpAddress,
-        out: []u8,
-        attempt: *SystemAttempt,
-        deadline: std.Io.Timestamp,
-        identity: TlsIdentity,
-    ) TransportError!?usize {
-        const info = attempt.info;
-        const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const stream = try connectStream(self, &destination, deadline, request.cancel, attempt);
-        var sock = httpx.tcp.Connection.init(stream, self.io);
-        sock.setCancelFlag(request.cancel);
-        if (request.interrupt) |interrupt| interrupt.attach(self.io, stream, request.cancel) catch |err| {
-            sock.close();
-            return err;
-        };
-        info.source_port = stream.socket.address.getPort();
-        var conn: ?httpx.tls.Client.Connection = null;
-        var session: ?*httpx.http2.Client = null;
-        defer {
-            if (request.interrupt) |interrupt| interrupt.detach(self.io);
-            // Ownership moves from TCP to TLS and then to the H2 client.
-            if (session) |h2| h2.deinit() else if (conn) |*tls| tls.deinit() else sock.close();
-        }
-        sock.readDeadline = deadline.withClock(.boot);
-        sock.writeDeadline = deadline.withClock(.boot);
-
-        const tls_client = try self.ensureTlsClient();
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
-        conn = tls_client.connect(&sock, identity.server_name, .{
-            .alpn = &.{ .h2, .@"http/1.1" },
-            .transport = .native,
-        }) catch |err| return self.mapDohFailure(request, deadline, err);
-        const negotiated = conn.?.alpn();
-        if (negotiated == null or negotiated.? == .@"http/1.1") return null;
-        if (negotiated.? != .h2) return error.TlsHandshakeFailed;
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
-        const h2 = httpx.http2.Client.connectTls(self.gpa, &conn.?) catch |err|
-            return self.mapDohFailure(request, deadline, err);
-        session = h2;
-
-        var authority_buf: [320]u8 = undefined;
-        const authority = if (request.endpoint.bootstrap.port == 443)
-            identity.server_name
-        else
-            std.fmt.bufPrint(&authority_buf, "{s}:{d}", .{
-                identity.server_name,
-                request.endpoint.bootstrap.port,
-            }) catch return error.TransportFailure;
-        const headers = [_]httpx.http2.transport.Header{
-            .{ .name = "accept", .value = doh_media_type },
-            .{ .name = "content-type", .value = doh_media_type },
-            .{ .name = "accept-encoding", .value = "identity" },
-        };
-        const max_bytes = @min(out.len, wire.max_message_len);
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
-        defer attempt.finishDns(self.io, dns_started);
-        const sid = h2.beginRequest(
-            "POST",
-            request.endpoint.http_path,
-            &headers,
-            "https",
-            authority,
-            request.payload,
-            max_bytes,
-        ) catch |err| return self.mapDohFailure(request, deadline, err);
-        var sent: usize = 0;
-        while (sent < request.payload.len) {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            if (deadlineExpired(self.io, deadline)) return error.Timeout;
-            const complete = h2.sendRequestBody(sid, request.payload, &sent) catch |err| {
-                if (sent != 0) info.submission = .ambiguous;
-                return self.mapDohFailure(request, deadline, err);
-            };
-            if (sent != 0) info.submission = .ambiguous;
-            if (complete) break;
-            h2.pump() catch |err| return self.mapDohFailure(request, deadline, err);
-        }
-        if (sent != request.payload.len) return error.MalformedFrame;
-        info.submission = .submitted;
-        const response = h2.awaitResponse(sid) catch |err| return self.mapDohFailure(request, deadline, err);
-        defer response.deinit();
-
-        const result = try validateDohResponseWithMetadata(response.status, response.headers, response.body, out);
-        info.http_age_sec = result.http_age_sec;
-        return result.len;
-    }
-
-    fn exchangeTlsUntil(
+    fn exchangeEncrypted(
         self: *SystemTransport,
         request: *const ExchangeRequest,
         address: types.IpAddress,
@@ -1788,71 +1648,113 @@ pub const SystemTransport = struct {
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
         const info = attempt.info;
-        const identity = request.endpoint.tls orelse return error.TlsHandshakeFailed;
-        if (!validTlsIdentity(identity)) return error.TlsTrustFailed;
-        if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id)) {
+        // The socket boundary already validated the endpoint, including the
+        // hostname, bootstrap address and (for DoH) origin-form request path.
+        const identity = request.endpoint.tls.?;
+        if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id)) return error.TlsTrustFailed;
+        if (request.transport == .doh and !std.mem.eql(u8, identity.trust_anchor_id, system_trust_anchor_id))
             return error.TlsTrustFailed;
-        }
         const prefix_len: usize = if (request.transport.isFramed()) wire.tcp_length_prefix_len else 0;
         if (out.len < prefix_len + wire.header_len) return error.ResponseTooLarge;
         if (request.payload.len < prefix_len + wire.header_len or
             request.payload.len > prefix_len + wire.max_message_len) return error.MalformedFrame;
-        if (request.transport == .doh) {
-            if (!validDohPath(request.endpoint.http_path)) return error.MalformedFrame;
-        } else if (wire.tcpLengthFromPrefix(request.payload[0..2].*) != request.payload.len - prefix_len) {
+        if (prefix_len != 0 and wire.tcpLengthFromPrefix(request.payload[0..2].*) != request.payload.len - prefix_len)
             return error.MalformedFrame;
-        }
 
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
-        const stream = try connectStream(self, &destination, deadline, request.cancel, attempt);
+        const service = try self.ensureRawIo();
+        const budget = RawDeadline{ .io = self.io, .at = deadline };
+        const stream = try connectRawStream(service, &destination, budget, request.cancel, attempt);
         defer stream.close(self.io);
         if (request.interrupt) |interrupt| try interrupt.attach(self.io, stream, request.cancel);
         defer if (request.interrupt) |interrupt| interrupt.detach(self.io);
         info.source_port = stream.socket.address.getPort();
 
-        const Scratch = struct {
-            input_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
-            output_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
-            client_read_buffer: [std.crypto.tls.Client.min_buffer_len]u8,
-            client_write_buffer: [std.crypto.tls.max_ciphertext_inner_record_len]u8,
-        };
-        const scratch = self.gpa.create(Scratch) catch return error.TransportFailure;
-        defer self.gpa.destroy(scratch);
-
-        var input = TlsInput{
-            .interface = .{
-                .vtable = &.{
-                    .stream = tlsReaderStream,
-                    .readVec = tlsReaderReadVec,
-                },
-                .buffer = scratch.input_buffer[0..],
-                .seek = 0,
-                .end = 0,
-            },
-            .io = self.io,
-            .stream = stream,
-            .deadline = deadline,
+        const buffers = self.gpa.create(TlsSocket.Buffers) catch return error.TransportFailure;
+        defer self.gpa.destroy(buffers);
+        var socket = TlsSocket{
+            .input = .{ .vtable = &.{ .stream = TlsSocket.read }, .buffer = &buffers.input, .seek = 0, .end = 0 },
+            .output = .{ .vtable = &.{ .drain = TlsSocket.write }, .buffer = &buffers.output, .end = 0 },
+            .service = service,
+            .fd = stream.socket.handle,
+            .deadline = budget,
             .cancel = request.cancel,
         };
-        var output = TlsOutput{
-            .interface = .{
-                .vtable = &.{ .drain = tlsWriterDrain },
-                .buffer = scratch.output_buffer[0..],
-                .end = 0,
-            },
-            .io = self.io,
-            .stream = stream,
-            .deadline = deadline,
-            .cancel = request.cancel,
-        };
+        if (request.transport == .doh) return self.exchangeDoh(request, out, attempt, &socket, identity);
+        return self.exchangeDot(request, out, attempt, &socket, identity);
+    }
 
+    fn exchangeDoh(
+        self: *SystemTransport,
+        request: *const ExchangeRequest,
+        out: []u8,
+        attempt: *SystemAttempt,
+        socket: *TlsSocket,
+        identity: TlsIdentity,
+    ) TransportError!usize {
+        var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        self.io.randomSecure(&seed) catch |err| return switch (err) {
+            error.Canceled => error.Cancelled,
+            error.EntropyUnavailable => error.TlsHandshakeFailed,
+        };
+        var rng = std.Random.DefaultCsprng.init(seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&rng));
+        // tls.zig borrows the CA bundle's storage for the handshake only.
+        var conn = handshake: {
+            self.ca_lock.lockShared(self.io) catch return error.Cancelled;
+            defer self.ca_lock.unlockShared(self.io);
+            break :handshake tls.client(&socket.input, &socket.output, .{
+                .host = identity.server_name,
+                .root_ca = self.ca_bundle.*,
+                .now = .now(self.io, .real),
+                .rng = rng.random(),
+                .cipher_suites = tls.config.cipher_suites.tls13,
+                .alpn_protocols = &.{"h2"},
+            }) catch |err| return socket.handshakeError(err);
+        };
+        const negotiated = conn.alpn_protocol orelse return error.TlsHandshakeFailed;
+        if (!std.mem.eql(u8, negotiated, "h2")) return error.TlsHandshakeFailed;
+
+        const port = request.endpoint.bootstrap.port;
+        var authority_buf: [320]u8 = undefined;
+        const authority = if (port == 443) identity.server_name else std.fmt.bufPrint(
+            &authority_buf,
+            "{s}:{d}",
+            .{ identity.server_name, port },
+        ) catch return error.TransportFailure;
+        if (isCancelled(request.cancel)) return error.Cancelled;
+        const dns_started = nowBeforeDeadline(self.io, socket.deadline.at) orelse return error.Timeout;
+        defer attempt.finishDns(self.io, dns_started);
+        const response = doh_h2.exchange(
+            &conn,
+            authority,
+            request.endpoint.http_path,
+            request.payload,
+            out,
+            &attempt.info.submission,
+        ) catch |err| return socket.err orelse err;
+        attempt.info.http_age_sec = response.http_age_sec;
+        return response.len;
+    }
+
+    fn exchangeDot(
+        self: *SystemTransport,
+        request: *const ExchangeRequest,
+        out: []u8,
+        attempt: *SystemAttempt,
+        socket: *TlsSocket,
+        identity: TlsIdentity,
+    ) TransportError!usize {
+        var read_buffer: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+        var write_buffer: [std.crypto.tls.max_ciphertext_inner_record_len]u8 = undefined;
         var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
         std.Io.randomSecure(self.io, entropy[0..]) catch |err| {
             if (err == error.Canceled) return error.Cancelled;
             return error.TlsHandshakeFailed;
         };
 
-        var client = std.crypto.tls.Client.init(&input.interface, &output.interface, .{
+        var client = std.crypto.tls.Client.init(&socket.input, &socket.output, .{
             .host = .{ .explicit = identity.server_name },
             .ca = .{ .bundle = .{
                 .gpa = self.gpa,
@@ -1860,127 +1762,26 @@ pub const SystemTransport = struct {
                 .lock = self.ca_lock,
                 .bundle = self.ca_bundle,
             } },
-            .write_buffer = scratch.client_write_buffer[0..],
-            .read_buffer = scratch.client_read_buffer[0..],
+            .write_buffer = &write_buffer,
+            .read_buffer = &read_buffer,
             .entropy = &entropy,
             .realtime_now = std.Io.Timestamp.now(self.io, .real),
-        }) catch |err| {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            if (input.err) |mapped| return mapped;
-            if (output.err) |mapped| return mapped;
-            return switch (err) {
-                error.Canceled => error.Cancelled,
-                error.TlsConnectionTruncated => error.ConnectionReset,
-                error.CertificateHostMismatch => error.TlsHostnameMismatch,
-                error.CertificateExpired,
-                error.CertificateNotYetValid,
-                error.TlsCertificateNotVerified,
-                error.CertificateIssuerMismatch,
-                error.CertificateSignatureInvalid,
-                error.CertificateSignatureAlgorithmMismatch,
-                error.CertificateSignatureAlgorithmUnsupported,
-                error.CertificateSignatureInvalidLength,
-                error.CertificateSignatureNamedCurveUnsupported,
-                error.CertificateSignatureUnsupportedBitCount,
-                error.CertificateTimeInvalid,
-                error.CertificatePublicKeyInvalid,
-                error.CertificateFieldHasInvalidLength,
-                error.CertificateFieldHasWrongDataType,
-                error.UnsupportedCertificateVersion,
-                error.CertificateHasUnrecognizedObjectId,
-                error.CertificateHasInvalidBitString,
-                => error.TlsTrustFailed,
-                else => error.TlsHandshakeFailed,
-            };
-        };
+        }) catch |err| return socket.handshakeError(err);
 
         if (isCancelled(request.cancel)) return error.Cancelled;
-        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
+        const dns_started = nowBeforeDeadline(self.io, socket.deadline.at) orelse return error.Timeout;
         defer attempt.finishDns(self.io, dns_started);
-        output.submission = &info.submission;
-        writeTlsRequest(&client, request, identity) catch {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            if (output.err) |mapped| return mapped;
-            return error.TlsHandshakeFailed;
-        };
-        info.submission = .submitted;
-
-        const result = if (request.transport == .doh)
-            readDohResponseWithMetadata(&client.reader, out)
-        else
-            readDotResponse(&client.reader, out);
-        const response = result catch |err| {
-            if (isCancelled(request.cancel)) return error.Cancelled;
-            if (input.err) |mapped| return mapped;
-            if (output.err) |mapped| return mapped;
+        socket.dot_submission = &attempt.info.submission;
+        writeDotRequest(&client, request.payload) catch return socket.err orelse error.TlsHandshakeFailed;
+        attempt.info.submission = .submitted;
+        socket.dot_submission = null;
+        return readDotResponse(&client.reader, out) catch |err| {
+            if (socket.err) |mapped| return mapped;
             if (client.read_err) |read_err| return switch (read_err) {
                 error.TlsConnectionTruncated => error.ConnectionReset,
                 else => error.TlsHandshakeFailed,
             };
             return err;
-        };
-        info.http_age_sec = response.http_age_sec;
-        return response.len;
-    }
-
-    fn mapDohFailure(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        deadline: std.Io.Timestamp,
-        err: anyerror,
-    ) TransportError {
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        if (deadlineExpired(self.io, deadline)) return error.Timeout;
-        return switch (err) {
-            error.Timeout, error.TimedOut, error.ConnectionTimedOut => error.Timeout,
-            error.Canceled, error.Cancelled => error.Cancelled,
-            error.CertificateHostMismatch, error.HostnameMismatch => error.TlsHostnameMismatch,
-            error.CertificateExpired,
-            error.CertificateNotYetValid,
-            error.CertificateUntrusted,
-            error.MissingCertificate,
-            error.InvalidCertificateChain,
-            error.InvalidCertificate,
-            error.CertificateIssuerMismatch,
-            error.CertificateSignatureInvalid,
-            error.TlsCaUnavailable,
-            error.TlsInitializationFailed,
-            error.ClientCertificateInvalid,
-            error.PrivateKeyInvalid,
-            error.PrivateKeyMismatch,
-            => error.TlsTrustFailed,
-            error.TlsHandshakeFailed,
-            error.AlpnNegotiationFailed,
-            error.AlpnFailed,
-            error.UnsupportedProtocol,
-            error.UnsupportedCipher,
-            error.HandshakeFailed,
-            error.TlsRecordError,
-            error.TlsAlert,
-            error.TlsDecodeError,
-            error.BufferTooSmall,
-            error.SequenceOverflow,
-            error.RecordTooLarge,
-            error.InvalidKeyLength,
-            error.InvalidIvLength,
-            error.ClientCertificateRequired,
-            => error.TlsHandshakeFailed,
-            error.ConnectionReset,
-            error.ConnectionResetByPeer,
-            error.ConnectionClosed,
-            error.BrokenPipe,
-            error.ConnectionAborted,
-            error.SocketUnconnected,
-            error.Closed,
-            error.UnexpectedEof,
-            error.StreamClosed,
-            error.ReadFailed,
-            error.WriteFailed,
-            error.IoError,
-            => error.ConnectionReset,
-            error.ResponseTooLarge => error.ResponseTooLarge,
-            error.OutOfMemory => error.TransportFailure,
-            else => error.MalformedFrame,
         };
     }
 };
@@ -2089,18 +1890,6 @@ fn submitRawAndWait(
             };
         }
     }
-}
-
-fn connectStream(
-    self: *SystemTransport,
-    destination: *const std.Io.net.IpAddress,
-    deadline: std.Io.Timestamp,
-    cancel: ?*const CancelFlag,
-    attempt: *SystemAttempt,
-) TransportError!std.Io.net.Stream {
-    if (deadlineExpired(self.io, deadline)) return error.Timeout;
-    const service = try self.ensureRawIo();
-    return connectRawStream(service, destination, .{ .io = self.io, .at = deadline }, cancel, attempt);
 }
 
 fn connectRawStream(
@@ -2229,24 +2018,11 @@ fn mapPosixConnectErrno(code: i32) TransportError {
     return error.TransportFailure;
 }
 
-const doh_media_type = "application/dns-message";
-pub const DohHeader = httpx.http2.transport.Header;
+pub const doh_media_type = "application/dns-message";
+pub const DohHeader = struct { name: []const u8, value: []const u8 };
 
-fn writeTlsRequest(
-    client: *std.crypto.tls.Client,
-    request: *const ExchangeRequest,
-    identity: TlsIdentity,
-) std.Io.Writer.Error!void {
-    if (request.transport == .doh) {
-        // Both interpolated fields were bounded and validated before connect.
-        const port = request.endpoint.bootstrap.port;
-        try client.writer.print("POST {s} HTTP/1.1\r\nHost: {s}", .{ request.endpoint.http_path, identity.server_name });
-        if (port != 443) try client.writer.print(":{d}", .{port});
-        try client.writer.print("\r\nAccept: " ++ doh_media_type ++ "\r\n" ++
-            "Accept-Encoding: identity\r\nContent-Type: " ++ doh_media_type ++ "\r\n" ++
-            "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{request.payload.len});
-    }
-    try client.writer.writeAll(request.payload);
+fn writeDotRequest(client: *std.crypto.tls.Client, payload: []const u8) std.Io.Writer.Error!void {
+    try client.writer.writeAll(payload);
     // TLS flushes cleartext into its encrypted output writer, not the socket.
     try client.writer.flush();
     try client.output.flush();
@@ -2257,19 +2033,19 @@ pub const DohResponse = struct {
     http_age_sec: u32 = 0,
 };
 
-fn readDotResponse(reader: *std.Io.Reader, out: []u8) TransportError!DohResponse {
-    try readExactTls(reader, out[0..wire.tcp_length_prefix_len], error.ConnectionReset);
+fn readDotResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
+    try readExactTls(reader, out[0..wire.tcp_length_prefix_len]);
     const frame_len = wire.tcpLengthFromPrefix(out[0..2].*);
     if (frame_len < wire.header_len) return error.MalformedFrame;
     const total = wire.tcp_length_prefix_len + @as(usize, frame_len);
     if (total > out.len) return error.ResponseTooLarge;
-    try readExactTls(reader, out[wire.tcp_length_prefix_len..total], error.ConnectionReset);
-    return .{ .len = total };
+    try readExactTls(reader, out[wire.tcp_length_prefix_len..total]);
+    return total;
 }
 
-fn readExactTls(reader: *std.Io.Reader, out: []u8, eof: TransportError) TransportError!void {
+fn readExactTls(reader: *std.Io.Reader, out: []u8) TransportError!void {
     reader.readSliceAll(out) catch |err| switch (err) {
-        error.EndOfStream => return eof,
+        error.EndOfStream => return error.ConnectionReset,
         error.ReadFailed => return error.TransportFailure,
     };
 }
@@ -2288,70 +2064,59 @@ fn parseAge(previous: ?u32, raw: []const u8) TransportError!u32 {
     return value;
 }
 
-/// Read one HTTP/1.x response from an authenticated, single-use stream.
-/// The returned range is the raw DNS body. A close-delimited response needs
-/// authenticated EOF (the TLS client requires close_notify by default).
-pub fn readDohResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
-    return (try readDohResponseWithMetadata(reader, out)).len;
-}
+/// Incrementally validate decompressed HTTP/2 fields. Do not retain nghttp2
+/// callback slices or allocate storage proportional to a peer's header list.
+pub const DohMetadata = struct {
+    remaining: usize = 8192,
+    has_status: bool = false,
+    has_type: bool = false,
+    has_encoding: bool = false,
+    content_length: ?usize = null,
+    age: ?u32 = null,
 
-pub fn readDohResponseWithMetadata(reader: *std.Io.Reader, out: []u8) TransportError!DohResponse {
-    var http = DohReader{ .reader = reader };
-    const status = try http.line();
-    const http11 = std.mem.startsWith(u8, status, "HTTP/1.1 200 ");
-    if (!http11 and !std.mem.startsWith(u8, status, "HTTP/1.0 200 ")) return error.MalformedFrame;
-
-    var has_type = false;
-    var has_encoding = false;
-    var content_length: ?usize = null;
-    var age: ?u32 = null;
-    var chunked = false;
-    while (try http.header()) |field| {
-        if (field.is("Content-Type")) {
-            if (has_type) return error.MalformedFrame;
-            const end = std.mem.findScalar(u8, field.value, ';') orelse field.value.len;
-            if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, field.value[0..end], " \t"), doh_media_type) or
-                !validHttpParameters(field.value[end..], false)) return error.MalformedFrame;
-            has_type = true;
-        } else if (field.is("Age")) {
-            age = try parseAge(age, field.value);
-        } else if (field.is("Content-Length")) {
-            if (content_length != null or chunked) return error.MalformedFrame;
-            content_length = try httpLength(field.value, 10);
-        } else if (field.is("Transfer-Encoding")) {
-            if (!http11 or chunked or content_length != null or
-                !std.ascii.eqlIgnoreCase(field.value, "chunked")) return error.MalformedFrame;
-            chunked = true;
-        } else if (field.is("Content-Encoding")) {
-            if (has_encoding or !std.ascii.eqlIgnoreCase(field.value, "identity")) return error.MalformedFrame;
-            has_encoding = true;
-        } else if (field.is("Content-Range")) {
+    pub fn add(self: *DohMetadata, name: []const u8, raw: []const u8) TransportError!void {
+        // RFC 9113 SETTINGS_MAX_HEADER_LIST_SIZE includes 32 octets per field.
+        const size = name.len +| raw.len;
+        if (size > 2048 or size + 32 > self.remaining) return error.ResponseTooLarge;
+        self.remaining -= size + 32;
+        if (std.mem.eql(u8, name, ":status")) {
+            if (self.has_status or !std.mem.eql(u8, raw, "200")) return error.MalformedFrame;
+            self.has_status = true;
+            return;
+        }
+        if (!self.has_status or name.len == 0 or httpTokenLen(name) != name.len) return error.MalformedFrame;
+        for (raw) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.MalformedFrame;
+        const value = std.mem.trim(u8, raw, " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            if (self.has_type) return error.MalformedFrame;
+            const end = std.mem.findScalar(u8, value, ';') orelse value.len;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, value[0..end], " \t"), doh_media_type) or
+                !validHttpParameters(value[end..])) return error.MalformedFrame;
+            self.has_type = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "age")) {
+            self.age = try parseAge(self.age, value);
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (self.content_length != null) return error.MalformedFrame;
+            self.content_length = try httpLength(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "content-encoding")) {
+            if (self.has_encoding or !std.ascii.eqlIgnoreCase(value, "identity")) return error.MalformedFrame;
+            self.has_encoding = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-range") or
+            std.ascii.eqlIgnoreCase(name, "transfer-encoding") or std.ascii.eqlIgnoreCase(name, "connection"))
+        {
             return error.MalformedFrame;
         }
     }
-    if (!has_type) return error.MalformedFrame;
 
-    const body = out[0..@min(out.len, wire.max_message_len)];
-    const len = if (content_length) |n| fixed: {
-        if (n > body.len) return error.ResponseTooLarge;
-        try readExactTls(reader, body[0..n], error.MalformedFrame);
-        break :fixed n;
-    } else if (chunked) try http.readChunks(body) else closed: {
-        const n = reader.readSliceShort(body) catch return error.TransportFailure;
-        if (n == body.len) {
-            // A full buffer alone is not proof that the message ended.
-            var extra: [1]u8 = undefined;
-            if ((reader.readSliceShort(&extra) catch return error.TransportFailure) != 0) return error.ResponseTooLarge;
-        }
-        break :closed n;
-    };
-    if (len < wire.header_len or reader.bufferedLen() != 0) return error.MalformedFrame;
-    return .{ .len = len, .http_age_sec = age orelse 0 };
-}
+    pub fn finish(self: *const DohMetadata, len: usize) TransportError!DohResponse {
+        if (!self.has_status or !self.has_type or len < wire.header_len) return error.MalformedFrame;
+        if (len > wire.max_message_len) return error.ResponseTooLarge;
+        if (self.content_length) |declared| if (declared != len) return error.MalformedFrame;
+        return .{ .len = len, .http_age_sec = self.age orelse 0 };
+    }
+};
 
-/// Validate an HTTP/2 DoH response without any network access. The body is
-/// already bounded by the HTTP/2 client; duplicate or forbidden metadata is
-/// rejected rather than resolved by taking a last or first field.
+/// Validate a complete, already decoded HTTP/2 response without network I/O.
 pub fn validateDohResponse(
     status: u16,
     headers: []const DohHeader,
@@ -2368,130 +2133,21 @@ pub fn validateDohResponseWithMetadata(
     out: []u8,
 ) TransportError!DohResponse {
     if (status != 200) return error.MalformedFrame;
-
-    var has_type = false;
-    var has_encoding = false;
-    var content_length: ?usize = null;
-    var age: ?u32 = null;
-    for (headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "Content-Type")) {
-            if (has_type) return error.MalformedFrame;
-            const value = std.mem.trim(u8, header.value, " \t");
-            const end = std.mem.findScalar(u8, value, ';') orelse value.len;
-            if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, value[0..end], " \t"), doh_media_type) or
-                !validHttpParameters(value[end..], false)) return error.MalformedFrame;
-            has_type = true;
-        } else if (std.ascii.eqlIgnoreCase(header.name, "Age")) {
-            age = try parseAge(age, header.value);
-        } else if (std.ascii.eqlIgnoreCase(header.name, "Content-Length")) {
-            if (content_length != null) return error.MalformedFrame;
-            content_length = try httpLength(std.mem.trim(u8, header.value, " \t"), 10);
-        } else if (std.ascii.eqlIgnoreCase(header.name, "Content-Encoding")) {
-            if (has_encoding or !std.ascii.eqlIgnoreCase(std.mem.trim(u8, header.value, " \t"), "identity")) {
-                return error.MalformedFrame;
-            }
-            has_encoding = true;
-        } else if (std.ascii.eqlIgnoreCase(header.name, "Content-Range") or
-            std.ascii.eqlIgnoreCase(header.name, "Transfer-Encoding"))
-        {
-            return error.MalformedFrame;
-        }
-    }
-    if (!has_type) return error.MalformedFrame;
-    if (body.len < wire.header_len) return error.MalformedFrame;
-    if (body.len > wire.max_message_len or body.len > out.len) return error.ResponseTooLarge;
-    if (content_length) |declared| {
-        if (declared != body.len) return error.MalformedFrame;
-    }
+    var metadata: DohMetadata = .{};
+    try metadata.add(":status", "200");
+    for (headers) |header| try metadata.add(header.name, header.value);
+    if (body.len > out.len) return error.ResponseTooLarge;
+    const response = try metadata.finish(body.len);
     @memcpy(out[0..body.len], body);
-    return .{ .len = body.len, .http_age_sec = age orelse 0 };
+    return response;
 }
 
-const DohReader = struct {
-    reader: *std.Io.Reader,
-    // One budget for the status, headers, chunk framing and trailers. This
-    // bounds overhead even when the peer sends many tiny chunks.
-    remaining: usize = 8192,
-    line_buf: [2048]u8 = undefined,
-
-    fn line(self: *DohReader) TransportError![]const u8 {
-        if (self.remaining == 0) return error.ResponseTooLarge;
-        const reader = self.reader;
-        const limit = @min(self.remaining, self.line_buf.len);
-        const buffered = reader.buffered();
-        const bytes = if (std.mem.findScalar(u8, buffered[0..@min(limit, buffered.len)], '\n')) |n| direct: {
-            reader.toss(n + 1);
-            break :direct buffered[0..n];
-        } else split: {
-            // Consume fragments before reading the next TLS record, so even
-            // a maximum-sized record can always fit in the TLS read buffer.
-            var writer = std.Io.Writer.fixed(&self.line_buf);
-            _ = reader.streamDelimiterLimit(&writer, '\n', .limited(limit)) catch |err| switch (err) {
-                error.ReadFailed => return error.TransportFailure,
-                error.StreamTooLong => return error.ResponseTooLarge,
-                error.WriteFailed => unreachable, // writer capacity >= limit
-            };
-            if (reader.bufferedLen() == 0) return error.MalformedFrame;
-            reader.toss(1);
-            break :split writer.buffered();
-        };
-        self.remaining -= bytes.len + 1;
-        if (bytes.len == 0 or bytes[bytes.len - 1] != '\r') return error.MalformedFrame;
-        const text = bytes[0 .. bytes.len - 1];
-        for (text) |c| {
-            if ((c < 0x20 and c != '\t') or c > 0x7e) return error.MalformedFrame;
-        }
-        return text;
-    }
-
-    const Header = struct {
-        name: []const u8,
-        value: []const u8,
-
-        fn is(self: Header, name: []const u8) bool {
-            return std.ascii.eqlIgnoreCase(self.name, name);
-        }
-    };
-
-    fn header(self: *DohReader) TransportError!?Header {
-        const text = try self.line();
-        if (text.len == 0) return null;
-        const end = httpTokenLen(text);
-        if (end == 0 or end == text.len or text[end] != ':') return error.MalformedFrame;
-        return .{ .name = text[0..end], .value = std.mem.trim(u8, text[end + 1 ..], " \t") };
-    }
-
-    fn readChunks(self: *DohReader, body: []u8) TransportError!usize {
-        var used: usize = 0;
-        while (true) {
-            const size_line = try self.line();
-            const digits = if (std.mem.findScalar(u8, size_line, ';')) |end| extended: {
-                if (!validHttpParameters(size_line[end..], true)) return error.MalformedFrame;
-                break :extended std.mem.trimEnd(u8, size_line[0..end], " \t");
-            } else size_line;
-            const size = try httpLength(digits, 16);
-            if (size == 0) break;
-            if (size > body.len - used) return error.ResponseTooLarge;
-            try readExactTls(self.reader, body[used..][0..size], error.MalformedFrame);
-            used += size;
-            if ((try self.line()).len != 0) return error.MalformedFrame;
-        }
-        while (try self.header()) |trailer| {
-            if (trailer.is("Content-Length") or trailer.is("Transfer-Encoding") or
-                trailer.is("Content-Type") or trailer.is("Content-Encoding") or
-                trailer.is("Age") or trailer.is("Content-Range") or trailer.is("Connection") or trailer.is("Host"))
-                return error.MalformedFrame;
-        }
-        return used;
-    }
-};
-
-fn httpLength(digits: []const u8, comptime base: u8) TransportError!usize {
+fn httpLength(digits: []const u8) TransportError!usize {
     if (digits.len == 0) return error.MalformedFrame;
     var value: usize = 0;
     for (digits) |c| {
-        const digit = std.fmt.charToDigit(c, base) catch return error.MalformedFrame;
-        value = value * base + digit;
+        if (!std.ascii.isDigit(c)) return error.MalformedFrame;
+        value = value * 10 + (c - '0');
         if (value > wire.max_message_len) return error.ResponseTooLarge;
     }
     return value;
@@ -2504,8 +2160,7 @@ fn httpTokenLen(text: []const u8) usize {
     return text.len;
 }
 
-// Media type parameters require values. Chunk extensions can be flags.
-fn validHttpParameters(text: []const u8, allow_flags: bool) bool {
+fn validHttpParameters(text: []const u8) bool {
     var rest = text;
     while (rest.len > 0) {
         if (rest[0] != ';') return false;
@@ -2513,7 +2168,6 @@ fn validHttpParameters(text: []const u8, allow_flags: bool) bool {
         const name_len = httpTokenLen(rest);
         if (name_len == 0) return false;
         rest = std.mem.trimStart(u8, rest[name_len..], " \t");
-        if (allow_flags and (rest.len == 0 or rest[0] == ';')) continue;
         if (rest.len == 0 or rest[0] != '=') return false;
         rest = std.mem.trimStart(u8, rest[1..], " \t");
         if (rest.len == 0) return false;
@@ -2534,107 +2188,87 @@ fn validHttpParameters(text: []const u8, allow_flags: bool) bool {
     return true;
 }
 
-const TlsInput = struct {
-    interface: std.Io.Reader,
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    deadline: std.Io.Timestamp,
+/// TLS owns record parsing and encryption. Only the socket I/O is ours:
+/// a borrowed buffer remains live until the shared service completes the op.
+const TlsSocket = struct {
+    const Buffers = struct {
+        input: [@max(tls.input_buffer_len, std.crypto.tls.Client.min_buffer_len)]u8,
+        output: [@max(tls.output_buffer_len, std.crypto.tls.Client.min_buffer_len)]u8,
+    };
+
+    input: std.Io.Reader,
+    output: std.Io.Writer,
+    service: *home_io.IoService,
+    fd: std.posix.fd_t,
+    deadline: RawDeadline,
     cancel: ?*const CancelFlag,
     err: ?TransportError = null,
+    // DoH accounts for DATA separately from HTTP/2 control frames.
+    dot_submission: ?*Submission = null,
 
-    fn readTimed(self: *TlsInput, dest: [][]u8) TransportError!usize {
-        while (true) {
-            if (isCancelled(self.cancel)) return error.Cancelled;
-            const operation_timeout = timeoutUntil(self.io, self.deadline, internal_io_slice_ms) orelse return error.Timeout;
-            const result = self.io.operateTimeout(.{ .net_read = .{
-                .socket_handle = self.stream.socket.handle,
-                .data = dest,
-            } }, operation_timeout) catch |err| switch (err) {
-                error.Timeout => {
-                    if (deadlineExpired(self.io, self.deadline)) return error.Timeout;
-                    continue;
-                },
-                error.Canceled => return error.Cancelled,
-                else => return error.TransportFailure,
-            };
-            const read_result = result.net_read catch |err| return mapNetError(err);
-            return read_result.data_len;
+    fn handshakeError(self: *const TlsSocket, err: anyerror) TransportError {
+        if (self.err) |mapped| return mapped;
+        return switch (err) {
+            error.Canceled => error.Cancelled,
+            error.EndOfStream, error.TlsConnectionTruncated => error.ConnectionReset,
+            error.CertificateHostMismatch => error.TlsHostnameMismatch,
+            error.CertificateExpired,
+            error.CertificateNotYetValid,
+            error.TlsCertificateNotVerified,
+            error.CertificateIssuerNotFound,
+            error.CertificateIssuerMismatch,
+            error.CertificateSignatureInvalid,
+            error.CertificateSignatureAlgorithmMismatch,
+            error.CertificateSignatureAlgorithmUnsupported,
+            error.CertificateSignatureInvalidLength,
+            error.CertificateSignatureNamedCurveUnsupported,
+            error.CertificateSignatureUnsupportedBitCount,
+            error.CertificateTimeInvalid,
+            error.CertificatePublicKeyInvalid,
+            error.CertificateFieldHasInvalidLength,
+            error.CertificateFieldHasWrongDataType,
+            error.UnsupportedCertificateVersion,
+            error.CertificateHasInvalidBitString,
+            error.CertificateHasUnrecognizedObjectId,
+            => error.TlsTrustFailed,
+            else => error.TlsHandshakeFailed,
+        };
+    }
+
+    fn read(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *TlsSocket = @alignCast(@fieldParentPtr("input", r));
+        const bytes = limit.slice(try w.writableSliceGreedy(1));
+        const n = submitRawAndWait(self.service, .read, self.fd, bytes, &.{}, self.deadline, self.cancel, null) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+        w.advance(n);
+        return n;
+    }
+
+    fn write(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *TlsSocket = @alignCast(@fieldParentPtr("output", w));
+        // A failed drain may have written bytes. Never send them again, even
+        // if the TLS library tries to flush an alert during error handling.
+        if (self.err != null) return error.WriteFailed;
+        const bytes = if (w.end != 0) w.buffered() else first: {
+            const count = data.len - @intFromBool(splat == 0);
+            for (data[0..count]) |part| if (part.len != 0) break :first @constCast(part);
+            return 0;
+        };
+        if (self.dot_submission) |state| state.* = .ambiguous;
+        const n = submitRawAndWait(self.service, .write, self.fd, bytes, &.{}, self.deadline, self.cancel, null) catch |err| {
+            self.err = err;
+            return error.WriteFailed;
+        };
+        if (n == 0) {
+            self.err = error.ConnectionReset;
+            return error.WriteFailed;
         }
+        return w.consume(n);
     }
 };
-
-const TlsOutput = struct {
-    interface: std.Io.Writer,
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    deadline: std.Io.Timestamp,
-    cancel: ?*const CancelFlag,
-    err: ?TransportError = null,
-    submission: ?*Submission = null,
-};
-
-fn tlsReaderStream(
-    io_r: *std.Io.Reader,
-    io_w: *std.Io.Writer,
-    limit: std.Io.Limit,
-) std.Io.Reader.StreamError!usize {
-    const dest = limit.slice(try io_w.writableSliceGreedy(1));
-    var data: [1][]u8 = .{dest};
-    const n = try tlsReaderReadVec(io_r, data[0..]);
-    io_w.advance(n);
-    return n;
-}
-
-fn tlsReaderReadVec(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
-    const self: *TlsInput = @alignCast(@fieldParentPtr("interface", io_r));
-    var iovecs_buffer: [8][]u8 = undefined;
-    const dest_n, const data_size = try io_r.writableVector(&iovecs_buffer, data);
-    const dest = iovecs_buffer[0..dest_n];
-    const result = self.readTimed(dest) catch |err| {
-        self.err = err;
-        return error.ReadFailed;
-    };
-    if (result == 0) return error.EndOfStream;
-    if (result > data_size) {
-        io_r.end += result - data_size;
-        return data_size;
-    }
-    return result;
-}
-
-fn tlsWriterDrain(
-    io_w: *std.Io.Writer,
-    data: []const []const u8,
-    splat: usize,
-) std.Io.Writer.Error!usize {
-    const self: *TlsOutput = @alignCast(@fieldParentPtr("interface", io_w));
-    const buffered = io_w.buffered();
-    if (isCancelled(self.cancel) or deadlineExpired(self.io, self.deadline)) {
-        self.err = if (isCancelled(self.cancel)) error.Cancelled else error.Timeout;
-        return error.WriteFailed;
-    }
-    // Never replay a write on a slice timeout: the kernel may already have
-    // accepted bytes. Job cancellation interrupts this socket via shutdown.
-    if (self.submission) |state| state.* = .ambiguous;
-    const result = self.io.operateTimeout(.{ .net_write = .{
-        .socket_handle = self.stream.socket.handle,
-        .header = buffered,
-        .data = data,
-        .splat = splat,
-    } }, .{ .deadline = self.deadline.withClock(.boot) }) catch |err| {
-        self.err = mapNetError(err);
-        return error.WriteFailed;
-    };
-    const written = result.net_write catch |err| {
-        self.err = mapNetError(err);
-        return error.WriteFailed;
-    };
-    if (written == 0) {
-        self.err = error.ConnectionReset;
-        return error.WriteFailed;
-    }
-    return io_w.consume(written);
-}
 
 fn toNetAddress(address: types.IpAddress, port: u16) std.Io.net.IpAddress {
     return switch (address) {
@@ -2651,21 +2285,6 @@ fn remainingTimeoutMs(io: std.Io, deadline: std.Io.Timestamp) TransportError!u32
     const rounded_ms = @divTrunc(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
     const clamped_ms: u64 = @intCast(@min(rounded_ms, @as(i96, std.math.maxInt(u32))));
     return @intCast(@max(clamped_ms, 1));
-}
-
-fn timeoutUntil(io: std.Io, deadline: std.Io.Timestamp, max_slice_ms: u64) ?std.Io.Timeout {
-    const now = std.Io.Timestamp.now(io, .boot);
-    if (now.nanoseconds <= 0) return null;
-    const left = now.durationTo(deadline);
-    if (left.nanoseconds <= 0) return null;
-    const max_slice_ns = @as(i96, @intCast(max_slice_ms)) * std.time.ns_per_ms;
-    const ns = @min(left.nanoseconds, max_slice_ns);
-    return .{
-        .duration = .{
-            .raw = std.Io.Duration.fromNanoseconds(ns),
-            .clock = .boot,
-        },
-    };
 }
 
 fn nowBeforeDeadline(io: std.Io, deadline: std.Io.Timestamp) ?std.Io.Timestamp {

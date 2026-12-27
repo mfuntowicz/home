@@ -4,8 +4,13 @@
     .fingerprint = 0x71d60cd0a5b96600,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .httpx = .{
-            .path = "vendor/httpx",
+        .tls = .{
+            .url = "https://codeload.github.com/ianic/tls.zig/tar.gz/498a3e2b977522fb67d7012122f2c8c0fc95e909",
+            .hash = "tls-0.1.0-ER2e0sBx2wHmPVYh6E5s_LmlOEZFBaz30ICjbzH0soSU",
+        },
+        .nghttp2 = .{
+            .url = "https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.xz",
+            .hash = "N-V-__8AAAy7FgEgm5mtcVMBm79f655Cg1_cyzPYpZgxErat",
         },
     },
     .paths = .{
@@ -14,6 +19,5 @@
         "dnsd",
         "src",
         "tests",
-        "vendor/httpx",
     },
 }

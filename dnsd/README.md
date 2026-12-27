@@ -43,12 +43,12 @@ Public forwarding supports DNS-over-TLS (`transport: "tls"` / `"dot"`,
 normally port 853) and DNS-over-HTTPS (`transport: "doh"`, default path
 `/dns-query`). Both require an explicit IP bootstrap address and
 `tls_server_name`; certificate and hostname verification use the system CA
-bundle. DoH uses the vendored `httpx.zig` native TLS 1.3 client and HTTP/2
-transport with ALPN `h2` (including ECDSA P-384 server certificates), and
-falls back to the bounded HTTP/1.1 POST path only when ALPN does not
-negotiate `h2`. Raw UDP/TCP upstream exchanges and TCP connects use the shared
-`home_io.IoService` (`io_uring` when the kernel supports it, bounded fallback
-otherwise); TLS record I/O stays in the TLS library.
+bundle. DoH requires TLS 1.3 and HTTP/2. If the resolver does not negotiate
+`h2` via ALPN, `dnsd` closes the connection without sending a DNS query.
+There is no HTTP/1.1 fallback. The build fetches pinned `tls.zig` and
+`nghttp2` sources; no system HTTP/2 development package is needed.
+Upstream sockets use the shared `home_io.IoService` (`io_uring` when
+supported, bounded fallback otherwise).
 
 DNS-over-QUIC is represented in the transport/configuration contract as
 `transport: "doq"` with the same encrypted validation and length-prefixed

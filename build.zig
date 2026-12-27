@@ -48,6 +48,79 @@ fn createDnsdModule(
     return module;
 }
 
+fn createDnsdNghttp2(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) *std.Build.Module {
+    const dep = b.dependency("nghttp2", .{});
+    const includes = dep.path("lib/includes");
+    const lib = b.addLibrary(.{
+        .name = "nghttp2",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    lib.root_module.addIncludePath(includes);
+    // Build only the objects in lib/Makefile.am. The release ships nghttp2ver.h;
+    // select the Linux target's POSIX features without running host probes.
+    lib.root_module.addCSourceFiles(.{
+        .root = dep.path("lib"),
+        .files = &.{
+            "nghttp2_pq.c",
+            "nghttp2_map.c",
+            "nghttp2_queue.c",
+            "nghttp2_frame.c",
+            "nghttp2_buf.c",
+            "nghttp2_stream.c",
+            "nghttp2_outbound_item.c",
+            "nghttp2_session.c",
+            "nghttp2_submit.c",
+            "nghttp2_helper.c",
+            "nghttp2_alpn.c",
+            "nghttp2_hd.c",
+            "nghttp2_hd_huffman.c",
+            "nghttp2_hd_huffman_data.c",
+            "nghttp2_version.c",
+            "nghttp2_priority_spec.c",
+            "nghttp2_option.c",
+            "nghttp2_callbacks.c",
+            "nghttp2_mem.c",
+            "nghttp2_http.c",
+            "nghttp2_rcbuf.c",
+            "nghttp2_extpri.c",
+            "nghttp2_ratelim.c",
+            "nghttp2_time.c",
+            "nghttp2_debug.c",
+            "sfparse.c",
+        },
+        .flags = &.{
+            "-std=c11",
+            "-D_POSIX_C_SOURCE=200809L",
+            "-DBUILDING_NGHTTP2",
+            "-DNGHTTP2_STATICLIB",
+            "-DHAVE_ARPA_INET_H",
+            "-DHAVE_NETINET_IN_H",
+            "-DHAVE_CLOCK_GETTIME",
+            "-DHAVE_DECL_CLOCK_MONOTONIC=1",
+        },
+    });
+
+    const translated = b.addTranslateC(.{
+        .root_source_file = dep.path("lib/includes/nghttp2/nghttp2.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translated.addIncludePath(includes);
+    translated.defineCMacro("NGHTTP2_STATICLIB", "1");
+    const module = translated.createModule();
+    module.linkLibrary(lib);
+    return module;
+}
+
 fn configureDnsdBlocklist(b: *std.Build, root: *std.Build.Module) !void {
     const path = b.option([]const u8, "dnsd-blocklist", "Embed a local blocklistc snapshot and its <snapshot>.json metadata in dnsd") orelse {
         const options = b.addOptions();
@@ -453,12 +526,6 @@ pub fn build(b: *std.Build) void {
         "Include test fixtures in the homed registry. `zig build test` always compiles the fixture registry.",
     ) orelse false;
 
-    const httpx_dep = b.dependency("httpx", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const httpx_mod = httpx_dep.module("httpx");
-
     // Directory membership participates in build invalidation. Adding or removing an
     // integration directory reruns this build script without editing build.zig or a registry file.
     b.dependOnDirectoryContents(b.path("src/integrations"));
@@ -797,10 +864,16 @@ pub fn build(b: *std.Build) void {
     const dnsd_stats = createDnsdModule(b, "dnsd/src/stats.zig", target, optimize, &.{
         .{ .name = "types", .module = dnsd_types },
     });
+    const dnsd_tls = b.dependency("tls", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("tls");
+    const dnsd_nghttp2 = createDnsdNghttp2(b, target, optimize);
     const dnsd_upstream = createDnsdModule(b, "dnsd/src/upstream.zig", target, optimize, &.{
         .{ .name = "types", .module = dnsd_types },
         .{ .name = "wire", .module = dnsd_wire },
-        .{ .name = "httpx", .module = httpx_mod },
+        .{ .name = "tls", .module = dnsd_tls },
+        .{ .name = "nghttp2", .module = dnsd_nghttp2 },
         .{ .name = "home_io", .module = home_io },
     });
     const dnsd_config = createDnsdModule(b, "dnsd/src/config.zig", target, optimize, &.{
@@ -1000,10 +1073,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "upstream", .module = dnsd_upstream },
         .{ .name = "wire", .module = dnsd_wire },
         .{ .name = "types", .module = dnsd_types },
-        .{ .name = "httpx", .module = httpx_mod },
+        .{ .name = "tls", .module = dnsd_tls },
+        .{ .name = "nghttp2", .module = dnsd_nghttp2 },
     });
-    // Offline DoT/DoH fixtures read vendor test credentials and exercise httpx fs paths.
-    dnsd_test_upstream_artifact.root_module.link_libc = true;
     const dnsd_test_upstream = DnsdTest{
         .name = "upstream",
         .artifact = dnsd_test_upstream_artifact,
