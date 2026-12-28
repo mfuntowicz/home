@@ -1,0 +1,97 @@
+name: Ubuntu arm64 APT
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+# Both suites update one Space. Keep queued pushes, including consecutive tags.
+concurrency:
+  group: ppa-ubuntu-homed
+  queue: max
+
+env:
+  ZIG_VERSION: 0.17.1
+  CHANNEL: ${{ github.ref_type == 'tag' && 'release' || 'beta' }}
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+jobs:
+  build:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - name: Install packaging and cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils build-essential clang cmake dpkg-dev git gnupg jq libclang-dev llvm ninja-build perl
+          rustup toolchain install --profile minimal --component rustfmt --target aarch64-unknown-linux-musl
+      - run: make test-apt
+      - run: make debs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ubuntu-arm64-${{ env.CHANNEL }}
+          path: zig-out/debs/*.deb
+          if-no-files-found: error
+          compression-level: 0
+      - name: Explain build-only mode
+        if: vars.APT_SIGNING_FINGERPRINT == ''
+        run: |
+          echo 'Packages uploaded as workflow artifacts only. Publication is disabled: set the APT_SIGNING_FINGERPRINT repository variable and configure the apt-publish environment as described in docs/systemd.md.' >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    if: vars.APT_SIGNING_FINGERPRINT != ''
+    environment: apt-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ubuntu-arm64-${{ env.CHANNEL }}
+          path: zig-out/debs
+      - name: Install signing tools and the HF CLI
+        env:
+          PIPX_HOME: ${{ runner.temp }}/hf-env
+          PIPX_BIN_DIR: ${{ runner.temp }}/hf-bin
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils dpkg-dev gnupg jq pipx
+          pipx install 'huggingface_hub==2.8.0'
+          echo "$PIPX_BIN_DIR" >> "$GITHUB_PATH"
+      - name: Sign and publish to mfuntowicz/ppa-ubuntu-homed
+        shell: bash
+        env:
+          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+          export -n APT_SIGNING_KEY HF_TOKEN
+          : "${APT_SIGNING_KEY:?Missing APT_SIGNING_KEY}" "${HF_TOKEN:?Missing HF_TOKEN}"
+          private=$(mktemp -d "$RUNNER_TEMP/apt.XXXXXXXX")
+          export GNUPGHOME="$private/gnupg" HF_HOME="$private/hf"
+          trap 'gpgconf --kill gpg-agent || :; rm -rf -- "$private"' EXIT
+          mkdir -m 0700 "$GNUPGHOME"
+          if ! printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import >/dev/null 2>&1; then
+            echo '::error::Cannot import the archive signing key'
+            exit 1
+          fi
+          unset APT_SIGNING_KEY
+          HF_TOKEN="$HF_TOKEN" bash deploy/apt/publish.sh "$CHANNEL" zig-out/debs

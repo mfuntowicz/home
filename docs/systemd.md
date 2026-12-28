@@ -15,9 +15,96 @@ Use systemd with `LoadCredential=` and the `%d` credential-directory specifier
 (systemd 247 or newer). The optional archive/inference workers get dedicated
 identities and only their required data; neither has a command socket.
 
+## Ubuntu arm64 packages
+
+Use the signed packages below **or** install the binaries and units manually.
+`homed` provides `homed`, `home-http`, `omni-infer` and the controller and three
+HTTP units. `dnsd` provides the DNS daemon, its CPU-selection helper and unit.
+Both install binaries under `/opt/home/bin`, vendor units under
+`/usr/lib/systemd/system` and separate `sysusers.d` fragments. Neither ships
+configuration, credentials, state, agent models, an HVX image or the UI bundle.
+
+### Trust one suite
+
+After the owner has [published the suite](#building-and-publishing-packages),
+obtain the **full primary signing fingerprint independently** from the owner.
+Set `APT_SIGNING_FINGERPRINT` to that uppercase value without spaces. Do not
+take it from the download being verified. On the board, install `ca-certificates`,
+`curl` and `gnupg` from Ubuntu. In Bash, select **one** suite: `release` for
+tagged versions or `beta` for builds from `main`. Both use component `main`.
+
+```bash
+(
+  set -euo pipefail
+  : "${APT_SIGNING_FINGERPRINT:?Set the independently verified fingerprint}"
+  test "$(dpkg --print-architecture)" = arm64
+  suite=release  # or beta
+  repo=https://huggingface.co/spaces/mfuntowicz/ppa-ubuntu-homed/resolve/main
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' \
+    "$repo/home-archive-keyring.gpg" -o "$tmp/key.gpg"
+  # Compare every primary fingerprint, not just the first key in the file.
+  actual=$(gpg --homedir "$tmp" --batch --with-colons --show-keys "$tmp/key.gpg" |
+    awk -F: '$1 == "pub" {primary=1} primary && $1 == "fpr" {print $10; primary=0}')
+  if [[ "$actual" != "$APT_SIGNING_FINGERPRINT" ]]; then
+    echo 'Unexpected archive signing key; stopped before installation' >&2
+    exit 1
+  fi
+  key=/etc/apt/keyrings/home-archive-keyring.gpg
+  sudo install -D -m 0644 "$tmp/key.gpg" "$key"
+  printf 'deb [arch=arm64 signed-by=%s] %s %s main\n' "$key" "$repo" "$suite" |
+    sudo tee /etc/apt/sources.list.d/home.list >/dev/null
+  sudo apt-get -o APT::Update::Error-Mode=any update
+  apt-cache policy homed:arm64 dnsd:arm64
+)
+```
+
+Check the candidates and origin before installing. Never use `trusted=yes` or
+grant global trust to the key. Switching to `release` does not automatically
+downgrade a newer beta.
+
+### Install and upgrade
+
+**Previously installed by hand?** Back up configuration, credentials and state
+first. Record which units are enabled and active. Files under
+`/etc/systemd/system` override the vendor units: compare them with the packaged
+units, keep local changes as drop-ins, and move obsolete full unit files aside
+during a maintenance window. Preserve masks. Retire the manual
+`/etc/sysusers.d/home.conf` only once both packages cover those identities.
+
+```sh
+sudo apt-get install homed:arm64 dnsd:arm64
+sudo systemd-sysusers /usr/lib/sysusers.d/homed.conf /usr/lib/sysusers.d/dnsd.conf
+sudo systemctl daemon-reload
+```
+
+First installation does not enable or start services. For a migration, use
+`systemctl reenable` on previously enabled units to refresh old links and
+`systemctl try-restart` on previously running units to pick up the new binaries.
+For a fresh board, use the matching source checkout and continue below with
+the directory commands in section 1, UI installation in section 2, configuration
+in section 3 and service activation in section 4. Skip the manual installation
+of users, binaries and unit files. For DNS alone, install only `dnsd`, apply
+only `dnsd.conf` and follow the DNS directory, configuration and activation steps.
+
+For subsequent upgrades:
+
+```sh
+sudo apt-get update
+sudo apt-get install --only-upgrade homed:arm64 dnsd:arm64
+```
+
+On a running systemd host each upgraded package reloads the unit definitions
+and requests restarts only for its active services. A restart failure fails
+configuration; fix the service before retrying `sudo dpkg --configure -a`.
+Normal systemd dependencies still apply, including `homed` wanting `dnsd`.
+Never reinstall example configuration or reseed credentials on upgrade.
+
 ## 1. Create identities and directories
 
-`deploy/systemd/home-users.conf` is a `systemd-sysusers` fragment:
+For **manual installation only**, `deploy/systemd/home-users.conf` is a
+`systemd-sysusers` fragment:
 
 ```sh
 sudo install -d /etc/sysusers.d
@@ -25,8 +112,8 @@ sudo install -m 0644 deploy/systemd/home-users.conf /etc/sysusers.d/home.conf
 sudo systemd-sysusers
 ```
 
-It creates the system users/groups and the `home-ipc` group shared by the IPC
-sockets. Then create the state, config and credential directories:
+This creates the same identities as the packages. For **either** installation,
+create the state, config and credential directories:
 
 ```sh
 sudo install -d -o homed -g homed -m 0700 /var/lib/home
@@ -50,15 +137,24 @@ the group membership and restart services).
 
 ## 2. Install binaries and the UI
 
+Manual installation only:
+
 ```sh
 ZIG=~/.zig/latest/zig
 "$ZIG" build -Doptimize=ReleaseSafe
-sudo install -d /opt/home/bin /opt/home/ui
+sudo install -d /opt/home/bin
 sudo install -m 0755 zig-out/bin/homed /opt/home/bin/homed
 sudo install -m 0755 zig-out/bin/dnsd /opt/home/bin/dnsd
 sudo install -m 0755 deploy/systemd/detect-little-cores.sh /opt/home/bin/detect-little-cores.sh
 cargo build --release --locked -p home-http
 sudo install -m 0755 target/release/home-http /opt/home/bin/home-http
+```
+
+For either installation, build and install the dashboard separately on a fresh
+system:
+
+```sh
+sudo install -d /opt/home/ui
 cd ui && bun install --frozen-lockfile && bun run build && cd ..
 sudo cp -a ui/build /opt/home/ui/build
 ```
@@ -90,6 +186,8 @@ sudoedit /etc/home/homed.env /etc/home/home-http-transport.env /etc/home/homed.j
   `home-http-local` and `home-http-connect` (`id -u home-http-local`). These are
   the only additional identities allowed on `local.sock`/`remote.sock`; peer UID
   is checked with `SO_PEERCRED`.
+- In `home-http-transport.env`, set `HOME_HTTP_TRANSPORT_PEER_UID` to the
+  numeric result of `id -u homed`.
 - systemd reads the root-only environment files. The HTTP units set credential
   paths using `%d` in `Environment=`; **remove old `_FILE` overrides for TLS,
   the HF token and the device credential** from existing environment files.
@@ -115,7 +213,7 @@ loopback example first:
 
 ```sh
 sudo install -m 0640 -o root -g dnsd deploy/config/dnsd.json.example /etc/dnsd/dnsd.json
-sudo zig-out/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
+sudo /opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
 ```
 
 The loopback example explicitly binds listener id `1` to `127.0.0.1:1053` and
@@ -129,7 +227,7 @@ never creates a listener implicitly:
 ```sh
 ip -br addr show wlp3s0
 sudo install -m 0640 -o root -g dnsd <edited-lan-config> /etc/dnsd/dnsd.json
-sudo zig-out/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
+sudo /opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
 sudo systemctl restart dnsd.service
 ```
 
@@ -171,7 +269,8 @@ fails closed if capacity data or the systemd property update is unavailable;
 it must remain a root-owned `0755` file. This requires cgroup v2 with the
 `cpuset` controller and systemd 243 or newer (Ventuno runs systemd 255).
 
-Build and deploy the matching efficiency-core binary with the Makefile:
+For a **manual installation only**, build and deploy the matching
+efficiency-core binary with the Makefile:
 
 ```sh
 # From the repository checkout; cross-builds aarch64 ReleaseSafe for Cortex-A55
@@ -292,14 +391,19 @@ able to update this file after verification. Never give it to the connector.
 
 ## 4. Install and start units
 
+Manual installation only (back up previous units before overwriting them):
+
 ```sh
 sudo install -m 0644 deploy/systemd/home-http-transport.service /etc/systemd/system/home-http-transport.service
 sudo install -m 0644 deploy/systemd/dnsd.service /etc/systemd/system/dnsd.service
 sudo install -m 0644 deploy/systemd/homed.service /etc/systemd/system/homed.service
 sudo install -m 0644 deploy/systemd/home-http-local.service /etc/systemd/system/home-http-local.service
 sudo install -m 0644 deploy/systemd/home-http-connect.service /etc/systemd/system/home-http-connect.service
-# Keep the previous homed unit for rollback before overwriting it:
-# sudo cp -a /etc/systemd/system/homed.service /etc/systemd/system/homed.service.pre-dnsd
+```
+
+For either fresh installation, once configuration and credentials are ready:
+
+```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now home-http-transport.service
 sudo systemctl enable --now dnsd.service   # optional: homed Wants also pulls it in
@@ -340,8 +444,9 @@ If `dnsd` fails, `homed` still starts and keeps running (the unit uses
 `Wants=dnsd.service` and `After=dnsd.service`, not `Requires` or `BindsTo`);
 systemd retries `dnsd` on failure because `Restart=on-failure`. Inspect
 `journalctl -u dnsd.service` and fix `/etc/dnsd/dnsd.json` or the port conflict
-before restarting. To roll back the deployment, restore the previous unit and
-remove the new service/config after preserving a backup:
+before restarting. To roll back a manual installation with a saved
+`homed.service.pre-dnsd`, restore the previous unit and remove the new
+service/config after preserving a backup:
 
 ```sh
 sudo cp -a /etc/dnsd/dnsd.json /root/dnsd.json.rollback
@@ -484,3 +589,56 @@ keep `/var/lib/home/homed.secrets`, the dashboard credential state and offline
 recovery keys separate. Back up `/etc/dnsd/dnsd.json` (and any optional
 `/etc/dnsd/blocklist.bin`) before editing it; `dnsd` has no persistent state of
 its own.
+
+## Building and publishing packages
+
+Use a full Git checkout with tags. The package build uses `git archive HEAD`,
+not local edits or binaries left in `zig-out`. On an Ubuntu build host install
+Zig 0.17.1 and rustup, then from the repository root:
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends apt-utils build-essential ca-certificates clang cmake dpkg-dev git gnupg jq libclang-dev llvm ninja-build perl
+rustup toolchain install --profile minimal --component rustfmt --target aarch64-unknown-linux-musl
+make test-apt
+make debs
+```
+
+Rust is pinned to 1.100.0. The cross-build uses Zig's C compiler and
+`llvm-strip`. `make test-apt` uses local fixtures, not a board or publication
+credentials. `make debs` puts both packages in `zig-out/debs/`; `make deb-homed`
+and `make deb-dnsd` build one in the corresponding `zig-out/<target>/`.
+Each target replaces its own output directory.
+
+The default is `beta`: `X.Y.Z+beta.COUNT.gSHA` uses the highest reachable
+stable version (initially `0.0.0`), first-parent count and abbreviated commit.
+`CHANNEL=release RELEASE_TAG=v1.2.3 make debs` instead builds version `1.2.3`;
+substitute an exact `vX.Y.Z` tag pointing at `HEAD`. A branch push, including
+one at a tagged commit, never selects `release`.
+
+For a **local signed repository**, export `GNUPGHOME` pointing to a private
+mode-0700 directory containing the archive signing key, and export its full
+primary `APT_SIGNING_FINGERPRINT`. Use `make apt-beta` or
+`RELEASE_TAG=v1.2.3 make apt-release`. These build both packages and sign
+`zig-out/apt-beta/repo/` or `zig-out/apt-release/repo/` without uploading.
+Subsequent builds keep older signed versions in the local pool. Do not
+replace a published version with different bytes; build a new revision.
+
+Only the authorized publisher needs `pipx install 'huggingface_hub==2.8.0'`
+and `hf` on `PATH`. Supply a dedicated, owner-authorized `HF_TOKEN` through
+the secret environment, scoped to writing the existing public Space
+`mfuntowicz/ppa-ubuntu-homed` only. Never reuse the private connector token.
+With the same signing environment, `make publish-beta` or
+`RELEASE_TAG=v1.2.3 make publish-release` builds, signs and publishes there.
+Keep keys and tokens out of the checkout, command arguments, output and logs.
+
+For GitHub Actions, protect `main` and release tag creation, and restrict the
+`apt-publish` environment to those trusted refs. Only allow reviewed code to
+use it. Set environment secrets `APT_SIGNING_KEY` (ASCII-armored private key
+usable for noninteractive signing) and `HF_TOKEN`. Set the **repository
+variable** `APT_SIGNING_FINGERPRINT` last and distribute that fingerprint
+independently to clients. Without the variable the workflow produces package
+artifacts only. Each push to `main` queues a beta; only a stable tag push queues
+a release. The separate publishing job imports the key into a temporary
+`GNUPGHOME` and signs the build artifacts. Neither secret is available to the
+build or tests.
