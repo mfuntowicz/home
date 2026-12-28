@@ -351,6 +351,7 @@ pub const WriteResult = union(enum) {
     inspect: InspectResult,
     history_build: history.BuildReport,
     history_purge: history.PurgeReport,
+    history_purge_delay: u64,
     removed: bool,
 };
 
@@ -381,6 +382,7 @@ pub const Op = union(enum) {
     inspect: void,
     history_build: history.BuildOptions,
     history_purge: history.PurgeOptions,
+    history_purge_delay: struct { now_ms: u64, interval_ms: u64 },
 };
 
 pub const Request = struct {
@@ -398,6 +400,8 @@ pub const Request = struct {
 };
 
 pub const Stats = struct {
+    /// Depth and capacity cover the ordinary queue. Pending operations also
+    /// include active writes and the dedicated background purge slot.
     queue_depth: usize,
     queue_capacity: usize,
     pending_ops: usize,
@@ -429,6 +433,8 @@ const SyncState = struct {
     queue_head: usize = 0,
     queue_tail: usize = 0,
     queue_count: usize = 0,
+    /// Remains occupied through completion, including while the purge runs.
+    pending_purge: ?*Request = null,
     pending_ops: usize = 0,
     accepting: bool = true,
     closing: bool = false,
@@ -446,6 +452,10 @@ const SyncState = struct {
     last_checkpoint_busy: bool = false,
     last_checkpoint_log_frames: u32 = 0,
     last_checkpointed_frames: u32 = 0,
+
+    fn shouldFlush(self: *const SyncState) bool {
+        return self.closing or self.flush_requested or self.pending_purge != null;
+    }
 };
 
 const ReaderSlot = struct {
@@ -655,27 +665,45 @@ pub const Storage = struct {
     /// Low-priority producers can leave queue space for durable controls.
     /// Admission and the reservation check share the same critical section.
     pub fn submitLeaving(self: *Storage, req: *Request, reserved: usize) Error!void {
+        return self.enqueue(req, .{ .queue_leaving = reserved });
+    }
+
+    /// Run one purge when the ordinary queue drains. The caller owns the
+    /// request and must keep it alive until completed() returns true.
+    pub fn submitHistoryPurge(self: *Storage, req: *Request) Error!void {
+        if (req.op != .history_purge) return error.InvalidArgument;
+        return self.enqueue(req, .history_purge);
+    }
+
+    const Admission = union(enum) { queue_leaving: usize, history_purge };
+
+    fn enqueue(self: *Storage, req: *Request, admission: Admission) Error!void {
         if (self.read_only) return error.ReadOnly;
         const io_ = sqlite.io;
+        const enqueued_mono_ms = sqlite.nowMonoMs();
+        const state = &self.state;
+        state.mutex.lockUncancelable(io_);
+        defer state.mutex.unlock(io_);
+        errdefer state.dropped_requests += 1;
+        if (!state.accepting or state.closing) return error.StorageClosed;
+        switch (admission) {
+            .queue_leaving => |reserved| {
+                if (state.queue_count >= state.queue.len -| reserved) return error.QueueFull;
+                state.queue[state.queue_tail] = req;
+                state.queue_tail = (state.queue_tail + 1) % state.queue.len;
+                state.queue_count += 1;
+            },
+            .history_purge => {
+                if (state.pending_purge != null) return error.QueueFull;
+                state.pending_purge = req;
+            },
+        }
         req.result = .ok;
         req.failure = null;
         req.done.store(false, .monotonic);
-        req.enqueued_mono_ms = sqlite.nowMonoMs();
-        self.state.mutex.lockUncancelable(io_);
-        defer self.state.mutex.unlock(io_);
-        if (!self.state.accepting or self.state.closing) {
-            self.state.dropped_requests += 1;
-            return error.StorageClosed;
-        }
-        if (self.state.queue_count >= self.state.queue.len -| reserved) {
-            self.state.dropped_requests += 1;
-            return error.QueueFull;
-        }
-        self.state.queue[self.state.queue_tail] = req;
-        self.state.queue_tail = (self.state.queue_tail + 1) % self.state.queue.len;
-        self.state.queue_count += 1;
-        self.state.pending_ops += 1;
-        self.state.work_cond.signal(io_);
+        req.enqueued_mono_ms = enqueued_mono_ms;
+        state.pending_ops += 1;
+        state.work_cond.signal(io_);
     }
 
     pub fn wait(self: *Storage, req: *Request) Error!WriteResult {
@@ -841,6 +869,8 @@ pub const Storage = struct {
             queue_age_ms = now_mono -| head_req.enqueued_mono_ms;
         } else if (self.state.active_enqueued_mono_ms != 0) {
             queue_age_ms = now_mono -| self.state.active_enqueued_mono_ms;
+        } else if (self.state.pending_purge) |purge| {
+            queue_age_ms = now_mono -| purge.enqueued_mono_ms;
         }
         self.state.mutex.unlock(io_);
 
@@ -964,6 +994,13 @@ pub const Storage = struct {
     pub fn purgeHistory(self: *Storage, options: history.PurgeOptions) Error!history.PurgeReport {
         const res = try self.runOp(.{ .history_purge = options });
         return res.history_purge;
+    }
+
+    /// Synchronous startup lookup; do not take a SQLite write lock to read
+    /// the schedule left by the last committed purge.
+    pub fn historyPurgeDelay(self: *Storage, now_ms: u64, interval_ms: u64) Error!u64 {
+        const res = try self.runOp(.{ .history_purge_delay = .{ .now_ms = now_ms, .interval_ms = interval_ms } });
+        return res.history_purge_delay;
     }
 
     pub fn historyStats(self: *Storage) Error!history.Stats {
@@ -2804,7 +2841,7 @@ fn executeOp(storage: *Storage, req: *Request, summaries: *history.SummaryCache)
             if (report.raw_deleted != 0) summaries.clear();
             req.result = .{ .history_purge = report };
         },
-        .checkpoint, .backup, .migrate, .inspect => unreachable,
+        .checkpoint, .backup, .migrate, .inspect, .history_purge_delay => unreachable,
     }
 }
 
@@ -2828,6 +2865,7 @@ fn noteDurabilityFailures(storage: *Storage, count: u64) void {
 fn completeReq(storage: *Storage, req: *Request) void {
     const io_ = sqlite.io;
     storage.state.mutex.lockUncancelable(io_);
+    if (storage.state.pending_purge == req) storage.state.pending_purge = null;
     req.done.store(true, .release);
     if (storage.state.pending_ops > 0) storage.state.pending_ops -= 1;
     storage.state.done_cond.broadcast(io_);
@@ -2946,6 +2984,16 @@ fn executeImmediate(storage: *Storage, req: *Request, summaries: *history.Summar
                 return;
             };
             req.result = .{ .inspect = res };
+            completeReq(storage, req);
+            return;
+        },
+        .history_purge_delay => |q| {
+            const delay = history.purgeDelayOnDb(&storage.writer_db, q.now_ms, q.interval_ms) catch |err| {
+                req.failure = err;
+                completeReq(storage, req);
+                return;
+            };
+            req.result = .{ .history_purge_delay = delay };
             completeReq(storage, req);
             return;
         },
@@ -3080,6 +3128,10 @@ fn writerLoop(storage: *Storage) void {
                 state.queue_count -= 1;
                 break;
             }
+            if (state.pending_purge) |purge| {
+                first = purge;
+                break;
+            }
             if (state.closing) {
                 state.mutex.unlock(io_);
                 return;
@@ -3136,7 +3188,7 @@ fn writerLoop(storage: *Storage) void {
                 storage.batch_buf[batch_len] = front;
                 batch_len += 1;
             }
-            const flush_now = state.closing or state.flush_requested;
+            const flush_now = state.shouldFlush();
             state.mutex.unlock(io_);
             if (stop) break;
             if (batch_len >= storage.batch_buf.len) break;
@@ -3145,7 +3197,7 @@ fn writerLoop(storage: *Storage) void {
             if (now >= deadline) break;
             const remaining = deadline - now;
             state.mutex.lockUncancelable(io_);
-            if (state.queue_count == 0 and !state.closing and !state.flush_requested) {
+            if (state.queue_count == 0 and !state.shouldFlush()) {
                 const timeout = Io.Timeout{ .duration = .{
                     .raw = Io.Duration.fromMilliseconds(@intCast(@min(remaining, std.math.maxInt(i64)))),
                     .clock = .awake,
@@ -3329,6 +3381,8 @@ test "diagnostic connections cannot create, migrate, write or checkpoint a live 
         defer reader.deinit();
         try std.testing.expectError(error.ReadOnly, reader.checkpoint(.truncate));
         try std.testing.expectError(error.ReadOnly, reader.appendEvent(.{ .utc_ms = 1, .kind = "forbidden" }));
+        var purge = Request{ .op = .{ .history_purge = .{ .now_ms = 1, .batch_size = 1 } } };
+        try std.testing.expectError(error.ReadOnly, reader.submitHistoryPurge(&purge));
         var tx = try reader.beginRead();
         defer tx.deinit();
         try std.testing.expectEqual(@as(i64, 1), try tx.queryScalarInt("PRAGMA query_only;"));
@@ -4421,6 +4475,45 @@ test "bounded writer queue rejects overflow and publishes queue age" {
         _ = res.archive_record;
     }
     try std.testing.expectEqual(@as(usize, 0), storage.stats().pending_ops);
+}
+
+test "background purge leaves room for later writes and drains after them on close" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPathZ(allocator, &tmp, "purge-queue.db");
+    defer allocator.free(path);
+    var config = testConfig(path);
+    config.max_queue = 2;
+    var first = Request{ .op = .{ .put_area = .{ .id = makeId(1), .name = "Hall", .updated_utc_ms = 1 } } };
+    var purge = Request{ .op = .{ .history_purge = .{ .now_ms = 100 * history.day_ms, .batch_size = 2 } } };
+    var other = Request{ .op = purge.op };
+    var event = Request{ .op = .{ .event = .{ .utc_ms = 1, .kind = "rule.old" } } };
+    const storage = try Storage.open(allocator, config);
+    defer storage.deinit();
+
+    // Keep the first write from finishing until all submissions are in.
+    var lock = try sqlite.Db.open(path, sqlite.SQLITE_OPEN_READWRITE, 100);
+    defer lock.close();
+    try lock.exec("BEGIN IMMEDIATE;");
+    try storage.submit(&first);
+    try storage.submitHistoryPurge(&purge);
+    try std.testing.expectError(error.QueueFull, storage.submitHistoryPurge(&other));
+    try std.testing.expectError(error.InvalidArgument, storage.submitHistoryPurge(&event));
+    try storage.submit(&event);
+    const queued = storage.stats();
+    try std.testing.expectEqual(@as(usize, 3), queued.pending_ops);
+    try std.testing.expectEqual(@as(u64, 1), queued.dropped_requests);
+    try lock.exec("COMMIT;");
+
+    storage.close();
+    try std.testing.expect(first.completed() and event.completed() and purge.completed());
+    _ = try storage.wait(&first);
+    _ = try storage.wait(&event);
+    const report = (try storage.wait(&purge)).history_purge;
+    try std.testing.expectEqual(@as(u64, 1), report.events_deleted);
+    try std.testing.expectEqual(@as(usize, 0), storage.stats().pending_ops);
+    try std.testing.expectError(error.StorageClosed, storage.submitHistoryPurge(&other));
 }
 
 test "concurrent reader pool is bounded and long reads time out" {

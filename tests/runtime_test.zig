@@ -1208,6 +1208,17 @@ test "runtime manual command, stale occupancy and override suppress rule release
     try std.testing.expectEqual(@as(core.Reason, .manual_override), suppressed.action_results[0].policy_reason);
 }
 
+fn driveHistory(rt: *runtime.Runtime) !st.history.Stats {
+    try rt.stepOnce();
+    // A summary and a purge can be due together. Give each a writer turn
+    // and reap its completion without advancing the simulated clock.
+    for (0..2) |_| {
+        rt.storage.?.flush();
+        try rt.stepOnce();
+    }
+    return rt.storage.?.historyStats();
+}
+
 test "runtime history maintenance builds summaries, purges raw batches and preserves archives" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1274,8 +1285,7 @@ test "runtime history maintenance builds summaries, purges raw batches and prese
     _ = try storage.appendEvent(.{ .utc_ms = stage3_utc_base, .kind = "history.test" });
 
     try writeSimClock(clock_path, 3_000, stage3_utc_base + 2_000);
-    try rt.stepOnce();
-    var stats = try storage.historyStats();
+    var stats = try driveHistory(rt);
     try std.testing.expect(stats.summary_rebuilds >= 1);
     try std.testing.expect(stats.hourly_summaries >= 1);
     try std.testing.expectEqual(@as(u64, 0), stats.dirty_buckets);
@@ -1284,14 +1294,175 @@ test "runtime history maintenance builds summaries, purges raw batches and prese
 
     const forty_days_ms: u64 = 40 * 24 * 60 * 60 * 1000;
     try writeSimClock(clock_path, 4_000, stage3_utc_base + forty_days_ms);
-    try rt.stepOnce();
-    stats = try storage.historyStats();
+    stats = try driveHistory(rt);
     try std.testing.expect(stats.purge_runs >= 2);
     try std.testing.expect(stats.purged_raw_rows >= 1);
     try std.testing.expectEqual(@as(u64, 0), stats.raw_rows);
     try std.testing.expect(stats.semantic_events >= 1);
     try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM archive_jobs WHERE id = 'archive-history' AND status = 'verified' AND receipt_json = '{\"ok\":true}';"));
     try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, "SELECT count(*) FROM archive_records WHERE payload_json = '{\"x\":1}';"));
+}
+
+fn prepareRetention(home: *TestHome) !void {
+    try home.prepare();
+    home.options.config_path = null; // No driver writes competing with maintenance.
+    home.options.history_purge_interval_ms = 10_000;
+}
+
+fn restartRetention(home: *TestHome, elapsed_ms: u64) !*runtime.Runtime {
+    // UTC survives a reboot, process uptime does not.
+    try writeSimClock(home.options.sim_clock_path.?, 1_000, stage3_utc_base + elapsed_ms);
+    return home.start();
+}
+
+const expired_events_sql = "SELECT count(*) FROM events WHERE kind = 'history.expired';";
+
+fn seedExpiredEvents(rt: *runtime.Runtime, count: usize) !void {
+    const storage = rt.storage.?;
+    const requests = try std.testing.allocator.alloc(st.Request, count);
+    defer std.testing.allocator.free(requests);
+    {
+        defer storage.flush();
+        for (requests, 0..) |*request, i| {
+            request.* = .{ .op = .{ .event = .{ .utc_ms = i + 1, .kind = "history.expired" } } };
+            try storage.submit(request);
+        }
+    }
+    try std.testing.expectEqual(@as(i64, @intCast(count)), try dbCount(rt, expired_events_sql));
+}
+
+test "runtime history maintenance short boots cannot postpone the first purge" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try prepareRetention(&home);
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try seedExpiredEvents(rt, 1);
+        // Shut down before even the first tick. Startup must anchor the schedule.
+    }
+    for ([_]u64{ 3_000, 6_000, 9_999 }) |elapsed_ms| {
+        const rt = try restartRetention(&home, elapsed_ms);
+        defer rt.deinit();
+        try std.testing.expectEqual(@as(u64, 0), (try driveHistory(rt)).purge_runs);
+        try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, expired_events_sql));
+    }
+    const rt = try restartRetention(&home, 10_001);
+    defer rt.deinit();
+    const stats = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 1), stats.purge_runs);
+    try std.testing.expectEqual(stage3_utc_base + 10_001, stats.last_purge_utc_ms);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, expired_events_sql));
+}
+
+test "runtime history maintenance resumes the remaining interval from a durable purge" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try prepareRetention(&home);
+    {
+        // An existing database can have a committed purge but no startup schedule.
+        home.options.history_purge_interval_ms = 0;
+        const rt = try home.start();
+        defer rt.deinit();
+        _ = try rt.storage.?.purgeHistory(.{ .now_ms = stage3_utc_base });
+        try seedExpiredEvents(rt, 1);
+    }
+    home.options.history_purge_interval_ms = 10_000;
+    const rt = try restartRetention(&home, 9_000);
+    defer rt.deinit();
+    try writeSimClock(home.options.sim_clock_path.?, 1_999, stage3_utc_base + 9_999);
+    const before = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 1), before.purge_runs);
+    try std.testing.expectEqual(stage3_utc_base, before.last_purge_utc_ms);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, expired_events_sql));
+    try writeSimClock(home.options.sim_clock_path.?, 2_000, stage3_utc_base + 10_000);
+    const after = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 2), after.purge_runs);
+    try std.testing.expectEqual(stage3_utc_base + 10_000, after.last_purge_utc_ms);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, expired_events_sql));
+}
+
+test "runtime history maintenance zero interval disables even an overdue purge" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try prepareRetention(&home);
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try seedExpiredEvents(rt, 1);
+    }
+    home.options.history_purge_interval_ms = 0;
+    const rt = try restartRetention(&home, 20_000);
+    defer rt.deinit();
+    try writeSimClock(home.options.sim_clock_path.?, 21_000, stage3_utc_base + 40_000);
+    try std.testing.expectEqual(@as(u64, 0), (try driveHistory(rt)).purge_runs);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, expired_events_sql));
+}
+
+test "runtime history maintenance continues a bounded purge before the next interval" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try prepareRetention(&home);
+    const rt = try home.start();
+    defer rt.deinit();
+    const batch = st.history.default_purge_batch;
+    try seedExpiredEvents(rt, batch + 1);
+    try writeSimClock(home.options.sim_clock_path.?, 11_000, stage3_utc_base + 10_000);
+    const first = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 1), first.purge_runs);
+    try std.testing.expectEqual(@as(u64, batch), first.purged_semantic_rows);
+    try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, expired_events_sql));
+    try writeSimClock(home.options.sim_clock_path.?, 12_000, stage3_utc_base + 11_000);
+    const second = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 2), second.purge_runs);
+    try std.testing.expectEqual(@as(u64, batch + 1), second.purged_semantic_rows);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, expired_events_sql));
+}
+
+test "runtime history maintenance queues one purge without waiting for a locked writer" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try prepareRetention(&home);
+    const rt = try home.start();
+    defer rt.deinit();
+    try seedExpiredEvents(rt, 1);
+    const storage = rt.storage.?;
+    {
+        var blocker = try st.sqlite.Db.open(storage.path_z, st.sqlite.SQLITE_OPEN_READWRITE, 100);
+        defer blocker.close();
+        try blocker.exec("BEGIN IMMEDIATE;");
+        try home.tick(rt, 10_000);
+        try home.tick(rt, 10_001);
+        try std.testing.expectEqual(@as(usize, 1), storage.stats().pending_ops);
+        try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, expired_events_sql));
+    }
+    const stats = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 1), stats.purge_runs);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, expired_events_sql));
+}
+
+test "runtime history maintenance retries a failed purge without advancing the durable run" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try prepareRetention(&home);
+    const rt = try home.start();
+    defer rt.deinit();
+    try seedExpiredEvents(rt, 1);
+    const storage = rt.storage.?;
+    storage.setInjectedFailure(.disk_full);
+    {
+        defer storage.setInjectedFailure(.none);
+        try writeSimClock(home.options.sim_clock_path.?, 11_000, stage3_utc_base + 10_000);
+        const failed = try driveHistory(rt);
+        try std.testing.expectEqual(@as(u64, 1), storage.stats().durability_failures);
+        try std.testing.expectEqual(@as(u64, 0), failed.purge_runs);
+        try std.testing.expectEqual(@as(i64, 1), try dbCount(rt, expired_events_sql));
+    }
+    try writeSimClock(home.options.sim_clock_path.?, 12_000, stage3_utc_base + 11_000);
+    const retried = try driveHistory(rt);
+    try std.testing.expectEqual(@as(u64, 1), retried.purge_runs);
+    try std.testing.expectEqual(stage3_utc_base + 11_000, retried.last_purge_utc_ms);
+    try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, expired_events_sql));
 }
 
 test "simulator event stream reports updated Hue resources and button edges" {

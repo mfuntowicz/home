@@ -32,6 +32,16 @@ pub const builtin_migrations = [_]Migration{
         \\DELETE FROM ignored WHERE ignored_utc_ms = 0;
         ,
     },
+    .{
+        .version = 4,
+        .name = "history_retention",
+        .sql =
+        \\CREATE INDEX event_causes ON events(cause_event_id) WHERE cause_event_id IS NOT NULL;
+        \\ALTER TABLE history_counters ADD COLUMN purge_anchor_utc_ms INTEGER CHECK(purge_anchor_utc_ms >= 0);
+        \\ALTER TABLE history_counters ADD COLUMN purge_has_more INTEGER NOT NULL DEFAULT 0 CHECK(purge_has_more IN (0,1));
+        \\UPDATE history_counters SET purge_anchor_utc_ms = last_purge_utc_ms WHERE purge_runs > 0;
+        ,
+    },
 };
 
 pub const Report = struct {
@@ -314,4 +324,109 @@ test "history migration upgrades v1 database and rolls back failures" {
     const recovered = try applyAll(&rollback_db, rollback_path, &builtin_migrations, 3_000);
     try std.testing.expectEqual(upgraded.applied, recovered.applied);
     try std.testing.expectEqual(upgraded.current_version, recovered.current_version);
+}
+
+test "v3 upgrade indexes sparse event causes for batched deletion" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testDbPath(testing.allocator, &tmp, "event-upgrade.db");
+    defer testing.allocator.free(path);
+    var db = try sqlite.Db.open(path, sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE, 5_000);
+    defer db.close();
+    try sqlite.configureForeignKeys(&db);
+
+    const legacy = builtin_migrations[0..3];
+    const before = try applyAll(&db, path, legacy, 1_000);
+    try testing.expectEqual(@as(u32, 3), before.current_version);
+    // Two expired causes tie on time. Only the first fits in the batch.
+    try db.exec(
+        \\INSERT INTO events (id, utc_ms, kind, cause_event_id) VALUES
+        \\  (1, 10, 'first', NULL), (2, 10, 'second', NULL),
+        \\  (3, 20, 'child', 1), (4, 21, 'child', 2),
+        \\  (5, 22, 'child', 1), (6, 23, 'grandchild', 3);
+        \\WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 128)
+        \\INSERT INTO events (utc_ms, kind) SELECT 100+i, 'unlinked' FROM n;
+    );
+    const cause_index =
+        \\SELECT idx.name FROM pragma_index_list('events') AS idx
+        \\JOIN pragma_index_info(idx.name) AS col
+        \\WHERE idx.partial = 1 AND col.seqno = 0 AND col.name = 'cause_event_id';
+    ;
+    {
+        var old = try db.prepare(cause_index);
+        defer old.finalize();
+        try testing.expect(!try old.step());
+    }
+
+    const upgraded = try applyAll(&db, path, &builtin_migrations, 2_000);
+    try testing.expectEqual(@as(u32, builtin_migrations.len - legacy.len), upgraded.applied);
+    const first_children = "SELECT count(*) FROM events WHERE id IN (3,5) AND cause_event_id = 1;";
+    const other_links = "SELECT count(*) FROM events WHERE (id = 4 AND cause_event_id = 2) OR (id = 6 AND cause_event_id = 3);";
+    try testing.expectEqual(@as(i64, 2), try db.pragmaInt(first_children));
+    try testing.expectEqual(@as(i64, 2), try db.pragmaInt(other_links));
+
+    // Explain the DELETE from history.purgeOnDb, not just its indexed time-range SELECT:
+    // SQLite must also find the surviving children for ON DELETE SET NULL.
+    const delete_batch = "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE utc_ms < ? ORDER BY utc_ms ASC, id ASC LIMIT ?);";
+    {
+        var plan = try db.prepare("EXPLAIN QUERY PLAN " ++ delete_batch);
+        defer plan.finalize();
+        try plan.bindInt(1, 20);
+        try plan.bindInt(2, 1);
+        var indexed_cause = false;
+        while (try plan.step()) {
+            const detail = plan.columnText(3).?;
+            try testing.expect(!std.mem.startsWith(u8, detail, "SCAN events"));
+            if (!std.mem.startsWith(u8, detail, "SEARCH events") or std.mem.find(u8, detail, "cause_event_id") == null) continue;
+            var indexes = try db.prepare(cause_index);
+            defer indexes.finalize();
+            while (try indexes.step()) {
+                if (std.mem.find(u8, detail, indexes.columnText(0).?) != null) indexed_cause = true;
+            }
+        }
+        try testing.expect(indexed_cause);
+    }
+
+    try db.exec("BEGIN IMMEDIATE;");
+    var batch = try db.prepare(delete_batch);
+    defer batch.finalize();
+    try batch.bindInt(1, 20);
+    try batch.bindInt(2, 1);
+    try testing.expect(!try batch.step());
+    try testing.expectEqual(@as(i64, 1), db.changes());
+    try testing.expectEqual(@as(i64, 0), try db.pragmaInt("SELECT count(*) FROM events WHERE id = 1;"));
+    try testing.expectEqual(@as(i64, 2), try db.pragmaInt("SELECT count(*) FROM events WHERE id IN (3,5) AND cause_event_id IS NULL;"));
+    try testing.expectEqual(@as(i64, 2), try db.pragmaInt(other_links));
+    try testing.expectEqual(@as(i64, 128), try db.pragmaInt("SELECT count(*) FROM events WHERE kind = 'unlinked' AND cause_event_id IS NULL;"));
+    try db.exec("ROLLBACK;");
+    try testing.expectEqual(@as(i64, 134), try db.pragmaInt("SELECT count(*) FROM events;"));
+    try testing.expectEqual(@as(i64, 2), try db.pragmaInt(first_children));
+    try testing.expectEqual(@as(i64, 2), try db.pragmaInt(other_links));
+}
+
+test "v3 event index upgrade rolls back if recording the migration fails" {
+    const testing = std.testing;
+    const path = ":memory:";
+    var db = try sqlite.Db.open(path, sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE, 0);
+    defer db.close();
+    try sqlite.configureForeignKeys(&db);
+    _ = try applyAll(&db, path, builtin_migrations[0..3], 1_000);
+    try db.exec(
+        \\INSERT INTO events (id, utc_ms, kind, cause_event_id) VALUES (1, 10, 'cause', NULL), (2, 20, 'effect', 1);
+        \\CREATE TEMP TRIGGER fail_version BEFORE INSERT ON schema_migrations BEGIN
+        \\  SELECT RAISE(ABORT, 'cannot record version');
+        \\END;
+    );
+    const index_count = "SELECT count(*) FROM pragma_index_list('events');";
+    const original_indexes = try db.pragmaInt(index_count);
+    try testing.expectError(error.ConstraintViolation, applyAll(&db, path, &builtin_migrations, 2_000));
+    try testing.expectEqual(@as(u32, 3), try currentVersion(&db));
+    try testing.expectEqual(original_indexes, try db.pragmaInt(index_count));
+    try testing.expectEqual(@as(i64, 1), try db.pragmaInt("SELECT cause_event_id FROM events WHERE id = 2;"));
+
+    try db.exec("DROP TRIGGER fail_version;");
+    const recovered = try applyAll(&db, path, &builtin_migrations, 3_000);
+    try testing.expectEqual(builtin_migrations[builtin_migrations.len - 1].version, recovered.current_version);
+    try testing.expectEqual(@as(i64, 1), try db.pragmaInt("SELECT cause_event_id FROM events WHERE id = 2;"));
 }

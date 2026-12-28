@@ -1936,6 +1936,8 @@ pub const Runtime = struct {
     rule_event_causes: std.AutoHashMapUnmanaged(u64, i64) = .empty,
     next_history_summary_ms: u64 = 0,
     next_history_purge_ms: u64 = 0,
+    history_purge_submitted_ms: ?u64 = null,
+    history_purge_request: st.Request = undefined,
     sim_stimulus_last_hash: u64 = 0,
     sim_stimulus_has_hash: bool = false,
     sim_stimulus_applied: u64 = 0,
@@ -2415,10 +2417,10 @@ pub const Runtime = struct {
             self.clock_view.mono_ms +| options.history_summary_interval_ms
         else
             0;
-        self.next_history_purge_ms = if (options.history_purge_interval_ms != 0)
-            self.clock_view.mono_ms +| options.history_purge_interval_ms
-        else
-            0;
+        if (options.history_purge_interval_ms != 0) {
+            const delay = try self.storage.?.historyPurgeDelay(self.clock_view.utc_ms, options.history_purge_interval_ms);
+            self.next_history_purge_ms = self.clock_view.mono_ms +| delay;
+        }
         if (self.measure) |m| m.noteInitDone(runtime_measure.nowNs());
         return self;
     }
@@ -4229,42 +4231,40 @@ pub const Runtime = struct {
             const delay = if (report.has_more) @min(interval, 1_000) else interval;
             self.next_history_summary_ms = now_mono +| delay;
         }
-        if (self.options.history_purge_interval_ms != 0 and now_mono >= self.next_history_purge_ms) {
-            const interval = self.options.history_purge_interval_ms;
-            const report = storage.purgeHistory(.{
-                .now_ms = self.clock_view.utc_ms,
-                .batch_size = st.history.default_purge_batch,
-            }) catch |err| {
+
+        const interval = self.options.history_purge_interval_ms;
+        if (interval == 0) return;
+        const retry_ms: u64 = @min(interval, 1_000);
+        const request = &self.history_purge_request;
+        if (self.history_purge_submitted_ms) |submitted_ms| {
+            if (!request.completed()) return;
+            self.history_purge_submitted_ms = null;
+            var delay = retry_ms;
+            if (request.failure) |err| {
                 self.logger.warn("history purge failed: {s}", .{@errorName(err)});
-                self.next_history_purge_ms = now_mono +| @min(interval, 1_000);
-                return;
-            };
-            const stats = storage.historyStats() catch null;
-            if (stats) |value| {
-                self.logger.info(
-                    "history purge raw={d} hourly={d} daily={d} events={d} commands={d} has_more={} raw_rows={d} hourly_rows={d} daily_rows={d}",
-                    .{
-                        report.raw_deleted,
-                        report.hourly_deleted,
-                        report.daily_deleted,
-                        report.events_deleted,
-                        report.commands_deleted,
-                        report.has_more,
-                        value.raw_rows,
-                        value.hourly_summaries,
-                        value.daily_summaries,
-                    },
-                );
             } else {
-                self.logger.info("history purge raw={d} summaries={d} has_more={}", .{
+                const report = request.result.history_purge;
+                self.logger.info("history purge raw={d} hourly={d} daily={d} events={d} commands={d} has_more={}", .{
                     report.raw_deleted,
-                    report.hourly_deleted + report.daily_deleted,
+                    report.hourly_deleted,
+                    report.daily_deleted,
+                    report.events_deleted,
+                    report.commands_deleted,
                     report.has_more,
                 });
+                if (!report.has_more) delay = interval;
             }
-            const delay = if (report.has_more) @min(interval, 1_000) else interval;
-            self.next_history_purge_ms = now_mono +| delay;
+            // A late tick may already owe the next batch or interval.
+            self.next_history_purge_ms = submitted_ms +| delay;
         }
+        if (now_mono < self.next_history_purge_ms) return;
+        request.* = .{ .op = .{ .history_purge = .{ .now_ms = self.clock_view.utc_ms } } };
+        storage.submitHistoryPurge(request) catch |err| {
+            self.logger.warn("history purge submission failed: {s}", .{@errorName(err)});
+            self.next_history_purge_ms = now_mono +| retry_ms;
+            return;
+        };
+        self.history_purge_submitted_ms = now_mono;
     }
 
     fn writeHistoryStatusJson(self: *Runtime, writer: *std.Io.Writer) !void {
@@ -5315,7 +5315,7 @@ pub const Runtime = struct {
         }
         if (self.observation_retry_at_ms != 0) due = @min(due, self.observation_retry_at_ms);
         if (self.options.history_summary_interval_ms != 0) due = @min(due, self.next_history_summary_ms);
-        if (self.options.history_purge_interval_ms != 0) due = @min(due, self.next_history_purge_ms);
+        if (self.options.history_purge_interval_ms != 0 and self.history_purge_submitted_ms == null) due = @min(due, self.next_history_purge_ms);
         if (self.archive) |ar| {
             if (self.options.archive_seal_interval_ms != 0) due = @min(due, ar.next_seal_ms);
             if (self.options.archive_upload_interval_ms != 0) due = @min(due, ar.next_upload_ms);

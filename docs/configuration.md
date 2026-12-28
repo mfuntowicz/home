@@ -31,7 +31,7 @@ variables; both are listed below.
 | `--sim-clock PATH` | `HOME_SIM_CLOCK` | none | Simulation-only `{"mono_ms":N,"utc_ms":N}` clock file. |
 | `--sim-stimulus PATH` | `HOME_SIM_STIMULUS` | none | Simulation-only capability stimulus file. |
 | `--history-summary-ms N` | `HOME_HISTORY_SUMMARY_MS` | `3600000` | History summary build interval (0 disables). |
-| `--history-purge-ms N` | `HOME_HISTORY_PURGE_MS` | `86400000` | History purge interval (0 disables). |
+| `--history-purge-ms N` | `HOME_HISTORY_PURGE_MS` | `86400000` | History purge interval (0 disables). Restarts preserve the schedule. Overdue work starts on the next tick; retries and further background batches are scheduled after 1 second or the interval, whichever is shorter. |
 | `--remote-origin URL` | `HOME_REMOTE_ORIGIN` | none | Expected remote WebAuthn origin for local enrollment. |
 | `--remote-rp-id HOST` | `HOME_REMOTE_RP_ID` | none | Expected remote WebAuthn RP ID for local enrollment. |
 | `--transport-socket PATH` | `HOME_TRANSPORT_SOCKET` | `/run/home-http-transport/transport.sock` | Unix socket of `home-http transport` for device HTTP/TLS and SmartThings CoAP/DTLS. Ignored when simulator transport is active. |

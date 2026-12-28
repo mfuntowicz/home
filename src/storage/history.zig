@@ -1464,6 +1464,29 @@ fn hasExpiredRow(db: *sqlite.Db, sql: [:0]const u8, cutoff: u64) Error!bool {
     return try stmt.step();
 }
 
+/// Run on the serialized writer at startup. Only the first enabled startup
+/// sets the anchor; thereafter successful purge batches advance it.
+pub fn purgeDelayOnDb(db: *sqlite.Db, now_ms: u64, interval_ms: u64) Error!u64 {
+    try validateTimestamp(now_ms);
+    {
+        var counters = try db.prepare("SELECT purge_anchor_utc_ms, purge_has_more FROM history_counters WHERE id = 1;");
+        defer counters.finalize();
+        if (!try counters.step()) return error.SqliteError;
+        if (try colOptionalU64(&counters, 0)) |anchor| {
+            // A backward UTC jump must not postpone maintenance until the clock catches up.
+            if (now_ms < anchor) return 0;
+            const delay = if (counters.columnBool(1)) @min(1_000, interval_ms) else interval_ms;
+            return delay -| (now_ms - anchor);
+        }
+    }
+
+    var init = try db.prepare("UPDATE history_counters SET purge_anchor_utc_ms = ? WHERE id = 1 AND purge_anchor_utc_ms IS NULL;");
+    defer init.finalize();
+    try init.bindU64(1, now_ms);
+    _ = try init.step();
+    return interval_ms;
+}
+
 pub fn purgeOnDb(db: *sqlite.Db, options: PurgeOptions) Error!PurgeReport {
     if (options.batch_size == 0) return error.InvalidArgument;
     try validateTimestamp(options.now_ms);
@@ -1533,12 +1556,14 @@ pub fn purgeOnDb(db: *sqlite.Db, options: PurgeOptions) Error!PurgeReport {
     var counters = try db.prepare(
         \\UPDATE history_counters SET
         \\  purge_runs = purge_runs + 1,
-        \\  purged_raw_rows = purged_raw_rows + ?,
-        \\  purged_hourly_rows = purged_hourly_rows + ?,
-        \\  purged_daily_rows = purged_daily_rows + ?,
-        \\  purged_events = purged_events + ?,
-        \\  purged_commands = purged_commands + ?,
-        \\  last_purge_utc_ms = ?
+        \\  purged_raw_rows = purged_raw_rows + ?1,
+        \\  purged_hourly_rows = purged_hourly_rows + ?2,
+        \\  purged_daily_rows = purged_daily_rows + ?3,
+        \\  purged_events = purged_events + ?4,
+        \\  purged_commands = purged_commands + ?5,
+        \\  last_purge_utc_ms = ?6,
+        \\  purge_anchor_utc_ms = ?6,
+        \\  purge_has_more = ?7
         \\WHERE id = 1;
     );
     defer counters.finalize();
@@ -1548,6 +1573,7 @@ pub fn purgeOnDb(db: *sqlite.Db, options: PurgeOptions) Error!PurgeReport {
     try counters.bindU64(4, report.events_deleted);
     try counters.bindU64(5, report.commands_deleted);
     try counters.bindU64(6, options.now_ms);
+    try counters.bindInt(7, if (report.has_more) 1 else 0);
     _ = try counters.step();
 
     return report;
