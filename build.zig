@@ -470,6 +470,7 @@ fn createZztokModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
+    kernels: enum { portable, tiered },
 ) *std.Build.Module {
     // Keep host and -Dcpu features out of the dispatcher and every lower tier.
     // Only the separately compiled objects may use their advertised ISA.
@@ -483,6 +484,7 @@ fn createZztokModule(
         .target = baseline,
         .optimize = optimize,
     });
+    if (kernels == .portable) return module;
 
     const Tier = struct {
         name: []const u8,
@@ -557,10 +559,75 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    engine_mod.addImport("zztok", createZztokModule(b, target, optimize));
+    engine_mod.addImport("zztok", createZztokModule(b, target, optimize, .tiered));
     engine_mod.addImport("home", home_mod);
     // LLVM/LLD preserve zztok's weak Linux pthread references without linking libc.
     const engine_llvm: ?bool = if (target.result.os.tag == .linux) true else null;
+
+    // Speech uses zztok's Unicode tables, scanner and ranked BPE without
+    // Omni's optional ISA objects, device loaders or daemon dependencies.
+    const speech_mod = b.addModule("speech", .{
+        .root_source_file = b.path("src/engine/speech.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    speech_mod.addImport("zztok", createZztokModule(b, target, optimize, .portable));
+    const speech_install = b.step("install-speech", "Install the standalone NeuTTS and openWakeWord tools");
+    const speech_test_step = b.step("test-speech", "Run speech synthesis, wake detection and audio format tests");
+    const speech_tests = b.addTest(.{
+        .name = "speech_tests",
+        .root_module = speech_mod,
+        .use_llvm = engine_llvm,
+        .use_lld = engine_llvm,
+    });
+    speech_test_step.dependOn(&b.addRunArtifact(speech_tests).step);
+    for ([_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "neutts", .path = "src/engine/speech_main.zig" },
+        .{ .name = "openwakeword", .path = "src/engine/wake_main.zig" },
+    }) |tool| {
+        const root = b.createModule(.{
+            .root_source_file = b.path(tool.path),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+        });
+        root.addImport("speech", speech_mod);
+        const bin = b.addExecutable(.{
+            .name = tool.name,
+            .root_module = root,
+            .use_llvm = engine_llvm,
+            .use_lld = engine_llvm,
+        });
+        speech_install.dependOn(&b.addInstallArtifact(bin, .{}).step);
+        const cli_tests = b.addTest(.{
+            .name = b.fmt("{s}_cli_tests", .{tool.name}),
+            .root_module = root,
+            .use_llvm = engine_llvm,
+            .use_lld = engine_llvm,
+        });
+        speech_test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+    }
+
+    const speech_models_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/speech_models_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    speech_models_mod.addImport("speech", speech_mod);
+    const speech_models_run = b.addRunArtifact(b.addExecutable(.{
+        .name = "speech-models-test",
+        .root_module = speech_models_mod,
+        .use_llvm = engine_llvm,
+        .use_lld = engine_llvm,
+    }));
+    // Keep tampered copies away from user files. Reread external artifacts on every run.
+    _ = speech_models_run.addOutputDirectoryArg("speech-denials");
+    speech_models_run.addPassthruArgs();
+    speech_models_run.stdio = .inherit;
+    b.step("test-speech-models", "Check local speech models (-- WEIGHTS_DIR AMELIA_MTV OWW_DIR ALEXA_WAV)").dependOn(&speech_models_run.step);
+
     // The local worker can import the engine. The control process imports
     // only ai, so it never needs FastRPC, the tokenizer, or model access.
     const omni_mod = b.addModule("omni", .{
@@ -1317,6 +1384,7 @@ pub fn build(b: *std.Build) void {
     const engine_test_step = b.step("test-engine", "Run engine, LFM3 text and audio, and Silero VAD tests");
     engine_test_step.dependOn(&engine_test_run.step);
     test_step.dependOn(engine_test_step);
+    test_step.dependOn(speech_test_step);
 
     const plan_tests = b.addTest(.{
         .name = "h5_plan_tests",

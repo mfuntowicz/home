@@ -97,6 +97,52 @@ For [local LFM3-Omni chat](docs/configuration.md#local-lfm3-chat), run
 library installed, or `./zig-out/bin/homed agent --cpu` on a CPU-only host.
 No daemon or model server is needed.
 
+### Standalone speech
+
+The pure Zig `speech` module and its two command-line tools run independently
+of `homed`. Build for the host or cross-compile static binaries for the Uno Q:
+
+```sh
+~/.zig/latest/zig build install-speech -Doptimize=ReleaseFast
+~/.zig/latest/zig build install-speech -Doptimize=ReleaseFast \
+  -Dtarget=aarch64-linux-musl -Dcpu=cortex_a53 --prefix zig-out/uno-q
+```
+
+Models and voices are not bundled. Replace the uppercase paths below with
+your local directories and files.
+
+**Text to speech.** Accept the [NeuTTS Open License 1.1](https://huggingface.co/neuphonic/neutts-mini-1/blob/0d00c58515ae2063ef41a9781a64005a0bab6ed0/LICENSE)
+on Hugging Face. Put `neutts-backbone-q8_0.gguf` and `neutts-decoder-q8_0.gguf`
+from [neuphonic/neutts-mini-1](https://huggingface.co/neuphonic/neutts-mini-1/tree/0d00c58515ae2063ef41a9781a64005a0bab6ed0)
+in `WEIGHTS`. Use [amelia.mtv](https://github.com/neuphonic/neutts/tree/508ae30ef672c0c523365d1671fbbd29851ada4d/neutts/voices)
+for `AMELIA_MTV` with the exact transcript below. `neutts` requires an MTV1
+voice, not a raw recording. Write `--text` as spoken, spelling out numbers.
+
+```sh
+./zig-out/bin/neutts --model-dir WEIGHTS --voice AMELIA_MTV \
+  --transcript 'It is part of the National Underground Railroad Network' \
+  --text 'Hello there.' --seed 42 --threads 4 --bench > hello.s16le
+```
+
+`neutts` streams raw 24 kHz mono signed 16-bit little-endian PCM to stdout.
+`--threads` accepts 1–4 (default 1). Optional `--bench` writes timings to stderr.
+
+**Wake word.** Put `melspectrogram.onnx`, `embedding_model.onnx` and
+`alexa_v0.1.onnx` from [openWakeWord v0.5.1](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1)
+in `MODEL_DIR` (pretrained models: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
+`./zig-out/bin/openwakeword MODEL_DIR FILE.wav` scores each 80 ms of 16 kHz
+mono signed 16-bit PCM WAV audio and prints the peak score. Only the Alexa
+head is supported.
+
+Run the speech tests independently. The first command needs no models; the
+second uses the ONNX directory as `OWW_DIR` and the upstream
+[alexa_test.wav](https://github.com/dscripka/openWakeWord/tree/v0.5.1/tests/data) as `ALEXA_WAV`.
+
+```sh
+~/.zig/latest/zig build test-speech
+~/.zig/latest/zig build test-speech-models -Doptimize=ReleaseFast -- WEIGHTS AMELIA_MTV OWW_DIR ALEXA_WAV
+```
+
 ## Reproducible build and test commands
 
 GitHub Actions runs three workflows on hosted Ubuntu runners:
