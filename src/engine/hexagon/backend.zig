@@ -403,6 +403,19 @@ pub const TextPanel = struct {
         return span;
     }
 
+    /// flashTail has retired both banks. Reserve only the last integer
+    /// group and commit its row count after every returned head passes.
+    pub fn gateTerminal(self: *TextPanel, reply: []const f16, gates: []const f32) !void {
+        try self.check(false);
+        if (self.backend.pair_state.n != 0 or !self.useInt8() or
+            (self.n != terminal_rows and self.n != 256) or reply.len != self.n * text.width)
+            return error.InvalidShape;
+        const span = try self.backend.transport.input(terminal_rows * text.width);
+        errdefer self.discardInput();
+        try epilogue.gateHeadSuffix(.{ .pool = self.pool, .cancel = self.cancel }, reply, gates, span);
+        self.n = terminal_rows;
+    }
+
     fn projectionFor(m: usize) Error!model.Projection {
         return switch (m) {
             text.width => wire.text_qkvg.q,
@@ -742,7 +755,9 @@ pub const TextPair = struct {
         const state = try self.check();
         errdefer self.discard();
         if (state.pending != null or state.staged != null or state.history != null) return error.InvalidShape;
-        // Preserve the full B split on narrow banks and only its last group on wide banks.
+        // The 64-query DSP schedule reproduces 512-query reduction
+        // boundaries only. In particular at 1024 keys it splits at 512,
+        // while narrow B must keep its half-precision readout at 768.
         const expected: usize = if (state.n == 512) TextPanel.terminal_rows else 256;
         if (rows != expected) return error.InvalidShape;
         try self.lease.check(false);
@@ -1393,7 +1408,26 @@ test "Hexagon paired text keeps both banks on the leased row count" {
     backend.int8_prefill = true;
     for ([_]usize{ 1, 128, 255, 257, 384, 511, 513 }) |n|
         try testing.expectError(error.InvalidShape, backend.beginPair(n, null, null));
-    for ([_]usize{ 256, 512 }) |n| {
+    var keys: [config.Text.kv_width]f32 = @splat(1);
+    var values: [config.Text.kv_width]f32 = @splat(-1);
+    var cache = try ops.KVCache.init(config.Text.kv_heads, config.Text.head_dim, &keys, &values);
+    const empty: [2]epilogue.Qkvg = @splat(.{
+        .reply = &.{},
+        .scratch = @splat(&.{}),
+        .qw = &.{},
+        .kw = &.{},
+        .rope = .{ .n_rot = config.Text.head_dim, .theta = config.Text.rope_theta, .layout = .rotate_half },
+        .table = .{ .first = 0, .n_rot = config.Text.head_dim, .theta = config.Text.rope_theta, .entries = &.{} },
+    });
+    inline for (.{ 256, 512 }) |n| {
+        const rows = if (n == 256) 256 else TextPanel.terminal_rows;
+        const wrong = if (n == 256) TextPanel.terminal_rows else 256;
+        var invalid = try backend.beginPair(n, null, null);
+        try testing.expectError(error.InvalidShape, invalid.flashTail(wrong, &cache, &empty));
+        invalid.end();
+        var missing = try backend.beginPair(n, null, null);
+        try testing.expectError(error.InvalidReply, missing.flashTail(rows, &cache, &empty));
+        missing.end();
         var token: workers.CancelToken = .{};
         var pair = try backend.beginPair(n, &token, null);
         try testing.expectError(error.InvalidShape, pair.lease.terminalInput());
@@ -1402,6 +1436,7 @@ test "Hexagon paired text keeps both banks on the leased row count" {
         try testing.expectError(error.InvalidShape, inconsistent.input(0));
         try testing.expectEqual(n * config.Text.width, (try pair.input(0)).len);
         token.cancel();
+        try testing.expectError(error.Cancelled, pair.flashTail(rows, &cache, &empty));
         try testing.expectError(error.Cancelled, pair.input(1));
         pair.end();
         try testing.expectError(error.Unavailable, pair.input(0));
@@ -1411,7 +1446,67 @@ test "Hexagon paired text keeps both banks on the leased row count" {
         try testing.expectEqual(TextPanel.terminal_rows * config.Text.width, (try panel.terminalInput()).len);
         // A retired pair must not clear the new owner's staged suffix.
         try testing.expectError(error.Unavailable, pair.lease.terminalInput());
+        try testing.expectError(error.Unavailable, pair.flashTail(rows, &cache, &empty));
+        try testing.expectEqual(0, cache.next_position);
+        try testing.expectEqual(0, backend.attentions);
         try testing.expectError(error.UnsupportedShape, panel.project(.{ .dtype = .Q4_0, .data = &.{} }, 16));
+    }
+}
+
+test "Hexagon terminal Flash gates only the live suffix without staging a rejected input" {
+    const testing = std.testing;
+    const text = config.Text;
+    const keep = TextPanel.terminal_rows;
+    const count = keep * text.width;
+    const arena = try testing.allocator.alignedAlloc(u8, .fromByteUnits(128), wire.input_offset + (count + 1) * @sizeOf(f16));
+    defer testing.allocator.free(arena);
+    const input = std.mem.bytesAsSlice(f16, arena[wire.input_offset..]);
+    var backend: Backend = .{ .state = .active, .image_count = 1, .int8_prefill = true };
+    var worker: @TypeOf(backend.transport.worker.?.*) = .{ .timeout_ms = 1, .epoch = 48 };
+    worker.buffers[0].bytes = arena;
+    backend.transport = .{ .phase = .active, .worker = &worker };
+
+    const raw = try testing.allocator.alloc(f16, 256 * text.width);
+    defer testing.allocator.free(raw);
+    for (raw, 0..) |*x, i| x.* = @floatFromInt((i * 13 + i / text.width) % 521);
+    var scales: [256 * text.heads]f32 = undefined;
+    for (&scales, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 37)) / 37;
+    var pool: workers.Pool = undefined;
+    try pool.init(testing.io, 4);
+    defer pool.deinit();
+
+    // The ordinary lease inherits 256 rows from narrow B, 64 from wide B.
+    for ([_]usize{ 256, keep }) |rows| {
+        const reply = raw[0 .. rows * text.width];
+        const gates = scales[0 .. rows * text.heads];
+        const skip = reply.len - count;
+        var token: workers.CancelToken = .{};
+        var panel = try backend.beginText(rows, &token);
+        panel.pool = &pool;
+        @memset(input, -1);
+        try testing.expectError(error.InvalidShape, panel.gateTerminal(reply[1..], gates));
+        try testing.expectError(error.InvalidShape, panel.gateTerminal(reply, gates[1..]));
+        const bad = if (skip == 0) reply.len - 1 else skip - 1;
+        const saved = reply[bad];
+        reply[bad] = -65504;
+        try testing.expectError(error.NonFinite, panel.gateTerminal(reply, gates));
+        reply[bad] = saved;
+        try testing.expectEqual(rows, panel.n);
+        try testing.expectEqual(0, backend.transport.staged);
+        token.cancel();
+        try testing.expectError(error.Cancelled, panel.gateTerminal(reply, gates));
+        panel.end();
+
+        var next = try backend.beginText(rows, null);
+        defer next.end();
+        next.pool = &pool;
+        try next.gateTerminal(reply, gates);
+        try testing.expectEqual(keep, next.n);
+        try testing.expectError(error.Unavailable, panel.gateTerminal(reply, gates));
+        try testing.expectEqual(count, backend.transport.staged);
+        for (reply[skip..], input[0..count], skip..) |x, y, i|
+            try testing.expectEqual(@as(f16, @floatCast(@as(f32, x) * gates[i / text.head_dim])), y);
+        try testing.expectEqual(-1, input[count]);
     }
 }
 

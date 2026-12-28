@@ -111,6 +111,14 @@ const ReplyPeak = struct {
         return @floatCast(x);
     }
 
+    inline fn scan(self: *ReplyPeak, row: []const f16) void {
+        std.debug.assert(row.len % 32 == 0);
+        var i: usize = 0;
+        while (i < row.len) : (i += 32) {
+            inline for (0..4) |j| _ = self.read(j % 2, row, i + 8 * j);
+        }
+    }
+
     inline fn check(self: ReplyPeak) error{NonFinite}!void {
         if (@reduce(.Max, @max(self.bits[0], self.bits[1])) >= 0x7bff << 1) return error.NonFinite;
     }
@@ -584,10 +592,7 @@ const Heads = struct {
                     // squares summed over 128 lanes fit FP32; the same bounds
                     // below prove safe rotations. Outliers still run all checks.
                     if (mode == .tail and plane == 0 and p < skip and safe) {
-                        var i: usize = 0;
-                        while (i < 4 * dim) : (i += 32) {
-                            inline for (0..4) |j| _ = raw.read(j % 2, source, i + 8 * j);
-                        }
+                        raw.scan(source);
                         continue;
                     }
                     const dst = if (fused and p >= skip) mapped.output[plane][p - skip ..][0 .. 4 * dim] else null;
@@ -771,46 +776,88 @@ const Gate = struct {
     output: []f16,
 
     fn tile(self: *const Gate, begin: usize, end: usize) error{NonFinite}!void {
+        return self.process(true, begin, end);
+    }
+
+    fn process(self: *const Gate, comptime store: bool, begin: usize, end: usize) error{NonFinite}!void {
         // Valid sigmoid gates cannot amplify a finite half. Preserve the
         // full pre-rounding range check for arbitrary gateHeads callers.
         var gates: Peak = .{};
         for (begin..end) |t| {
             inline for (0..spec.heads / 4) |j| gates.observe(j, load(self.gates, t * spec.heads + j * 4));
         }
-        if (gates.within(1)) return self.apply(false, begin, end);
-        return self.apply(true, begin, end);
+        if (!gates.within(1)) return self.apply(true, store, begin, end);
+        if (store) return self.apply(false, true, begin, end);
+
+        // A dropped row still has to pass the HMX range check, even for
+        // a zero gate. With |gate| <= 1 no product can fail independently.
+        var raw: ReplyPeak = .{};
+        raw.scan(self.reply[begin * width .. end * width]);
+        try raw.check();
     }
 
-    fn apply(self: *const Gate, comptime checked: bool, begin: usize, end: usize) error{NonFinite}!void {
+    fn apply(self: *const Gate, comptime checked: bool, comptime store: bool, begin: usize, end: usize) error{NonFinite}!void {
         @setFloatMode(.strict);
         var raw: ReplyPeak = .{};
         var peak: Peak = .{};
         for (begin * spec.heads..end * spec.heads) |head| {
             const scale: F8 = @splat(self.gates[head]);
             const row = self.reply[head * dim ..][0..dim];
-            const out = self.output[head * dim ..][0..dim];
+            const out = if (store) self.output[head * dim ..][0..dim] else {};
             var i: usize = 0;
             while (i < dim) : (i += 32) {
                 inline for (0..4) |j| {
                     const p = i + 8 * j;
                     const y = raw.read(j % 2, row, p) * scale;
                     if (checked) observePair(&peak, j % 2, y);
-                    out[p..][0..8].* = @as(H8, @floatCast(y));
+                    if (store) out[p..][0..8].* = @as(H8, @floatCast(y));
                 }
             }
         }
         try raw.check();
         if (checked) try peak.check(f16);
     }
+
+    fn validate(self: Gate) Error!usize {
+        const n = self.reply.len / width;
+        if (n == 0 or self.reply.len != n * width or self.gates.len != n * spec.heads) return error.InvalidShape;
+        try disjoint(self.output, self.reply);
+        try disjoint(self.output, self.gates);
+        return n;
+    }
 };
 
 /// Scale the Flash reply by the per-head sigmoids prepared with Q and K.
 pub fn gateHeads(ctx: Context, reply: []const f16, gates: []const f32, output: []f16) Error!void {
-    const n = reply.len / width;
-    if (n == 0 or reply.len != n * width or output.len != reply.len or gates.len != n * spec.heads) return error.InvalidShape;
-    try disjoint(output, reply);
-    try disjoint(output, gates);
+    if (output.len != reply.len) return error.InvalidShape;
     const job = Gate{ .reply = reply, .gates = gates, .output = output };
+    const n = try job.validate();
+    try ctx.run(&job, n, 192, n, 4);
+}
+
+/// Check the complete Flash panel but pack just the last output.len lanes.
+/// One dispatch covers both ranges, including a tile crossing the boundary.
+pub fn gateHeadSuffix(ctx: Context, reply: []const f16, gates: []const f32, output: []f16) Error!void {
+    if (output.len == reply.len) return gateHeads(ctx, reply, gates, output);
+    if (output.len == 0 or output.len > reply.len or output.len % width != 0) return error.InvalidShape;
+    const all = Gate{ .reply = reply, .gates = gates, .output = output };
+    const n = try all.validate();
+    const skip = n - output.len / width;
+    const Job = struct {
+        all: Gate,
+        suffix: Gate,
+        first: usize,
+
+        fn tile(self: *const @This(), begin: usize, end: usize) error{NonFinite}!void {
+            if (begin < self.first) try self.all.process(false, begin, @min(end, self.first));
+            if (end > self.first) try self.suffix.tile(begin -| self.first, end - self.first);
+        }
+    };
+    const job = Job{
+        .all = all,
+        .suffix = .{ .reply = reply[skip * width ..], .gates = gates[skip * spec.heads ..], .output = output },
+        .first = skip,
+    };
     try ctx.run(&job, n, 192, n, 4);
 }
 
@@ -1038,6 +1085,36 @@ test "native text sandwich and head gating reject masked saturation, invalid spa
     try std.testing.expectError(error.NonFinite, gateHeads(.{}, &reply, &gates, &output));
 }
 
+test "terminal gate checks all discarded heads, including clipped zeros and pre-rounding overflow" {
+    // The first four-row worker tile straddles the retained suffix.
+    var reply: [5 * width]f16 = @splat(1);
+    var gates: [5 * spec.heads]f32 = @splat(0);
+    var output: [2 * width]f16 = undefined;
+    const skip = reply.len - output.len;
+    try std.testing.expectError(error.AliasedOutput, gateHeadSuffix(.{}, &reply, &gates, reply[0..output.len]));
+    try std.testing.expectError(error.InvalidShape, gateHeadSuffix(.{}, &reply, &gates, output[1..]));
+    try std.testing.expectError(error.InvalidShape, gateHeadSuffix(.{}, &reply, &gates, output[0..0]));
+    for ([_]usize{ 0, dim - 1, skip - 1, skip, reply.len - 1 }) |i| {
+        for ([_]f16{ -65504, 65504, std.math.inf(f16), std.math.nan(f16) }) |bad| {
+            reply[i] = bad;
+            try std.testing.expectError(error.NonFinite, gateHeadSuffix(.{}, &reply, &gates, &output));
+        }
+        reply[i] = 1;
+    }
+    const last_dead = skip / dim - 1;
+    for ([_]f32{ 65505, -65505, std.math.inf(f32), std.math.nan(f32) }) |bad| {
+        gates[last_dead] = bad;
+        try std.testing.expectError(error.NonFinite, gateHeadSuffix(.{}, &reply, &gates, &output));
+    }
+    gates[last_dead] = -65504; // Legal product, unlike a clipped raw reply.
+    gates[last_dead + 1] = -0.5;
+    gates[gates.len - 1] = 2;
+    try gateHeadSuffix(.{}, &reply, &gates, &output);
+    try std.testing.expect(std.mem.allEqual(f16, output[0..dim], -0.5));
+    try std.testing.expect(std.mem.allEqual(f16, output[dim .. output.len - dim], 0));
+    try std.testing.expect(std.mem.allEqual(f16, output[output.len - dim ..], 2));
+}
+
 test "native text sandwich finishes the preceding row but never applies a clipped reply" {
     const weight: [width]f32 = @splat(1);
     var reply: [3 * width]f16 = @splat(1);
@@ -1063,6 +1140,7 @@ test "paired sandwich stops before a clipped second row, finishes the valid pref
     var initial: [len]f32 = undefined;
     fill(&post, 7);
     fill(&next, 11);
+    post[width - 1] = 0; // Even a masked reply must pass the raw check.
     fill(&initial, 17);
     roundTrip(&initial, &reply);
     fill(&initial, 3);
@@ -1074,7 +1152,7 @@ test "paired sandwich stops before a clipped second row, finishes the valid pref
         try sandwich(.{}, ref_h[p..][0..width], reply[p..][0..width], ref_out[p..][0..width], &post, &next);
     }
 
-    for ([_]f16{ 65504, std.math.nan(f16) }) |bad| {
+    for ([_]f16{ -65504, 65504, std.math.inf(f16), std.math.nan(f16) }) |bad| {
         var h = initial;
         var out: [len]f16 = @splat(-99);
         reply[len - 1] = bad;
@@ -1096,6 +1174,48 @@ test "paired sandwich stops before a clipped second row, finishes the valid pref
         try std.testing.expectEqual(4, RowPair.run(&h, &reply, &out, &post, &next));
         try std.testing.expectEqualSlices(f32, &ref_h, &h);
         try std.testing.expectEqualSlices(f16, &ref_out, &out);
+    }
+}
+
+test "panel sandwich matches checked rows for outlying weights and masked last-lane failures" {
+    const len = 16 * width;
+    var post: [width]f32 = @splat(1);
+    var next: [width]f32 = @splat(1);
+    var reply: [len]f16 = @splat(1);
+    reply[width - 1] = 0;
+    reply[2 * width - 1] = 2;
+    const Case = struct { post: f32, next: f32, fails: bool };
+    for ([_]Case{
+        .{ .post = 0x1p54, .next = 0, .fails = false },
+        .{ .post = 0, .next = 65505, .fails = false },
+        .{ .post = std.math.floatMax(f32), .next = 0, .fails = true },
+        .{ .post = std.math.inf(f32), .next = 0, .fails = true },
+        .{ .post = std.math.nan(f32), .next = 0, .fails = true },
+        .{ .post = 0, .next = std.math.inf(f32), .fails = true },
+        .{ .post = 0, .next = std.math.nan(f32), .fails = true },
+    }) |case| {
+        post[width - 1] = case.post;
+        next[width - 1] = case.next;
+        var h: [len]f32 = @splat(0);
+        var out: [len]f16 = @splat(-99);
+        var ref_h = h;
+        var ref_out = out;
+        const expected: Error!void = rows: {
+            var p: usize = 0;
+            while (p < len) : (p += width) {
+                sandwich(.{}, ref_h[p..][0..width], reply[p..][0..width], ref_out[p..][0..width], &post, &next) catch |err| break :rows err;
+            }
+        };
+        const actual = sandwich(.{}, &h, &reply, &out, &post, &next);
+        if (case.fails) {
+            try std.testing.expectError(error.NonFinite, expected);
+            try std.testing.expectError(error.NonFinite, actual);
+        } else {
+            try expected;
+            try actual;
+        }
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&ref_h), std.mem.asBytes(&h));
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&ref_out), std.mem.asBytes(&out));
     }
 }
 
@@ -1398,10 +1518,13 @@ test "paired terminal QKVG keeps both KV panels, only the query suffix and all r
         }
         try std.testing.expect(std.mem.allEqual(f16, input[active.len..], -9));
     }
-    for ([_]usize{ q - 1, q - width - 1 }, 0..) |p, i| {
-        replies[i][p] = -65504;
-        try std.testing.expectError(error.NonFinite, Qkvg.stageTail(&data, .{}, span, bank, width));
-        replies[i][p] = 0;
+    for (&replies, 0..) |*reply, i| {
+        for ([_]usize{ q - 1 - i * width, q + k - 1, q + 2 * k - 1, len - 1 }) |p| {
+            const saved = reply[p];
+            reply[p] = -65504;
+            try std.testing.expectError(error.NonFinite, Qkvg.stageTail(&data, .{}, span, bank, width));
+            reply[p] = saved;
+        }
     }
 }
 

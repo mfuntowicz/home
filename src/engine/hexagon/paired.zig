@@ -167,15 +167,7 @@ fn Graph(comptime n: usize) type {
                 try record(&g.timer, &a.q, width + 2 * text.kv_width + text.heads, n, ns);
             const b = &g.s.work[1];
             const gates = b.gates[(n - flash_rows) * text.heads ..];
-            if (flash_rows == terminal_rows) {
-                try epilogue.gateHeads(g.ctx, reply, gates, try g.pair.lease.input());
-            } else {
-                // Check the entire B reply in its retired Q span before
-                // staging only the rows needed by the remaining layers.
-                const gated: *[n * width]f16 = @ptrCast(&b.branch);
-                try epilogue.gateHeads(g.ctx, reply, gates, gated);
-                @memcpy(try g.pair.lease.terminalInput(), gated[(n - terminal_rows) * width ..]);
-            }
+            try g.pair.lease.gateTerminal(reply, gates);
             // Publish both checked panels together, in prompt order.
             if (g.ctx.cancel) |cancel| try cancel.check();
             for (&g.s.work) |*w| kernels.appendFlashKv(cache, &w.k, &w.v);
