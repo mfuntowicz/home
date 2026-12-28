@@ -4,7 +4,6 @@ const upstream = @import("upstream");
 const wire = @import("wire");
 const types = @import("types");
 const tls = @import("tls");
-const ng = @import("nghttp2");
 
 // ---------------------------------------------------------------------------
 // Deterministic fixtures (no sockets, no public traffic, no real sleeps)
@@ -123,8 +122,7 @@ const Step = struct {
     fault: Fault = .none,
     rcode: u12 = 0,
     edns_version: u8 = 0,
-    http_age_sec: u32 = 0,
-    soa_ttl: u32 = 300,
+    wire_ttl: ?u32 = null,
     soa_minimum: u32 = 5,
     setup_ms: ?u64 = null,
     advance_ms: u64 = 0,
@@ -251,7 +249,6 @@ const ScriptedTransport = struct {
         info.port = request.endpoint.bootstrap.port;
         info.received_at_ms = null;
         info.truncated_by_buffer = false;
-        info.http_age_sec = step.http_age_sec;
 
         if (step.fault == .unsupported_transport) return error.UnsupportedTransport;
         if (step.fault == .tls_handshake_failed) return error.TlsHandshakeFailed;
@@ -388,7 +385,7 @@ const ScriptedTransport = struct {
                 .name = question.name,
                 .rtype = wire.type_soa,
                 .class = wire.class_in,
-                .ttl = step.soa_ttl,
+                .ttl = 300,
                 .data = .{ .soa = &soa },
             };
             authority_count = 1;
@@ -450,8 +447,16 @@ const ScriptedTransport = struct {
             };
         };
 
+        const offset: usize = if (request.transport.isFramed()) wire.tcp_length_prefix_len else 0;
+        if (step.wire_ttl) |ttl| {
+            // Inject the peer's raw TTL, including values our encoder normalizes.
+            const dns = out[offset..encoded_len];
+            var fields: [1]u16 = undefined;
+            const count = wire.collectTtlOffsets(dns, &fields) catch return error.MalformedFrame;
+            if (count != 1) return error.MalformedFrame;
+            std.mem.writeInt(u32, dns[fields[0]..][0..4], ttl, .big);
+        }
         if (step.fault == .multiple_question) {
-            const offset: usize = if (request.transport.isFramed()) wire.tcp_length_prefix_len else 0;
             out[offset + 4] = 0;
             out[offset + 5] = 2;
         }
@@ -629,22 +634,25 @@ test "N08 audit-F24 attempt history retains the entire bounded failure path acro
     rig.resolver.limits.max_attempts_per_server = upstream.max_attempts_per_server_cap;
     rig.resolver.limits.max_total_attempts = upstream.max_total_attempts_cap;
     rig.resolver.limits.backoff_base_ms = 0;
-    const primary = encryptedServer(.doh);
-    var backup = encryptedServer(.tls);
-    backup.endpoint.id = 5;
+    const primary = encryptedServer(.tls);
+    var backup = makeTlsServer(5, 10, v4(203, 0, 113, 54), 853, "dns.test", "test-root");
     backup.authorized_failover = true;
     var request = basicRequest(10, &primary, "x.");
     request.failover = &.{&backup};
     var history: upstream.AttemptHistory = .{};
     request.attempt_history = &history;
-    for (0..upstream.max_total_attempts_cap) |_| {
-        rig.scripted.addStep(.{ .fault = .timeout, .setup_ms = 1, .advance_ms = 2 });
+    for (0..upstream.max_total_attempts_cap) |index| {
+        rig.scripted.addStep(.{ .fault = .timeout, .setup_ms = index + 1, .advance_ms = 2 });
     }
     try expectReject(error.UpstreamTimeout, rig.resolver.exchange(testing.allocator, &request, &rig.out));
     try testing.expectEqual(@as(usize, upstream.max_total_attempts_cap), history.items().len);
+    try testing.expectEqual(history.items().len, rig.scripted.recorded_count);
     for (history.items(), 0..) |sample, index| {
-        const transport: types.Transport = if (index < upstream.max_attempts_per_server_cap) .doh else .tls;
-        try testing.expectEqual(transport, sample.transport);
+        const endpoint = if (index < upstream.max_attempts_per_server_cap) primary.endpoint.id else backup.endpoint.id;
+        try testing.expectEqual(endpoint, rig.scripted.recorded[index].endpoint_id);
+        try testing.expectEqual(types.Transport.tls, sample.transport);
+        try testing.expectEqual(upstream.Submission.submitted, sample.submission);
+        try testing.expectEqual(@as(?u64, (index + 1) * std.time.ns_per_ms), sample.telemetry.setup_ns);
         try testing.expectEqual(@as(?u64, 2 * std.time.ns_per_ms), sample.telemetry.dns_exchange_ns);
     }
 }
@@ -852,10 +860,10 @@ test "N08 legacy RP pointer prevents cache encoding in every section" {
 }
 
 test "N08 audit-F09 full extended status survives validation but never becomes cacheable base status" {
-    for ([_]types.Transport{ .udp, .tcp, .doh }) |transport| {
+    for ([_]types.Transport{ .udp, .tcp, .tls }) |transport| {
         var rig = TestRig{};
         rig.init(1000);
-        var primary = if (transport == .doh) encryptedServer(.doh) else routerServer(1, 10, 10);
+        var primary = if (transport.isEncrypted()) encryptedServer(transport) else routerServer(1, 10, 10);
         primary.endpoint.transport = transport;
         var request = basicRequest(10, &primary, "MiXeD.example.");
         request.query.cd = true;
@@ -909,32 +917,41 @@ test "N08 audit-F09 full extended status survives validation but never becomes c
     }
 }
 
-test "N04 audit-F12 DoH carries unaged wire and ages positive and negative cache material once" {
+test "N04 audit-F12 DoT preserves wire TTLs and bounds positive and negative cache lifetimes" {
     var rig = TestRig{};
     rig.init(1000);
-    const primary = encryptedServer(.doh);
+    const primary = encryptedServer(.tls);
     var request = basicRequest(10, &primary, "MiXeD.example.");
     request.query.edns = .{ .udp_payload_size = 1232, .flags = wire.edns_flag_do };
-    for ([_]u32{ 0, 55, 60, 61, std.math.maxInt(u32) }) |age| {
+    const Case = struct { ttl: u32, minimum: u32, positive: u32, negative: u32 };
+    for ([_]Case{
+        .{ .ttl = 0, .minimum = 60, .positive = 0, .negative = 0 },
+        .{ .ttl = 60, .minimum = 0, .positive = 60, .negative = 0 },
+        .{ .ttl = 60, .minimum = 120, .positive = 60, .negative = 60 },
+        .{ .ttl = 120, .minimum = 60, .positive = 120, .negative = 60 },
+        .{ .ttl = 0x7fff_ffff, .minimum = 0xffff_ffff, .positive = 0x7fff_ffff, .negative = 0x7fff_ffff },
+        .{ .ttl = 0x8000_0000, .minimum = 60, .positive = 0, .negative = 0 },
+    }) |case| {
         for ([_]Fault{ .none, .nodata_with_soa, .nxdomain_with_soa }) |fault| {
-            const ttl: u32 = if (fault == .nodata_with_soa) 120 else 60;
-            const minimum: u32 = 180 - ttl;
-            rig.scripted.addStep(.{ .fault = fault, .soa_ttl = ttl, .soa_minimum = minimum, .http_age_sec = age });
+            rig.scripted.addStep(.{ .fault = fault, .wire_ttl = case.ttl, .soa_minimum = case.minimum });
             const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
-            try testing.expectEqual(age, response.http_age_sec);
             try testing.expectEqual(@as(u64, 0), response.elapsed_ms);
             var buf: [512]u8 = undefined;
             const len = try response.encodeCacheable(testing.allocator, &buf);
             var decoded = try wire.decodeMessage(testing.allocator, response.wire);
             defer decoded.deinit(testing.allocator);
             const raw = if (fault == .none) decoded.answers else decoded.authorities;
-            try testing.expectEqual(ttl, raw[0].ttl);
+            try testing.expectEqual(case.positive, raw[0].ttl);
             try testing.expectEqual(wire.edns_flag_do, decoded.edns.?.flags);
             var cache = try wire.decodeMessage(testing.allocator, buf[0..len]);
             defer cache.deinit(testing.allocator);
-            const aged = if (fault == .none) cache.answers else cache.authorities;
-            try testing.expectEqual(@as(u32, 60) -| age, aged[0].ttl);
-            if (fault != .none) try testing.expectEqual(minimum, (try aged[0].soa()).minimum);
+            try testing.expect(cache.edns == null);
+            if (fault == .none) {
+                try testing.expectEqual(case.positive, cache.answers[0].ttl);
+            } else {
+                try testing.expectEqual(case.negative, cache.authorities[0].ttl);
+                try testing.expectEqual(case.minimum, (try cache.authorities[0].soa()).minimum);
+            }
         }
     }
 }
@@ -1234,14 +1251,13 @@ test "N08 TLS trust and hostname failures never downgrade to cleartext" {
 }
 
 fn encryptedServer(transport: types.Transport) upstream.ServerConfig {
-    const port: u16 = if (transport == .doh) 443 else 853;
-    var server = makeTlsServer(4, 10, v4(203, 0, 113, 53), port, "dns.test", "test-root");
+    var server = makeTlsServer(4, 10, v4(203, 0, 113, 53), 853, "dns.test", "test-root");
     server.endpoint.transport = transport;
     return server;
 }
 
-test "N08 DoH carries raw DNS and DoQ frames each query and response" {
-    for ([_]types.Transport{ .doh, .doq }) |transport| {
+test "N08 DoT and injected DoQ frame each query and response" {
+    for ([_]types.Transport{ .tls, .doq }) |transport| {
         var rig = TestRig{};
         rig.init(1000);
         rig.scripted.addStep(.{});
@@ -1252,11 +1268,9 @@ test "N08 DoH carries raw DNS and DoQ frames each query and response" {
         try testing.expectEqual(transport, sent.transport);
         try testing.expectEqual(transport, response.transport);
         try testing.expectEqual(upstream.ResponseClass.answer, response.responseClass());
-        const offset: usize = if (transport == .doh) 0 else 2;
-        if (transport == .doq) {
-            try testing.expectEqual(sent.payload_len - 2, @as(usize, be16(sent.payload(), 0)));
-            try testing.expectEqual(response.wire.len, @as(usize, be16(&rig.out, 0)));
-        }
+        const offset = wire.tcp_length_prefix_len;
+        try testing.expectEqual(sent.payload_len - offset, @as(usize, be16(sent.payload(), 0)));
+        try testing.expectEqual(response.wire.len, @as(usize, be16(&rig.out, 0)));
         try testing.expectEqual(sent.txid, be16(sent.payload(), offset));
         try testing.expectEqual(sent.txid, be16(&rig.out, offset));
         try testing.expectEqual(sent.txid, be16(response.wire, 0));
@@ -1264,38 +1278,22 @@ test "N08 DoH carries raw DNS and DoQ frames each query and response" {
     }
 }
 
-test "N08 encrypted candidates require an explicit bootstrap and identity; DoH rejects unsafe request targets" {
-    for ([_]types.Transport{ .doh, .doq }) |transport| {
+test "N08 encrypted candidates require an explicit bootstrap and identity" {
+    for ([_]types.Transport{ .tls, .doq }) |transport| {
         var server = encryptedServer(transport);
         try upstream.validateEndpoint(&server.endpoint, .{});
         server.endpoint.bootstrap.address = null;
         try testing.expectError(error.MissingBootstrap, upstream.validateEndpoint(&server.endpoint, .{}));
         server.endpoint.bootstrap.address = v4(203, 0, 113, 53);
-        server.endpoint.tls.?.server_name = "bad\r\nHost: attacker.test";
+        server.endpoint.tls.?.server_name = "bad\r\ndns.test";
         try testing.expectError(error.InvalidTlsIdentity, upstream.validateEndpoint(&server.endpoint, .{}));
         server.endpoint.tls = null;
         try testing.expectError(error.InvalidTlsIdentity, upstream.validateEndpoint(&server.endpoint, .{}));
     }
-
-    var primary = encryptedServer(.doh);
-    const tail: [128]u8 = @splat('a');
-    const long_path = "/" ++ tail;
-    for ([_][]const u8{ "/", "/custom?dns=1", long_path[0..128] }) |path| {
-        primary.endpoint.http_path = path;
-        try upstream.validateEndpoint(&primary.endpoint, .{});
-    }
-    var rig = TestRig{};
-    rig.init(1000);
-    const request = basicRequest(10, &primary, "www.example.com.");
-    for ([_][]const u8{ "", "dns-query", "/a b", "/\t", "/\r\nHost:x", "/\x00", "/\x7f", "/\x80", long_path[0..] }) |path| {
-        primary.endpoint.http_path = path;
-        try expectReject(error.InvalidEndpoint, rig.resolver.exchange(testing.allocator, &request, &rig.out));
-    }
-    try expectNoSends(&rig);
 }
 
 test "N08 encrypted failures cannot switch to plaintext or trigger UDP truncation fallback" {
-    for ([_]types.Transport{ .doh, .doq }) |transport| {
+    for ([_]types.Transport{ .tls, .doq }) |transport| {
         var primary = encryptedServer(transport);
         var request = basicRequest(10, &primary, "www.example.com.");
         var rig = TestRig{};
@@ -1310,6 +1308,10 @@ test "N08 encrypted failures cannot switch to plaintext or trigger UDP truncatio
         }
         try expectNoSends(&rig);
         request.failover = &.{};
+        var history: upstream.AttemptHistory = .{};
+        request.attempt_history = &history;
+        rig.scripted.addStep(.{ .fault = .tls_handshake_failed });
+        try expectReject(error.TlsHandshakeFailed, rig.resolver.exchange(testing.allocator, &request, &rig.out));
         primary.endpoint.tls.?.server_name = "wrong.test";
         rig.scripted.addStep(.{});
         try expectReject(error.TlsHostnameMismatch, rig.resolver.exchange(testing.allocator, &request, &rig.out));
@@ -1317,34 +1319,45 @@ test "N08 encrypted failures cannot switch to plaintext or trigger UDP truncatio
         primary.endpoint.tls.?.trust_anchor_id = "untrusted";
         rig.scripted.addStep(.{});
         try expectReject(error.TlsTrustFailed, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        try testing.expectEqual(@as(usize, 0), history.items().len);
         primary.endpoint.tls.?.trust_anchor_id = "test-root";
         rig.resolver.limits.max_attempts_per_server = 1;
         rig.scripted.addStep(.{ .fault = .tcp_truncated_flag });
         try expectReject(error.TruncatedTcpResponse, rig.resolver.exchange(testing.allocator, &request, &rig.out));
-        try testing.expectEqual(@as(usize, 3), rig.scripted.recorded_count);
-        for (rig.scripted.recorded[0..3]) |*sent| try testing.expectEqual(transport, sent.transport);
+        try testing.expectEqual(@as(usize, 4), rig.scripted.recorded_count);
+        for (rig.scripted.recorded[0..4]) |*sent| try testing.expectEqual(transport, sent.transport);
     }
 }
 
-test "N08 DoH to DoT failover reframes the same question with a fresh transaction ID" {
+test "N08 DoT retry and failover keep the same framed question with fresh transaction IDs" {
     var rig = TestRig{};
     rig.init(1000);
-    rig.resolver.limits.max_attempts_per_server = 1;
+    rig.resolver.limits.max_attempts_per_server = 2;
+    rig.resolver.limits.max_total_attempts = 3;
+    rig.scripted.addStep(.{ .fault = .timeout });
     rig.scripted.addStep(.{ .fault = .wrong_txid });
     rig.scripted.addStep(.{});
-    const primary = encryptedServer(.doh);
+    const primary = encryptedServer(.tls);
     var backup = makeTlsServer(5, 10, v4(203, 0, 113, 54), 853, "dns.test", "test-root");
     backup.authorized_failover = true;
     var request = basicRequest(10, &primary, "www.example.com.");
     request.failover = &.{&backup};
     const response = try rig.resolver.exchange(testing.allocator, &request, &rig.out);
     try testing.expectEqual(types.Transport.tls, response.transport);
-    try testing.expectEqual(@as(u8, 2), response.attempts);
-    const first = rig.scripted.recorded[0].payload();
-    const second = rig.scripted.recorded[1].payload();
-    try testing.expectEqual(first.len, @as(usize, be16(second, 0)));
-    try testing.expect(be16(first, 0) != be16(second, 2));
-    try testing.expectEqualSlices(u8, first[2..], second[4..]);
+    try testing.expectEqual(backup.endpoint.id, response.endpoint_id);
+    try testing.expectEqual(@as(u8, 3), response.attempts);
+    try testing.expectEqual(@as(usize, 3), rig.scripted.recorded_count);
+    const sent = rig.scripted.recorded[0..3];
+    for (sent, 0..) |*attempt, index| {
+        try testing.expectEqual(if (index < 2) primary.endpoint.id else backup.endpoint.id, attempt.endpoint_id);
+        try testing.expectEqual(types.Transport.tls, attempt.transport);
+        const frame = attempt.payload();
+        try testing.expectEqual(frame.len - wire.tcp_length_prefix_len, @as(usize, be16(frame, 0)));
+        try testing.expectEqual(attempt.txid, be16(frame, wire.tcp_length_prefix_len));
+        for (sent[0..index]) |*previous| try testing.expect(previous.txid != attempt.txid);
+        try testing.expectEqualSlices(u8, sent[0].payload()[4..], frame[4..]);
+    }
+    try testing.expectEqual(sent[2].txid, be16(response.wire, 0));
 }
 
 test "N08 unsupported DoQ is explicit, terminal and never sent on a substitute transport" {
@@ -1737,7 +1750,6 @@ test "SystemTransport raw TCP exchange uses shared IoService on loopback" {
             .transport = .tcp,
             .bootstrap = .{ .address = address, .port = server.port },
             .allow_public_plaintext = true,
-            .http_path = upstream.default_doh_path,
         },
         .transport = .tcp,
         .payload = query_frame[0..frame_len],
@@ -1792,7 +1804,6 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
             .transport = .tcp,
             .bootstrap = .{ .address = address, .port = listener.socket.address.getPort() },
             .allow_public_plaintext = true,
-            .http_path = upstream.default_doh_path,
         },
         .transport = .tcp,
         .payload = query_frame[0..frame_len],
@@ -1814,6 +1825,8 @@ test "SystemTransport raw TCP exchange maps an unanswered loopback deadline to T
 
 const loop_query = "\x20\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01";
 const loop_reply = "\x20\x01\x81\x80" ++ loop_query[4..];
+const loop_query_frame = wire.tcpLengthPrefix(loop_query.len) ++ loop_query.*;
+const loop_reply_frame = wire.tcpLengthPrefix(loop_reply.len) ++ loop_reply.*;
 
 test "N08 audit-F16 physical stream budget" {
     var bundle: std.crypto.Certificate.Bundle = .empty;
@@ -1913,7 +1926,7 @@ test "N08 audit-F16 one caller budget covers TC and ambiguous writes never repla
     const request = basicRequest(10, &primary, "x.");
     try expectReject(error.AttemptBudgetExhausted, rig.resolver.exchange(testing.allocator, &request, &rig.out));
     try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
-    for ([_]types.Transport{ .tls, .doh }) |transport| {
+    for ([_]types.Transport{ .tls, .doq }) |transport| {
         rig.init(1000);
         const encrypted = encryptedServer(transport);
         var req = basicRequest(10, &encrypted, "x.");
@@ -1933,11 +1946,10 @@ test "N08 audit-F16 one caller budget covers TC and ambiguous writes never repla
     }
 }
 
-// Exercise the real certificate, SAN, ALPN and request framing paths against
+// Exercise the real certificate, SAN and DoT framing paths against
 // the repository's offline loopback credential. Freeze only certificate time;
 // all actual I/O deadlines use the live boot clock.
 const TlsPeer = struct {
-    const Kind = enum { dot, h2, h1, no_alpn };
     const Mode = enum {
         reply,
         disconnect,
@@ -1945,23 +1957,16 @@ const TlsPeer = struct {
         cancel_handshake,
         wrong_name,
         untrusted,
-        wrong_status,
-        missing_end,
-        duplicate_age,
-        trailer_age,
-        short_body,
-        long_body,
+        incomplete_frame,
+        short_length,
+        trailing_dns,
         small_output,
-        oversized_field,
-        oversized_metadata,
     };
     const host = "resolver.test";
-    const path = "/custom/dns-query";
 
     io: std.Io,
     listener: *std.Io.net.Server,
     auth: *tls.config.CertKeyPair,
-    kind: Kind,
     mode: Mode,
     flag: upstream.CancelFlag = .init(false),
     interrupt: upstream.StreamInterrupt = .{},
@@ -2028,31 +2033,13 @@ const TlsPeer = struct {
             .auth = self.auth,
             .now = .now(self.io, .real),
             .rng = rng.interface(),
-            .alpn_protocols = switch (self.kind) {
-                .h2 => &.{"h2"},
-                .h1 => &.{"http/1.1"},
-                .dot, .no_alpn => &.{},
-            },
+            .alpn_protocols = &.{},
         }) catch |err| {
-            if (self.kind == .h1 and err == error.TlsNoApplicationProtocol) return;
             // A verifying client aborts before sending Finished.
             if (self.mode == .wrong_name or self.mode == .untrusted) return;
             return err;
         };
         if (self.mode == .wrong_name or self.mode == .untrusted) return error.AcceptedInvalidCertificate;
-        switch (self.kind) {
-            .h1 => return error.WrongAlpn, // The client must not even offer HTTP/1.1.
-            .no_alpn => {
-                var one: [1]u8 = undefined;
-                if (try conn.read(&one) != 0) return error.UnexpectedQuery;
-                return;
-            },
-            .h2 => {
-                if (!std.mem.eql(u8, conn.alpn_protocol orelse return error.WrongAlpn, "h2")) return error.WrongAlpn;
-                return H2Peer.serve(self, &conn);
-            },
-            .dot => {},
-        }
         var prefix: [2]u8 = undefined;
         var query: [loop_query.len]u8 = undefined;
         if (try conn.readAll(&prefix) != prefix.len or wire.tcpLengthFromPrefix(prefix) != query.len)
@@ -2060,42 +2047,51 @@ const TlsPeer = struct {
         if (try conn.readAll(&query) != query.len) return error.UnexpectedQuery;
         if (!std.mem.eql(u8, loop_query, &query)) return error.UnexpectedQuery;
         self.observed += 1;
-        if (self.mode == .disconnect) return;
-        if (self.mode == .cancel) {
-            self.interrupt.cancel(self.io, &self.flag);
-            var one: [1]u8 = undefined;
-            if (try conn.read(&one) != 0) return error.ExpectedShutdown;
-            return;
+        switch (self.mode) {
+            .disconnect => return,
+            .cancel => {
+                self.interrupt.cancel(self.io, &self.flag);
+                var one: [1]u8 = undefined;
+                if (try conn.read(&one) != 0) return error.ExpectedShutdown;
+            },
+            .reply => {
+                // Split both the length prefix and the DNS payload across records.
+                try conn.writeAll(loop_reply_frame[0..1]);
+                try conn.writeAll(loop_reply_frame[1 .. loop_reply_frame.len - 1]);
+                try conn.writeAll(loop_reply_frame[loop_reply_frame.len - 1 ..]);
+            },
+            .incomplete_frame => try conn.writeAll(loop_reply_frame[0 .. loop_reply_frame.len - 1]),
+            .short_length => try conn.writeAll(&wire.tcpLengthPrefix(wire.header_len - 1)),
+            .trailing_dns => try conn.writeAll(&(wire.tcpLengthPrefix(loop_reply.len + 1) ++ loop_reply.* ++ [_]u8{'X'})),
+            .small_output => try conn.writeAll(&loop_reply_frame),
+            .cancel_handshake, .wrong_name, .untrusted => unreachable,
         }
-        try conn.writeAll("\x00\x13" ++ loop_reply);
     }
 
-    fn exercise(io: std.Io, auth: *tls.config.CertKeyPair, kind: Kind, mode: Mode) !void {
+    fn exercise(io: std.Io, auth: *tls.config.CertKeyPair, mode: Mode) !void {
         const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(io, .{});
         defer listener.deinit(io);
-        var peer = TlsPeer{ .io = io, .auth = auth, .listener = &listener, .kind = kind, .mode = mode };
+        var peer = TlsPeer{ .io = io, .auth = auth, .listener = &listener, .mode = mode };
         var untrusted: std.crypto.Certificate.Bundle = .empty;
         var lock: std.Io.RwLock = .init;
         const trust = if (mode == .untrusted) &untrusted else &auth.bundle;
         var system = upstream.SystemTransport.init(io, testing.allocator, upstream.system_trust_anchor_id, trust, &lock);
         defer system.deinit();
-        const transport: types.Transport = if (kind == .dot) .tls else .doh;
-        var endpoint = makeEndpoint(4, .public_recursive, transport, v4(127, 0, 0, 1), listener.socket.address.getPort());
+        var endpoint = makeEndpoint(4, .public_recursive, .tls, v4(127, 0, 0, 1), listener.socket.address.getPort());
         endpoint.tls = .{
             .server_name = if (mode == .wrong_name) "not-local.invalid" else host,
             .trust_anchor_id = upstream.system_trust_anchor_id,
         };
-        endpoint.http_path = path;
         var info: upstream.ResponseInfo = .{};
         var out: [128]u8 = undefined;
-        const capacity: usize = if (mode == .small_output) loop_reply.len - 1 else out.len;
+        const capacity: usize = if (mode == .small_output) loop_reply_frame.len - 1 else out.len;
         const thread = try std.Thread.spawn(.{}, run, .{&peer});
         const start = bootNow();
         const result = system.exchange(&.{
             .endpoint = endpoint,
-            .transport = transport,
-            .payload = if (kind == .dot) "\x00\x13" ++ loop_query else loop_query,
+            .transport = .tls,
+            .payload = &loop_query_frame,
             .txid = 0x2001,
             .source_port = 0,
             .started_at_ms = start,
@@ -2109,13 +2105,6 @@ const TlsPeer = struct {
         // A second connection would be queued even if the client already closed it.
         try testing.expect(!waitRaw(listener.socket.handle, std.os.linux.POLL.IN, 0));
         try testing.expectEqual(@as(u8, 1), peer.accepted);
-        if (kind == .h1 or kind == .no_alpn) {
-            try testing.expectError(error.TlsHandshakeFailed, result);
-            try testing.expectEqual(@as(usize, 0), peer.observed);
-            try testing.expectEqual(upstream.Submission.unsent, info.submission);
-            try testing.expectEqualDeep(upstream.AttemptTelemetry{}, info.telemetry);
-            return;
-        }
         const sent = mode != .wrong_name and mode != .untrusted and mode != .cancel_handshake;
         try testing.expectEqual(@as(usize, @intFromBool(sent)), peer.observed);
         if (sent) {
@@ -2123,25 +2112,22 @@ const TlsPeer = struct {
         } else {
             try testing.expectEqualDeep(upstream.AttemptTelemetry{}, info.telemetry);
         }
-        // Cancellation may race the final write completion, but not erase a POST.
-        if (kind == .h2 and mode == .cancel) {
-            try testing.expect(info.submission == .submitted or info.submission == .ambiguous);
-        } else {
-            const submission: upstream.Submission = if (sent) .submitted else .unsent;
-            try testing.expectEqual(submission, info.submission);
-        }
+        const submission: upstream.Submission = if (sent) .submitted else .unsent;
+        try testing.expectEqual(submission, info.submission);
         switch (mode) {
             .wrong_name => try testing.expectError(error.TlsHostnameMismatch, result),
             .untrusted => try testing.expectError(error.TlsTrustFailed, result),
-            .disconnect, .missing_end => try testing.expectError(error.ConnectionReset, result),
+            .disconnect, .incomplete_frame => try testing.expectError(error.ConnectionReset, result),
             .cancel, .cancel_handshake => try testing.expectError(error.Cancelled, result),
-            .wrong_status, .duplicate_age, .trailer_age, .short_body, .long_body => try testing.expectError(error.MalformedFrame, result),
-            .small_output, .oversized_field, .oversized_metadata => try testing.expectError(error.ResponseTooLarge, result),
+            .short_length => try testing.expectError(error.MalformedFrame, result),
+            .small_output => try testing.expectError(error.ResponseTooLarge, result),
+            .trailing_dns => {
+                const n = try result;
+                try testing.expectError(error.TrailingBytes, wire.decodeMessage(testing.allocator, out[wire.tcp_length_prefix_len..n]));
+            },
             .reply => {
                 const n = try result;
-                const expected: []const u8 = if (kind == .dot) "\x00\x13" ++ loop_reply else loop_reply;
-                try testing.expectEqualSlices(u8, expected, out[0..n]);
-                try testing.expectEqual(if (kind == .dot) @as(u32, 0) else 55, info.http_age_sec);
+                try testing.expectEqualSlices(u8, &loop_reply_frame, out[0..n]);
                 try testing.expect(info.source_port != 0);
                 try testing.expectEqual(endpoint.bootstrap.port, info.port);
             },
@@ -2149,235 +2135,40 @@ const TlsPeer = struct {
     }
 };
 
-// Use a server session to decode the client's HPACK and stream boundaries:
-// neither header order, frame sizes, stream number nor TLS record layout matter.
-const H2Peer = struct {
-    peer: *TlsPeer,
-    expected: [5]upstream.DohHeader,
-    seen: [5]bool = @splat(false),
-    stream_id: i32 = 0,
-    received: usize = 0,
-    sent: usize = 0,
-
-    fn serve(peer: *TlsPeer, conn: *tls.Connection) !void {
-        var authority_buf: [64]u8 = undefined;
-        const authority = try std.fmt.bufPrint(&authority_buf, TlsPeer.host ++ ":{d}", .{peer.listener.socket.address.getPort()});
-        var self = H2Peer{ .peer = peer, .expected = .{
-            .{ .name = ":method", .value = "POST" },
-            .{ .name = ":scheme", .value = "https" },
-            .{ .name = ":authority", .value = authority },
-            .{ .name = ":path", .value = TlsPeer.path },
-            .{ .name = "content-type", .value = "application/dns-message" },
-        } };
-        var callbacks: ?*ng.nghttp2_session_callbacks = null;
-        if (ng.nghttp2_session_callbacks_new(&callbacks) != 0) return error.OutOfMemory;
-        defer ng.nghttp2_session_callbacks_del(callbacks);
-        ng.nghttp2_session_callbacks_set_on_header_callback(callbacks, onHeader);
-        ng.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, onData);
-        ng.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, onFrame);
-        var session: ?*ng.nghttp2_session = null;
-        if (ng.nghttp2_session_server_new(&session, callbacks, &self) != 0) return error.OutOfMemory;
-        defer ng.nghttp2_session_del(session);
-        if (ng.nghttp2_submit_settings(session, ng.NGHTTP2_FLAG_NONE, null, 0) != 0) return error.SettingsFailed;
-        try flush(session, conn, false);
-
-        var buf: [4096]u8 = undefined;
-        var remaining: usize = 16 * 1024;
-        while (remaining != 0) {
-            const n = try conn.read(buf[0..@min(buf.len, remaining)]);
-            if (n == 0) {
-                if (peer.observed == 0) return error.MissingQuery;
-                return;
-            }
-            remaining -= n;
-            const done = peer.observed != 0;
-            if (ng.nghttp2_session_mem_recv2(session, &buf, n) != n) return error.UnexpectedQuery;
-            // Keep reading control frames until shutdown to catch a second POST.
-            if (done) continue;
-            if (peer.observed == 0) {
-                try flush(session, conn, false);
-                continue;
-            }
-            switch (peer.mode) {
-                .disconnect => return,
-                .cancel => peer.interrupt.cancel(peer.io, &peer.flag),
-                else => {
-                    try self.reply(session);
-                    try flush(session, conn, peer.mode == .reply);
-                    if (self.sent != loop_reply.len) return error.IncompleteReply;
-                    if (peer.mode == .missing_end) try conn.close();
-                },
-            }
+fn exerciseTls(cases: []const TlsPeer.Mode) !void {
+    // The test runner's main thread has a much larger stack than a dnsd
+    // worker. Exercise the full client handshake under the worker's bound.
+    const Client = struct {
+        fn run(modes: []const TlsPeer.Mode, result: *(anyerror!void)) void {
+            result.* = exerciseTlsClient(modes);
         }
-        return error.RequestTooLarge;
-    }
+    };
+    var result: anyerror!void = undefined;
+    const thread = try std.Thread.spawn(.{ .stack_size = upstream.SystemTransport.worker_stack_size }, Client.run, .{ cases, &result });
+    thread.join();
+    return result;
+}
 
-    fn onHeader(
-        _: ?*ng.nghttp2_session,
-        _: [*c]const ng.nghttp2_frame,
-        name: [*c]const u8,
-        name_len: usize,
-        value: [*c]const u8,
-        value_len: usize,
-        _: u8,
-        ctx: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *H2Peer = @ptrCast(@alignCast(ctx.?));
-        if (self.stream_id != 0) return ng.NGHTTP2_ERR_CALLBACK_FAILURE;
-        for (self.expected, 0..) |want, i| {
-            if (!std.mem.eql(u8, want.name, name[0..name_len])) continue;
-            if (self.seen[i] or !std.mem.eql(u8, want.value, value[0..value_len])) return ng.NGHTTP2_ERR_CALLBACK_FAILURE;
-            self.seen[i] = true;
-        }
-        return 0;
-    }
-
-    fn onData(
-        _: ?*ng.nghttp2_session,
-        _: u8,
-        stream_id: i32,
-        data: [*c]const u8,
-        len: usize,
-        ctx: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *H2Peer = @ptrCast(@alignCast(ctx.?));
-        const rest = loop_query[self.received..];
-        if (stream_id != self.stream_id or len > rest.len or !std.mem.eql(u8, rest[0..len], data[0..len]))
-            return ng.NGHTTP2_ERR_CALLBACK_FAILURE;
-        self.received += len;
-        return 0;
-    }
-
-    fn onFrame(_: ?*ng.nghttp2_session, frame: [*c]const ng.nghttp2_frame, ctx: ?*anyopaque) callconv(.c) c_int {
-        const self: *H2Peer = @ptrCast(@alignCast(ctx.?));
-        const hd = frame.*.hd;
-        switch (hd.type) {
-            ng.NGHTTP2_HEADERS => {
-                if (self.stream_id != 0 or std.mem.findScalar(bool, &self.seen, false) != null)
-                    return ng.NGHTTP2_ERR_CALLBACK_FAILURE;
-                self.stream_id = hd.stream_id;
-            },
-            ng.NGHTTP2_DATA => if (hd.stream_id != self.stream_id) return ng.NGHTTP2_ERR_CALLBACK_FAILURE,
-            else => return 0,
-        }
-        if (hd.flags & ng.NGHTTP2_FLAG_END_STREAM != 0) {
-            if (self.received != loop_query.len) return ng.NGHTTP2_ERR_CALLBACK_FAILURE;
-            self.peer.observed += 1;
-        }
-        return 0;
-    }
-
-    fn field(name: []const u8, value: []const u8) ng.nghttp2_nv {
-        return .{ .name = @constCast(name.ptr), .namelen = name.len, .value = @constCast(value.ptr), .valuelen = value.len };
-    }
-
-    fn reply(self: *H2Peer, session: ?*ng.nghttp2_session) !void {
-        const mode = self.peer.mode;
-        var fields: [8]ng.nghttp2_nv = undefined;
-        var headers: std.ArrayList(ng.nghttp2_nv) = .initBuffer(&fields);
-        headers.appendAssumeCapacity(field(":status", if (mode == .wrong_status) "302" else "200"));
-        headers.appendAssumeCapacity(field("content-type", "application/dns-message"));
-        // Without Content-Length the client must enforce capacity on DATA.
-        if (mode != .small_output) headers.appendAssumeCapacity(field("content-length", switch (mode) {
-            .short_body => "20",
-            .long_body => "18",
-            else => "19",
-        }));
-        if (mode != .trailer_age) headers.appendAssumeCapacity(field("age", "55"));
-        const large: [2048]u8 = @splat('x');
-        switch (mode) {
-            .duplicate_age => headers.appendAssumeCapacity(field("age", "55")),
-            .oversized_field => headers.appendAssumeCapacity(field("x", &large)),
-            .oversized_metadata => for (0..4) |_| headers.appendAssumeCapacity(field("x", large[0..2047])),
-            else => {},
-        }
-        const provider: ng.nghttp2_data_provider2 = .{ .read_callback = provide };
-        if (ng.nghttp2_submit_response2(session, self.stream_id, headers.items.ptr, headers.items.len, &provider) != 0)
-            return error.ReplyFailed;
-    }
-
-    fn provide(
-        session: ?*ng.nghttp2_session,
-        stream_id: i32,
-        buf: [*c]u8,
-        len: usize,
-        flags: [*c]u32,
-        _: [*c]ng.nghttp2_data_source,
-        ctx: ?*anyopaque,
-    ) callconv(.c) ng.nghttp2_ssize {
-        const self: *H2Peer = @ptrCast(@alignCast(ctx.?));
-        // Force multiple DATA frames, ending only on the last fragment.
-        const n = @min(len, 7, loop_reply.len - self.sent);
-        @memcpy(buf[0..n], loop_reply[self.sent..][0..n]);
-        self.sent += n;
-        if (self.sent == loop_reply.len) {
-            flags.* = ng.NGHTTP2_DATA_FLAG_EOF;
-            if (self.peer.mode == .missing_end or self.peer.mode == .trailer_age)
-                flags.* |= ng.NGHTTP2_DATA_FLAG_NO_END_STREAM;
-            if (self.peer.mode == .trailer_age) {
-                const trailer = field("age", "55");
-                if (ng.nghttp2_submit_trailer(session, stream_id, &trailer, 1) != 0) return ng.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
-        }
-        return @intCast(n);
-    }
-
-    fn flush(session: ?*ng.nghttp2_session, conn: *tls.Connection, split: bool) !void {
-        // Send malformed responses in one write so an early rejection cannot
-        // race a subsequent write. Split the final valid DATA frame across TLS.
-        var buf: [16 * 1024]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&buf);
-        while (true) {
-            var data: [*c]const u8 = null;
-            const n = ng.nghttp2_session_mem_send2(session, &data);
-            if (n < 0) return error.ReplyFailed;
-            if (n == 0) break;
-            try writer.writeAll(data[0..@intCast(n)]);
-        }
-        const bytes = writer.buffered();
-        if (split) {
-            if (bytes.len < 2) return error.IncompleteReply;
-            try conn.writeAll(bytes[0 .. bytes.len - 1]);
-            try conn.writeAll(bytes[bytes.len - 1 ..]);
-        } else {
-            try conn.writeAll(bytes);
-        }
-    }
-};
-
-fn exerciseTls(cases: []const TlsPeer.Mode, kinds: []const TlsPeer.Kind) !void {
+fn exerciseTlsClient(cases: []const TlsPeer.Mode) !void {
     var vtable = testing.io.vtable.*;
     vtable.now = TlsPeer.now;
     const io = std.Io{ .vtable = &vtable, .userdata = testing.io.userdata };
     var auth = try tls.config.CertKeyPair.fromSlice(
         testing.allocator,
         io,
-        @embedFile("fixtures/doh-cert.pem"),
-        @embedFile("fixtures/doh-key.pem"),
+        @embedFile("fixtures/dot-cert.pem"),
+        @embedFile("fixtures/dot-key.pem"),
     );
     defer auth.deinit(testing.allocator);
-    for (kinds) |kind| {
-        for (cases) |mode| try TlsPeer.exercise(io, &auth, kind, mode);
-    }
+    for (cases) |mode| try TlsPeer.exercise(io, &auth, mode);
 }
 
-test "N08 audit-F16 local CA DoT and H2 send once, reject H1 before DNS, preserve trust reset and Age" {
-    try exerciseTls(&.{.reply}, &.{ .h1, .no_alpn });
-    try exerciseTls(&.{ .reply, .disconnect, .cancel, .cancel_handshake, .wrong_name, .untrusted }, &.{ .dot, .h2 });
+test "N08 audit-F16 local CA DoT sends once, verifies trust and handles reset and cancellation" {
+    try exerciseTls(&.{ .reply, .disconnect, .cancel, .cancel_handshake, .wrong_name, .untrusted });
 }
 
-test "N08 audit-F28 fragmented HTTP/2 DoH rejects incomplete streams, invalid headers and oversized data" {
-    try exerciseTls(&.{
-        .wrong_status,
-        .missing_end,
-        .duplicate_age,
-        .trailer_age,
-        .short_body,
-        .long_body,
-        .small_output,
-        .oversized_field,
-        .oversized_metadata,
-    }, &.{.h2});
+test "N08 audit-F28 DoT rejects incomplete, malformed and oversized frames and preserves trailing DNS bytes" {
+    try exerciseTls(&.{ .incomplete_frame, .short_length, .small_output, .trailing_dns });
 }
 
 test "stream retry classification rejects terminal TLS and protocol errors" {
@@ -2391,188 +2182,6 @@ test "stream retry classification rejects terminal TLS and protocol errors" {
     try testing.expect(!upstream.isRetryableStreamFailure(error.Cancelled));
     try testing.expect(!upstream.isRetryableStreamFailure(error.MalformedFrame));
     try testing.expect(!upstream.isRetryableStreamFailure(error.ResponseTooLarge));
-}
-
-const doh_body = "\x20\x01\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00";
-
-test "N08 audit-F12 HTTP/2 Age defaults to zero, saturates and rejects malformed or duplicate values" {
-    const Case = struct { value: []const u8, expected: u32 };
-    var out: [64]u8 = undefined;
-    const media: upstream.DohHeader = .{ .name = "content-type", .value = "application/dns-message" };
-    const nines: [100]u8 = @splat('9');
-    try testing.expectEqual(@as(u32, 0), (try upstream.validateDohResponseWithMetadata(200, &.{media}, doh_body, &out)).http_age_sec);
-    for ([_]Case{
-        .{ .value = "0", .expected = 0 },
-        .{ .value = "\t0055 ", .expected = 55 },
-        .{ .value = "60", .expected = 60 },
-        .{ .value = "61", .expected = 61 },
-        .{ .value = &nines, .expected = std.math.maxInt(u32) },
-    }) |case| {
-        const h2 = try upstream.validateDohResponseWithMetadata(200, &.{ media, .{ .name = "AGE", .value = case.value } }, doh_body, &out);
-        try testing.expectEqual(case.expected, h2.http_age_sec);
-        try testing.expectEqualSlices(u8, doh_body, out[0..h2.len]);
-    }
-    for ([_][]const u8{ "", " ", "-1", "+1", "1.5", "1_2", "0x1", "2, 3", nines ++ "z" }) |value| {
-        try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &.{ media, .{ .name = "age", .value = value } }, doh_body, &out));
-    }
-    const age: upstream.DohHeader = .{ .name = "Age", .value = "0" };
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &.{ media, age, age }, doh_body, &out));
-}
-
-test "N08 audit-F28 HTTP/2 DoH preserves trailing DNS bytes for wire validation and bounds declared lengths" {
-    var out: [64]u8 = undefined;
-    const media: upstream.DohHeader = .{ .name = "content-type", .value = "application/dns-message" };
-    const n = try upstream.validateDohResponse(200, &.{media}, loop_reply ++ "X", &out);
-    try testing.expectError(error.TrailingBytes, wire.decodeMessage(testing.allocator, out[0..n]));
-    const nines: [100]u8 = @splat('9');
-    for ([_][]const u8{ "65536", &nines }) |length| {
-        try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &.{
-            media, .{ .name = "content-length", .value = length },
-        }, doh_body, &out));
-    }
-    const zeros: [100]u8 = @splat('0');
-    try testing.expectEqual(doh_body.len, try upstream.validateDohResponse(200, &.{
-        media, .{ .name = "content-length", .value = zeros ++ "12" },
-    }, doh_body, &out));
-    try testing.expectEqualSlices(u8, doh_body, out[0..doh_body.len]);
-}
-
-test "F01 HTTP/2 DoH bounds individual fields and the entire uncompressed field section" {
-    const media: upstream.DohHeader = .{ .name = "content-type", .value = "application/dns-message" };
-    const value: [2048]u8 = @splat('a');
-    const full: upstream.DohHeader = .{ .name = "x", .value = value[0..2047] };
-    var out: [doh_body.len]u8 = undefined;
-    try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &.{
-        media, .{ .name = "x", .value = &value },
-    }, doh_body, &out));
-
-    // RFC 9113 counts 32 octets per decoded field, including :status.
-    const used = ":status".len + "200".len + 32 + media.name.len + media.value.len + 32 + 3 * (2048 + 32);
-    const tail = 8192 - used - "x".len - 32;
-    var fields = [_]upstream.DohHeader{ media, full, full, full, .{ .name = "x", .value = value[0..tail] } };
-    try testing.expectEqual(doh_body.len, try upstream.validateDohResponse(200, &fields, doh_body, &out));
-    fields[4].value = value[0 .. tail + 1];
-    try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &fields, doh_body, &out));
-}
-
-test "N08 HTTP/2 DoH validation accepts DNS bodies and valid metadata" {
-    const content_types = [_][]const u8{
-        "application/dns-message",
-        "Application/DNS-Message; charset=\"binary\"",
-        " \tapplication/dns-message ; charset=binary\t ",
-    };
-    var out: [doh_body.len + 4]u8 = undefined;
-    for (content_types) |content_type| {
-        @memset(out[0..], 0xa5);
-        const headers = [_]upstream.DohHeader{
-            .{ .name = "content-type", .value = content_type },
-            .{ .name = "Content-Length", .value = " 12 " },
-            .{ .name = "Content-Encoding", .value = " identity " },
-            .{ .name = "X-Trace", .value = "ok" },
-        };
-        const n = try upstream.validateDohResponse(200, &headers, doh_body, &out);
-        try testing.expectEqual(@as(usize, doh_body.len), n);
-        try testing.expectEqualSlices(u8, doh_body, out[0..n]);
-        try testing.expectEqual(@as(u8, 0xa5), out[n]);
-    }
-}
-
-test "N08 HTTP/2 DoH validation rejects status, content-type and unsafe header metadata" {
-    var out: [64]u8 = undefined;
-    const ok_type = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-    };
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(302, &ok_type, doh_body, &out));
-
-    const duplicate_type = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "CONTENT-TYPE", .value = "application/dns-message" },
-    };
-    const wrong_type = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message-bad" },
-    };
-    const bad_parameters = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message; p=\"bad" },
-    };
-    const invalid_encoding = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Encoding", .value = "gzip" },
-    };
-    const duplicate_encoding = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Encoding", .value = "identity" },
-        .{ .name = "Content-Encoding", .value = "identity" },
-    };
-    const content_range = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Range", .value = "bytes 0-11/12" },
-    };
-    const transfer_encoding = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Transfer-Encoding", .value = "chunked" },
-    };
-    const invalid = [_][]const upstream.DohHeader{
-        &[_]upstream.DohHeader{},
-        &duplicate_type,
-        &wrong_type,
-        &bad_parameters,
-        &invalid_encoding,
-        &duplicate_encoding,
-        &content_range,
-        &transfer_encoding,
-    };
-    for (invalid) |headers| {
-        try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, headers, doh_body, &out));
-    }
-    for ([_]upstream.DohHeader{
-        .{ .name = "Bad Name", .value = "value" },
-        .{ .name = "x-header", .value = "bad\x00value" },
-        .{ .name = "x-header", .value = "bad\r\nvalue" },
-    }) |header| {
-        try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &.{ ok_type[0], header }, doh_body, &out));
-    }
-}
-
-test "N08 HTTP/2 DoH validation enforces content-length and bounded body sizes" {
-    var small_out: [64]u8 = undefined;
-    const ok_type = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-    };
-    const duplicate_length = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Length", .value = "12" },
-        .{ .name = "content-length", .value = "12" },
-    };
-    const invalid_length = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Length", .value = "1_2" },
-    };
-    const mismatch = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Length", .value = "13" },
-    };
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &ok_type, doh_body[0 .. wire.header_len - 1], &small_out));
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &duplicate_length, doh_body, &small_out));
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &invalid_length, doh_body, &small_out));
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &mismatch, doh_body, &small_out));
-    try testing.expectError(error.MalformedFrame, upstream.validateDohResponse(200, &.{
-        ok_type[0], .{ .name = "content-length", .value = "11" },
-    }, doh_body, &small_out));
-    try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &ok_type, doh_body, small_out[0 .. doh_body.len - 1]));
-
-    const maximum: [wire.max_message_len]u8 = @splat(0x5a);
-    var out: [wire.max_message_len + 1]u8 = undefined;
-    var cl_buf: [16]u8 = undefined;
-    const cl = try std.fmt.bufPrint(&cl_buf, "{d}", .{wire.max_message_len});
-    const max_headers = [_]upstream.DohHeader{
-        .{ .name = "Content-Type", .value = "application/dns-message" },
-        .{ .name = "Content-Length", .value = cl },
-    };
-    try testing.expectEqual(wire.max_message_len, try upstream.validateDohResponse(200, &max_headers, &maximum, &out));
-    try testing.expectEqualSlices(u8, &maximum, out[0..wire.max_message_len]);
-
-    const over_body: [wire.max_message_len + 1]u8 = @splat(0);
-    try testing.expectError(error.ResponseTooLarge, upstream.validateDohResponse(200, &ok_type, &over_body, &out));
 }
 
 test "N08 explicit public TCP uses length-prefixed framing" {
@@ -2669,31 +2278,35 @@ test "N08 plaintext router public opt-in and self-bootstrap rules fail closed" {
 // ---------------------------------------------------------------------------
 
 test "F01 cancellation before and during exchange stops bounded work" {
-    var rig = TestRig{};
-    rig.init(1000);
-    var primary = publicUdpServer(4, 10);
-    var cancelled = upstream.CancelFlag.init(true);
-    var request = basicRequest(10, &primary, "www.example.com.");
-    request.cancel = &cancelled;
-    try expectReject(error.Cancelled, rig.resolver.exchange(testing.allocator, &request, rig.out[0..]));
-    try expectNoSends(&rig);
-    try testing.expectEqual(@as(usize, 0), rig.clock.sleep_count);
+    for ([_]types.Transport{ .udp, .tls }) |transport| {
+        var rig = TestRig{};
+        rig.init(1000);
+        const primary = if (transport == .tls) encryptedServer(.tls) else publicUdpServer(4, 10);
+        var cancelled = upstream.CancelFlag.init(true);
+        var request = basicRequest(10, &primary, "www.example.com.");
+        request.cancel = &cancelled;
+        var history: upstream.AttemptHistory = .{};
+        request.attempt_history = &history;
+        try expectReject(error.Cancelled, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        try expectNoSends(&rig);
+        try testing.expectEqual(@as(usize, 0), rig.clock.sleep_count);
+        try testing.expectEqual(@as(usize, 0), history.items().len);
 
-    var during = TestRig{};
-    during.init(1000);
-    var during_flag = upstream.CancelFlag.init(false);
-    during.scripted.cancel_flag = &during_flag;
-    during.scripted.addStep(.{ .fault = .cancel_and_timeout });
-    var during_request = basicRequest(10, &primary, "www.example.com.");
-    during_request.cancel = &during_flag;
-    try expectReject(error.Cancelled, during.resolver.exchange(testing.allocator, &during_request, during.out[0..]));
-    try testing.expectEqual(@as(usize, 1), during.scripted.recorded_count);
-    try testing.expectEqual(@as(usize, 1), during.random.txid_calls);
+        cancelled.store(false, .release);
+        rig.scripted.cancel_flag = &cancelled;
+        rig.scripted.addStep(.{ .fault = .cancel_and_timeout });
+        try expectReject(error.Cancelled, rig.resolver.exchange(testing.allocator, &request, &rig.out));
+        try testing.expectEqual(@as(usize, 1), rig.scripted.recorded_count);
+        try testing.expectEqual(@as(usize, 1), rig.random.txid_calls);
+        try testing.expectEqual(@as(usize, 1), history.items().len);
+        try testing.expectEqual(transport, history.items()[0].transport);
+        try testing.expectEqual(upstream.Submission.submitted, history.items()[0].submission);
+    }
 }
 
 test "F01 audit-F14 F15 elapsed boot deadlines and cancellation beat a ready answer" {
     var rig = TestRig{};
-    const primary = encryptedServer(.doh);
+    const primary = encryptedServer(.tls);
     var request = basicRequest(10, &primary, "x.");
     request.timeout_ms = 20;
     rig.init(1000);
@@ -2714,14 +2327,14 @@ test "F01 audit-F14 F15 elapsed boot deadlines and cancellation beat a ready ans
     var system = upstream.SystemTransport.init(testing.io, testing.allocator, "test-root", &bundle, &lock);
     defer system.deinit();
     const now = bootNow();
-    for ([_]types.Transport{ .udp, .tcp, .tls, .doh }) |transport| {
+    for ([_]types.Transport{ .udp, .tcp, .tls }) |transport| {
         var target = if (transport.isEncrypted()) encryptedServer(transport) else routerServer(1, 10, 10);
         target.endpoint.transport = transport;
         target.endpoint.bootstrap.address = v4(127, 0, 0, 1);
         var req = upstream.ExchangeRequest{
             .endpoint = target.endpoint,
             .transport = transport,
-            .payload = loop_query,
+            .payload = if (transport.isFramed()) &loop_query_frame else loop_query,
             .txid = 0x2001,
             .source_port = 0,
             .started_at_ms = now -| 1000,

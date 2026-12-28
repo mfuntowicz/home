@@ -25,5 +25,13 @@ for unit in $units; do
 done
 # Let policy-rc.d decide for each service, and propagate restart failures.
 for unit do
+    # ExecStartPre runs only after the old resolver stops. Check the installed
+    # configuration first so an incompatible upgrade cannot interrupt DNS.
+    if [ "$unit" = dnsd.service ]; then
+        if ! runuser -u dnsd -- /opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json; then
+            echo 'dnsd: not restarting; check /etc/dnsd/dnsd.json (public upstream requires DNS-over-TLS, no path)' >&2
+            exit 1
+        fi
+    fi
     deb-systemd-invoke restart "$unit"
 done

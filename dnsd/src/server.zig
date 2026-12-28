@@ -142,11 +142,8 @@ pub const Config = struct {
     view_ids: [max_view_ids]ViewIdSlot = @splat(ViewIdSlot{}),
     proxy_sources: [max_proxy_sources]ProxySource = @splat(ProxySource{}),
     local_records: [max_local_records]LocalRecordSlot = @splat(LocalRecordSlot{}),
-    public_transport: types.Transport = .tls,
     public_tls_name: [max_tls_name]u8 = @splat(0),
     public_tls_name_len: u8 = 0,
-    public_http_path: [max_tls_name]u8 = @splat(0),
-    public_http_path_len: u8 = 0,
     enrichment_enabled: bool = false,
 
     pub fn init() Config {
@@ -213,18 +210,6 @@ pub const Config = struct {
 
     pub fn publicTlsName(self: *const Config) []const u8 {
         return self.public_tls_name[0..@as(usize, self.public_tls_name_len)];
-    }
-
-    pub fn setPublicHttpPath(self: *Config, path: []const u8) error{InvalidConfiguration}!void {
-        if (path.len > self.public_http_path.len or !upstream.validDohPath(path)) return error.InvalidConfiguration;
-        @memmove(self.public_http_path[0..path.len], path);
-        @memset(self.public_http_path[path.len..], 0);
-        self.public_http_path_len = @intCast(path.len);
-    }
-
-    pub fn publicHttpPath(self: *const Config) []const u8 {
-        if (self.public_http_path_len == 0) return upstream.default_doh_path;
-        return self.public_http_path[0..self.public_http_path_len];
     }
 
     pub fn addProxySource(self: *Config, listener_id: ?u16, prefix: routes.IpPrefix, aggregate_registry_id: ?u64) error{ InvalidConfiguration, TooManyProxySources }!void {
@@ -347,10 +332,9 @@ pub const Config = struct {
             try upstream.validateEndpoint(&.{
                 .id = @intCast(routes.max_destinations + 1),
                 .scope = .public_recursive,
-                .transport = self.public_transport,
+                .transport = .tls,
                 .bootstrap = .{ .address = toTypesIp(endpoint.address), .port = endpoint.port },
                 .tls = .{ .server_name = self.publicTlsName(), .trust_anchor_id = upstream.system_trust_anchor_id },
-                .http_path = self.publicHttpPath(),
             }, exclusions);
         }
     }
@@ -440,11 +424,8 @@ pub const Config = struct {
             }
         }
         if (self.routes.public_upstream_set) {
-            if (!self.public_transport.isEncrypted()) return error.InvalidConfiguration;
             if (self.public_tls_name_len > self.public_tls_name.len or
-                self.public_http_path_len > self.public_http_path.len) return error.InvalidConfiguration;
-            if (!upstream.validServerName(self.publicTlsName()) or
-                !upstream.validDohPath(self.publicHttpPath())) return error.InvalidConfiguration;
+                !upstream.validServerName(self.publicTlsName())) return error.InvalidConfiguration;
         }
         try self.validateEndpoints();
         return table;
@@ -563,7 +544,6 @@ pub const ResponseMeta = struct {
     transport: types.Transport = .udp,
     tls_authenticated: bool = false,
     tls_server_name: []const u8 = "",
-    http_age_sec: ?u32 = null,
     source_port: u16 = 0,
     received_at_ms: ?u64 = null,
     ambiguous: bool = false,
@@ -603,7 +583,6 @@ pub const ExchangeRequest = struct {
     now_ms: u64,
     timeout_ms: u64,
     tls_server_name: []const u8,
-    http_path: []const u8 = upstream.default_doh_path,
     upstream_id: u16,
     source_port: u16,
     query: []const u8,
@@ -1098,8 +1077,6 @@ const PendingLookup = struct {
     current_transport: types.Transport = .udp,
     tls_server_name: [max_tls_name]u8 = @splat(0),
     tls_server_name_len: u8 = 0,
-    http_path: [max_tls_name]u8 = @splat(0),
-    http_path_len: u8 = 0,
     current_sends: u16 = 0,
     total_attempts: u16 = 0,
     failover_attempted: bool = false,
@@ -1697,7 +1674,7 @@ fn clientQuestionFromMessage(
     @memcpy(client.original_name.bytes[0..original.len], original.asSlice());
     client.client_transport = switch (input.transport) {
         .udp => .udp,
-        .tcp, .tls, .doh, .doq => .tcp,
+        .tcp, .tls, .doq => .tcp,
     };
     if (msg.edns) |edns| {
         client.edns_present = true;
@@ -2180,7 +2157,6 @@ fn encodeOriginalReply(
     client: *const ClientQuestion,
     owned: *const cache.OwnedReply,
     offsets: wire.ResponseOffsets,
-    negative_ttl_sec: ?u32,
 ) !?[]u8 {
     const payload = owned.payloadSlice();
     const arcount = std.mem.readInt(u16, payload[10..12], .big);
@@ -2195,7 +2171,8 @@ fn encodeOriginalReply(
     if (framed) std.mem.writeInt(u16, out[0..2], @intCast(len), .big);
     const packet = out[prefix..];
     @memcpy(packet[0..payload.len], payload);
-    patchWireResponse(packet, client, offsets.ttls, owned.age_sec, negative_ttl_sec);
+    // The original bypasses the encoder; still normalize high-bit RR TTLs.
+    patchWireResponse(packet, client, offsets.ttls, 0, null);
 
     // The sole question cannot point backwards to another name. Its canonical
     // form was matched on admission; waiters may differ only in letter case.
@@ -2324,7 +2301,7 @@ fn startPrefetch(
         .deadline_ms = clampAdd(now_ms, config.limits.max_total_lifetime_ms),
         .current_endpoint = destination.endpoint,
         .current_kind = destination.kind,
-        .current_transport = primaryTransport(config, destination.kind),
+        .current_transport = primaryTransport(destination.kind),
     };
     sendAttempt(self, handle.lookup_id, null);
 }
@@ -2656,8 +2633,8 @@ fn failureRouteOutcome(failure: TransportFailure) routes.UpstreamOutcome {
     };
 }
 
-fn primaryTransport(config: *const Config, kind: routes.DestinationKind) types.Transport {
-    return if (kind == .public_upstream) config.public_transport else .udp;
+fn primaryTransport(kind: routes.DestinationKind) types.Transport {
+    return if (kind == .public_upstream) .tls else .udp;
 }
 
 fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?types.Transport) void {
@@ -2687,11 +2664,8 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
     }
     if (pending.current_kind == .public_upstream and pending.current_sends == 0) {
         const name = config.publicTlsName();
-        const path = config.publicHttpPath();
         @memcpy(pending.tls_server_name[0..name.len], name);
         pending.tls_server_name_len = @intCast(name.len);
-        @memcpy(pending.http_path[0..path.len], path);
-        pending.http_path_len = @intCast(path.len);
     }
     const transport = transport_override orelse pending.current_transport;
     pending.current_transport = transport;
@@ -2730,7 +2704,6 @@ fn sendAttempt(self: *Service, lookup_id: cache.LookupId, transport_override: ?t
         .now_ms = now_ms,
         .timeout_ms = timeout_ms,
         .tls_server_name = pending.tls_server_name[0..@as(usize, pending.tls_server_name_len)],
-        .http_path = if (pending.http_path_len == 0) upstream.default_doh_path else pending.http_path[0..pending.http_path_len],
         .upstream_id = pending.upstream_id,
         .source_port = pending.source_port,
         .query = query,
@@ -2874,11 +2847,6 @@ fn completePendingWithReply(
     const pending_index = findPending(self, lookup_id) orelse return;
     const leader_ticket = self.pending[pending_index].leader_ticket;
     const peer = self.pending[pending_index].current_endpoint;
-    const negative_ttl_sec = if ((spec.nodata or spec.rcode == cache.rcode_nxdomain) and
-        (spec.age_sec != 0 or self.pending[pending_index].current_transport == .doh))
-        spec.negativeTtl(self.current.config.cache.max_negative_ttl_sec)
-    else
-        null;
     const now_ms = self.options.clock.now();
     var report = self.coalescer.complete(lookup_id, .{ .reply = spec }, now_ms) catch {
         abortPendingLookup(self, lookup_id, .servfail, .failed);
@@ -2910,7 +2878,6 @@ fn completePendingWithReply(
             completion_kind,
             planned_decision,
             peer,
-            negative_ttl_sec,
             waiter_explanation,
             delivery.ticket == leader_ticket,
         );
@@ -2926,7 +2893,6 @@ fn deliverCompletionWaiter(
     completion_kind: CompletionKind,
     planned_decision: *const routes.Decision,
     peer: routes.Endpoint,
-    negative_ttl_sec: ?u32,
     initial_explanation: DecisionExplanation,
     is_leader: bool,
 ) void {
@@ -3006,7 +2972,7 @@ fn deliverCompletionWaiter(
     }
     explanation.response_code = typeResponseCode(@intCast(owned.rcode));
     if (completion_kind == .original) {
-        const encoded = encodeOriginalReply(self.allocator, client, owned, completion_kind.original, negative_ttl_sec) catch {
+        const encoded = encodeOriginalReply(self.allocator, client, owned, completion_kind.original) catch {
             deliverSynthetic(self, stats_ticket, client, .servfail, .{ .lookup = .failed }, explanation, false);
             return;
         };
@@ -3021,11 +2987,7 @@ fn deliverCompletionWaiter(
         }
         return;
     }
-    deliverSharedReply(self, stats_ticket, client, owned.payloadSlice(), completion_kind.usable, .{
-        .status = status,
-        .elapsed_sec = owned.age_sec,
-        .negative_ttl_sec = negative_ttl_sec,
-    }, terminal, &explanation);
+    deliverSharedReply(self, stats_ticket, client, owned.payloadSlice(), completion_kind.usable, .{ .status = status }, terminal, &explanation);
 }
 
 fn readU32(bytes: []const u8, pos: usize) u32 {
@@ -3143,7 +3105,6 @@ fn handleAttemptResponse(self: *Service, lookup_id: cache.LookupId, meta: Respon
     var spec = cache.ReplySpec{
         .payload = bytes,
         .rcode = status.toU12(),
-        .age_sec = meta.http_age_sec orelse 0,
         .flags = .{
             .truncated = false,
             .authoritative = message.header.aa(),
@@ -3542,7 +3503,7 @@ fn serviceSubmit(self: *Service, input: QueryInput, latency: ?*SubmitTiming) Sub
                 .deadline_ms = client.deadline_ms,
                 .current_endpoint = destination.endpoint,
                 .current_kind = destination.kind,
-                .current_transport = primaryTransport(config, destination.kind),
+                .current_transport = primaryTransport(destination.kind),
             };
             sendAttempt(self, handle.lookup_id, null);
             if (findPending(self, handle.lookup_id) != null) return .pending;
@@ -3736,9 +3697,8 @@ fn serviceSwapConfig(self: *Service, new_config: Config, now_ms: u64) !void {
 
 fn encryptedIdentityMatches(pending: *const PendingLookup, config: *const Config) bool {
     return pending.current_kind != .public_upstream or
-        (pending.current_transport == config.public_transport and
-            std.mem.eql(u8, pending.tls_server_name[0..pending.tls_server_name_len], config.publicTlsName()) and
-            std.mem.eql(u8, pending.http_path[0..pending.http_path_len], config.publicHttpPath()));
+        (pending.current_transport == .tls and
+            std.mem.eql(u8, pending.tls_server_name[0..pending.tls_server_name_len], config.publicTlsName()));
 }
 
 fn serviceApplyPolicyOperation(self: *Service, operation: policy.Operation, now_ms: u64) !policy.OpResult {

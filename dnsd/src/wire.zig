@@ -172,14 +172,14 @@ pub fn effectiveTtl(ttl: u32) u32 {
     return if (ttl & 0x80000000 == 0) ttl else 0;
 }
 
-/// RFC 2308 §5: select the negative lifetime before subtracting age.
+/// RFC 2308 §5: select the negative lifetime before aging a cached reply.
 pub fn negativeTtl(soa_ttl: u32, minimum: u32) u32 {
     return @min(effectiveTtl(soa_ttl), minimum);
 }
 
-/// Age may include an upstream HTTP Age as well as residence in the cache.
-pub fn remainingTtl(ttl: u32, age_sec: u64) u32 {
-    return @intCast(@as(u64, effectiveTtl(ttl)) -| age_sec);
+/// Subtract whole seconds of cache residence from an ordinary RR TTL.
+pub fn remainingTtl(ttl: u32, elapsed_sec: u64) u32 {
+    return @intCast(@as(u64, effectiveTtl(ttl)) -| elapsed_sec);
 }
 
 fn txtRdataValid(raw: []const u8) bool {

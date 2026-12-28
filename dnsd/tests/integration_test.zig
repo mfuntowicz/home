@@ -1476,7 +1476,6 @@ test "N08 F24 sanitized fresh, coalesced and cached answers match independent cl
                 try testing.expectEqual(if (round == 0) server.SubmitStatus.pending else .replied, result);
             }
             if (round == 0) {
-                env.transport.pending.meta.http_age_sec = 5;
                 try env.deliverPending();
                 if (!edns) try testing.expectEqual(@as(usize, 0), probe.follower_allocations.?);
             }
@@ -1493,7 +1492,7 @@ test "N08 F24 sanitized fresh, coalesced and cached answers match independent cl
                 if (!tc) {
                     put16(packet, 6, count);
                     for (0..count) |i| {
-                        try writeRecordHeader(packet, pos, 1, 1, if (round == 0) 55 else 52, 4);
+                        try writeRecordHeader(packet, pos, 1, 1, if (round == 0) 60 else 57, 4);
                         put32(packet, pos + 12, 0xc0000201 + @as(u32, @intCast(i)));
                         pos += 16;
                     }
@@ -1517,29 +1516,36 @@ test "N08 F24 sanitized fresh, coalesced and cached answers match independent cl
     }
 }
 
-test "N08 F24 aged negative replies cap only the authority TTL and echo the actual question" {
+test "N08 F24 only cached negatives cap the authority TTL and echo the actual question" {
     const env = try TestEnv.create(testing.allocator, &.{});
     defer env.destroy();
     env.transport.custom_fn = customNxdomain;
     env.transport.hold_next = true;
     try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 1, .a, "x.info."));
     try testing.expectEqual(server.SubmitStatus.pending, try env.submit(harness.view_home, 2, .a, "X.Info."));
-    env.transport.pending.meta.http_age_sec = 55;
     try env.deliverPending();
-    env.clock.elapse(1000);
-    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 3, .aaaa, "x.info."));
-    for (1..4) |id| {
+    env.clock.elapse(3_000);
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 3, .a, "x.info."));
+    env.clock.elapse(53_000);
+    try testing.expectEqual(server.SubmitStatus.replied, try env.submit(harness.view_home, 4, .aaaa, "x.info."));
+    // Both waiters see the original SOA TTL. Exact replay and a different
+    // question at the same NXDOMAIN cut use the remaining negative lifetime.
+    for ([_]u32{ 120, 120, 57, 4 }, 1..) |ttl, id| {
         var reply = try env.pop();
         defer reply.deinit();
         var query: [64]u8 = undefined;
-        const len = try harness.buildQuery(&query, @intCast(id), if (id == 3) .aaaa else .a, if (id == 2) "X.Info." else "x.info.");
+        const len = try harness.buildQuery(&query, @intCast(id), if (id == 4) .aaaa else .a, if (id == 2) "X.Info." else "x.info.");
         var expected: [128]u8 = undefined;
         const end = try buildNegativeWithSoa(query[0..len], &expected, .nxdomain);
-        put32(&expected, len + 6, if (id == 3) 4 else 5);
+        put32(&expected, len + 6, ttl);
         try testing.expectEqualSlices(u8, expected[0..end], reply.bytes);
         try testing.expectEqual(types.ResponseCode.nxdomain, reply.meta.explanation.response_code);
     }
     try testing.expectEqual(@as(usize, 1), env.cluster.public.packetCount());
+    env.clock.elapse(4_000);
+    var expired = try expectSingle(env, harness.view_home, .a, "x.info.", .nxdomain);
+    defer expired.deinit();
+    try testing.expectEqual(types.Outcome.forwarded, expired.meta.outcome);
 }
 
 test "N08 mismatched responses are rejected without cache pollution" {
@@ -1650,14 +1656,14 @@ test "N08 legacy RP retains a moving target for every waiter and never enters ca
     try testing.expect(snapshot.reconcilesExact());
 }
 
-test "N08 legacy additional keeps original offsets, ages in place and respects UDP budget" {
+test "N08 legacy additional keeps original offsets, normalizes high-bit TTLs and respects UDP budget" {
     const Fixture = struct {
         fn respond(_: ?*anyopaque, req: *const server.ExchangeRequest, out: []u8) !usize {
             const started = try startResponse(req.query, out, .noerror, 1, 0);
             put16(out, 10, 2);
             const records = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01" ++
                 "\xc0\x0c\x00\x11\x00\x01\x00\x00\x00\x28\x00\x04\xc0\x0c\xc0\x0c" ++
-                "\xc0\x0c\xff\x00\x00\x01\x00\x00\x00\x04\x02\x00";
+                "\xc0\x0c\xff\x00\x00\x01\x80\x00\x00\x04\x02\x00";
             @memcpy(out[started.pos..][0..records.len], records);
             const end = started.pos + records.len;
             @memset(out[end..][0..512], 0);
@@ -1675,7 +1681,6 @@ test "N08 legacy additional keeps original offsets, ages in place and respects U
         .source_port = 53002,
         .transport = .tcp,
     }, 2));
-    env.transport.pending.meta.http_age_sec = 5;
     try env.deliverPending();
     for (0..2) |_| {
         var reply = try env.pop();
@@ -1687,8 +1692,8 @@ test "N08 legacy additional keeps original offsets, ages in place and respects U
         } else {
             const packet = reply.bytes[2..];
             try testing.expectEqual(@as(u16, 2), get16(packet, 10));
-            try testing.expectEqual(@as(u32, 55), get32(packet, 30));
-            try testing.expectEqual(@as(u32, 35), get32(packet, 46));
+            try testing.expectEqual(@as(u32, 60), get32(packet, 30));
+            try testing.expectEqual(@as(u32, 40), get32(packet, 46));
             try testing.expectEqualSlices(u8, "\xc0\x0c\xc0\x0c", packet[52..56]);
             try testing.expectEqual(@as(u32, 0), get32(packet, 62));
         }

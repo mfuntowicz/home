@@ -2046,7 +2046,7 @@ pub const FakeDnsCluster = struct {
                         response_len = try target.sendTls(frame_buf[0 .. 2 + query_len], actual_meta, actual_meta.tls, out);
                     }
                 },
-                .doh, .doq => return error.UnsupportedTransport,
+                .doq => return error.UnsupportedTransport,
             }
         }
         const actual_rcode = if (destination == types.endpoint_none)

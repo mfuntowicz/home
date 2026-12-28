@@ -88,6 +88,13 @@ in section 3 and service activation in section 4. Skip the manual installation
 of users, binaries and unit files. For DNS alone, install only `dnsd`, apply
 only `dnsd.conf` and follow the DNS directory, configuration and activation steps.
 
+**Before upgrading `dnsd` from DoH**, edit `public_upstream` in
+`/etc/dnsd/dnsd.json`. For FDN, keep `80.67.169.12` and `ns0.fdn.fr`, set
+`"transport": "tls"` and `"port": 853`, remove `path`, and allow outbound
+TCP 853. Validate with `sudo -u dnsd /opt/home/bin/dnsd validate-config
+--config /etc/dnsd/dnsd.json`. Check a live lookup through the DoT resolver
+before switching clients. Packages do not overwrite local configuration.
+
 For subsequent upgrades:
 
 ```sh
@@ -96,8 +103,10 @@ sudo apt-get install --only-upgrade homed:arm64 dnsd:arm64
 ```
 
 On a running systemd host each upgraded package reloads the unit definitions
-and requests restarts only for its active services. A restart failure fails
-configuration; fix the service before retrying `sudo dpkg --configure -a`.
+and requests restarts only for its active services. Before restarting an active
+`dnsd`, the new binary validates the configuration as `dnsd`. If validation
+fails, the running resolver is left in place and package configuration fails.
+Fix validation or restart errors before retrying `sudo dpkg --configure -a`.
 Normal systemd dependencies still apply, including `homed` wanting `dnsd`.
 Never reinstall example configuration or reseed credentials on upgrade.
 
@@ -231,7 +240,7 @@ sudo /opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
 sudo systemctl restart dnsd.service
 ```
 
-The LAN template selects FDN DoH (`ns0.fdn.fr`, `80.67.169.12:443`) with
+The LAN template selects FDN DoT (`ns0.fdn.fr`, `80.67.169.12:853`) with
 certificate verification; do not configure a cleartext fallback. `dnsd.service`
 runs as `dnsd:dnsd`, is allowed `CAP_NET_BIND_SERVICE` only so listener port
 `53` can bind after the UID drop, and allows only `AF_UNIX AF_INET AF_INET6`
@@ -250,7 +259,7 @@ An optional compiled blocklist may be installed as
 Apply OS firewall rules before enabling a LAN listener. Permit `udp` and `tcp`
 port `53` only from the trusted LAN CIDR to the board's listener address; never
 expose recursion to WAN or untrusted VLANs. Permit outbound traffic only to the
-configured router endpoints and public upstream (FDN DoH TCP port `443`).
+configured router endpoints and public upstream (FDN DoT TCP port `853`).
 Keep the router's DHCP/RA ownership unchanged; `dnsd` does not modify DHCP,
 Router Advertisements, or router configuration. If a second listener is added
 (for example IPv6), keep both in the same `/etc/dnsd/dnsd.json` and override

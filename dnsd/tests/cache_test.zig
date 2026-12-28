@@ -1282,34 +1282,30 @@ test "C01 audit-F11 NX reuse distinguishes question replay from matched route cu
     try testing.expectEqualSlices(u16, &.{12}, original.ttl_offsets);
 }
 
-test "C01 audit-F12 effective SOA and per-record age expire at the freshness boundary" {
+test "C01 audit-F12 effective SOA and per-record lifetimes expire at the freshness boundary" {
     var cache = try c.Cache.init(testing.allocator, .{ .max_entries = 4, .prefetch_percent = 0, .max_negative_ttl_sec = 60 });
     defer cache.deinit();
     const key = try makeKey("absent.example.", 1);
+    var now_ms: u64 = 1_234;
     for ([_]c.Soa{
         .{ .ttl_sec = 120, .minimum_sec = 60 },
         .{ .ttl_sec = 60, .minimum_sec = 120 },
         .{ .ttl_sec = 300, .minimum_sec = 120 },
     }) |soa| {
-        for ([_]u64{ 0, 55, 60, 61, c.max_u64 }) |age| {
-            const spec = c.ReplySpec{ .payload = "SOA", .rcode = 3, .soa = soa, .age_sec = age };
-            const result = try cache.put(&key, spec, 0);
-            if (age >= 60) {
-                try testing.expectEqual(c.PutResult.skipped_zero_ttl, result);
-                try expectMiss(&cache, &key, 0);
-                continue;
-            }
-            try testing.expectEqual(c.PutResult.inserted, result);
-            const hit = (try cache.lookupView(&key, 0)).?;
-            try testing.expectEqual(@as(u32, if (age == 0) 60 else 5), hit.remaining_ttl_sec);
-            try testing.expectEqual(age, hit.elapsed_sec);
-            const expiry = (60 - age) * 1000;
-            var last = try expectHit(&cache, &key, expiry - 1000);
-            defer last.deinit();
-            try testing.expectEqual(@as(u32, 1), last.remaining_ttl_sec);
-            try testing.expectEqual(@as(u64, 59), last.elapsed_sec);
-            try expectMiss(&cache, &key, expiry);
-        }
+        const spec = c.ReplySpec{ .payload = "SOA", .rcode = c.rcode_nxdomain, .soa = soa };
+        try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, spec, now_ms));
+        const fresh = (try cache.lookupView(&key, now_ms)).?;
+        try testing.expectEqual(@as(u32, 60), fresh.remaining_ttl_sec);
+        try testing.expectEqual(@as(u64, 0), fresh.elapsed_sec);
+        const hit = (try cache.lookupView(&key, now_ms + 55_000)).?;
+        try testing.expectEqual(@as(u32, 5), hit.remaining_ttl_sec);
+        try testing.expectEqual(@as(u64, 55), hit.elapsed_sec);
+        var last = try expectHit(&cache, &key, now_ms + 59_999);
+        defer last.deinit();
+        try testing.expectEqual(@as(u32, 1), last.remaining_ttl_sec);
+        try testing.expectEqual(@as(u64, 59), last.elapsed_sec);
+        now_ms += 60_000;
+        try expectMiss(&cache, &key, now_ms);
     }
     try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, .{
         .payload = "alias NODATA",
@@ -1317,22 +1313,22 @@ test "C01 audit-F12 effective SOA and per-record age expire at the freshness bou
         .cname_chain = &.{"other.example."},
         .soa = .{ .ttl_sec = 120, .minimum_sec = 120 },
         .ttl_values_sec = &.{ 30, 120 },
-        .age_sec = 25,
-    }, 0));
-    try testing.expectEqual(@as(u32, 5), (try cache.lookupView(&key, 0)).?.remaining_ttl_sec);
-    try expectMiss(&cache, &key, 5000);
+    }, now_ms));
+    try testing.expectEqual(@as(u32, 5), (try cache.lookupView(&key, now_ms + 25_000)).?.remaining_ttl_sec);
+    now_ms += 30_000;
+    try expectMiss(&cache, &key, now_ms);
+    try testing.expectEqual(c.PutResult.skipped_zero_ttl, try putPositive(&cache, &key, "bad", 0x80000001, now_ms));
+    try testing.expectEqual(c.PutResult.skipped_zero_ttl, try putNegative(&cache, &key, "bad", 3, 0x80000001, 60, now_ms));
+    try expectMiss(&cache, &key, now_ms);
+
     try testing.expectEqual(c.PutResult.inserted, try cache.put(&key, .{
         .payload = "positive",
         .ttl_values_sec = &.{ 120, 60 },
-        .age_sec = 55,
-    }, 0));
-    const positive = (try cache.lookupView(&key, 4000)).?;
+    }, c.max_u64 - 60_000));
+    const positive = (try cache.lookupView(&key, c.max_u64 - 1)).?;
     try testing.expectEqual(@as(u64, 59), positive.elapsed_sec);
     try testing.expectEqual(@as(u32, 1), positive.remaining_ttl_sec);
-    try expectMiss(&cache, &key, 5000);
-    try testing.expectEqual(c.PutResult.skipped_zero_ttl, try putPositive(&cache, &key, "bad", 0x80000001, 0));
-    try testing.expectEqual(c.PutResult.skipped_zero_ttl, try putNegative(&cache, &key, "bad", 3, 0x80000001, 60, 0));
-    try expectMiss(&cache, &key, 0);
+    try expectMiss(&cache, &key, c.max_u64);
 }
 
 test "C01 audit-F18 failed refresh cooldown neither extends nor replaces clipped warm data" {

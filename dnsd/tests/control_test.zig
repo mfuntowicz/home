@@ -492,6 +492,13 @@ test "config upstream TLS bootstrap identity and plaintext LAN validation" {
     try testing.expectError(error.PublicUpstreamRequiresTls, config.compileConfig(input, 0));
 
     input = fixtureConfig();
+    upstream = publicUpstream();
+    upstream.transport = .doq;
+    const unsupported = [_]config.UpstreamConfig{upstream};
+    withPublicUpstream(&input, &unsupported);
+    try testing.expectError(error.PublicUpstreamRequiresTls, config.compileConfig(input, 0));
+
+    input = fixtureConfig();
     const self_bootstrap = [_]config.BootstrapAddress{.{ .address = ip("127.0.0.1"), .port = 1053 }};
     upstream = publicUpstream();
     upstream.bootstrap = &self_bootstrap;

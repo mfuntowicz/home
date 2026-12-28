@@ -246,9 +246,11 @@ def check_explicit_listener_view(config: dict, name: str, expected_port: int, vi
             f"{name}: view {view_name} must bind trusted prefix {prefix} to listener 1")
     upstream = config.get("public_upstream")
     require(isinstance(upstream, dict), f"{name}: public_upstream must be explicit")
-    require(upstream.get("transport") in ("doh", "tls", "dot"), f"{name}: encrypted public upstream required")
-    require(bool(upstream.get("tls_server_name")), f"{name}: tls_server_name required")
-    require(bool(upstream.get("address")), f"{name}: upstream address required")
+    require(upstream.get("transport") in ("tls", "dot") and upstream.get("port") == 853,
+            f"{name}: FDN must use DNS-over-TLS on TCP 853")
+    require("path" not in upstream, f"{name}: DoT has no HTTP request path")
+    require(upstream.get("tls_server_name") == "ns0.fdn.fr" and upstream.get("address") == "80.67.169.12",
+            f"{name}: FDN bootstrap IP and TLS identity must match")
     protected = set(config.get("protected_prefixes", []))
     protected_suffixes = set(config.get("protected_suffixes", []))
     require("home.arpa." in protected_suffixes, f"{name}: home.arpa. protected suffix")
@@ -266,6 +268,32 @@ def test_config_examples(dnsd_bin: str | None) -> None:
         for path in (CONFIG_DIR / "dnsd.json.example", CONFIG_DIR / "dnsd-lan.json.example"):
             proc = subprocess.run([dnsd_bin, "validate-config", "--config", str(path)], capture_output=True, text=True)
             require(proc.returncode == 0, f"validate-config failed for {path.name}: {proc.stderr or proc.stdout}")
+
+
+def test_public_transport(dnsd_bin: str) -> None:
+    config = load_json(ROOT / "dnsd/docs/fdn-dot.config.json")
+    upstream = config["public_upstream"]
+    with tempfile.TemporaryDirectory(prefix="dnsd-transport-") as tmp:
+        path = Path(tmp) / "config.json"
+        for transport, port, extra, expected in (
+            (None, 853, {}, 0),
+            ("tls", 853, {}, 0),
+            ("dot", 853, {}, 0),
+            ("doh", 443, {}, 1),
+            ("doh", 443, {"path": "/dns-query"}, 1),
+            ("tls", 853, {"path": "/dns-query"}, 1),
+            ("udp", 53, {}, 1),
+            ("tcp", 53, {}, 1),
+        ):
+            candidate = {**upstream, "port": port, **extra}
+            if transport is None:
+                del candidate["transport"]
+            else:
+                candidate["transport"] = transport
+            path.write_text(json.dumps({**config, "public_upstream": candidate}), encoding="utf-8")
+            proc = subprocess.run([dnsd_bin, "validate-config", "--config", str(path)], capture_output=True, text=True)
+            require(proc.returncode == expected,
+                    f"{transport=} {extra=}: expected exit {expected}, got {proc.returncode}: {proc.stderr or proc.stdout}")
 
 
 def test_docs() -> None:
@@ -364,6 +392,7 @@ def run(arguments: list[str]) -> int:
         ("deployment docs", test_docs),
     ]
     if ARGS.dnsd:
+        tests.append(("DoT-only public upstream", lambda: test_public_transport(ARGS.dnsd)))
         tests.append(("sd_notify readiness", lambda: test_notify_readiness(ARGS.dnsd)))
     else:
         print("skip: sd_notify readiness (pass --dnsd PATH)")

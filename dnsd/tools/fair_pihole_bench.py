@@ -78,15 +78,13 @@ def endpoint_facts(item, public=False):
         raise ValueError("invalid address or port")
     facts = dict(address=str(ip_address(address)), port=port)
     if public:
-        transport = item.get("transport", "tls")
-        if transport not in ("udp", "tcp", "tls", "dot", "doh", "doq"):
-            raise ValueError("invalid transport")
-        facts["transport"] = "dot" if transport == "tls" else transport
-        if transport not in ("udp", "tcp") and "tls_server_name" in item:
-            name = item["tls_server_name"]
-            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9.-]+", name):
-                raise ValueError("invalid TLS name")
-            facts["tls_server_name"] = name.lower().removesuffix(".")
+        if item.get("transport", "tls") not in ("tls", "dot") or "path" in item:
+            raise ValueError("expected DNS-over-TLS")
+        name = item["tls_server_name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9.-]+", name):
+            raise ValueError("invalid TLS name")
+        facts["transport"] = "dot"
+        facts["tls_server_name"] = name.lower().removesuffix(".")
     return facts
 
 
@@ -105,8 +103,7 @@ def matches_config(declared, facts):
         return False
     address = public["address"]
     hosts = [f"[{address}]" if ":" in address else address]
-    if "tls_server_name" in public:
-        hosts.append(public["tls_server_name"])
+    hosts.append(public["tls_server_name"])
     return any(declared == f"{host}:{public['port']}/{public['transport']}" for host in hosts)
 
 

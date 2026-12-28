@@ -52,7 +52,7 @@ class FairnessTest(unittest.TestCase):
         config = self.root / "dnsd.json"
         config.write_text(json.dumps({
             "public_upstream": {"address": "192.0.2.1", "port": 853, "tls_server_name": "ns0.fdn.fr",
-                                "path": "/private-secret"},
+                                "name": "private-secret"},
             "destinations": [{"name": "router", "address": "192.0.2.2"}], "token": "config-secret",
         }))
         path = self.root / "path.json"
@@ -92,9 +92,20 @@ class FairnessTest(unittest.TestCase):
     def test_config_conflict_overrides_matching_declarations(self):
         config = self.root / "dnsd.json"
         config.write_text(json.dumps({"public_upstream": {"address": "192.0.2.1", "tls_server_name": "ns0.fdn.fr",
-                                                         "transport": "doh", "port": 443}}))
+                                                         "transport": "dot", "port": 8853}}))
         report, _, _ = self.compare("--dnsd-config", config, expected=2)
         self.assertEqual(report["reasons"], ["dnsd_config_mismatch"])
+
+    def test_removed_public_transport_cannot_attest_a_matching_upstream(self):
+        config = self.root / "dnsd.json"
+        for extra in ({"transport": "doh"}, {"path": "/private-secret"}):
+            with self.subTest(extra=extra):
+                config.write_text(json.dumps({"public_upstream": {
+                    "address": "192.0.2.1", "tls_server_name": "ns0.fdn.fr", "port": 853, **extra,
+                }}))
+                report, _, table = self.compare("--dnsd-config", config, expected=2)
+                self.assertEqual(report["reasons"], ["dnsd_config_invalid"])
+                self.assertNotIn("secret", json.dumps(report) + table)
 
     def test_missing_and_malformed_evidence_do_not_hide_measurements(self):
         missing = self.root / "missing"

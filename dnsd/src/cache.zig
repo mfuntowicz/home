@@ -372,15 +372,11 @@ pub const ReplySpec = struct {
     nodata: bool = false,
     cname_chain: []const []const u8 = &.{},
     failure_ttl_sec: ?u32 = null,
-    /// HTTP Age. Payload, ordinary RR TTLs and SOA fields are still unaged.
-    age_sec: u64 = 0,
 
-    /// Age applies to the effective lifetime, not just the SOA RR TTL.
-    /// MINIMUM in the SOA RDATA itself must never be patched.
     pub fn negativeTtl(self: *const ReplySpec, cap_sec: u32) ?u32 {
         const authority = self.soa orelse return null;
         const ttl = @min(cap_sec, ordinaryTtl(authority.ttl_sec), authority.minimum_sec);
-        return agedTtl(capByValues(ttl, self.ttl_values_sec), self.age_sec);
+        return capByValues(ttl, self.ttl_values_sec);
     }
 };
 
@@ -398,7 +394,6 @@ pub const OwnedReply = struct {
     ttl_offsets: []u16 = &.{},
     rcode: u16,
     flags: ReplyFlags,
-    age_sec: u64 = 0,
 
     pub const FromSpecError = error{
         InvalidName,
@@ -437,7 +432,6 @@ pub const OwnedReply = struct {
             .ttl_offsets = offsets,
             .rcode = spec.rcode,
             .flags = spec.flags,
-            .age_sec = spec.age_sec,
         };
     }
 
@@ -468,7 +462,6 @@ pub const OwnedReply = struct {
             .ttl_offsets = offsets,
             .rcode = self.rcode,
             .flags = self.flags,
-            .age_sec = self.age_sec,
         };
     }
 
@@ -533,7 +526,7 @@ pub const CachedView = struct {
     exact_question: bool = true,
     initial_ttl_sec: u32,
     remaining_ttl_sec: u32,
-    /// HTTP Age plus whole seconds resident in this cache.
+    /// Whole seconds resident in this cache.
     elapsed_sec: u64,
     prefetch_due: bool = false,
     rcode: u16,
@@ -1071,7 +1064,7 @@ pub const Cache = struct {
             .matched_name = .{ .len = entry.key.name.len },
             .initial_ttl_sec = entry.initial_ttl_sec,
             .remaining_ttl_sec = remainingTtlSec(entry.expires_at_ms, now_ms),
-            .elapsed_sec = entry.reply.age_sec +| ((now_ms -| entry.inserted_at_ms) / 1000),
+            .elapsed_sec = (now_ms -| entry.inserted_at_ms) / 1000,
             .prefetch_due = hit.exact_question and self.prefetchDue(entry, now_ms),
             .rcode = entry.reply.rcode,
             .flags = entry.reply.flags,
@@ -1129,7 +1122,6 @@ pub const Cache = struct {
         }
         var ttl = capByValues(self.config.max_positive_ttl_sec, spec.ttl_values_sec);
         if (spec.soa) |soa| ttl = @min(ttl, ordinaryTtl(soa.ttl_sec));
-        ttl = agedTtl(ttl, spec.age_sec);
         if (ttl == 0) return .skipped_zero_ttl;
         return .{ .cacheable = .{ .kind = .positive, .scope = .exact, .ttl_sec = ttl } };
     }
@@ -1258,10 +1250,6 @@ pub const Cache = struct {
 
 fn ordinaryTtl(raw: u32) u32 {
     return if (raw & 0x8000_0000 != 0) 0 else raw;
-}
-
-fn agedTtl(ttl: u32, age_sec: u64) u32 {
-    return @intCast(@as(u64, ttl) -| age_sec);
 }
 
 fn capByValues(initial: u32, values: []const u32) u32 {

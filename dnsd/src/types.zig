@@ -27,20 +27,19 @@ pub const Transport = enum {
     udp,
     tcp,
     tls,
-    doh,
     doq,
 
     pub fn isEncrypted(self: Transport) bool {
         return switch (self) {
             .udp, .tcp => false,
-            .tls, .doh, .doq => true,
+            .tls, .doq => true,
         };
     }
 
     /// Whether DNS messages carry a two-byte length prefix on this transport.
     pub fn isFramed(self: Transport) bool {
         return switch (self) {
-            .udp, .doh => false,
+            .udp => false,
             .tcp, .tls, .doq => true,
         };
     }

@@ -168,13 +168,6 @@ fn parseEndpoint(value: std.json.Value) !routes.Endpoint {
     return routerEndpoint(.{ .address = address, .port = port });
 }
 
-fn parsePublicTransport(text: []const u8) !types.Transport {
-    if (std.mem.eql(u8, text, "tls") or std.mem.eql(u8, text, "dot")) return .tls;
-    if (std.mem.eql(u8, text, "doh")) return .doh;
-    if (std.mem.eql(u8, text, "doq")) return error.UnsupportedTransport;
-    return error.InvalidTransport;
-}
-
 fn parsePrefixText(text: []const u8) !routes.IpPrefix {
     return routes.IpPrefix.parse(text) catch return error.InvalidPrefix;
 }
@@ -424,8 +417,12 @@ fn parseDocument(allocator: std.mem.Allocator, text: []const u8) !LoadedDocument
         const port = try parseU16(try requiredField(obj, "port"), "port");
         const name = if (try optionalString(obj, "name")) |upstream_name| upstream_name else "P";
         try config.routes.setPublicUpstream(name, .{ .address = canonicalAddress(address), .port = port });
-        if (field(obj, "transport")) |transport| config.public_transport = try parsePublicTransport(try stringValue(transport));
-        if (field(obj, "path")) |path| try config.setPublicHttpPath(try stringValue(path));
+        if (field(obj, "transport")) |transport| {
+            const text_transport = try stringValue(transport);
+            if (std.mem.eql(u8, text_transport, "doq")) return error.UnsupportedTransport;
+            if (!std.mem.eql(u8, text_transport, "tls") and !std.mem.eql(u8, text_transport, "dot")) return error.InvalidTransport;
+        }
+        if (field(obj, "path") != null) return error.UnexpectedUpstreamPath;
         const tls_name = try stringValue(try requiredField(obj, "tls_server_name"));
         try config.setPublicTlsName(tls_name);
     }
@@ -585,7 +582,7 @@ fn usage(io: std.Io) !void {
         "    --latency-report PATH writes aggregate stage timings as JSON on graceful shutdown.\n" ++
         "    --query-log logs client names or IPs and domains at INFO in the local dnsd-queries journal only (off by default).\n" ++
         "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits, blocklist_path.\n" ++
-        "public_upstream requires address (IP), port and tls_server_name; optional transport: tls/dot (default) or doh; optional path: /dns-query (default).\n" ++
+        "public_upstream uses DNS-over-TLS only: address (IP), port (usually 853), tls_server_name; optional transport: tls (default) or dot.\n" ++
         "No listener is created unless serve names configured listener ids explicitly.\n");
 }
 
@@ -1040,14 +1037,13 @@ fn realUpstreamCancel(ptr: ?*anyopaque, endpoint: routes.Endpoint, token: u64) v
     if (self.upstream_pool) |pool| pool.cancel(endpoint, token);
 }
 
-fn transportEndpoint(endpoint: routes.Endpoint, transport: types.Transport, name: []const u8, path: []const u8) upstream.EndpointConfig {
+fn transportEndpoint(endpoint: routes.Endpoint, transport: types.Transport, name: []const u8) upstream.EndpointConfig {
     return .{
         .id = 1,
         .scope = if (transport.isEncrypted()) .public_recursive else .lan_router,
         .transport = transport,
         .bootstrap = .{ .address = server.toTypesIp(endpoint.address), .port = endpoint.port },
         .tls = if (transport.isEncrypted()) .{ .server_name = name, .trust_anchor_id = upstream.system_trust_anchor_id } else null,
-        .http_path = path,
     };
 }
 
@@ -1069,9 +1065,8 @@ fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) se
     const encrypted = req.transport.isEncrypted();
     if (!encrypted and req.tls_server_name.len != 0) return .{ .failure = .wrong_transport };
     if (req.transport == .udp) return enqueueAsyncUdp(state, req, deadline_ms);
-    if (req.tls_server_name.len > server.max_tls_name or req.http_path.len > server.max_tls_name or
-        (encrypted and !upstream.validDohPath(req.http_path))) return .{ .failure = .wrong_transport };
-    const endpoint = transportEndpoint(req.endpoint, req.transport, req.tls_server_name, req.http_path);
+    if (req.tls_server_name.len > server.max_tls_name) return .{ .failure = .wrong_transport };
+    const endpoint = transportEndpoint(req.endpoint, req.transport, req.tls_server_name);
     upstream.validateEndpoint(&endpoint, .{}) catch return .{ .failure = .wrong_peer };
     _ = wire.queryQuestion(req.query) catch return .{ .failure = .malformed_response };
     state.ensureSystemForTransport(encrypted) catch return .{ .failure = if (encrypted) .tls_unavailable else .io_error };
@@ -1079,13 +1074,13 @@ fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) se
         state.upstream_pool = UpstreamPool.create(state) catch return .{ .failure = .io_error };
     }
     const job = state.allocator.create(UpstreamJob) catch return .{ .failure = .io_error };
-    const prefix: usize = if (req.transport.isFramed()) wire.tcp_length_prefix_len else 0;
+    // UDP goes through enqueueAsyncUdp. Both worker transports (TCP and DoT) are framed.
+    const prefix = wire.tcp_length_prefix_len;
     job.* = .{
         .token = req.attempt_id,
         .endpoint = req.endpoint,
         .transport = req.transport,
         .tls_name_len = @intCast(req.tls_server_name.len),
-        .http_path_len = @intCast(req.http_path.len),
         .payload_len = prefix + req.query.len,
         .upstream_id = req.upstream_id,
         .source_port = req.source_port,
@@ -1094,8 +1089,7 @@ fn realUpstreamExchange(ptr: ?*anyopaque, req: *const server.ExchangeRequest) se
         .response_cap = req.response_capacity,
     };
     @memcpy(job.tls_name[0..job.tls_name_len], req.tls_server_name);
-    @memcpy(job.http_path[0..job.http_path_len], req.http_path);
-    if (prefix != 0) job.payload[0..2].* = wire.tcpLengthPrefix(@intCast(req.query.len));
+    job.payload[0..prefix].* = wire.tcpLengthPrefix(@intCast(req.query.len));
     @memcpy(job.payload[prefix..job.payload_len], req.query);
     if (!state.upstream_pool.?.enqueue(job)) {
         state.allocator.destroy(job);
@@ -1221,8 +1215,6 @@ const UpstreamJob = struct {
     transport: types.Transport,
     tls_name: [server.max_tls_name]u8 = @splat(0),
     tls_name_len: u8 = 0,
-    http_path: [server.max_tls_name]u8 = @splat(0),
-    http_path_len: u8 = 0,
     payload: [upstream.max_query_wire_len + wire.tcp_length_prefix_len]u8 = undefined,
     payload_len: usize,
     upstream_id: u16,
@@ -1353,7 +1345,7 @@ const UpstreamPool = struct {
         const self = try allocate(state);
         errdefer self.allocator.destroy(self);
         for (0..upstream_worker_count) |i| {
-            self.threads[i] = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, upstreamWorkerMain, .{ self, i }) catch {
+            self.threads[i] = std.Thread.spawn(.{ .stack_size = upstream.SystemTransport.worker_stack_size }, upstreamWorkerMain, .{ self, i }) catch {
                 self.mutex.lockUncancelable(self.io);
                 self.stopping = true;
                 self.jobs_ready.broadcast(self.io);
@@ -1503,10 +1495,10 @@ fn runUpstreamJob(pool: *UpstreamPool, system: *upstream.SystemTransport, job: *
     if (upstream.isCancelled(&job.cancel_flag)) return error.Cancelled;
     const now_ms = realNowMs();
     if (now_ms < job.started_at_ms or now_ms >= job.deadline_ms) return error.Timeout;
-    const prefix: usize = if (job.transport.isFramed()) wire.tcp_length_prefix_len else 0;
+    const prefix = wire.tcp_length_prefix_len;
     const response_buf = try pool.allocator.alloc(u8, job.response_cap + prefix);
     errdefer pool.allocator.free(response_buf);
-    const endpoint_cfg = transportEndpoint(job.endpoint, job.transport, job.tls_name[0..job.tls_name_len], job.http_path[0..job.http_path_len]);
+    const endpoint_cfg = transportEndpoint(job.endpoint, job.transport, job.tls_name[0..job.tls_name_len]);
     // Queueing has already consumed part of the service's clipped budget.
     // Exactly one physical exchange; only Service can authorize another.
     const request = upstream.ExchangeRequest{
@@ -1531,7 +1523,7 @@ fn runUpstreamJob(pool: *UpstreamPool, system: *upstream.SystemTransport, job: *
     if (received_at_ms < now_ms or received_at_ms >= job.deadline_ms or received_at_ms > realNowMs()) return error.Timeout;
     if (info.truncated_by_buffer or received < prefix + wire.header_len or received > response_buf.len) return error.MalformedFrame;
     const message = response_buf[prefix..received];
-    if (prefix != 0 and wire.tcpLengthFromPrefix(response_buf[0..2].*) != message.len) return error.MalformedFrame;
+    if (wire.tcpLengthFromPrefix(response_buf[0..prefix].*) != message.len) return error.MalformedFrame;
     if (std.mem.readInt(u16, message[0..2], .big) != job.upstream_id) return error.MalformedFrame;
     return .{
         .meta = .{
@@ -1539,7 +1531,6 @@ fn runUpstreamJob(pool: *UpstreamPool, system: *upstream.SystemTransport, job: *
             .peer_port = job.endpoint.port,
             .transport = job.transport,
             .tls_authenticated = job.transport.isEncrypted(),
-            .http_age_sec = info.http_age_sec,
             .source_port = info.source_port,
             .received_at_ms = received_at_ms,
             .ambiguous = info.submission == .ambiguous,

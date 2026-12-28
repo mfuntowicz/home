@@ -25,7 +25,7 @@ case $product in
     dnsd)
         programs=(dnsd)
         units=(dnsd.service)
-        depends+=', bash'
+        depends+=', bash, util-linux'
         description='Home DNS filtering forwarder'
         ;;
     *) fail 'expected homed or dnsd' ;;

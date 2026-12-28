@@ -2,7 +2,7 @@
 //!
 //! Scope:
 //! - Plaintext router DNS only for explicitly configured LAN endpoints.
-//! - Public recursive upstreams over UDP, TCP, DNS-over-TLS and DNS-over-HTTPS.
+//! - Public recursive upstreams over UDP, TCP and DNS-over-TLS.
 //!   Public plaintext requires explicit opt-in; encrypted endpoints
 //!   require an explicit bootstrap address, trust-anchor identity and server
 //!   name. No system resolver is ever consulted for bootstrap.
@@ -20,19 +20,16 @@
 //!   additional records.
 //! - The exchange engine is synchronous and uses fixed bounds: no spawned
 //!   tasks, threads or queues. The transport interface is deterministic and
-//!   test-injectable. SystemTransport authenticates DoT with std TLS and
-//!   DoH with tls.zig, requiring HTTP/2 before handing the stream to nghttp2.
+//!   test-injectable. SystemTransport authenticates DoT with std TLS.
 //!
 //! Transport framing contract:
-//! - UDP datagrams and DoH HTTP bodies carry raw DNS requests and responses.
+//! - UDP datagrams carry raw DNS requests and responses.
 //! - TCP, TLS (DoT) and DoQ carry exactly one DNS message with a 2-byte
 //!   length prefix in each direction. The exchange engine validates/removes
 //!   this prefix. DoQ requires an injected QUIC transport; SystemTransport
 //!   reports UnsupportedTransport rather than sending via another protocol.
 
 const std = @import("std");
-const tls = @import("tls");
-const doh_h2 = @import("doh_h2.zig");
 const home_io = @import("home_io");
 const types = @import("types");
 const wire = @import("wire");
@@ -53,7 +50,6 @@ pub const max_backoff_cap_ms: u64 = 5_000;
 pub const default_timeout_ms: u64 = 2_000;
 pub const default_attempt_timeout_ms: u64 = 1_000;
 pub const internal_io_slice_ms: u64 = 100;
-pub const default_doh_path: []const u8 = "/dns-query";
 pub const system_trust_anchor_id: []const u8 = "system-ca";
 
 // ---------------------------------------------------------------------------
@@ -327,7 +323,6 @@ pub const EndpointConfig = struct {
     transport: types.Transport = .udp,
     bootstrap: Bootstrap = .{},
     tls: ?TlsIdentity = null,
-    http_path: []const u8 = default_doh_path,
     /// Public plaintext UDP/TCP is allowed only when explicitly opted in.
     allow_public_plaintext: bool = false,
 };
@@ -459,8 +454,6 @@ pub const ResponseInfo = struct {
     port: u16 = 0,
     source_port: u16 = 0,
     submission: Submission = .unsent,
-    /// DNS bytes are unaged. Subtract once when deriving response/cache TTLs.
-    http_age_sec: u32 = 0,
     /// Absolute boot-clock time, or null for a transport using Resolver's clock.
     received_at_ms: ?u64 = null,
     truncated_by_buffer: bool = false,
@@ -473,12 +466,12 @@ pub const ExchangeRequest = struct {
     /// Actual transport for this physical attempt. For a UDP truncation retry
     /// this is `.tcp` while `endpoint.transport` remains `.udp` (same route).
     transport: types.Transport,
-    /// UDP/DoH: raw DNS query. TCP/TLS/DoQ: 2-byte length-prefixed query.
+    /// UDP: raw DNS query. TCP/TLS/DoQ: 2-byte length-prefixed query.
     payload: []const u8,
     txid: u16,
     source_port: u16,
-    /// Absolute boot-clock timestamps. Queueing, connect, handshake and body
-    /// transfer share the same deadline; timeout_ms cannot renew the budget.
+    /// Absolute boot-clock timestamps. Queueing, connect, handshake and DNS
+    /// exchange share the same deadline; timeout_ms cannot renew the budget.
     started_at_ms: u64,
     deadline_ms: u64,
     timeout_ms: u64,
@@ -534,7 +527,6 @@ pub const ResponseClass = enum {
 pub const ValidatedResponse = struct {
     /// Points into the caller-provided output buffer. For TCP/TLS/DoQ this is the
     /// DNS payload with the 2-byte length prefix removed.
-    /// TTLs have not yet been reduced by http_age_sec.
     wire: []const u8,
     view: types.ViewId = types.view_unknown,
     endpoint_id: types.EndpointId = types.endpoint_none,
@@ -544,7 +536,6 @@ pub const ValidatedResponse = struct {
     port: u16 = 0,
     source_port: u16 = 0,
     submission: Submission = .unsent,
-    http_age_sec: u32 = 0,
     received_at_ms: ?u64 = null,
     /// Safe base-header projection for callers without EDNS support.
     rcode: types.ResponseCode = .noerror,
@@ -579,7 +570,6 @@ pub const ValidatedResponse = struct {
     /// Re-encode standalone cache material, dropping AD, additional records
     /// and OPT. An extended error cannot be represented without that OPT.
     /// Opaque legacy names may point into the original packet, not this copy.
-    /// Apply HTTP Age only here, after selecting the negative SOA lifetime.
     pub fn encodeCacheable(self: *const ValidatedResponse, allocator: std.mem.Allocator, out: []u8) Error!usize {
         if (out.len == 0) return error.OutputTooSmall;
         var decoded = wire.decodeMessage(allocator, self.wire) catch |err| switch (err) {
@@ -595,14 +585,15 @@ pub const ValidatedResponse = struct {
         for (@constCast(decoded.answers)) |*record| {
             if (code == .noerror and decoded.question != null and
                 (record.rtype == decoded.question.?.qtype or decoded.question.?.qtype == 255)) negative = false;
-            record.ttl = wire.remainingTtl(record.ttl, self.http_age_sec);
+            record.ttl = wire.effectiveTtl(record.ttl);
         }
         for (@constCast(decoded.authorities)) |*record| {
             if (negative and record.rtype == wire.type_soa) {
                 const soa = record.soa() catch return error.MalformedResponse;
                 record.ttl = wire.negativeTtl(record.ttl, soa.minimum);
+            } else {
+                record.ttl = wire.effectiveTtl(record.ttl);
             }
-            record.ttl = wire.remainingTtl(record.ttl, self.http_age_sec);
         }
 
         const cache_msg = wire.Message{
@@ -660,10 +651,9 @@ pub fn validateEndpoint(endpoint: *const EndpointConfig, exclusions: SelfExclusi
                 return error.PlaintextPublicDenied;
             }
         },
-        .tls, .doh, .doq => {
+        .tls, .doq => {
             const identity = endpoint.tls orelse return error.InvalidTlsIdentity;
             if (!validTlsIdentity(identity)) return error.InvalidTlsIdentity;
-            if (endpoint.transport == .doh and !validDohPath(endpoint.http_path)) return error.InvalidEndpoint;
         },
     }
 }
@@ -838,14 +828,6 @@ pub fn validServerName(name: []const u8) bool {
     if (!validLabel(name[label_start..])) return false;
     labels += 1;
     return labels >= 2;
-}
-
-pub fn validDohPath(path: []const u8) bool {
-    if (path.len == 0 or path.len > 128 or path[0] != '/') return false;
-    for (path) |byte| {
-        if (byte < 0x21 or byte > 0x7e) return false;
-    }
-    return true;
 }
 
 fn validTlsIdentity(identity: TlsIdentity) bool {
@@ -1201,10 +1183,9 @@ pub const Resolver = struct {
             info.source_port != source_port) return error.WrongPeer;
 
         var dns_wire: []const u8 = undefined;
-        if (!attempt_transport.isFramed()) {
+        if (attempt_transport == .udp) {
             if (received_len < wire.header_len) return error.MalformedResponse;
-            const limit = if (attempt_transport == .udp) self.limits.max_udp_response_len else wire.max_message_len;
-            if (received_len > limit) return error.ResponseTooLarge;
+            if (received_len > self.limits.max_udp_response_len) return error.ResponseTooLarge;
             dns_wire = out[0..received_len];
         } else {
             if (received_len < wire.tcp_length_prefix_len + wire.header_len) return error.MalformedResponse;
@@ -1253,7 +1234,6 @@ pub const Resolver = struct {
             .received_at_ms = info.received_at_ms orelse now_after,
             .submission = info.submission,
             .telemetry = info.telemetry,
-            .http_age_sec = if (attempt_transport == .doh) info.http_age_sec else 0,
             .rcode = types.ResponseCode.fromU4(@intCast(status.forClient(false).toU12())),
             .rcode_raw = status.toU12(),
             .answer_count = @intCast(msg.answers.len),
@@ -1377,6 +1357,10 @@ pub const SystemTransport = struct {
     ca_lock: *std.Io.RwLock,
     raw_io: ?home_io.IoService = null,
 
+    // The standard TLS client's handshake and record buffers exceed 512 KiB
+    // of stack in Debug. Keep the loopback client and daemon on the same budget.
+    pub const worker_stack_size: usize = 1024 * 1024;
+
     pub fn init(
         io: std.Io,
         gpa: std.mem.Allocator,
@@ -1461,15 +1445,14 @@ pub const SystemTransport = struct {
         if (now.nanoseconds <= 0 or @as(u64, @intCast(now.toMilliseconds())) < request.started_at_ms or
             now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
 
-        // Do not pool or multiplex authenticated streams, even for H2. Fresh
-        // setup costs latency, but reuse needs trust and hostname isolation,
-        // reply demultiplexing and cancellation that cannot affect other jobs.
+        // Each stream has one request, one peer identity and one cancellation
+        // owner. A new attempt always opens a fresh connection.
         // Resolver (or the runtime) owns every retry, including TC fallback.
         var attempt = SystemAttempt{ .info = info, .started = now };
         const result = switch (request.transport) {
             .udp => self.exchangeUdp(request, address, out, &attempt, deadline),
             .tcp => self.exchangeTcp(request, address, out, &attempt, deadline),
-            .tls, .doh => self.exchangeEncrypted(request, address, out, &attempt, deadline),
+            .tls => self.exchangeDot(request, address, out, &attempt, deadline),
             .doq => unreachable,
         };
         if (isCancelled(request.cancel)) return error.Cancelled;
@@ -1550,6 +1533,13 @@ pub const SystemTransport = struct {
         }
     }
 
+    fn validateStreamFrame(payload: []const u8, response_cap: usize) TransportError!void {
+        const prefix_len = wire.tcp_length_prefix_len;
+        if (response_cap < prefix_len + wire.header_len) return error.ResponseTooLarge;
+        if (payload.len < prefix_len + wire.header_len or payload.len > max_tcp_frame_cap) return error.MalformedFrame;
+        if (wire.tcpLengthFromPrefix(payload[0..prefix_len].*) != payload.len - prefix_len) return error.MalformedFrame;
+    }
+
     fn exchangeTcp(
         self: *SystemTransport,
         request: *const ExchangeRequest,
@@ -1559,11 +1549,7 @@ pub const SystemTransport = struct {
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
         const info = attempt.info;
-        if (out.len < wire.tcp_length_prefix_len + wire.header_len) return error.ResponseTooLarge;
-        if (request.payload.len < wire.tcp_length_prefix_len + wire.header_len or
-            request.payload.len > max_tcp_frame_cap) return error.MalformedFrame;
-        if (wire.tcpLengthFromPrefix(request.payload[0..wire.tcp_length_prefix_len].*) !=
-            request.payload.len - wire.tcp_length_prefix_len) return error.MalformedFrame;
+        try validateStreamFrame(request.payload, out.len);
 
         const budget = RawDeadline{ .io = self.io, .at = deadline };
         const service = try self.ensureRawIo();
@@ -1639,7 +1625,7 @@ pub const SystemTransport = struct {
         return total;
     }
 
-    fn exchangeEncrypted(
+    fn exchangeDot(
         self: *SystemTransport,
         request: *const ExchangeRequest,
         address: types.IpAddress,
@@ -1648,18 +1634,9 @@ pub const SystemTransport = struct {
         deadline: std.Io.Timestamp,
     ) TransportError!usize {
         const info = attempt.info;
-        // The socket boundary already validated the endpoint, including the
-        // hostname, bootstrap address and (for DoH) origin-form request path.
         const identity = request.endpoint.tls.?;
         if (!std.mem.eql(u8, identity.trust_anchor_id, self.trust_anchor_id)) return error.TlsTrustFailed;
-        if (request.transport == .doh and !std.mem.eql(u8, identity.trust_anchor_id, system_trust_anchor_id))
-            return error.TlsTrustFailed;
-        const prefix_len: usize = if (request.transport.isFramed()) wire.tcp_length_prefix_len else 0;
-        if (out.len < prefix_len + wire.header_len) return error.ResponseTooLarge;
-        if (request.payload.len < prefix_len + wire.header_len or
-            request.payload.len > prefix_len + wire.max_message_len) return error.MalformedFrame;
-        if (prefix_len != 0 and wire.tcpLengthFromPrefix(request.payload[0..2].*) != request.payload.len - prefix_len)
-            return error.MalformedFrame;
+        try validateStreamFrame(request.payload, out.len);
 
         const destination = toNetAddress(address, request.endpoint.bootstrap.port);
         const service = try self.ensureRawIo();
@@ -1670,82 +1647,17 @@ pub const SystemTransport = struct {
         defer if (request.interrupt) |interrupt| interrupt.detach(self.io);
         info.source_port = stream.socket.address.getPort();
 
-        const buffers = self.gpa.create(TlsSocket.Buffers) catch return error.TransportFailure;
-        defer self.gpa.destroy(buffers);
+        var input: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+        var output: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
         var socket = TlsSocket{
-            .input = .{ .vtable = &.{ .stream = TlsSocket.read }, .buffer = &buffers.input, .seek = 0, .end = 0 },
-            .output = .{ .vtable = &.{ .drain = TlsSocket.write }, .buffer = &buffers.output, .end = 0 },
+            .input = .{ .vtable = &.{ .stream = TlsSocket.read }, .buffer = &input, .seek = 0, .end = 0 },
+            .output = .{ .vtable = &.{ .drain = TlsSocket.write }, .buffer = &output, .end = 0 },
             .service = service,
             .fd = stream.socket.handle,
             .deadline = budget,
             .cancel = request.cancel,
         };
-        if (request.transport == .doh) return self.exchangeDoh(request, out, attempt, &socket, identity);
-        return self.exchangeDot(request, out, attempt, &socket, identity);
-    }
 
-    fn exchangeDoh(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        out: []u8,
-        attempt: *SystemAttempt,
-        socket: *TlsSocket,
-        identity: TlsIdentity,
-    ) TransportError!usize {
-        var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
-        defer std.crypto.secureZero(u8, &seed);
-        self.io.randomSecure(&seed) catch |err| return switch (err) {
-            error.Canceled => error.Cancelled,
-            error.EntropyUnavailable => error.TlsHandshakeFailed,
-        };
-        var rng = std.Random.DefaultCsprng.init(seed);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&rng));
-        // tls.zig borrows the CA bundle's storage for the handshake only.
-        var conn = handshake: {
-            self.ca_lock.lockShared(self.io) catch return error.Cancelled;
-            defer self.ca_lock.unlockShared(self.io);
-            break :handshake tls.client(&socket.input, &socket.output, .{
-                .host = identity.server_name,
-                .root_ca = self.ca_bundle.*,
-                .now = .now(self.io, .real),
-                .rng = rng.random(),
-                .cipher_suites = tls.config.cipher_suites.tls13,
-                .alpn_protocols = &.{"h2"},
-            }) catch |err| return socket.handshakeError(err);
-        };
-        const negotiated = conn.alpn_protocol orelse return error.TlsHandshakeFailed;
-        if (!std.mem.eql(u8, negotiated, "h2")) return error.TlsHandshakeFailed;
-
-        const port = request.endpoint.bootstrap.port;
-        var authority_buf: [320]u8 = undefined;
-        const authority = if (port == 443) identity.server_name else std.fmt.bufPrint(
-            &authority_buf,
-            "{s}:{d}",
-            .{ identity.server_name, port },
-        ) catch return error.TransportFailure;
-        if (isCancelled(request.cancel)) return error.Cancelled;
-        const dns_started = nowBeforeDeadline(self.io, socket.deadline.at) orelse return error.Timeout;
-        defer attempt.finishDns(self.io, dns_started);
-        const response = doh_h2.exchange(
-            &conn,
-            authority,
-            request.endpoint.http_path,
-            request.payload,
-            out,
-            &attempt.info.submission,
-        ) catch |err| return socket.err orelse err;
-        attempt.info.http_age_sec = response.http_age_sec;
-        return response.len;
-    }
-
-    fn exchangeDot(
-        self: *SystemTransport,
-        request: *const ExchangeRequest,
-        out: []u8,
-        attempt: *SystemAttempt,
-        socket: *TlsSocket,
-        identity: TlsIdentity,
-    ) TransportError!usize {
         var read_buffer: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
         var write_buffer: [std.crypto.tls.max_ciphertext_inner_record_len]u8 = undefined;
         var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
@@ -1769,11 +1681,11 @@ pub const SystemTransport = struct {
         }) catch |err| return socket.handshakeError(err);
 
         if (isCancelled(request.cancel)) return error.Cancelled;
-        const dns_started = nowBeforeDeadline(self.io, socket.deadline.at) orelse return error.Timeout;
+        const dns_started = nowBeforeDeadline(self.io, deadline) orelse return error.Timeout;
         defer attempt.finishDns(self.io, dns_started);
-        socket.dot_submission = &attempt.info.submission;
+        socket.dot_submission = &info.submission;
         writeDotRequest(&client, request.payload) catch return socket.err orelse error.TlsHandshakeFailed;
-        attempt.info.submission = .submitted;
+        info.submission = .submitted;
         socket.dot_submission = null;
         return readDotResponse(&client.reader, out) catch |err| {
             if (socket.err) |mapped| return mapped;
@@ -2018,20 +1930,12 @@ fn mapPosixConnectErrno(code: i32) TransportError {
     return error.TransportFailure;
 }
 
-pub const doh_media_type = "application/dns-message";
-pub const DohHeader = struct { name: []const u8, value: []const u8 };
-
 fn writeDotRequest(client: *std.crypto.tls.Client, payload: []const u8) std.Io.Writer.Error!void {
     try client.writer.writeAll(payload);
     // TLS flushes cleartext into its encrypted output writer, not the socket.
     try client.writer.flush();
     try client.output.flush();
 }
-
-pub const DohResponse = struct {
-    len: usize,
-    http_age_sec: u32 = 0,
-};
 
 fn readDotResponse(reader: *std.Io.Reader, out: []u8) TransportError!usize {
     try readExactTls(reader, out[0..wire.tcp_length_prefix_len]);
@@ -2050,152 +1954,9 @@ fn readExactTls(reader: *std.Io.Reader, out: []u8) TransportError!void {
     };
 }
 
-/// RFC 9111 Age is a single nonnegative decimal field. Saturate rather
-/// than wrap, but still validate every digit after reaching the TTL ceiling.
-fn parseAge(previous: ?u32, raw: []const u8) TransportError!u32 {
-    if (previous != null) return error.MalformedFrame;
-    const digits = std.mem.trim(u8, raw, " \t");
-    if (digits.len == 0) return error.MalformedFrame;
-    var value: u32 = 0;
-    for (digits) |digit| {
-        if (!std.ascii.isDigit(digit)) return error.MalformedFrame;
-        value = value *| 10 +| (digit - '0');
-    }
-    return value;
-}
-
-/// Incrementally validate decompressed HTTP/2 fields. Do not retain nghttp2
-/// callback slices or allocate storage proportional to a peer's header list.
-pub const DohMetadata = struct {
-    remaining: usize = 8192,
-    has_status: bool = false,
-    has_type: bool = false,
-    has_encoding: bool = false,
-    content_length: ?usize = null,
-    age: ?u32 = null,
-
-    pub fn add(self: *DohMetadata, name: []const u8, raw: []const u8) TransportError!void {
-        // RFC 9113 SETTINGS_MAX_HEADER_LIST_SIZE includes 32 octets per field.
-        const size = name.len +| raw.len;
-        if (size > 2048 or size + 32 > self.remaining) return error.ResponseTooLarge;
-        self.remaining -= size + 32;
-        if (std.mem.eql(u8, name, ":status")) {
-            if (self.has_status or !std.mem.eql(u8, raw, "200")) return error.MalformedFrame;
-            self.has_status = true;
-            return;
-        }
-        if (!self.has_status or name.len == 0 or httpTokenLen(name) != name.len) return error.MalformedFrame;
-        for (raw) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.MalformedFrame;
-        const value = std.mem.trim(u8, raw, " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-type")) {
-            if (self.has_type) return error.MalformedFrame;
-            const end = std.mem.findScalar(u8, value, ';') orelse value.len;
-            if (!std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, value[0..end], " \t"), doh_media_type) or
-                !validHttpParameters(value[end..])) return error.MalformedFrame;
-            self.has_type = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "age")) {
-            self.age = try parseAge(self.age, value);
-        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            if (self.content_length != null) return error.MalformedFrame;
-            self.content_length = try httpLength(value);
-        } else if (std.ascii.eqlIgnoreCase(name, "content-encoding")) {
-            if (self.has_encoding or !std.ascii.eqlIgnoreCase(value, "identity")) return error.MalformedFrame;
-            self.has_encoding = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "content-range") or
-            std.ascii.eqlIgnoreCase(name, "transfer-encoding") or std.ascii.eqlIgnoreCase(name, "connection"))
-        {
-            return error.MalformedFrame;
-        }
-    }
-
-    pub fn finish(self: *const DohMetadata, len: usize) TransportError!DohResponse {
-        if (!self.has_status or !self.has_type or len < wire.header_len) return error.MalformedFrame;
-        if (len > wire.max_message_len) return error.ResponseTooLarge;
-        if (self.content_length) |declared| if (declared != len) return error.MalformedFrame;
-        return .{ .len = len, .http_age_sec = self.age orelse 0 };
-    }
-};
-
-/// Validate a complete, already decoded HTTP/2 response without network I/O.
-pub fn validateDohResponse(
-    status: u16,
-    headers: []const DohHeader,
-    body: []const u8,
-    out: []u8,
-) TransportError!usize {
-    return (try validateDohResponseWithMetadata(status, headers, body, out)).len;
-}
-
-pub fn validateDohResponseWithMetadata(
-    status: u16,
-    headers: []const DohHeader,
-    body: []const u8,
-    out: []u8,
-) TransportError!DohResponse {
-    if (status != 200) return error.MalformedFrame;
-    var metadata: DohMetadata = .{};
-    try metadata.add(":status", "200");
-    for (headers) |header| try metadata.add(header.name, header.value);
-    if (body.len > out.len) return error.ResponseTooLarge;
-    const response = try metadata.finish(body.len);
-    @memcpy(out[0..body.len], body);
-    return response;
-}
-
-fn httpLength(digits: []const u8) TransportError!usize {
-    if (digits.len == 0) return error.MalformedFrame;
-    var value: usize = 0;
-    for (digits) |c| {
-        if (!std.ascii.isDigit(c)) return error.MalformedFrame;
-        value = value * 10 + (c - '0');
-        if (value > wire.max_message_len) return error.ResponseTooLarge;
-    }
-    return value;
-}
-
-fn httpTokenLen(text: []const u8) usize {
-    for (text, 0..) |c, i| {
-        if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return i;
-    }
-    return text.len;
-}
-
-fn validHttpParameters(text: []const u8) bool {
-    var rest = text;
-    while (rest.len > 0) {
-        if (rest[0] != ';') return false;
-        rest = std.mem.trimStart(u8, rest[1..], " \t");
-        const name_len = httpTokenLen(rest);
-        if (name_len == 0) return false;
-        rest = std.mem.trimStart(u8, rest[name_len..], " \t");
-        if (rest.len == 0 or rest[0] != '=') return false;
-        rest = std.mem.trimStart(u8, rest[1..], " \t");
-        if (rest.len == 0) return false;
-        if (rest[0] == '"') {
-            var i: usize = 1;
-            while (i < rest.len and rest[i] != '"') : (i += 1) {
-                if (rest[i] == '\\') i += 1;
-            }
-            if (i >= rest.len) return false;
-            rest = rest[i + 1 ..];
-        } else {
-            const value_len = httpTokenLen(rest);
-            if (value_len == 0) return false;
-            rest = rest[value_len..];
-        }
-        rest = std.mem.trimStart(u8, rest, " \t");
-    }
-    return true;
-}
-
 /// TLS owns record parsing and encryption. Only the socket I/O is ours:
 /// a borrowed buffer remains live until the shared service completes the op.
 const TlsSocket = struct {
-    const Buffers = struct {
-        input: [@max(tls.input_buffer_len, std.crypto.tls.Client.min_buffer_len)]u8,
-        output: [@max(tls.output_buffer_len, std.crypto.tls.Client.min_buffer_len)]u8,
-    };
-
     input: std.Io.Reader,
     output: std.Io.Writer,
     service: *home_io.IoService,
@@ -2203,7 +1964,7 @@ const TlsSocket = struct {
     deadline: RawDeadline,
     cancel: ?*const CancelFlag,
     err: ?TransportError = null,
-    // DoH accounts for DATA separately from HTTP/2 control frames.
+    // Only DNS writes count as a submission, not the TLS handshake or alerts.
     dot_submission: ?*Submission = null,
 
     fn handshakeError(self: *const TlsSocket, err: anyerror) TransportError {

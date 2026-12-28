@@ -117,9 +117,9 @@ Give `dnsd` a stable address per intended listener. On the host/firewall:
    listener interfaces. Do not expose recursion to WAN or unknown ingress.
 2. Permit `dnsd` to reach only the configured router DNS endpoints and public
    upstreams, including their configured ports. Router plaintext DNS is only
-   for explicitly configured LAN endpoints; public upstreams use authenticated
-   encrypted DNS (DoT or DoH) with explicit bootstrap and certificate identity,
-   and never cleartext fallback.
+   for explicitly configured LAN endpoints; public forwarding uses DoT with
+   an explicit bootstrap IP, verified certificate identity and no cleartext
+   fallback.
 3. Prevent router DNS interception, source NAT and proxying from collapsing
    distinct client source addresses. If clients share one proxy address,
    reporting must show one clearly labelled aggregate, not fake per-host data.
@@ -132,27 +132,26 @@ Give `dnsd` a stable address per intended listener. On the host/firewall:
 
 ### Encrypted public upstream selection (FDN example)
 
-Use exactly one encrypted public transport per deployment. The checked-in
-[`fdn-doh.config.json`](fdn-doh.config.json) selects DoH over HTTP/2 to
-`ns0.fdn.fr` (`80.67.169.12:443`, path `/dns-query`); `ns1.fdn.fr` and FDN DoT
-are documented alternates. Validate the selected configuration and route
+The [FDN example](fdn-dot.config.json) uses `ns0.fdn.fr` (`80.67.169.12:853`).
+For `ns1.fdn.fr`, use `80.67.169.40:853` and change `tls_server_name` to match.
+Allow TCP 853 to the selected resolver. Validate the configuration and route
 offline before binding any listener:
 
 ```sh
-dnsd validate-config --config dnsd/docs/fdn-doh.config.json
-dnsd explain-route --config dnsd/docs/fdn-doh.config.json \
+dnsd validate-config --config dnsd/docs/fdn-dot.config.json
+dnsd explain-route --config dnsd/docs/fdn-dot.config.json \
   --source 127.0.0.1 --listener-id 1 --qname example.org --qtype A
 ```
 
-Choose a DoH resolver that supports TLS 1.3 and advertises `h2` via ALPN.
-`dnsd` verifies the server name against the system CA bundle, then sends one
-HTTP/2 POST. If `h2` is missing, negotiation fails before any DNS payload is
-sent. There is no retry over HTTP/1.1. Offline route checks do not test the
-live TLS handshake. If a resolver lacks HTTP/2, select another compatible
-resolver or configure DoT explicitly. DoQ fails closed because this build
-has no QUIC stack. Upstream sockets use `io_uring` when supported and the
-bounded socket fallback otherwise.
-Never configure a cleartext fallback for an encrypted public upstream.
+To migrate an existing FDN deployment, edit only `public_upstream`: set
+`transport` to `"tls"`, change `port` to `853`, and remove `path`. Keep
+the bootstrap IP and matching `tls_server_name`. Do this before upgrading;
+the new version rejects DoH settings and does not rewrite operator files.
+
+Offline checks do not test reachability or the TLS handshake. Verify a public
+lookup through the canary before switching clients. If TCP 853 is blocked or
+certificate verification fails, keep the previous resolver available rather
+than adding a plaintext fallback.
 
 ## 5. Direct router and dnsd validation
 

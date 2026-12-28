@@ -90,6 +90,10 @@ set -- "${args[@]}"
 case "$tool:${1:-}" in
     systemd-notify:--booted) [[ -d $SANDBOX/run/systemd/system ]];;
     systemctl:daemon-reload) echo reload >> "$TRACE";;
+    runuser:-u)
+        [[ $* == '-u dnsd -- /opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json' ]] || unexpected "$@"
+        echo validate >> "$TRACE"
+        exit "$VALIDATION_STATUS";;
     systemctl:is-active) [[ $# == 2 && " $ACTIVE " == *" $2 "* ]] || exit 3;;
     deb-systemd-invoke:restart)
         shift
@@ -99,24 +103,31 @@ case "$tool:${1:-}" in
 esac
 DOUBLE
 chmod 0755 "$tmp/doubles/systemctl"
-for tool in systemd-sysusers systemd-notify deb-systemd-invoke deb-systemd-helper invoke-rc.d service; do
+for tool in systemd-sysusers systemd-notify deb-systemd-invoke deb-systemd-helper invoke-rc.d service runuser; do
     ln -s systemctl "$tmp/doubles/$tool"
 done
 
 check_postinst() {
     local product=$1 scenario=$2 root=$tmp/$1/data trace=$tmp/actions
-    local dpkg_root='' old=1.2.2 restart_status=0 status=0 unit
+    local dpkg_root='' old=1.2.2 restart_status=0 validation_status=0 status=0 unit
     shift 2 # remaining arguments are the active units
     case $scenario in
         fresh) old='';;
         offline) dpkg_root=$root;;
         failed) restart_status=42;;
+        invalid) validation_status=1;;
     esac
     : > "$trace"
     env -i PATH="$tmp/doubles" DPKG_ROOT="$dpkg_root" DPKG_MAINTSCRIPT_PACKAGE="$product" \
         SANDBOX="$root" TRACE="$trace" ACTIVE="$*" RESTART_STATUS="$restart_status" \
+        VALIDATION_STATUS="$validation_status" \
         DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-bus" \
         "$tmp/$product/control/postinst" configure "$old" || status=$?
+    if [[ $scenario == invalid ]]; then
+        (( status != 0 )) || fail "upgrade accepted an incompatible active DNS configuration"
+        [[ $(<"$trace") == $'reload\nvalidate' ]] || fail "upgrade stopped DNS before validating the new binary"
+        return
+    fi
     if [[ $scenario == failed ]]; then
         (( status != 0 )) || fail "$product ignored a failed restart"
     else
@@ -127,8 +138,13 @@ check_postinst() {
         fresh) [[ ! -s $trace || $(<"$trace") == reload ]] || fail "$product changed services on first install";;
         *)
             [[ $(head -n1 "$trace") == reload ]] || fail "$product $scenario did not reload before restarting"
+            local first_restart=2
+            if [[ $product == dnsd && $# -ne 0 ]]; then
+                [[ $(sed -n '2p' "$trace") == validate ]] || fail "DNS restart missing config preflight"
+                first_restart=3
+            fi
             for unit; do echo "restart $unit"; done | sort > "$tmp/expected"
-            tail -n +2 "$trace" | sort | diff -u "$tmp/expected" - || fail "$product $scenario restarted the wrong services";;
+            tail -n +"$first_restart" "$trace" | sort | diff -u "$tmp/expected" - || fail "$product $scenario restarted the wrong services";;
     esac
 }
 
@@ -189,6 +205,8 @@ check_package() {
     check_postinst "$product" failed "$product.service"
     if [[ $product == homed ]]; then
         check_postinst homed mixed homed.service home-http-local.service
+    else
+        check_postinst dnsd invalid dnsd.service
     fi
 }
 

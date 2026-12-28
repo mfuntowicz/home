@@ -39,33 +39,27 @@ See:
 
 ## Encrypted public upstreams
 
-Public forwarding supports DNS-over-TLS (`transport: "tls"` / `"dot"`,
-normally port 853) and DNS-over-HTTPS (`transport: "doh"`, default path
-`/dns-query`). Both require an explicit IP bootstrap address and
-`tls_server_name`; certificate and hostname verification use the system CA
-bundle. DoH requires TLS 1.3 and HTTP/2. If the resolver does not negotiate
-`h2` via ALPN, `dnsd` closes the connection without sending a DNS query.
-There is no HTTP/1.1 fallback. The build fetches pinned `tls.zig` and
-`nghttp2` sources; no system HTTP/2 development package is needed.
+Public forwarding uses DNS-over-TLS (DoT) only. Set an explicit bootstrap IP,
+port (normally TCP 853) and `tls_server_name`. The optional `transport` is
+`"tls"` (default) or `"dot"`. The server certificate must match the name and
+chain to the system CA bundle. There is no plaintext fallback.
 Upstream sockets use the shared `home_io.IoService` (`io_uring` when
 supported, bounded fallback otherwise).
 
-DNS-over-QUIC is represented in the transport/configuration contract as
-`transport: "doq"` with the same encrypted validation and length-prefixed
-framing rules, but this build contains no QUIC stack: runtime attempts fail
-closed with `unsupported_transport`, never falling back to UDP, TCP or DoT.
+The [FDN configuration](docs/fdn-dot.config.json) uses `ns0.fdn.fr`
+(`80.67.169.12:853`). To use `ns1.fdn.fr`, change both the name and the
+address (`80.67.169.40:853`).
 
-The checked-in [`docs/fdn-doh.config.json`](docs/fdn-doh.config.json) selects
-the single supported FDN transport: DoH over HTTP/2 to `ns0.fdn.fr`
-(`80.67.169.12:443`, path `/dns-query`). `ns1.fdn.fr` and FDN DoT are
-documented alternatives; select exactly one encrypted path per deployment.
+**Before upgrading from DoH**, switch `public_upstream` to a DoT endpoint,
+remove `path`, and allow outbound TCP to its port. The daemon rejects
+`"doh"`, `"doq"` and HTTP request paths rather than changing protocols.
 
 Validate and inspect the route before starting a listener:
 
 ```sh
 zig build dnsd -Doptimize=ReleaseFast
-zig-out/bin/dnsd validate-config --config dnsd/docs/fdn-doh.config.json
-zig-out/bin/dnsd explain-route --config dnsd/docs/fdn-doh.config.json \
+zig-out/bin/dnsd validate-config --config dnsd/docs/fdn-dot.config.json
+zig-out/bin/dnsd explain-route --config dnsd/docs/fdn-dot.config.json \
   --source 127.0.0.1 --listener-id 1 --qname example.org --qtype A
 ```
 
