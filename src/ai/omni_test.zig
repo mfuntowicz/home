@@ -18,12 +18,20 @@ test "omni rejects invalid configurations before accessing assets or devices" {
     const missing: omni.Asset = .{ .path = "absent.gguf", .options = .{ .dir = tmp.dir } };
     var prepacked = missing;
     prepacked.packed_path = "absent.hmx";
+    var empty_pack = missing;
+    empty_pack.packed_path = "";
     try expectLoadError(error.InvalidConfig, .{});
     try expectLoadError(error.InvalidConfig, .{ .placement = .hexagon });
     try expectLoadError(error.InvalidConfig, .{ .backbone = prepacked });
     try expectLoadError(error.InvalidConfig, .{ .backbone = missing, .mmproj = prepacked });
+    try expectLoadError(error.InvalidConfig, .{ .placement = .hexagon, .backbone = empty_pack });
+    try expectLoadError(error.InvalidConfig, .{ .placement = .hexagon, .backbone = missing, .mmproj = empty_pack });
+    try expectLoadError(error.InvalidConfig, .{ .backbone = missing, .int8_prefill = true });
+    try expectLoadError(error.InvalidConfig, .{ .placement = .hexagon, .mmproj = missing, .int8_prefill = true });
     try expectLoadError(error.InvalidConfig, .{ .backbone = missing, .hexagon_sleep = true });
     for ([_]omni.Placement{ .cpu, .hexagon }) |placement| {
+        try expectLoadError(error.InvalidConfig, .{ .placement = placement, .backbone = .{ .path = "" } });
+        try expectLoadError(error.InvalidConfig, .{ .placement = placement, .backbone = missing, .mmproj = .{ .path = "" } });
         for ([_]u32{ 0, 120_001 }) |timeout_ms| {
             try expectLoadError(error.InvalidConfig, .{ .placement = placement, .backbone = missing, .timeout_ms = timeout_ms });
         }
@@ -43,6 +51,23 @@ test "omni validates either GGUF before opening the selected device" {
     try expectLoadError(error.BadMagic, .{ .placement = .hexagon, .backbone = asset, .hexagon_sleep = true, .int8_prefill = true });
 }
 
+test "omni busy Hexagon shutdown is retryable and closed owners reject every session" {
+    // The closed backend has no driver or mappings, but still serializes close.
+    var models: omni.Models = .{ .placement = .hexagon, .device = .{ .busy = .init(true) } };
+    try testing.expectError(error.Busy, models.deinit());
+    try testing.expect(models.device != null);
+    models.device.?.busy.store(false, .release);
+    try models.deinit();
+    try testing.expect(models.device == null);
+    try models.deinit();
+    try testing.expectError(error.Unavailable, models.execution(.{}));
+    try testing.expectError(error.Unavailable, models.textSession(testing.allocator, 1, .{}));
+    try testing.expectError(error.Unavailable, models.audioSession(testing.allocator, 1, .{}));
+    try testing.expectError(error.Unavailable, models.depthSession(testing.allocator, .{}));
+    try testing.expectError(error.Unavailable, models.codecSession(testing.allocator, .{}));
+    try testing.expectError(error.Unavailable, models.speechSession(testing.allocator, .{}));
+}
+
 fn pinnedBackbone(path: []const u8) !omni.Asset {
     const cwd = std.Io.Dir.cwd();
     const bytes = try cwd.readFileAlloc(testing.io, "config/ai/g0-manifest.json", testing.allocator, .limited(engine.manifest.max_bytes));
@@ -56,6 +81,43 @@ fn pinnedBackbone(path: []const u8) !omni.Asset {
         };
     }
     return error.FileMismatch;
+}
+
+test "omni pinned Hexagon load never falls back to CPU without FastRPC" {
+    // Only exercise open where the driver cannot be loaded.
+    if (@import("builtin").link_libc) return error.SkipZigTest;
+    const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
+    try expectLoadError(error.Unavailable, .{
+        .placement = .hexagon,
+        .backbone = try pinnedBackbone(path),
+        .int8_prefill = true,
+    });
+}
+
+test "omni pinned Hexagon mappings require the owner's active device and survive a busy close" {
+    const path = testing.environ.getPosix("HOME_LFM3_BACKBONE") orelse return error.SkipZigTest;
+    const asset = try pinnedBackbone(path);
+    // Stop at the boundary between mapping the real graph and opening FastRPC.
+    var models: omni.Models = .{
+        .placement = .hexagon,
+        .text = try engine.lfm3_text.Model.initHexagon(testing.allocator, testing.io, asset.path, asset.options),
+    };
+    defer models.deinit() catch @panic("Hexagon model shutdown failed");
+    try testing.expectError(error.Unavailable, models.textSession(testing.allocator, 1, .{}));
+    models.device = .{};
+    var foreign: engine.kernels.hexagon.Backend = .{};
+    try testing.expectError(error.InvalidConfig, models.execution(.{ .hexagon_backend = &foreign }));
+    try testing.expectError(error.InvalidConfig, models.execution(.{ .model_precision = .strict }));
+    try testing.expectError(error.Unavailable, models.textSession(testing.allocator, 1, .{}));
+    {
+        models.device.?.busy.store(true, .release);
+        defer if (models.device) |*device| device.busy.store(false, .release);
+        try testing.expectError(error.Busy, models.deinit());
+        try testing.expectError(error.Busy, models.textSession(testing.allocator, 1, .{}));
+    }
+    try models.deinit();
+    try testing.expect(models.text == null and models.device == null);
+    try testing.expectError(error.Unavailable, models.execution(.{}));
 }
 
 // Do not format a generated response in failure diagnostics.
@@ -73,11 +135,17 @@ test "omni pinned CPU generator rejects invalid turns and recovers after cancell
     var models = try omni.Models.init(allocator, testing.io, .{ .backbone = try pinnedBackbone(backbone) });
     defer models.deinit() catch @panic("CPU model shutdown failed");
     try testing.expect(models.device == null and models.audio == null and models.depth == null and models.codec == null);
+    var hexagon: engine.kernels.hexagon.Backend = .{};
+    var gpu: engine.kernels.vulkan.Backend = .{};
+    try testing.expectError(error.InvalidConfig, models.textSession(testing.allocator, 1, .{ .hexagon_backend = &hexagon }));
+    try testing.expectError(error.InvalidConfig, models.execution(.{ .gpu_backend = &gpu }));
 
     var pool: engine.threadpool.Pool = undefined;
     try pool.init(testing.io, 4);
     defer pool.deinit();
     const capacity = 64;
+    const shared_cancel: engine.threadpool.CancelToken = .{};
+    try testing.expectError(error.InvalidConfig, omni.Generator.init(allocator, testing.io, &models, tokenizer, .{ .cancel = &shared_cancel }, capacity));
     var generator = try omni.Generator.init(allocator, testing.io, &models, tokenizer, .{ .pool = &pool }, capacity);
     defer generator.deinit();
     const port = generator.native();
@@ -100,6 +168,8 @@ test "omni pinned CPU generator rejects invalid turns and recovers after cancell
     const too_long: ai.CompletionRequest = .{ .user_prompt = std.mem.asBytes(&words) };
     try expectGenerationError(port, error.OversizedPrompt, too_long, max_bytes);
     try expectGenerationError(port, error.OversizedResponse, request, 1);
+    try testing.expectEqual(0, generator.session.next_position);
+    try testing.expect(generator.session.exec.cancel == null);
 
     try testing.expect(port.ready(port.ctx));
     const result = try port.generate(port.ctx, testing.allocator, request, 1, max_bytes, 120_000);
@@ -147,4 +217,22 @@ test "omni pinned CPU generator rejects invalid turns and recovers after cancell
     out.end = 0;
     try chat.respond(request.user_prompt, &out);
     try testing.expect(std.mem.eql(u8, result.content, out.buffered()));
+
+    // Refuse the graph after the follow-up entered the chat. The retry must
+    // replay just the accepted first turn, not append the failed prompt twice.
+    const accepted = chat.used;
+    {
+        pool.gate.lockUncancelable(testing.io);
+        defer pool.gate.unlock(testing.io);
+        try testing.expectError(error.Busy, chat.respond(follow_up, &out));
+    }
+    try testing.expectEqual(accepted, chat.used);
+    try testing.expectEqual(0, generator.session.next_position);
+    try testing.expect(generator.session.exec.cancel == null and port.ready(port.ctx));
+    try testing.expect(std.mem.eql(u8, result.content, out.buffered()));
+    try chat.respond(follow_up, &out);
+    try testing.expectEqual(chat.used - 1, generator.session.next_position);
+    try testing.expect(std.mem.eql(u8, history[transcript.len..], out.buffered()[result.content.len..]));
+    const replay = try generator.tok.decode(generator.ids[0..chat.used], &expected);
+    try testing.expect(std.mem.eql(u8, history, replay));
 }
