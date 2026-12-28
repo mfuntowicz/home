@@ -32,36 +32,74 @@ test "a valid protobuf with a substituted graph fails the wake model pin" {
 }
 
 pub const Floats = []align(1) const f32;
-pub const Asset = enum { mel, embedding, alexa };
+pub const timer_classes = [_][]const u8{
+    "background",      "1_minute_timer",  "5_minute_timer", "10_minute_timer",
+    "20_minute_timer", "30_minute_timer", "1_hour_timer",
+};
+
+pub const Head = enum {
+    alexa,
+    hey_jarvis,
+    hey_mycroft,
+    hey_rhasspy,
+    timer,
+    weather,
+
+    pub fn frames(self: Head) usize {
+        return switch (self) {
+            .alexa, .hey_jarvis, .hey_mycroft, .hey_rhasspy => 16,
+            .timer => 34,
+            .weather => 22,
+        };
+    }
+
+    pub fn outputs(self: Head) usize {
+        return if (self == .timer) timer_classes.len else 1;
+    }
+};
+
+pub const Asset = union(enum) { mel, embedding, head: Head };
 const max_bytes = 2 * 1024 * 1024;
 
-pub fn load(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, comptime asset: Asset) ![]u8 {
-    const filename = switch (asset) {
-        .mel => "melspectrogram.onnx",
-        .embedding => "embedding_model.onnx",
-        .alexa => "alexa_v0.1.onnx",
+const Pin = struct {
+    filename: []const u8,
+    size: usize,
+    sha256: [32]u8,
+};
+
+fn pin(comptime filename: []const u8, comptime size: usize, comptime hex: []const u8) Pin {
+    const digest = comptime blk: {
+        var bytes: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&bytes, hex) catch @compileError("invalid wake model SHA-256 pin");
+        break :blk bytes;
     };
-    const expected = comptime blk: {
-        const hex = switch (asset) {
-            .mel => "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
-            .embedding => "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
-            .alexa => "6ff566a01d12670e8d9e3c59da32651db1575d17272a601b7f8a39283dfbae3e",
-        };
-        var digest: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&digest, hex) catch @compileError("invalid wake model SHA-256 pin");
-        break :blk digest;
+    return .{ .filename = filename, .size = size, .sha256 = digest };
+}
+
+pub fn load(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, asset: Asset) ![]u8 {
+    const expected = switch (asset) {
+        .mel => pin("melspectrogram.onnx", 1_087_958, "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f"),
+        .embedding => pin("embedding_model.onnx", 1_326_578, "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"),
+        .head => |head| switch (head) {
+            .alexa => pin("alexa_v0.1.onnx", 854_246, "6ff566a01d12670e8d9e3c59da32651db1575d17272a601b7f8a39283dfbae3e"),
+            .hey_jarvis => pin("hey_jarvis_v0.1.onnx", 1_271_370, "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb"),
+            .hey_mycroft => pin("hey_mycroft_v0.1.onnx", 857_691, "c2a311e8fa1338de89c31b3b46dc4dffd4af2f9a8d6ddead48893c2d301b1f18"),
+            .hey_rhasspy => pin("hey_rhasspy_v0.1.onnx", 204_081, "5a9b3ed3be2910e35780e097905aa9f35a9c10038df47914cf2b3ec4d670f6ea"),
+            .timer => pin("timer_v0.1.onnx", 1_742_475, "371e44535470a29248b3b8f1bbbbaf2525c86417fd8f75c67fcf02ae0b9626df"),
+            .weather => pin("weather_v0.1.onnx", 1_149_158, "8441da8e746899e8d969528d5bad5651cdd563079c05962788f77753041f60e7"),
+        },
     };
-    const file = try dir.openFile(io, filename, .{ .follow_symlinks = false });
+    const file = try dir.openFile(io, expected.filename, .{ .follow_symlinks = false });
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.NotRegularFile;
-    if (stat.size > max_bytes) return error.LimitExceeded;
-    const bytes = try a.alloc(u8, @intCast(stat.size));
+    if (stat.size != expected.size) return error.FileMismatch;
+    const bytes = try a.alloc(u8, expected.size);
     errdefer a.free(bytes);
     if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.Truncated;
     var actual: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
-    if (!std.mem.eql(u8, &expected, &actual)) return error.FileMismatch;
+    if (!std.mem.eql(u8, &expected.sha256, &actual)) return error.FileMismatch;
     return bytes;
 }
 

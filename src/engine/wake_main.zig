@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const Detector = @import("speech").openwakeword.Detector;
+const wake = @import("speech").openwakeword;
 
 // A one-byte JUNK chunk and its RIFF pad precede the format, not the PCM.
 const example = "RIFF\x32\x00\x00\x00WAVEJUNK\x01\x00\x00\x00!\x00" ++
@@ -43,6 +43,45 @@ test "wake input rejects truncated chunks, odd PCM, floats, stereo, wrong clocks
         try std.testing.expectError(error.InvalidWave, parseFixture(tmp.dir, &malformed));
     }
 }
+
+test "wake head options preserve positional paths and reject duplicate or unknown classifiers" {
+    var before = std.mem.tokenizeScalar(u8, "--head hey_jarvis weights audio.wav", ' ');
+    const opts = try Options.parse(&before);
+    try std.testing.expectEqual(wake.Head.hey_jarvis, opts.head);
+    try std.testing.expectEqualStrings("weights", opts.model_dir);
+    try std.testing.expectEqualStrings("audio.wav", opts.path);
+    var after = std.mem.tokenizeScalar(u8, "weights audio.wav --head timer", ' ');
+    try std.testing.expectEqual(wake.Head.timer, (try Options.parse(&after)).head);
+    inline for (.{ "", " invalid", " timer --head alexa", " timer extra" }) |suffix| {
+        var args = std.mem.tokenizeScalar(u8, "weights audio.wav --head" ++ suffix, ' ');
+        try std.testing.expectError(error.InvalidArguments, Options.parse(&args));
+    }
+}
+
+const Options = struct {
+    head: wake.Head,
+    model_dir: []const u8,
+    path: []const u8,
+
+    fn parse(args: anytype) !Options {
+        var head: ?wake.Head = null;
+        var paths: [2][]const u8 = undefined;
+        var n: usize = 0;
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--head")) {
+                if (head != null) return error.InvalidArguments;
+                const name = args.next() orelse return error.InvalidArguments;
+                head = std.meta.stringToEnum(wake.Head, name) orelse return error.InvalidArguments;
+            } else {
+                if (arg.len == 0 or std.mem.startsWith(u8, arg, "--") or n == paths.len) return error.InvalidArguments;
+                paths[n] = arg;
+                n += 1;
+            }
+        }
+        if (n != paths.len) return error.InvalidArguments;
+        return .{ .head = head orelse .alexa, .model_dir = paths[0], .path = paths[1] };
+    }
+};
 
 const Pcm = struct {
     offset: u64,
@@ -99,24 +138,25 @@ fn parseWave(io: Io, file: Io.File) !Pcm {
     return data orelse error.InvalidWave;
 }
 
-fn peakScore(io: Io, file: Io.File, pcm: Pcm, detector: *Detector) !f32 {
+fn peakScores(io: Io, file: Io.File, pcm: Pcm, detector: *wake.Detector) !wake.Scores {
     var buf: [4096]u8 = undefined;
     var consumed: u64 = 0;
-    var peak: ?f32 = null;
+    var peaks: ?wake.Scores = null;
     while (consumed < pcm.size) {
         const n: usize = @intCast(@min(buf.len, pcm.size - consumed));
         try readAt(io, file, pcm.offset + consumed, buf[0..n]);
         var i: usize = 0;
         while (i < n) : (i += 2) {
             const sample = std.mem.readInt(i16, buf[i..][0..2], .little);
-            if (try detector.push(sample)) |score| {
-                if (!std.math.isFinite(score)) return error.InvalidScore;
-                peak = @max(peak orelse score, score);
+            if (try detector.pushScores(sample)) |scores| {
+                if (peaks) |*peak| {
+                    for (peak.values[0..peak.len], scores.values[0..scores.len]) |*high, p| high.* = @max(high.*, p);
+                } else peaks = scores;
             }
         }
         consumed += n;
     }
-    return peak orelse error.NoScores;
+    return peaks orelse error.NoScores;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -125,20 +165,24 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(a);
     defer args.deinit();
     _ = args.next();
-    const model_dir = args.next() orelse return usage();
-    const path = args.next() orelse return usage();
-    if (args.next() != null) return usage();
-    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    const opts = Options.parse(&args) catch return usage();
+    const file = try Io.Dir.cwd().openFile(io, opts.path, .{});
     defer file.close(io);
     const pcm = try parseWave(io, file);
-    const detector = try Detector.init(a, io, model_dir);
+    const detector = try wake.Detector.initHead(a, io, opts.model_dir, opts.head);
     defer detector.deinit();
-    const peak = try peakScore(io, file, pcm, detector);
-    var line: [64]u8 = undefined;
-    try Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&line, "{d:.9}\n", .{peak}));
+    const peaks = try peakScores(io, file, pcm, detector);
+    var buffer: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buffer);
+    if (opts.head == .timer) {
+        for (wake.timer_classes, peaks.values) |name, peak| try out.print("{s}\t{d:.9}\n", .{ name, peak });
+    } else {
+        try out.print("{d:.9}\n", .{peaks.values[0]});
+    }
+    try Io.File.stdout().writeStreamingAll(io, out.buffered());
 }
 
 fn usage() error{InvalidArguments} {
-    std.debug.print("usage: openwakeword MODEL_DIR FILE.wav\n", .{});
+    std.debug.print("usage: openwakeword [--head alexa|hey_jarvis|hey_mycroft|hey_rhasspy|timer|weather] MODEL_DIR FILE.wav\n", .{});
     return error.InvalidArguments;
 }
