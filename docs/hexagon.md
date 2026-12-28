@@ -1,12 +1,12 @@
 # LFM3-Omni on Hexagon V75
 
-`homed agent` defaults to `--hexagon-int8` on V75: W8A8 for eligible
-prompt panels and FP16 for single-token decode. Use `--hexagon` for FP16
-prefill or `--cpu` for CPU-only chat. `omni-infer` (one shot) and
-`omni-bench` still default to CPU. No external operator library, QNN graph,
-converter or inference server is required. Only the worker needs model files
-and cDSP access; the `homed` daemon and its loopback client do not load this
-backend.
+`homed agent` defaults to `--hexagon-int8`: W8A8 for eligible prompt panels
+on V75 and FP16 for single-token decode. Use `--hexagon` for FP16 prefill
+or `--cpu` for CPU-only chat. There is no automatic CPU fallback.
+`omni-infer` (one shot) and `omni-bench` use CPU by default; omit the
+accelerator flag rather than passing `--cpu`. No external operator library,
+QNN graph, converter or inference server is required. The `homed` daemon and
+its loopback client do not load this backend.
 
 ## Build and run
 
@@ -71,13 +71,15 @@ export HOME_LFM3_MMPROJ_HMX=/path/to/mmproj-v2.hmx
 
 Keep the original GGUF: each pack is bound to that exact file. Missing, stale
 or corrupted explicit packs are errors. Digests detect damage and mismatches,
-not an untrusted publisher.
+not an untrusted publisher. Unset `HOME_LFM3_BACKBONE_HMX` before switching
+to `homed agent --cpu` or CPU-only `omni-infer`.
 
-The worker's `omni.Models` owns the requested graphs and a single device
-registration. Keep it at a stable address until every borrowed session is
-closed. `omni.Generator` supplies a native completion port to `ai.Inference`;
-no HTTP serialization occurs between the adapter and the model. The adapter
-admits one active turn, checks cancellation and deadlines, and does not
+In the [inference library](../inference/README.md), `engine.lfm3.Models`
+owns the requested graphs and a single device registration. Keep it at a
+stable address until every borrowed session is closed. Home's `omni.Adapter`
+borrows an `engine.lfm3.Generator` and supplies the native completion port
+to `ai.Inference` without HTTP serialization. The adapter admits one active
+turn, checks cancellation and deadlines, and does not
 silently replace failed Hexagon work with CPU output. Supplying a port does
 not by itself certify hardware placement. The benchmark uses the same model
 owner and reports registration separately from timed graph execution.
@@ -297,10 +299,16 @@ Do **not** expect identical bits, logits, tokens or waveforms. The INT4 layout
 uses lossy requantization even for a Q4 source. Check finite outputs and numerical
 error against independent FP32 computations, then evaluate downstream quality
 on representative prompts and audio. The portable tests exercise the production
-schedules with simulated instructions, not V75 performance. For a device check,
-cross-compile with `zig build-exe -target aarch64-linux-gnu -mcpu cortex_a55
--O ReleaseFast -fllvm -lc -dynamic --dep home -Mroot=src/engine/omni_device.zig
--Mhome=src/home/root.zig` and run it with the same DSP library.
+schedules with simulated instructions, not V75 performance. For a device
+check, cross-compile from the repository root and run the resulting executable
+on V75 hardware with the same DSP library:
+
+```sh
+zig build-exe -target aarch64-linux-gnu -mcpu cortex_a55 -O ReleaseFast \
+    -fllvm -lc -dynamic --dep ring_wait -Mroot=inference/src/omni_device.zig \
+    -Mring_wait=inference/src/platform/ring_wait.zig
+```
+
 Compare matched `omni-bench` runs with and without `--hexagon`; separate
 prefill from single-token decode and setup from steady-state execution.
 
