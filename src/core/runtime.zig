@@ -5,6 +5,7 @@ const st = @import("storage");
 const rules = @import("rules");
 const rule_runtime = @import("runtime_rules.zig");
 const ipc = @import("ipc");
+const snapshot_poll = @import("snapshot_poll.zig");
 const replication = @import("replication");
 const registry = @import("registry");
 const lan = @import("discovery");
@@ -1977,6 +1978,7 @@ pub const Runtime = struct {
     readback_symbol_len: u8 = 0,
     setup_sessions: std.ArrayList(*SetupSession) = .empty,
     snapshot_counter: u64 = 0,
+    snapshot_tracker: snapshot_poll.Tracker = .{},
     scan_counter: u64 = 0,
     setup_counter: u64 = 0,
     local_peers: []ipc.PeerRule = &.{},
@@ -6621,88 +6623,87 @@ pub const Runtime = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        self.snapshot_counter += 1;
-        const snapshot_id = std.fmt.allocPrint(alloc, "snap-{d}", .{self.snapshot_counter}) catch return error.OutOfMemory;
+        const request = &call.body.snapshot;
+        const poll = call.socket_kind == .local and call.identity == .local_service and
+            request.part == 1 and request.final and request.revision == 0 and
+            request.areas.len == 0 and request.devices.len == 0 and
+            request.descriptors.len == 0 and request.observations.len == 0 and
+            std.mem.startsWith(u8, request.snapshot_id, "poll:");
+        // A null mask requests the full projection; an empty mask needs no rows.
+        var changed: ?[]const bool = null;
+        const snapshot_id = if (poll) blk: {
+            const plan = try self.snapshot_tracker.prepare(self.allocator, alloc, &self.engine.state, request.*, self.epoch);
+            if (!plan.full) changed = plan.changed;
+            break :blk plan.snapshot_id;
+        } else blk: {
+            self.snapshot_counter += 1;
+            break :blk try std.fmt.allocPrint(alloc, "snap-{d}", .{self.snapshot_counter});
+        };
         const remote_filter = call.identity == .remote_connector;
         const revision = self.aggregateRevision();
 
         var areas = std.ArrayList(ipc.Area).empty;
-        for (self.engine.state.areas.items) |area| {
-            if (area.tombstoned) continue;
-            if (remote_filter) continue;
-            var id_buf: [32]u8 = undefined;
-            const id_text = encodeHex16(area.id.bytes, &id_buf);
-            const parent_text: ?[]const u8 = if (area.parent) |parent| blk: {
-                var parent_buf: [32]u8 = undefined;
-                const parent_id = encodeHex16(parent.bytes, &parent_buf);
-                break :blk alloc.dupe(u8, parent_id) catch return error.OutOfMemory;
-            } else null;
-            areas.append(alloc, .{
-                .id = alloc.dupe(u8, id_text) catch return error.OutOfMemory,
-                .name = alloc.dupe(u8, area.name) catch return error.OutOfMemory,
-                .parent_id = parent_text,
-            }) catch return error.OutOfMemory;
-        }
-
         var devices = std.ArrayList(ipc.Device).empty;
-        for (self.engine.state.devices.items) |*device| {
-            if (device.tombstoned) continue;
-            var allowed = !remote_filter;
-            if (remote_filter) {
-                for (self.engine.state.capabilities.items) |*capability| {
-                    if (!capability.device_id.eql(device.id) or capability.tombstoned) continue;
-                    if (self.remoteCapabilityAllowed(capability.id)) {
-                        allowed = true;
-                        break;
-                    }
-                }
+        if (changed == null and !remote_filter) {
+            for (self.engine.state.areas.items) |*area| {
+                if (area.tombstoned) continue;
+                try areas.append(alloc, .{
+                    .id = try idString(alloc, area.id),
+                    .name = area.name,
+                    .parent_id = if (area.parent) |id| try idString(alloc, id) else null,
+                });
             }
-            if (!allowed) continue;
-            var id_buf: [32]u8 = undefined;
-            const id_text = encodeHex16(device.id.bytes, &id_buf);
-            var inst_buf: [32]u8 = undefined;
-            const inst_text = encodeHex16(device.instance_id.bytes, &inst_buf);
-            const area_text: ?[]const u8 = if (device.area_id) |area_id| blk: {
-                var area_buf: [32]u8 = undefined;
-                const text = encodeHex16(area_id.bytes, &area_buf);
-                break :blk alloc.dupe(u8, text) catch return error.OutOfMemory;
-            } else null;
-            devices.append(alloc, .{
-                .id = alloc.dupe(u8, id_text) catch return error.OutOfMemory,
-                .instance_id = alloc.dupe(u8, inst_text) catch return error.OutOfMemory,
-                .name = alloc.dupe(u8, device.name) catch return error.OutOfMemory,
-                .area_id = area_text,
-                .available = device.reachability != .@"unreachable",
-            }) catch return error.OutOfMemory;
+        }
+        if (changed == null) {
+            for (self.engine.state.devices.items) |*device| {
+                if (device.tombstoned) continue;
+                if (remote_filter) {
+                    for (self.engine.state.capabilities.items) |*capability| {
+                        if (!capability.device_id.eql(device.id) or capability.tombstoned) continue;
+                        if (self.remoteCapabilityAllowed(capability.id)) break;
+                    } else continue;
+                }
+                try devices.append(alloc, .{
+                    .id = try idString(alloc, device.id),
+                    .instance_id = try idString(alloc, device.instance_id),
+                    .name = device.name,
+                    .area_id = if (device.area_id) |id| try idString(alloc, id) else null,
+                    .available = device.reachability != .@"unreachable",
+                });
+            }
         }
 
         var descriptors = std.ArrayList(ipc.Descriptor).empty;
         var observations = std.ArrayList(ipc.Observation).empty;
-        for (self.engine.state.capabilities.items) |*capability| {
-            if (capability.tombstoned) continue;
-            if (remote_filter and !self.remoteCapabilityAllowed(capability.id)) continue;
-            const device = self.engine.state.deviceById(capability.device_id) orelse continue;
-            if (device.tombstoned) continue;
-            var target_buf: [32]u8 = undefined;
-            const target = try alloc.dupe(u8, encodeHex16(capability.id.bytes, &target_buf));
-            var device_buf: [32]u8 = undefined;
-            const device_id = try alloc.dupe(u8, encodePublicId(capability.device_id, &device_buf));
-            const enum_values: ?[]const []const u8 = if (capability.descriptor.enum_symbols.len != 0)
-                capability.descriptor.enum_symbols
-            else
-                null;
-            descriptors.append(alloc, .{
-                .target = target,
-                .device_id = device_id,
-                .kind = capability.kind,
-                .unit = wireUnit(capability.descriptor),
-                .access = self.projectedAccess(device, capability.descriptor.access),
-                .min = capability.descriptor.min,
-                .max = capability.descriptor.max,
-                .step = capability.descriptor.step,
-                .precision = if (capability.descriptor.precision != 0) capability.descriptor.precision else null,
-                .enum_values = enum_values,
-            }) catch return error.OutOfMemory;
+        const capabilities = self.engine.state.capabilities.items;
+        const count = if (changed) |mask| mask.len else capabilities.len;
+        for (capabilities[0..count], 0..) |*capability, index| {
+            var device: ?*const core.state.Device = null;
+            if (changed) |mask| {
+                if (!mask[index] or capability.state.reported == null) continue;
+            } else {
+                if (capability.tombstoned) continue;
+                if (remote_filter and !self.remoteCapabilityAllowed(capability.id)) continue;
+                const owner = self.engine.state.deviceById(capability.device_id) orelse continue;
+                if (owner.tombstoned) continue;
+                device = owner;
+            }
+            const target = try idString(alloc, capability.id);
+            const device_id = try idString(alloc, capability.device_id);
+            if (device) |owner| {
+                try descriptors.append(alloc, .{
+                    .target = target,
+                    .device_id = device_id,
+                    .kind = capability.kind,
+                    .unit = wireUnit(capability.descriptor),
+                    .access = self.projectedAccess(owner, capability.descriptor.access),
+                    .min = capability.descriptor.min,
+                    .max = capability.descriptor.max,
+                    .step = capability.descriptor.step,
+                    .precision = if (capability.descriptor.precision != 0) capability.descriptor.precision else null,
+                    .enum_values = if (capability.descriptor.enum_symbols.len != 0) capability.descriptor.enum_symbols else null,
+                });
+            }
             if (capability.state.reported) |reported| {
                 var pending_text: ?[]const u8 = null;
                 if (capability.state.pending_command_id) |pending| {
@@ -8715,6 +8716,7 @@ pub const Runtime = struct {
             self.allocator.destroy(server);
             self.server = null;
         }
+        self.snapshot_tracker.deinit(self.allocator);
         if (self.replication) |board| {
             board.deinit();
             self.allocator.destroy(board);

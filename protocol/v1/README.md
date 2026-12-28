@@ -137,7 +137,7 @@ All IPC fixtures validate against `protocol/v1/schemas/ipc-envelope.schema.json`
 
 | Kind | Direction and purpose | Body shape | Valid fixture |
 |---|---|---|---|
-| `snapshot` | `homed` → local client. Numbered snapshot parts; `final=true` is the terminal marker. | `snapshot_id`, `part`, `final`, `epoch`, `revision`, `areas`, `devices`, `descriptors`, `observations` | `protocol/v1/ipc/valid/snapshot.json`, `protocol/v1/ipc/valid/snapshot-unifi.json` |
+| `snapshot` | Local Rust ↔ `homed`. [Optional conditional poll](#local-snapshot-polling) and numbered snapshot parts; `final=true` is the terminal marker. | `snapshot_id`, `part`, `final`, `epoch`, `revision`, `areas`, `devices`, `descriptors`, `observations` | `protocol/v1/ipc/valid/snapshot.json`, `protocol/v1/ipc/valid/snapshot-unifi.json` |
 | `command` | Local Rust → `homed`. Absolute command request; remote toggle and relative changes are rejected. | `command_id`, `target`, `value`, `expected_epoch`, `expected_revision` | `protocol/v1/ipc/valid/command.json` |
 | `commands` | Local Rust ↔ `homed`. Read an existing command’s status. | `action` is `status` | [Local requests and replies](#local-requests-and-replies) |
 | `result` | `homed` → caller. Command state-machine outcome. | `command_id`, `status` | `protocol/v1/ipc/valid/result.json` |
@@ -156,6 +156,24 @@ In a `typed_form` step, `fields[].options` contains objects with exactly two non
 Command statuses are `accepted`, `submitted`, `confirmed`, `assumed`, `unknown`, `failed`, `rejected`, `expired`, and `conflict`. A confirmed status requires fresh device evidence. An uncertain delivery is reported as `unknown`, never blindly replayed.
 
 Remote-control fixtures are local-owner only. Requests carry `action`; responses omit `action` and contain only the documented result fields. Numeric remote policy values use `[min, max]` inclusive integers; enum, boolean and rgb values use typed value arrays. `challenge_b64` is 32 bytes encoded as 44 standard base64 characters including the trailing `=`. `challenge_id` and `grant_id` are 32 lowercase hex characters, and `fingerprint` is 64 lowercase hex characters. Remote sockets and non-local identities cannot send this kind.
+
+### Local snapshot polling
+
+Only the authenticated service on `local.sock` can opt in. Send a `snapshot` with `part: 1`, `final: true`, `revision: "0"` and empty `areas`, `devices`, `descriptors` and `observations`. Start each connection with `snapshot_id: "poll:0"` and `epoch: "local"`. After a complete reply, use `poll:N` and the epoch of the committed snapshot. Keep only one poll outstanding.
+
+The cursor is a positive canonical decimal `u64` scoped to the board epoch. It tracks changes to the local projection, **not** the maximum capability revision. Replies reuse the request ID and the existing `snapshot` body:
+
+| Reply `snapshot_id` | Meaning |
+|---|---|
+| `full:N` | Replace the entire projection and save cursor `N`. Required for `poll:0`, an invalid or missed cursor, an epoch mismatch, or changes that cannot be merged, including metadata, availability, access and removals. |
+| `same:N` | The projection and aggregate `revision` are unchanged. All four arrays are empty; keep the snapshot and cursor without publishing an update. |
+| `delta:N:M` | Only `observations` is populated. Insert or replace each complete row by `target` with its existing descriptor and matching `device_id`, retaining other rows. Save cursor `M > N`. Changes can include just quality, observation time, desired value or pending command, even when `revision` is unchanged. |
+
+Delta revisions must not decrease, either per target or in aggregate. No observation revision may exceed the aggregate. A rollback or an aggregate change with no changed observation requires a full reply.
+
+For `same` and `delta`, the epoch and base cursor `N` must match the committed snapshot. All parts of a poll reply must agree on request ID, snapshot ID, epoch and revision. Apply the result and advance the cursor atomically only after the final consecutive part. On a gap, invalid reply or disconnect, keep the last complete snapshot and restart with `poll:0`. Malformed reserved reply IDs are not legacy snapshots.
+
+Other snapshot requests still receive complete snapshots. A legacy server's ordinary snapshot ID denotes a complete replacement without a cursor. The convention does not apply to `remote.sock`, replication, REST or SSE.
 
 ### Local requests and replies
 

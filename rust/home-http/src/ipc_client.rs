@@ -2815,6 +2815,139 @@ impl SnapshotAssembler {
     }
 }
 
+// These IDs are scoped to one local IPC connection. They are not capability
+// revisions: even a desired/pending-only update can advance the cursor.
+#[derive(Clone, Copy)]
+enum SnapshotReply {
+    Legacy,
+    Full(u64),
+    Same(u64),
+    Delta { base: u64, next: u64 },
+}
+
+impl SnapshotReply {
+    fn parse(id: &str) -> Result<Self, FrameError> {
+        fn cursor(text: &str) -> Result<u64, FrameError> {
+            if text.starts_with('0') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(FrameError::SnapshotSequence);
+            }
+            text.parse().map_err(|_| FrameError::SnapshotSequence)
+        }
+
+        match id.split_once(':') {
+            Some(("full", next)) => Ok(Self::Full(cursor(next)?)),
+            Some(("same", base)) => Ok(Self::Same(cursor(base)?)),
+            Some(("delta", pair)) => {
+                let (base, next) = pair.split_once(':').ok_or(FrameError::SnapshotSequence)?;
+                let (base, next) = (cursor(base)?, cursor(next)?);
+                if next <= base {
+                    return Err(FrameError::SnapshotSequence);
+                }
+                Ok(Self::Delta { base, next })
+            }
+            _ => Ok(Self::Legacy),
+        }
+    }
+}
+
+fn validate_poll_snapshot(snapshot: &Snapshot) -> Result<(), FrameError> {
+    let mut areas = HashSet::with_capacity(snapshot.areas.len());
+    for area in &snapshot.areas {
+        if !areas.insert(area.id.as_str()) {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+    for area in &snapshot.areas {
+        if let Some(parent) = &area.parent_id
+            && (parent == &area.id || !areas.contains(parent.as_str()))
+        {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+    let mut devices = HashSet::with_capacity(snapshot.devices.len());
+    for device in &snapshot.devices {
+        if !devices.insert(device.id.as_str())
+            || device.area_id.as_ref().is_some_and(|id| !areas.contains(id.as_str()))
+        {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+    let mut owners = HashMap::with_capacity(snapshot.descriptors.len());
+    for descriptor in &snapshot.descriptors {
+        if !devices.contains(descriptor.device_id.as_str())
+            || owners.insert(descriptor.target.as_str(), descriptor.device_id.as_str()).is_some()
+        {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+    let mut targets = HashSet::with_capacity(snapshot.observations.len());
+    let revision = snapshot.revision.as_u64();
+    for row in &snapshot.observations {
+        if !targets.insert(row.target.as_str())
+            || !devices.contains(row.device_id.as_str())
+            || (!owners.is_empty() && owners.get(row.target.as_str()).copied() != Some(row.device_id.as_str()))
+            || row.revision.as_u64() > revision
+        {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+    Ok(())
+}
+
+fn merge_observations(current: &mut Arc<Snapshot>, delta: Snapshot) -> Result<(), FrameError> {
+    if delta.observations.is_empty() {
+        return Err(FrameError::SnapshotSequence);
+    }
+    // Index just the changes. Validate the entire batch before making the
+    // published Arc writable, retaining both target order and prior readers.
+    let mut changes = HashMap::with_capacity(delta.observations.len());
+    let revision = delta.revision.as_u64();
+    for (index, row) in delta.observations.iter().enumerate() {
+        if changes.insert(row.target.as_str(), index).is_some() || row.revision.as_u64() > revision {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+    let mut slots = vec![None; changes.len()];
+    for (slot, old) in current.observations.iter().enumerate() {
+        if let Some(index) = changes.remove(old.target.as_str()) {
+            let row = &delta.observations[index];
+            if row.device_id != old.device_id || row.revision.as_u64() < old.revision.as_u64() {
+                return Err(FrameError::SnapshotSequence);
+            }
+            slots[index] = Some(slot);
+        }
+    }
+    if !changes.is_empty() {
+        // A capability may have a descriptor before its first report.
+        let total = current.areas.len() + current.devices.len() + current.descriptors.len()
+            + current.observations.len() + changes.len();
+        if total > MAX_SNAPSHOT_ITEMS {
+            return Err(FrameError::SnapshotTooLarge);
+        }
+        for descriptor in &current.descriptors {
+            if let Some(index) = changes.remove(descriptor.target.as_str())
+                && delta.observations[index].device_id != descriptor.device_id
+            {
+                return Err(FrameError::SnapshotSequence);
+            }
+        }
+        if !changes.is_empty() {
+            return Err(FrameError::SnapshotSequence);
+        }
+    }
+
+    let snapshot = Arc::make_mut(current);
+    snapshot.revision = delta.revision;
+    for (row, slot) in delta.observations.into_iter().zip(slots) {
+        if let Some(slot) = slot {
+            snapshot.observations[slot] = row;
+        } else {
+            snapshot.observations.push(row);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub enum BoardEvent {
     Snapshot(Arc<Snapshot>),
@@ -2889,20 +3022,31 @@ impl Drop for PendingRequest<'_> {
 struct ConnectionHandle {
     out_tx: mpsc::Sender<Outbound>,
     snapshot_request: Option<(String, Instant)>,
+    snapshot_cursor: u64,
 }
 
 impl ConnectionHandle {
-    fn enqueue_snapshot(&mut self, shared: &Shared) {
+    fn awaiting_snapshot(&self, request_id: &str) -> bool {
+        self.snapshot_request.as_ref().is_some_and(|(id, _)| id == request_id)
+    }
+
+    fn enqueue_snapshot(&mut self, shared: &Shared) -> Result<(), FrameError> {
         // A refresh must never block a command or accumulate behind a slow writer.
         let Ok(slot) = self.out_tx.try_reserve() else {
-            return;
+            return Ok(());
         };
         let request_id = shared.request_id();
+        let epoch = if self.snapshot_cursor == 0 {
+            "local".into()
+        } else {
+            let snapshot = shared.snapshot.lock().expect("snapshot lock");
+            snapshot.as_ref().expect("committed poll cursor").epoch.clone()
+        };
         let body = SnapshotBody {
-            snapshot_id: request_id.clone(),
+            snapshot_id: format!("poll:{}", self.snapshot_cursor),
             part: 1,
             final_: true,
-            epoch: "local".into(),
+            epoch,
             revision: Revision::from_u64(0).expect("canonical zero revision"),
             areas: Vec::new(),
             devices: Vec::new(),
@@ -2910,9 +3054,10 @@ impl ConnectionHandle {
             observations: Vec::new(),
         };
         let request = Envelope::new(EnvelopeKind::Snapshot, request_id, EnvelopeBody::Snapshot(body));
-        let bytes = encode_frame(&request).expect("bounded snapshot request");
+        let bytes = encode_frame(&request)?;
         self.snapshot_request = Some((request.request_id, Instant::now()));
         slot.send(Outbound { bytes });
+        Ok(())
     }
 }
 
@@ -2936,14 +3081,72 @@ impl Shared {
         format!("req-http-{sequence}")
     }
 
-    fn finish_snapshot(&self, request_id: &str) -> bool {
+    fn snapshot_reply(&self, request_id: &str, body: &SnapshotBody) -> Result<SnapshotReply, FrameError> {
+        let reply = SnapshotReply::parse(&body.snapshot_id)?;
+        if matches!(reply, SnapshotReply::Legacy) {
+            return Ok(reply);
+        }
+        // Check every part, not just the terminal frame. A legacy push can
+        // invalidate the cursor while a correlated request is outstanding.
+        let cursor = {
+            let guard = self.conn.lock().expect("connection lock");
+            let conn = guard.as_ref().expect("active IPC reader");
+            if !conn.awaiting_snapshot(request_id) {
+                return Err(FrameError::SnapshotSequence);
+            }
+            conn.snapshot_cursor
+        };
+        if let SnapshotReply::Same(base) | SnapshotReply::Delta { base, .. } = reply {
+            if base != cursor || !body.areas.is_empty() || !body.devices.is_empty()
+                || !body.descriptors.is_empty()
+            {
+                return Err(FrameError::SnapshotSequence);
+            }
+            let snapshot = self.snapshot.lock().expect("snapshot lock");
+            let current = snapshot.as_ref().ok_or(FrameError::SnapshotSequence)?;
+            if body.epoch != current.epoch || body.revision.as_u64() < current.revision.as_u64() {
+                return Err(FrameError::SnapshotSequence);
+            }
+            if matches!(reply, SnapshotReply::Same(_))
+                && (!body.final_ || !body.observations.is_empty() || body.revision != current.revision)
+            {
+                return Err(FrameError::SnapshotSequence);
+            }
+        }
+        Ok(reply)
+    }
+
+    fn finish_snapshot(&self, request_id: &str, reply: Option<SnapshotReply>) -> bool {
         let mut guard = self.conn.lock().expect("connection lock");
         let conn = guard.as_mut().expect("active IPC reader");
-        if conn.snapshot_request.as_ref().is_some_and(|(id, _)| id == request_id) {
+        let matched = conn.awaiting_snapshot(request_id);
+        if matched {
             conn.snapshot_request = None;
-            return true;
+        } else if reply.is_none() {
+            return false; // An error for an unrelated request.
         }
-        false
+        conn.snapshot_cursor = match reply {
+            Some(SnapshotReply::Full(next) | SnapshotReply::Same(next) | SnapshotReply::Delta { next, .. }) => next,
+            Some(SnapshotReply::Legacy) | None => 0,
+        };
+        matched
+    }
+
+    fn commit_snapshot(&self, reply: SnapshotReply, snapshot: Snapshot) -> Result<Option<Arc<Snapshot>>, FrameError> {
+        if matches!(reply, SnapshotReply::Full(_)) {
+            validate_poll_snapshot(&snapshot)?;
+        }
+        let mut current = self.snapshot.lock().expect("snapshot lock");
+        match reply {
+            SnapshotReply::Same(_) => return Ok(None),
+            SnapshotReply::Delta { .. } => {
+                let base = current.as_mut().ok_or(FrameError::SnapshotSequence)?;
+                merge_observations(base, snapshot)?;
+            }
+            SnapshotReply::Legacy | SnapshotReply::Full(_) => *current = Some(Arc::new(snapshot)),
+        }
+        // subscribe() seeds a newly attached pump under this same lock.
+        Ok(self.events_tx.get().and_then(|_| current.clone()))
     }
 
     async fn publish(&self, event: BoardEvent) {
@@ -3287,8 +3490,8 @@ async fn supervisor_loop(shared: &Shared) {
                 let connected_at = Instant::now();
                 let (read_half, write_half) = stream.into_split();
                 let (out_tx, mut out_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-                let mut conn = ConnectionHandle { out_tx, snapshot_request: None };
-                conn.enqueue_snapshot(shared);
+                let mut conn = ConnectionHandle { out_tx, snapshot_request: None, snapshot_cursor: 0 };
+                conn.enqueue_snapshot(shared).expect("bounded initial snapshot request");
                 *shared.conn.lock().expect("connection lock") = Some(conn);
 
                 // Drop all three futures together. No partial read, assembler
@@ -3328,8 +3531,8 @@ async fn refresh_snapshots(shared: &Shared) {
                 tracing::debug!("local IPC snapshot timed out");
                 return;
             }
-        } else {
-            conn.enqueue_snapshot(shared);
+        } else if conn.enqueue_snapshot(shared).is_err() {
+            return;
         }
     }
 }
@@ -3383,11 +3586,13 @@ async fn handle_envelope(
             let EnvelopeBody::Snapshot(body) = envelope.body else {
                 return Err(invalid("body_kind_mismatch"));
             };
+            let reply = shared.snapshot_reply(&envelope.request_id, &body)?;
             if let Some(snapshot) = assembler.push(body)? {
-                shared.finish_snapshot(&envelope.request_id);
-                let snapshot = Arc::new(snapshot);
-                *shared.snapshot.lock().expect("snapshot lock") = Some(snapshot.clone());
-                shared.publish(BoardEvent::Snapshot(snapshot)).await;
+                let event = shared.commit_snapshot(reply, snapshot)?;
+                shared.finish_snapshot(&envelope.request_id, Some(reply));
+                if let Some(snapshot) = event {
+                    shared.publish(BoardEvent::Snapshot(snapshot)).await;
+                }
             }
         }
         EnvelopeKind::Result => {
@@ -3401,7 +3606,7 @@ async fn handle_envelope(
             };
             shared.publish(BoardEvent::Result(body)).await;
         }
-        EnvelopeKind::Error if shared.finish_snapshot(&envelope.request_id) => assembler.clear(),
+        EnvelopeKind::Error if shared.finish_snapshot(&envelope.request_id, None) => assembler.clear(),
         EnvelopeKind::Error | EnvelopeKind::Commands | EnvelopeKind::Rules | EnvelopeKind::History
         | EnvelopeKind::Instances | EnvelopeKind::Discovery | EnvelopeKind::Setup | EnvelopeKind::Remote => {
             if let Some(entry) = take_pending(shared, &envelope) {

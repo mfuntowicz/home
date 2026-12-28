@@ -6093,3 +6093,137 @@ test "unifi setup and instance destinations accept manual local hostnames on TLS
         try std.testing.expectError(error.DestinationRejected, rt.validateSetupDestinationForIntegration(integration, "wlan0", "192.0.2.50", 443));
     }
 }
+
+const PolledSnapshot = struct {
+    cursor: u64,
+    part: ipc.SnapshotPart,
+
+    fn parseCursor(field: ?[]const u8) !u64 {
+        const digits = field orelse return error.MissingCursor;
+        for (digits) |digit| try std.testing.expect(std.ascii.isDigit(digit));
+        const cursor = try std.fmt.parseInt(u64, digits, 10);
+        try std.testing.expect(cursor > 0);
+        return cursor;
+    }
+
+    fn request(home: *TestHome, rt: *runtime.Runtime, epoch: []const u8, cursor: u64, expected: enum { full, same, delta }) !PolledSnapshot {
+        const reply = try home.exchange(rt, try std.fmt.allocPrint(home.arena.allocator(),
+            \\{{"v":1,"kind":"snapshot","request_id":"poll","body":{{"snapshot_id":"poll:{d}","part":1,"final":true,"epoch":"{s}","revision":"0","areas":[],"devices":[],"descriptors":[],"observations":[]}}}}
+        , .{ cursor, epoch }));
+        try std.testing.expect(reply.body == .snapshot);
+        const part = reply.body.snapshot;
+        try std.testing.expect(part.part == 1 and part.final);
+        try std.testing.expectEqualStrings(rt.epoch, part.epoch);
+        var fields = std.mem.splitScalar(u8, part.snapshot_id, ':');
+        try std.testing.expectEqualStrings(@tagName(expected), fields.next().?);
+        if (expected == .delta) try std.testing.expectEqual(cursor, try parseCursor(fields.next()));
+        const next = try parseCursor(fields.next());
+        try std.testing.expect(fields.next() == null);
+        if (expected == .full) {
+            // Legacy requests still receive the complete projection, even while polling.
+            const legacy = try home.snapshot(rt);
+            inline for (.{ "areas", "devices", "descriptors", "observations" }) |field| {
+                try std.testing.expectEqualDeep(@field(legacy, field), @field(part, field));
+            }
+        } else {
+            try std.testing.expect(part.areas.len == 0 and part.devices.len == 0 and part.descriptors.len == 0);
+            if (expected == .same) {
+                try std.testing.expectEqual(cursor, next);
+                try std.testing.expectEqual(@as(usize, 0), part.observations.len);
+            } else try std.testing.expect(next > cursor);
+        }
+        return .{ .cursor = next, .part = part };
+    }
+
+    fn singleChange(self: PolledSnapshot, cap: *const core.state.Capability) !ipc.Observation {
+        try std.testing.expectEqual(@as(usize, 1), self.part.observations.len);
+        const row = self.part.observations[0];
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(cap.id.bytes, .lower), row.target);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(cap.device_id.bytes, .lower), row.device_id);
+        try std.testing.expectEqual(cap.state.revision, row.revision);
+        return row;
+    }
+};
+
+test "IPC snapshot polls skip unchanged rows and return non-max revisions and pending commands" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    const lux = findRuntimeCapabilityByEndpoint(rt, "lux-1", .illuminance).?;
+    const motion = findRuntimeCapabilityByEndpoint(rt, "motion-1", .motion).?;
+    const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+    // Keep a different target ahead of motion even after its next report.
+    _ = try rt.engine.observe(lux.id, .{ .integer = 70 }, .confirmed, stage3_utc_base + 1, .driver);
+    try home.tick(rt, 1);
+    _ = try rt.engine.observe(lux.id, .{ .integer = 71 }, .confirmed, stage3_utc_base + 2, .driver);
+    try home.tick(rt, 2);
+    const initial = try PolledSnapshot.request(&home, rt, "local", 0, .full);
+    try std.testing.expect(initial.part.observations.len > 1);
+    const epoch = initial.part.epoch;
+    _ = try PolledSnapshot.request(&home, rt, epoch, initial.cursor, .same);
+
+    _ = try rt.engine.observe(motion.id, .{ .boolean = true }, .confirmed, stage3_utc_base + 3, .driver);
+    try home.tick(rt, 3);
+    try std.testing.expect(motion.state.revision < lux.state.revision);
+    const changed = try PolledSnapshot.request(&home, rt, epoch, initial.cursor, .delta);
+    const report = try changed.singleChange(motion);
+    try std.testing.expect(report.value.boolean);
+    try std.testing.expectEqual(stage3_utc_base + 3, report.observed_utc_ms);
+    _ = try PolledSnapshot.request(&home, rt, epoch, changed.cursor, .same);
+
+    // Before dispatch, only desired and pending change; reported revision does not.
+    const revision = power.state.revision;
+    const command = core.CommandRequest.absolute(core.Actor.localOwner(), @splat(1), power.id, .{ .boolean = true }, revision, rt.clock_view.mono_ms + 10_000);
+    try std.testing.expectEqual(core.CommandStatus.accepted, (try rt.engine.submitCommand(command)).status);
+    const pending = try PolledSnapshot.request(&home, rt, epoch, changed.cursor, .delta);
+    const intent = try pending.singleChange(power);
+    try std.testing.expectEqual(revision, intent.revision);
+    try std.testing.expect(!intent.value.boolean and intent.desired.?.boolean);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(command.command_id, .lower), intent.pending_command_id.?);
+
+    const stale = try PolledSnapshot.request(&home, rt, epoch, changed.cursor, .full);
+    try std.testing.expect(stale.cursor >= pending.cursor);
+    const reboot = try PolledSnapshot.request(&home, rt, "previous-boot", stale.cursor, .full);
+    try std.testing.expect(reboot.cursor >= stale.cursor);
+    _ = try PolledSnapshot.request(&home, rt, reboot.part.epoch, reboot.cursor, .same);
+}
+
+test "IPC snapshot polls replace topology on rename, inventory removal and availability changes" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.reconcile_interval_ms = 100;
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    _ = try rt.engine.state.ensureArea("hall", null, "Hall");
+    const initial = try PolledSnapshot.request(&home, rt, "local", 0, .full);
+    const epoch = initial.part.epoch;
+    _ = try rt.engine.state.ensureArea("hall", null, "Entry");
+    const renamed = try PolledSnapshot.request(&home, rt, epoch, initial.cursor, .full);
+    try std.testing.expect(renamed.cursor > initial.cursor);
+    try std.testing.expectEqualStrings("Entry", renamed.part.areas[0].name);
+
+    const removed = findRuntimeCapabilityByEndpoint(rt, "motion-1", .motion).?.id;
+    try writeTestText(home.options.simulator_state_path.?,
+        \\{"version":1,"writes":0,"hue":{"bridge_name":"Stage3 Bridge","lights":[{"id":"lamp-1","device_id":"dev-lamp-1","name":"Hall lamp","on":false,"brightness":50,"mirek":350,"xy":[0.4573,0.41]}],"sensors":[]}}
+    );
+    try home.tick(rt, 100);
+    const pruned = try PolledSnapshot.request(&home, rt, epoch, renamed.cursor, .full);
+    try std.testing.expect(pruned.cursor > renamed.cursor);
+    inline for (.{ pruned.part.descriptors, pruned.part.observations }) |rows| {
+        for (rows) |row| try std.testing.expect(!runtime.decodePublicId(row.target).?.eql(removed));
+    }
+    try std.testing.expectEqual(@as(usize, 1), pruned.part.devices.len);
+    const lamp = pruned.part.devices[0];
+    try std.testing.expect(lamp.available);
+    rt.setReachable(runtime.decodePublicId(lamp.instance_id).?, false);
+    const offline = try PolledSnapshot.request(&home, rt, epoch, pruned.cursor, .full);
+    try std.testing.expect(offline.cursor > pruned.cursor);
+    try std.testing.expectEqualStrings(lamp.id, offline.part.devices[0].id);
+    try std.testing.expect(!offline.part.devices[0].available);
+    _ = try PolledSnapshot.request(&home, rt, epoch, offline.cursor, .same);
+}

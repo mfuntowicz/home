@@ -22,6 +22,8 @@ pub const default_dir_mode: u32 = 0o750;
 const max_json_depth: usize = 32;
 const max_handlers: usize = 64;
 const max_sockets: usize = 2;
+const accepts_per_turn = 8;
+const reads_per_turn = 4;
 
 pub const SocketKind = enum { local, remote };
 pub const Identity = enum { local_service, remote_connector, archive_worker, inference_worker };
@@ -1851,20 +1853,98 @@ fn writeSnapshotEnvelope(writer: *std.Io.Writer, request_id: []const u8, part: S
     writer.writeByte('}') catch return error.OutOfMemory;
 }
 
-fn prependFrame(allocator: std.mem.Allocator, json: []const u8) SerializeError![]u8 {
-    if (json.len == 0 or json.len > max_frame_bytes) return error.TooLarge;
-    const frame = allocator.alloc(u8, 4 + json.len) catch return error.OutOfMemory;
-    std.mem.writeInt(u32, frame[0..4], @intCast(json.len), .big);
-    @memcpy(frame[4..], json);
-    return frame;
-}
+// The pending-byte limit excludes the consumed prefix of a partial write.
+// Retain at most one extra window so a steady drain/refill need not move the
+// entire suffix on every append.
+const FrameQueue = struct {
+    out: *std.array_list.Managed(u8),
+    sent: *usize,
+    limit: usize,
+
+    fn available(self: FrameQueue) usize {
+        return self.limit - (self.out.items.len - self.sent.*);
+    }
+
+    fn reserve(self: FrameQueue, extra: usize) error{OutOfMemory}!void {
+        const out = self.out;
+        if (extra <= out.capacity - out.items.len) return;
+        const backing_limit = self.limit +| self.limit;
+        if (self.sent.* != 0 and (self.sent.* >= out.capacity / 2 or extra > backing_limit - out.items.len)) {
+            const pending = out.items[self.sent.*..];
+            std.mem.copyForwards(u8, out.items[0..pending.len], pending);
+            out.items.len = pending.len;
+            self.sent.* = 0;
+        }
+        const needed = out.items.len + extra;
+        if (needed <= out.capacity) return;
+        const cap = if (self.sent.* == 0) self.limit else backing_limit;
+        try out.ensureTotalCapacityPrecise(@min(cap, std.ArrayList(u8).growCapacity(needed)));
+    }
+
+    fn commit(self: FrameQueue, frame_len: usize) void {
+        const frame = self.out.addManyAsSliceAssumeCapacity(frame_len);
+        std.mem.writeInt(u32, frame[0..4], @intCast(frame_len - 4), .big);
+    }
+};
+
+// Encode into uncommitted queue space. A failed trial must leave the preceding
+// frames intact and never publish a prefix or any of the trial JSON.
+const SnapshotWriter = struct {
+    queue: FrameQueue,
+    writer: std.Io.Writer,
+    failure: SerializeError = error.OutOfMemory,
+
+    fn tail(queue: FrameQueue) []u8 {
+        const spare = queue.out.unusedCapacitySlice();
+        return spare[0..@min(spare.len, max_frame_bytes + 4, queue.available())];
+    }
+
+    fn grow(w: *std.Io.Writer, _: usize, extra: usize) std.Io.Writer.Error!void {
+        const self: *SnapshotWriter = @fieldParentPtr("writer", w);
+        const queue = self.queue;
+        const remaining = @min(max_frame_bytes + 4, queue.available()) - w.end;
+        if (extra > remaining) {
+            self.failure = error.TooLarge;
+            return error.WriteFailed;
+        }
+        {
+            // Include the in-progress bytes in any reallocation or compaction.
+            queue.out.items.len += w.end;
+            defer queue.out.items.len -= w.end;
+            queue.reserve(@min(remaining, @max(extra, 512))) catch return error.WriteFailed;
+        }
+        w.buffer = tail(queue);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        try grow(w, 0, std.Io.Writer.countSplat(data, splat));
+        return w.writeSplat(data, splat);
+    }
+
+    fn encode(queue: FrameQueue, request_id: []const u8, part: SnapshotPart, context: ?home.TraceContext) SerializeError!void {
+        var frame = SnapshotWriter{
+            .queue = queue,
+            .writer = .{
+                .buffer = tail(queue),
+                .vtable = &.{ .drain = drain, .rebase = grow, .flush = std.Io.Writer.noopFlush },
+            },
+        };
+        _ = frame.writer.writableArray(4) catch return frame.failure;
+        writeSnapshotEnvelope(&frame.writer, request_id, part, context) catch |err| switch (err) {
+            error.OutOfMemory => return frame.failure,
+            else => return err,
+        };
+        queue.commit(frame.writer.end);
+    }
+};
 
 pub fn encodeSnapshotFrame(allocator: std.mem.Allocator, request_id: []const u8, part: SnapshotPart) SerializeError![]u8 {
     if (request_id.len == 0) return error.InvalidSnapshot;
-    var out = std.Io.Writer.Allocating.init(allocator);
+    var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
-    try writeSnapshotEnvelope(&out.writer, request_id, part, null);
-    return prependFrame(allocator, out.written());
+    var sent: usize = 0;
+    try SnapshotWriter.encode(.{ .out = &out, .sent = &sent, .limit = max_frame_bytes + 4 }, request_id, part, null);
+    return out.toOwnedSlice();
 }
 
 pub const OwnedSnapshotParts = struct {
@@ -1882,14 +1962,21 @@ pub const OwnedSnapshotParts = struct {
     }
 };
 
-fn itemJsonLen(allocator: std.mem.Allocator, comptime T: type, item: T, comptime writeFn: fn (*std.Io.Writer, T) SerializeError!void) SerializeError!usize {
-    var out = std.Io.Writer.Allocating.init(allocator);
-    defer out.deinit();
+fn itemJsonLen(comptime T: type, item: T, comptime writeFn: fn (*std.Io.Writer, T) SerializeError!void) SerializeError!usize {
+    var out = std.Io.Writer.Discarding.init(&.{});
     try writeFn(&out.writer, item);
-    return out.written().len;
+    if (out.fullCount() > max_frame_bytes) return error.TooLarge;
+    return @intCast(out.fullCount());
 }
 
-fn baseSnapshotFrameLen(allocator: std.mem.Allocator, data: SnapshotData, request_id: []const u8) SerializeError!usize {
+fn snapshotEnvelopeLen(request_id: []const u8, part: SnapshotPart, context: ?home.TraceContext) SerializeError!usize {
+    var out = std.Io.Writer.Discarding.init(&.{});
+    try writeSnapshotEnvelope(&out.writer, request_id, part, context);
+    if (out.fullCount() > max_frame_bytes) return error.TooLarge;
+    return @intCast(out.fullCount());
+}
+
+fn baseSnapshotFrameLen(data: SnapshotData, request_id: []const u8) SerializeError!usize {
     const part = SnapshotPart{
         .snapshot_id = data.snapshot_id,
         .part = @intCast(std.math.maxInt(i64)),
@@ -1897,19 +1984,20 @@ fn baseSnapshotFrameLen(allocator: std.mem.Allocator, data: SnapshotData, reques
         .epoch = data.epoch,
         .revision = data.revision,
     };
-    var out = std.Io.Writer.Allocating.init(allocator);
-    defer out.deinit();
-    try writeSnapshotEnvelope(&out.writer, request_id, part, null);
     // Socket replies also carry a fixed-width W3C version 00 traceparent.
-    return out.written().len + ",\"traceparent\":\"\"".len + 55;
+    return try snapshotEnvelopeLen(request_id, part, null) + ",\"traceparent\":\"\"".len + 55;
+}
+
+fn validateSnapshotData(data: SnapshotData, request_id: []const u8) error{InvalidSnapshot}!void {
+    if (data.snapshot_id.len == 0 or data.epoch.len == 0 or request_id.len == 0) return error.InvalidSnapshot;
+    if (data.revision > @as(u64, @intCast(std.math.maxInt(i64)))) return error.InvalidSnapshot;
 }
 
 /// Split a snapshot into numbered parts sized below the 256 KiB frame cap. The
 /// final part carries final=true and is the only terminal marker.
 pub fn splitSnapshot(allocator: std.mem.Allocator, data: SnapshotData, request_id: []const u8) SerializeError!OwnedSnapshotParts {
-    if (data.snapshot_id.len == 0 or data.epoch.len == 0 or request_id.len == 0) return error.InvalidSnapshot;
-    if (data.revision > @as(u64, @intCast(std.math.maxInt(i64)))) return error.InvalidSnapshot;
-    const base_len = try baseSnapshotFrameLen(allocator, data, request_id);
+    try validateSnapshotData(data, request_id);
+    const base_len = try baseSnapshotFrameLen(data, request_id);
     if (base_len > max_frame_bytes) return error.TooLarge;
 
     var parts_list = std.array_list.Managed(SnapshotPart).init(allocator);
@@ -1946,24 +2034,25 @@ pub fn splitSnapshot(allocator: std.mem.Allocator, data: SnapshotData, request_i
             descriptors: *std.array_list.Managed(Descriptor),
             observations: *std.array_list.Managed(Observation),
         ) SerializeError!void {
-            const part = SnapshotPart{
+            // Register ownership before transferring each slice, so the
+            // caller's errdefer also releases a partially built part.
+            const part = try list.addOne();
+            part.* = .{
                 .snapshot_id = data_local.snapshot_id,
                 .part = number,
                 .final = final,
                 .epoch = data_local.epoch,
                 .revision = data_local.revision,
-                .areas = try areas.toOwnedSlice(),
-                .devices = try devices.toOwnedSlice(),
-                .descriptors = try descriptors.toOwnedSlice(),
-                .observations = try observations.toOwnedSlice(),
             };
-            list.append(part) catch return error.OutOfMemory;
+            part.areas = try areas.toOwnedSlice();
+            part.devices = try devices.toOwnedSlice();
+            part.descriptors = try descriptors.toOwnedSlice();
+            part.observations = try observations.toOwnedSlice();
         }
     };
 
     const Item = struct {
         fn add(
-            alloc: std.mem.Allocator,
             base: usize,
             delta_ptr: *usize,
             next_part_ptr: *u64,
@@ -1978,7 +2067,7 @@ pub fn splitSnapshot(allocator: std.mem.Allocator, data: SnapshotData, request_i
             descriptors: *std.array_list.Managed(Descriptor),
             observations: *std.array_list.Managed(Observation),
         ) SerializeError!void {
-            const item_len = try itemJsonLen(alloc, T, item, writeFn);
+            const item_len = try itemJsonLen(T, item, writeFn);
             const comma: usize = if (current.items.len == 0) 0 else 1;
             const extra = item_len + comma;
             if (base + delta_ptr.* + extra > max_frame_bytes) {
@@ -1999,16 +2088,16 @@ pub fn splitSnapshot(allocator: std.mem.Allocator, data: SnapshotData, request_i
     };
 
     for (data.areas) |item| {
-        try Item.add(allocator, base_len, &delta, &next_part, &parts_list, data, Area, item, writeAreaJson, &current_areas, &current_areas, &current_devices, &current_descriptors, &current_observations);
+        try Item.add(base_len, &delta, &next_part, &parts_list, data, Area, item, writeAreaJson, &current_areas, &current_areas, &current_devices, &current_descriptors, &current_observations);
     }
     for (data.devices) |item| {
-        try Item.add(allocator, base_len, &delta, &next_part, &parts_list, data, Device, item, writeDeviceJson, &current_devices, &current_areas, &current_devices, &current_descriptors, &current_observations);
+        try Item.add(base_len, &delta, &next_part, &parts_list, data, Device, item, writeDeviceJson, &current_devices, &current_areas, &current_devices, &current_descriptors, &current_observations);
     }
     for (data.descriptors) |item| {
-        try Item.add(allocator, base_len, &delta, &next_part, &parts_list, data, Descriptor, item, writeDescriptorJson, &current_descriptors, &current_areas, &current_devices, &current_descriptors, &current_observations);
+        try Item.add(base_len, &delta, &next_part, &parts_list, data, Descriptor, item, writeDescriptorJson, &current_descriptors, &current_areas, &current_devices, &current_descriptors, &current_observations);
     }
     for (data.observations) |item| {
-        try Item.add(allocator, base_len, &delta, &next_part, &parts_list, data, Observation, item, writeObservationJson, &current_observations, &current_areas, &current_devices, &current_descriptors, &current_observations);
+        try Item.add(base_len, &delta, &next_part, &parts_list, data, Observation, item, writeObservationJson, &current_observations, &current_areas, &current_devices, &current_descriptors, &current_observations);
     }
 
     const has_any = current_areas.items.len + current_devices.items.len + current_descriptors.items.len + current_observations.items.len > 0;
@@ -2245,6 +2334,11 @@ const Listener = struct {
     bound: bool = false,
 };
 
+const FlushBudget = struct {
+    attempts: usize = 8,
+    bytes: usize = max_frame_bytes + 4,
+};
+
 const Connection = struct {
     fd: linux.fd_t = -1,
     open: bool = false,
@@ -2260,8 +2354,13 @@ const Connection = struct {
     frame_buf: ?[]u8 = null,
     out: std.array_list.Managed(u8) = undefined,
     out_sent: usize = 0,
+    flush_budget: ?FlushBudget = null,
     close_after_flush: bool = false,
     stop_reading: bool = false,
+
+    fn output(self: *Connection, limit: usize) FrameQueue {
+        return .{ .out = &self.out, .sent = &self.out_sent, .limit = limit };
+    }
 };
 
 /// An owned reply address, valid only while the original connection lives.
@@ -2362,17 +2461,44 @@ pub const Call = struct {
     }
 
     pub fn sendSnapshot(self: *Call, part: SnapshotPart) HandlerError!void {
-        var out = std.Io.Writer.Allocating.init(self.server.allocator);
-        defer out.deinit();
-        writeSnapshotEnvelope(&out.writer, self.request_id, part, self.server.request_context) catch |err| switch (err) {
+        const server = self.server;
+        if (!server.connectionOpen(self.conn_index)) return error.Disconnected;
+        const queue = server.conns[self.conn_index].output(server.config.max_out_bytes);
+        SnapshotWriter.encode(queue, self.request_id, part, server.request_context) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge, error.InvalidSnapshot => return error.TooLarge,
+            error.InvalidSnapshot => return error.TooLarge,
+            error.TooLarge => {
+                if (queue.available() >= max_frame_bytes + 4) return error.TooLarge;
+                // A short queue may have stopped the writer before the wire
+                // limit. Only a valid frame overflowing the queue disconnects.
+                _ = snapshotEnvelopeLen(self.request_id, part, server.request_context) catch return error.TooLarge;
+                server.abortConnection(self.conn_index);
+                return error.Disconnected;
+            },
         };
-        if (out.written().len > max_frame_bytes) return error.TooLarge;
-        try self.server.queueJsonFrame(self.conn_index, out.written());
+        try server.frameQueued(self.conn_index);
     }
 
     pub fn sendSnapshotChunked(self: *Call, snapshot: SnapshotData) HandlerError!usize {
+        validateSnapshotData(snapshot, self.request_id) catch return error.InvalidRequest;
+        self.sendSnapshot(.{
+            .snapshot_id = snapshot.snapshot_id,
+            .part = 1,
+            .final = true,
+            .epoch = snapshot.epoch,
+            .revision = snapshot.revision,
+            .areas = snapshot.areas,
+            .devices = snapshot.devices,
+            .descriptors = snapshot.descriptors,
+            .observations = snapshot.observations,
+        }) catch |err| switch (err) {
+            error.TooLarge => return self.sendSnapshotParts(snapshot),
+            else => return err,
+        };
+        return 1;
+    }
+
+    fn sendSnapshotParts(self: *Call, snapshot: SnapshotData) HandlerError!usize {
         var parts = splitSnapshot(self.server.allocator, snapshot, self.request_id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge => return error.TooLarge,
@@ -2802,16 +2928,25 @@ pub const Server = struct {
         if (conn_index >= self.conns.len) return;
         const conn = &self.conns[conn_index];
         if (!conn.open) return;
-        while (conn.out_sent < conn.out.items.len) {
-            const remaining = conn.out.items.len - conn.out_sent;
+        // Eager replies share the same allowance as POLLOUT. Pending bytes
+        // remain level-triggered for the next turn, even after peer EOF.
+        var standalone = FlushBudget{};
+        const budget = if (conn.flush_budget) |*current| current else &standalone;
+        while (conn.out_sent < conn.out.items.len and budget.attempts != 0 and budget.bytes != 0) {
+            const remaining = @min(conn.out.items.len - conn.out_sent, budget.bytes);
+            budget.attempts -= 1;
             const rc = linux.write(conn.fd, conn.out.items[conn.out_sent..].ptr, remaining);
             switch (linux.errno(rc)) {
                 .SUCCESS => {
                     if (rc == 0) break;
                     conn.out_sent += rc;
+                    budget.bytes -= rc;
                 },
                 .INTR => continue,
-                .AGAIN => break,
+                .AGAIN => {
+                    budget.attempts = 0;
+                    break;
+                },
                 else => {
                     self.abortConnection(conn_index);
                     return;
@@ -2833,16 +2968,18 @@ pub const Server = struct {
         if (!conn.open) return error.Disconnected;
         if (json.len == 0 or json.len > max_frame_bytes) return error.TooLarge;
         const frame_len = 4 + json.len;
-        const pending = conn.out.items.len - conn.out_sent;
-        if (pending + frame_len > self.config.max_out_bytes) {
+        const queue = conn.output(self.config.max_out_bytes);
+        if (frame_len > queue.available()) {
             self.abortConnection(conn_index);
             return error.Disconnected;
         }
-        var prefix: [4]u8 = undefined;
-        std.mem.writeInt(u32, &prefix, @intCast(json.len), .big);
-        conn.out.ensureUnusedCapacity(frame_len) catch return error.OutOfMemory;
-        conn.out.appendSliceAssumeCapacity(&prefix);
-        conn.out.appendSliceAssumeCapacity(json);
+        try queue.reserve(frame_len);
+        @memcpy(conn.out.unusedCapacitySlice()[4..frame_len], json);
+        queue.commit(frame_len);
+        try self.frameQueued(conn_index);
+    }
+
+    fn frameQueued(self: *Server, conn_index: usize) HandlerError!void {
         self.stats_data.frames_out += 1;
         self.flushConnection(conn_index);
         if (!self.conns[conn_index].open) return error.Disconnected;
@@ -3095,7 +3232,10 @@ pub const Server = struct {
 
     fn handleReadable(self: *Server, conn_index: usize) void {
         var buf: [8192]u8 = undefined;
-        while (true) {
+        // Consume each read completely; leave further pipelined bytes in the
+        // socket rather than losing part of a batch when the turn ends.
+        const frames_before = self.stats_data.frames_in;
+        for (0..reads_per_turn) |_| {
             if (conn_index >= self.conns.len) return;
             const conn = &self.conns[conn_index];
             if (!conn.open) return;
@@ -3107,7 +3247,7 @@ pub const Server = struct {
                         return;
                     }
                     if (!self.consumeBytes(conn_index, buf[0..rc])) return;
-                    if (self.conns[conn_index].stop_reading) return;
+                    if (conn.stop_reading or self.stats_data.frames_in != frames_before) return;
                 },
                 .INTR => continue,
                 .AGAIN => return,
@@ -3122,7 +3262,7 @@ pub const Server = struct {
     fn acceptConnections(self: *Server, listener_index: usize) void {
         const listener = &self.listeners[listener_index];
         const kind = listenerKind(listener_index);
-        while (true) {
+        for (0..accepts_per_turn) |_| {
             const rc = linux.accept4(listener.fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
             switch (linux.errno(rc)) {
                 .SUCCESS => {},
@@ -3179,7 +3319,9 @@ pub const Server = struct {
                 .origin = if (kind == .remote) .remote else .local,
                 .peer_uid = cred.uid,
                 .out = conn.out,
+                .flush_budget = .{},
             };
+            defer conn.flush_budget = null;
             conn.prefix_len = 0;
             conn.frame_len = 0;
             conn.frame_pos = 0;
@@ -3258,16 +3400,18 @@ pub const Server = struct {
         for (self.poll_fds[0..count], self.poll_targets[0..count]) |pfd, target| {
             if (pfd.revents == 0 or target.listener) continue;
             if (target.index >= self.conns.len) continue;
-            var conn = &self.conns[target.index];
+            const conn = &self.conns[target.index];
             if (!conn.open) continue;
-            if (pfd.revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) {
-                self.handleReadable(target.index);
-                if (target.index >= self.conns.len) continue;
-                conn = &self.conns[target.index];
+            conn.flush_budget = .{};
+            defer conn.flush_budget = null;
+            const terminal = linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL;
+            if (pfd.revents & (linux.POLL.OUT | terminal) != 0) {
+                self.flushConnection(target.index);
                 if (!conn.open) continue;
             }
-            if (pfd.revents & linux.POLL.OUT != 0) {
-                self.flushConnection(target.index);
+            if (!conn.stop_reading and pfd.revents & (linux.POLL.IN | terminal) != 0) {
+                self.handleReadable(target.index);
+                if (!conn.open) continue;
             }
             events += 1;
         }
@@ -3841,6 +3985,52 @@ test "fragmented frames wait for completion and pipelined frames dispatch once e
     defer alloc.free(response2);
     const response3 = try pumpServerUntilFrame(&server, client, alloc);
     defer alloc.free(response3);
+}
+
+test "a pipelined client yields to a second ready client without losing frames" {
+    var conns: [2]Connection = @splat(.{});
+    var fds: [2]linux.pollfd = undefined;
+    var targets: [2]PollTarget = undefined;
+    var server = Server{ .allocator = testing.allocator, .conns = &conns, .poll_fds = &fds, .poll_targets = &targets };
+    var clients: [2]linux.fd_t = @splat(-1);
+    defer {
+        for (clients, 0..) |fd, i| {
+            if (fd >= 0) _ = linux.close(fd);
+            server.closeConnection(i);
+        }
+    }
+    for (&conns, &clients) |*conn, *client| {
+        var pair: [2]linux.fd_t = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &pair)));
+        conn.* = .{ .fd = pair[0], .open = true, .out = std.array_list.Managed(u8).init(testing.allocator) };
+        client.* = pair[1];
+    }
+    var recorder = KindRecorder{};
+    try server.registerHandler(.local, .local_service, .rules, &recorder, KindRecorder.handle);
+    try server.registerHandler(.local, .local_service, .instances, &recorder, KindRecorder.handle);
+    const request =
+        \\{"v":1,"kind":"rules","request_id":"busy","body":{"action":"list"}}
+    ;
+    var batch: [1024][4 + request.len]u8 = undefined;
+    for (&batch) |*frame| {
+        std.mem.writeInt(u32, frame[0..4], request.len, .big);
+        @memcpy(frame[4..], request);
+    }
+    try writeAllFd(clients[0], std.mem.asBytes(&batch));
+    try sendFrame(clients[1],
+        \\{"v":1,"kind":"instances","request_id":"other","body":{"action":"list"}}
+    );
+
+    _ = try server.poll(0);
+    const busy = &recorder.counts[@intFromEnum(EnvelopeKind.rules)];
+    try testing.expectEqual(1, recorder.counts[@intFromEnum(EnvelopeKind.instances)]);
+    try testing.expect(busy.* > 0 and busy.* < batch.len);
+    for (0..batch.len) |_| {
+        if (busy.* == batch.len) break;
+        _ = try server.poll(0);
+    }
+    try testing.expectEqual(batch.len, busy.*);
+    try testing.expectEqual(batch.len + 1, recorder.total());
 }
 
 test "oversize and zero length prefixes are rejected before frame allocation" {
@@ -4449,6 +4639,48 @@ test "snapshot chunking uses numbered parts with one terminal marker and atomic 
     try testing.expectEqual(@as(usize, 0), stager.current().?.devices.len);
 }
 
+test "snapshot replies preserve trace and escaped fields and reject oversized items before sending" {
+    const alloc = testing.allocator;
+    var pair: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer _ = linux.close(pair[1]);
+    var conns = [_]Connection{.{ .fd = pair[0], .open = true, .out = std.array_list.Managed(u8).init(alloc) }};
+    const context = try home.TraceContext.parseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    var server = Server{ .allocator = alloc, .conns = &conns, .request_context = context };
+    defer server.closeConnection(0);
+    var call = Call{
+        .server = &server,
+        .conn_index = 0,
+        .origin = .local,
+        .identity = .local_service,
+        .socket_kind = .local,
+        .peer_uid = 0,
+        .kind = .discovery,
+        .request_id = "req\"\\\n",
+        .body = .{ .discovery = .ignored },
+    };
+    const huge = try alloc.alloc(u8, max_frame_bytes / 2);
+    defer alloc.free(huge);
+    @memset(huge, '\\');
+    const areas = [_]Area{ .{ .id = "a", .name = "Desk \"A\"\\B\n" }, .{ .id = "b", .name = huge } };
+    var part = SnapshotPart{ .snapshot_id = "snapshot", .part = 1, .final = true, .epoch = "boot", .revision = 1, .areas = &areas };
+    try testing.expectError(error.TooLarge, call.sendSnapshot(part));
+    try testing.expectError(error.TooLarge, call.sendSnapshotChunked(.{ .snapshot_id = part.snapshot_id, .epoch = part.epoch, .revision = part.revision, .areas = &areas }));
+    try testing.expectEqual(0, server.stats().frames_out);
+
+    part.areas = areas[0..1];
+    try call.sendSnapshot(part);
+    server.flushConnection(0);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const frame = try readFrameTimeout(arena.allocator(), pair[1], 0);
+    const parsed = try parseEnvelope(arena.allocator(), frame);
+    try testing.expectEqual(EnvelopeKind.snapshot, parsed.kind);
+    try testing.expect(context.eql(parsed.trace_context orelse return error.MissingTraceparent));
+    try testing.expectEqualStrings(call.request_id, parsed.request_id);
+    try testing.expectEqualDeep(part, parsed.body.snapshot);
+}
+
 test "chunked snapshot responses assemble over IPC and only commit on the final part" {
     const alloc = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4472,6 +4704,7 @@ test "chunked snapshot responses assemble over IPC and only commit on the final 
     var server = try Server.init(alloc, .{ .socket_dir = socket_dir, .local_peers = &.{.{ .uid = uid, .identity = .local_service }} });
     defer server.deinit();
     var chunk_recorder = ChunkRecorder{ .snapshot = large.data };
+    chunk_recorder.snapshot.snapshot_id = "snap\"\\\n";
     try server.registerHandler(.local, .local_service, .discovery, &chunk_recorder, ChunkRecorder.handle);
 
     const discovery_fixture = try loadFixture(alloc, "protocol/v1/ipc/valid/discovery.json");
@@ -4485,6 +4718,7 @@ test "chunked snapshot responses assemble over IPC and only commit on the final 
     var committed = false;
     var parts_seen: usize = 0;
     var expected_parts: usize = 0;
+    var reply_context: ?home.TraceContext = null;
     var attempts: usize = 0;
     while (!committed and attempts < 400) : (attempts += 1) {
         const frame = readFramePumping(&server, client, alloc, 1000) catch |err| switch (err) {
@@ -4497,10 +4731,14 @@ test "chunked snapshot responses assemble over IPC and only commit on the final 
         const parsed = try parseEnvelope(arena.allocator(), frame);
         try testing.expectEqual(EnvelopeKind.snapshot, parsed.kind);
         try testing.expectEqualStrings("req-ipc-discovery-1", parsed.request_id);
+        const context = parsed.trace_context orelse return error.MissingTraceparent;
+        if (reply_context) |previous| try testing.expect(previous.eql(context));
+        reply_context = context;
         const part = switch (parsed.body) {
             .snapshot => |snap| snap,
             else => return error.InvalidKind,
         };
+        try testing.expectEqualStrings(chunk_recorder.snapshot.snapshot_id, part.snapshot_id);
         parts_seen += 1;
         try testing.expectEqual(@as(u64, parts_seen), part.part);
         const outcome = try stager.apply(part);
@@ -4529,6 +4767,39 @@ const OversizeSendRecorder = struct {
         _ = call.sendSnapshotChunked(self.snapshot) catch |err| return err;
     }
 };
+
+test "partial sends bound output storage and preserve the unsent suffix across refills" {
+    var pair: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer _ = linux.close(pair[1]);
+    const limit = 32 * 1024;
+    var conns = [_]Connection{.{ .fd = pair[0], .open = true, .out = std.array_list.Managed(u8).init(testing.allocator) }};
+    var server = Server{ .allocator = testing.allocator, .conns = &conns, .config = .{ .max_out_bytes = limit } };
+    defer server.closeConnection(0);
+    const size: c_int = 4096;
+    const option = std.mem.asBytes(&size);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(pair[0], linux.SOL.SOCKET, linux.SO.SNDBUF, option, option.len)));
+
+    var expected: [limit]u8 = @splat(' ');
+    std.mem.writeInt(u32, expected[0..4], limit - 4, .big);
+    expected[4] = '0';
+    try server.queueFrameBytes(0, expected[4..]);
+    var received: [limit]u8 = undefined;
+    for (0..24) |i| {
+        server.flushConnection(0);
+        const n = linux.read(pair[1], &received, received.len);
+        try testing.expect(n > 4 and n < limit);
+        try testing.expectEqualSlices(u8, expected[0..n], received[0..n]);
+        // Refill exactly what the peer drained, never emptying the queue.
+        std.mem.copyForwards(u8, expected[0 .. limit - n], expected[n..]);
+        const next = expected[limit - n ..];
+        std.mem.writeInt(u32, next[0..4], @intCast(n - 4), .big);
+        @memset(next[4..], ' ');
+        next[4] = @intCast('0' + i % 10);
+        try server.queueFrameBytes(0, next[4..]);
+        try testing.expect(conns[0].out.capacity <= 2 * limit);
+    }
+}
 
 test "slow client output is bounded and handler send failure closes safely" {
     const alloc = testing.allocator;
