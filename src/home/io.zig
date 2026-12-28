@@ -10,6 +10,9 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
 const IoUring = linux.IoUring;
+const ring_wait = @import("ring_wait");
+const RingWait = ring_wait.RingWait;
+const RingTimer = ring_wait.RingTimer;
 
 pub const OpKind = enum { read, write, accept, connect, recvfrom, sendto };
 pub const op_count = @typeInfo(OpKind).@"enum".field_names.len;
@@ -344,8 +347,6 @@ fn rawPoll(fds: []linux.pollfd, timeout_ms: i32) RingWait {
     };
 }
 
-const RingWait = enum { ready, timeout, interrupted, failed };
-
 /// Only deferred rings must enter the kernel to run task work. Legacy
 /// rings signal their fd and may predate IORING_ENTER_EXT_ARG.
 fn ringWaitEvent(ring: *IoUring, timeout_ms: i32) RingWait {
@@ -369,83 +370,11 @@ fn ringWaitEvent(ring: *IoUring, timeout_ms: i32) RingWait {
         if (status == .ready and fds[0].revents & linux.POLL.IN == 0) return .failed;
         return status;
     }
-    return timedEnter(ring.fd, .{
+    return ring_wait.timedEnter(ring.fd, .{
         .sec = @divTrunc(timeout_ms, 1000),
         .nsec = @as(i64, @rem(timeout_ms, 1000)) * 1_000_000,
     });
 }
-
-fn timedEnter(fd: linux.fd_t, timeout: linux.kernel_timespec) RingWait {
-    const arg = linux.io_uring_getevents_arg{
-        .sigmask = 0,
-        .sigmask_sz = 0,
-        .pad = 0,
-        .ts = @intFromPtr(&timeout),
-    };
-    const res = linux.syscall6(
-        .io_uring_enter,
-        @as(u32, @bitCast(fd)),
-        0,
-        1,
-        linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG,
-        @intFromPtr(&arg),
-        @sizeOf(linux.io_uring_getevents_arg),
-    );
-    return switch (linux.errno(res)) {
-        .SUCCESS => .ready,
-        .TIME => .timeout,
-        .INTR => .interrupted,
-        else => .failed,
-    };
-}
-
-/// Private, submission-free timer for short, bounded rechecks of shared
-/// memory. EXT_ARG waits synchronously: no mapped queues, outstanding SQEs
-/// or timeout buffers left for teardown, and no change to thread timer slack.
-pub const RingTimer = struct {
-    fd: linux.fd_t = -1,
-
-    pub fn init() RingTimer {
-        if (builtin.os.tag != .linux) return .{};
-        var params = std.mem.zeroes(linux.io_uring_params);
-        const rc = linux.io_uring_setup(1, &params);
-        if (linux.errno(rc) != .SUCCESS) return .{};
-        const fd: linux.fd_t = @intCast(rc);
-        if (params.features & linux.IORING_FEAT_EXT_ARG == 0 or
-            timedEnter(fd, .{ .sec = 0, .nsec = 1 }) != .timeout)
-        {
-            _ = linux.close(fd);
-            return .{};
-        }
-        return .{ .fd = fd };
-    }
-
-    pub fn available(self: RingTimer) bool {
-        return self.fd >= 0;
-    }
-
-    pub fn deinit(self: *RingTimer) void {
-        if (self.available()) _ = linux.close(self.fd);
-        self.* = .{};
-    }
-
-    /// True means recheck the caller's condition (including on a signal),
-    /// never that an operation completed. False requests the fallback timer.
-    pub fn wait(self: *RingTimer, ns: u64) bool {
-        if (!self.available()) return false;
-        const result = timedEnter(self.fd, .{
-            .sec = @intCast(ns / std.time.ns_per_s),
-            .nsec = @intCast(ns % std.time.ns_per_s),
-        });
-        switch (result) {
-            .interrupted, .timeout => return true,
-            .ready, .failed => {
-                self.deinit();
-                return false;
-            },
-        }
-    }
-};
 
 fn setNonblocking(fd: posix.fd_t) ?u32 {
     const flags_rc = linux.fcntl(fd, linux.F.GETFL, 0);

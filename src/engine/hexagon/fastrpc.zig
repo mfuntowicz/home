@@ -10,7 +10,7 @@ const model = @import("model.zig");
 const wire = @import("wire.zig");
 const Atomic = std.atomic.Value;
 const Io = std.Io;
-const RingTimer = @import("home").io.RingTimer;
+const RingTimer = @import("ring_wait").RingTimer;
 
 pub const Error = quant.Error || workers.CancelError || error{
     Unavailable,

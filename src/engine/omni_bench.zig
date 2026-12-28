@@ -11,7 +11,7 @@
 //! --profile-out PATH records the last timed long text prefill.
 const std = @import("std");
 const engine = @import("engine");
-const omni = @import("omni");
+const omni = engine.lfm3;
 const vulkan = engine.vulkan;
 const tokenizer = engine.tokenizer;
 const text = engine.lfm3_text;

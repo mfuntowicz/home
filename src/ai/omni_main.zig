@@ -112,7 +112,7 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
     const interactive = chat and try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io);
     if (interactive) try std.Io.File.stderr().writeStreamingAll(io, "Loading local LFM3-Omni…\n");
 
-    var models = try omni.Models.init(allocator, io, .{
+    var models = try engine.lfm3.Models.init(allocator, io, .{
         .placement = if (mode == .cpu) .cpu else .hexagon,
         .int8_prefill = mode == .hexagon_int8,
         .hexagon_sleep = hexagon_sleep,
@@ -161,7 +161,7 @@ fn pinnedBackbone(io: std.Io, path: []const u8, pins: *const engine.manifest.Rep
 
 fn complete(
     io: std.Io,
-    models: *omni.Models,
+    models: *engine.lfm3.Models,
     tokenizer_path: []const u8,
     prompt: ?[]const u8,
     max_tokens: u16,
@@ -171,9 +171,10 @@ fn complete(
     var pool: engine.threadpool.Pool = undefined;
     try pool.initConfig(io, .{ .threads = 4, .placement = .highest_capacity });
     defer pool.deinit();
-    var generator = try omni.Generator.init(allocator, io, models, tokenizer_path, .{ .pool = &pool }, 4096 + @as(usize, max_tokens));
+    var generator = try engine.lfm3.Generator.init(allocator, io, models, tokenizer_path, .{ .pool = &pool }, 4096 + @as(usize, max_tokens));
     defer generator.deinit();
-    const port = generator.native();
+    var adapter: omni.Adapter = .{ .generator = &generator };
+    const port = adapter.native();
     var inference = try ai.Inference.init(allocator, .{
         .model_id = "lfm3-omni-2b",
         .requested_backend = port.backend,
@@ -190,7 +191,7 @@ fn complete(
     defer inference.stop();
     if (prompt) |line| return try inference.complete(allocator, .{ .user_prompt = line });
 
-    var chat: omni.Generator.Chat = .{ .generator = &generator, .inference = &inference };
+    var chat: omni.Chat = .{ .adapter = &adapter, .inference = &inference };
     var reader = std.Io.File.stdin().readerStreaming(io, input);
     var output_buffer: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &output_buffer);

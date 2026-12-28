@@ -39,40 +39,13 @@ test "Qwen2 budget respects ranks, pre-token boundaries, byte encoding and contr
     try testing.expectEqual(2, try tables.limitTokens(a, "ab<|im_end|>"));
     const run: [64]u8 = @splat('x');
     try testing.expectEqual(65, try tables.limitTokens(a, &run ++ "é"));
+    // Keep an "ab" merge intact across a full scanner chunk, then switch
+    // between whitespace, digits, a multibyte letter and a control token.
+    const prefix: [67]u8 = @splat('x');
+    try testing.expectEqual(prefix.len + 6, try tables.limitTokens(a, &prefix ++ "ab ab12é<|im_end|>"));
     var broken = tables;
     broken.types = types[0 .. types.len - 1];
     try testing.expectError(error.InvalidMetadata, broken.limitTokens(a, "ab"));
-}
-
-// The scanner's SIMD switch is runtime, so even scalar calls can retain
-// references to the dispatch tables in Debug. Bind their entry points to
-// zztok's portable classifier, preserving the x86 ladder's descending widths.
-comptime {
-    const kernel = zztok.simd_kernel;
-    const tiers: []const kernel.Tier = switch (@import("builtin").cpu.arch) {
-        .x86_64 => &.{ .sse2, .avx2, .avx512 },
-        .aarch64 => &.{ .scalar, .neon, .sve, .sve2 },
-        else => &.{.scalar},
-    };
-    for (tiers) |tier| {
-        const Portable = struct {
-            const chunk_width: u16 = switch (tier) {
-                .avx512 => 64,
-                .avx2 => 32,
-                else => kernel.block_length,
-            };
-
-            fn width() callconv(.c) u32 {
-                return chunk_width;
-            }
-
-            fn classify(block: [*c]const u8, classes: [*c]kernel.ChunkClass) callconv(.c) void {
-                kernel.classifyChunkPortable(block, chunk_width, classes);
-            }
-        };
-        @export(&Portable.width, .{ .name = "zztok_kernel_chunk_width_" ++ @tagName(tier) });
-        @export(&Portable.classify, .{ .name = "zztok_kernel_classify_" ++ @tagName(tier) });
-    }
 }
 
 const max_piece = 512;
@@ -185,7 +158,7 @@ pub const Tables = struct {
             splits.clearRetainingCapacity();
             // Qwen2 has the same letter/mark and punctuation grammar as
             // Llama 3, but always splits numbers into individual scalars.
-            try zztok.scanner.splitWithGrammarOptions(arena, fragment, .llama3, &splits, .{ .use_simd = false });
+            try zztok.scanner.splitWithGrammar(arena, fragment, .llama3, &splits);
             for (splits.items) |split| {
                 var word = fragment[split.start..split.end];
                 const n = try std.unicode.utf8ByteSequenceLength(word[0]);
