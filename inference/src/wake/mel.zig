@@ -43,6 +43,75 @@ test "mel dB floor follows the loudest bin across the entire block, not each row
     try testing.expectApproxEqAbs(@as(f32, -8), quiet[0][0], 1e-5);
 }
 
+test "mel extraction matches a full scalar filter sweep bitwise across frames, gaps and edge bins" {
+    @setFloatMode(.strict);
+    const Fixture = struct {
+        fn add(source: *onnx.Model, name: []const u8, shape: []const usize, data: []const u8) void {
+            const tensor = &source.initializers[source.count];
+            tensor.* = .{ .name = name, .rank = shape.len, .dtype = 1, .data = data };
+            @memcpy(tensor.dims[0..shape.len], shape);
+            source.count += 1;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x6d65_6c57);
+    const random = prng.random();
+    const kernels = try testing.allocator.alloc([window]f32, 2 * bins);
+    defer testing.allocator.free(kernels);
+    for (kernels) |*kernel| {
+        for (kernel) |*v| v.* = @as(f32, @floatFromInt(random.int(i16))) / 32003;
+    }
+    const real = kernels[0..bins];
+    const imag = kernels[bins..];
+    var pcm: [window + 2 * hop]f32 = undefined;
+    for (&pcm) |*sample| sample.* = @floatFromInt(random.int(i16));
+
+    var filters: [bins]Row = undefined;
+    const minimum: f32 = 1e-10;
+    const inf = std.math.inf(f32);
+    var source: onnx.Model = .{};
+    Fixture.add(&source, "0.stft.conv_real.weight", &.{ bins, 1, window }, std.mem.sliceAsBytes(real));
+    Fixture.add(&source, "0.stft.conv_imag.weight", &.{ bins, 1, window }, std.mem.sliceAsBytes(imag));
+    Fixture.add(&source, "1.melW", &.{ bins, 32 }, std.mem.asBytes(&filters));
+    Fixture.add(&source, "onnx::Clip_39", &.{}, std.mem.asBytes(&minimum));
+    Fixture.add(&source, "onnx::Clip_40", &.{}, std.mem.asBytes(&inf));
+    Fixture.add(&source, "onnx::Clip_41", &.{}, std.mem.asBytes(&inf));
+
+    const Support = enum { sparse, first, last, empty };
+    for ([_]Support{ .sparse, .first, .last, .empty }) |support| {
+        @memset(&filters, @splat(0));
+        switch (support) {
+            .sparse => {
+                // Isolate both ends of the pinned span; accumulate several bins per interior band.
+                filters[2][0] = 0.008;
+                filters[121][31] = 0.012;
+                for (filters[3..121], 3..) |*filter, k| {
+                    if (k % 13 == 0) continue;
+                    filter[1 + (k - 3) / 4] = @as(f32, @floatFromInt(1 + k % 4)) / 500;
+                }
+            },
+            .first => filters[0][31] = 0.01,
+            .last => filters[bins - 1][0] = 0.01,
+            .empty => {},
+        }
+        const model = try Model.init(&source);
+        var expected: [frameCount(pcm.len)]Row = @splat(@splat(0));
+        for (&expected, 0..) |*row, t| {
+            const frame = pcm[t * hop ..][0..window];
+            for (real, imag, &filters) |*r, *i, *filter| {
+                const re = onnx.dot(frame, r);
+                const im = onnx.dot(frame, i);
+                const power = re * re + im * im;
+                for (row, filter) |*value, weight| value.* += power * weight;
+            }
+        }
+        normalize(&expected, minimum, inf, inf);
+        var actual: [expected.len]Row = undefined;
+        model.extract(&pcm, &actual);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), std.mem.sliceAsBytes(&actual));
+    }
+}
+
 pub const Row = [32]f32;
 pub const samples_per_block = 1280;
 pub const window = 512;
@@ -84,16 +153,29 @@ pub const Model = struct {
     minimum: f32,
     maximum: f32,
     max_db: f32,
+    first_bin: u16,
+    end_bin: u16,
+
+    fn unusedBin(self: *const Model, k: usize) bool {
+        for (self.filters[k * 32 ..][0..32]) |weight| if (weight != 0) return false;
+        return true;
+    }
 
     pub fn init(source: *const onnx.Model) !Model {
-        return .{
+        var model: Model = .{
             .real = try source.floats("0.stft.conv_real.weight", &.{ bins, 1, window }),
             .imag = try source.floats("0.stft.conv_imag.weight", &.{ bins, 1, window }),
             .filters = try source.floats("1.melW", &.{ bins, 32 }),
             .minimum = (try source.floats("onnx::Clip_39", &.{}))[0],
             .maximum = (try source.floats("onnx::Clip_40", &.{}))[0],
             .max_db = (try source.floats("onnx::Clip_41", &.{}))[0],
+            .first_bin = 0,
+            .end_bin = bins,
         };
+        // Trim only the ends so interior bins retain their original accumulation order.
+        while (model.first_bin < bins and model.unusedBin(model.first_bin)) model.first_bin += 1;
+        while (model.end_bin > model.first_bin and model.unusedBin(model.end_bin - 1)) model.end_bin -= 1;
+        return model;
     }
 
     pub fn extract(self: *const Model, pcm: []const f32, rows: []Row) void {
@@ -102,7 +184,7 @@ pub const Model = struct {
         for (rows, 0..) |*row, t| {
             const frame = pcm[t * hop ..][0..window];
             var energy: [8]V = @splat(@splat(0));
-            for (0..bins) |k| {
+            for (self.first_bin..self.end_bin) |k| {
                 const re = onnx.dot(frame, self.real[k * window ..][0..window]);
                 const im = onnx.dot(frame, self.imag[k * window ..][0..window]);
                 const power: V = @splat(re * re + im * im);
