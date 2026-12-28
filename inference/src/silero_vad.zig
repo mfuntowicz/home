@@ -20,6 +20,131 @@ test "Silero encoder uses channel-major taps, symmetric zero padding, stride and
     try testing.expectError(error.NonFinite, layer.forward(3, 1, &input, &output));
 }
 
+const ScalarReference = struct {
+    fn fill(prng: *std.Random.DefaultPrng, values: []f32, amplitude: f32) void {
+        const random = prng.random();
+        for (values) |*v| v.* = @as(f32, @floatFromInt(random.int(i16))) * (amplitude / 32768);
+    }
+
+    fn dot(weights: []const f32, input: []const f32) f32 {
+        @setFloatMode(.strict);
+        var sum: f32 = 0;
+        for (weights, input) |w, x| sum += w * x;
+        return sum;
+    }
+
+    fn sigmoid(x: f32) f32 {
+        @setFloatMode(.strict);
+        if (x >= 0) return 1 / (1 + @exp(-x));
+        const e = @exp(x);
+        return e / (1 + e);
+    }
+};
+
+test "Silero LSTM preserves scalar input and recurrent projections across all four gates" {
+    @setFloatMode(.strict);
+    const rows = 4 * state_size;
+    const count = rows * state_size;
+    const weights = try testing.allocator.alloc(f32, 2 * count);
+    defer testing.allocator.free(weights);
+    const ih = weights[0..count];
+    const hh = weights[count..];
+    var biases: [2 * rows]f32 = undefined;
+    var encoded: [state_size]f32 = undefined;
+    var previous: State = undefined;
+    var linear: [state_size]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x51_1e_20);
+    ScalarReference.fill(&prng, weights, 0.125);
+    ScalarReference.fill(&prng, &biases, 0.25);
+    ScalarReference.fill(&prng, &encoded, 1);
+    for (&previous) |*row| ScalarReference.fill(&prng, row, 1);
+    ScalarReference.fill(&prng, &linear, 0.25);
+
+    // The middle product rounds away only in left-to-right accumulation.
+    @memset(encoded[0..3], 1);
+    @memset(previous[0][0..3], 1);
+    for (0..4) |gate| {
+        ih[(gate * state_size + gate) * state_size ..][0..3].* = .{ 0x1p24, 1, -0x1p24 };
+        hh[((gate + 1) * state_size - 1 - gate) * state_size ..][0..3].* = .{ 0x1p24, 1, -0x1p24 };
+    }
+    var model: Model = undefined;
+    model.ih = .{ .weight = ih, .bias = biases[0..rows] };
+    model.hh = .{ .weight = hh, .bias = biases[rows..] };
+    model.linear_weight = &linear;
+    model.linear_bias = -0.125;
+
+    var gates: [rows]f32 = undefined;
+    for (&gates, 0..) |*gate, row| {
+        const start = row * state_size;
+        const x = ScalarReference.dot(ih[start..][0..state_size], &encoded) + biases[row];
+        const h = ScalarReference.dot(hh[start..][0..state_size], &previous[0]) + biases[rows + row];
+        gate.* = h + x;
+    }
+    var expected: State = undefined;
+    var logit: f32 = 0;
+    for (0..state_size) |i| {
+        const cell = ScalarReference.sigmoid(gates[state_size + i]) * previous[1][i] +
+            ScalarReference.sigmoid(gates[i]) * std.math.tanh(gates[2 * state_size + i]);
+        const hidden = ScalarReference.sigmoid(gates[3 * state_size + i]) * std.math.tanh(cell);
+        expected[0][i] = hidden;
+        expected[1][i] = cell;
+        logit += linear[i] * @max(0, hidden);
+    }
+    var actual: State = undefined;
+    const probability = try model.decode(&encoded, &previous, &actual);
+    try testing.expectEqualDeep(expected, actual);
+    try testing.expectEqual(ScalarReference.sigmoid(logit + model.linear_bias), probability);
+
+    // Overflow just the last row of each gate, with finite operands.
+    for ([_][]f32{ ih, hh }) |matrix| {
+        for (1..5) |end| {
+            const pair = matrix[(end * state_size - 1) * state_size ..][0..2];
+            const saved = pair.*;
+            defer pair.* = saved;
+            pair.* = @splat(std.math.floatMax(f32));
+            try testing.expectError(error.NonFinite, model.decode(&encoded, &previous, &actual));
+        }
+    }
+}
+
+test "Silero STFT preserves scalar complex magnitudes at all three window starts" {
+    @setFloatMode(.strict);
+    const basis = try testing.allocator.alloc(f32, 2 * bins * window);
+    defer testing.allocator.free(basis);
+    var prng = std.Random.DefaultPrng.init(0x57_f7_0512);
+    ScalarReference.fill(&prng, basis, 1);
+    basis[0..3].* = .{ 0x1p24, 1, -0x1p24 };
+    basis[(2 * bins - 1) * window ..][0..3].* = .{ 0x1p24, 1, -0x1p24 };
+    var model: Model = undefined;
+    model.basis = basis;
+    const starts = [_]usize{ 0, 128, 256 };
+    var samples: [chunk_samples]f32 = undefined;
+    var actual: [bins * frames]f32 = undefined;
+    for ([_]f32{ 0x1p-14, 1, 32768 }) |amplitude| {
+        ScalarReference.fill(&prng, &samples, amplitude);
+        for (starts) |start| @memset(samples[start..][0..3], amplitude);
+        var expected: [bins * starts.len]f32 = undefined;
+        for (starts, 0..) |start, t| {
+            const signal = samples[start..][0..window];
+            for (0..bins) |k| {
+                const re = ScalarReference.dot(basis[k * window ..][0..window], signal);
+                const im = ScalarReference.dot(basis[(bins + k) * window ..][0..window], signal);
+                expected[k * starts.len + t] = @sqrt(re * re + im * im);
+            }
+        }
+        try model.spectrum(&samples, &actual);
+        try testing.expectEqualSlices(f32, &expected, &actual);
+    }
+
+    // Only the final frame's last imaginary component overflows when squared.
+    @memset(&samples, 0);
+    samples[chunk_samples - 1] = 1;
+    basis[basis.len - 1] = 0x1p64;
+    try testing.expectError(error.NonFinite, model.spectrum(&samples, &actual));
+    samples[chunk_samples - 1] = std.math.nan(f32);
+    try testing.expectError(error.NonFinite, model.spectrum(&samples, &actual));
+}
+
 test "Silero rejects missing and mistyped metadata and malformed or nonfinite F32 tensors" {
     const allocator = testing.allocator;
     var file: gguf.Model = undefined;

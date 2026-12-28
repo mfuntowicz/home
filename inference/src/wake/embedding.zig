@@ -24,6 +24,69 @@ test "speech embedding transposes OIHW taps and applies symmetric frequency padd
     try testing.expectEqual(@as(f32, -4), y[9]);
 }
 
+test "embedding convolution matches scalar OIHW bits across frequency edges, temporal rows and odd output groups" {
+    @setFloatMode(.strict);
+    const model = try testing.allocator.create(Model);
+    defer testing.allocator.destroy(model);
+    model.floor = -0.375;
+    var prng = std.Random.DefaultPrng.init(0x7761_6b65);
+    const random = prng.random();
+    var samples: [3][7 * 24]f32 = undefined;
+    var filters: [24 * 24 * 3]f32 = undefined;
+    var bias: [24]f32 = undefined;
+    for (&samples) |*row| {
+        for (row) |*v| v.* = @as(f32, @floatFromInt(random.int(i16))) / 30001;
+    }
+    for (&filters) |*v| v.* = @as(f32, @floatFromInt(random.int(i16))) / 32003;
+    for (&bias) |*v| v.* = @as(f32, @floatFromInt(random.int(i16))) / 20003;
+
+    var saw_leaky = false;
+    var saw_floor = false;
+    for ([_]Layer{
+        .{ .input = 24, .output = 24, .width = 2, .kh = 1, .kw = 3 },
+        .{ .input = 24, .output = 24, .width = 2, .kh = 3, .kw = 1 },
+        .{ .input = 24, .output = 24, .width = 1, .kh = 3, .kw = 1, .linear = true },
+        .{ .input = 1, .output = 24, .width = 7, .kh = 3, .kw = 3 },
+        .{ .input = 8, .output = 24, .width = 7, .kh = 1, .kw = 3 },
+        .{ .input = 8, .output = 24, .width = 5, .kh = 3, .kw = 1 },
+    }) |layer| {
+        const n = layer.width * layer.input;
+        const rows: [3][]const f32 = .{ samples[0][0..n], samples[1][0..n], samples[2][0..n] };
+        model.pack(layer, filters[0 .. layer.output * layer.input * layer.kh * layer.kw], if (layer.linear) null else &bias);
+        var actual: [7 * 24 + 2]f32 = @splat(-123);
+        var expected: [actual.len]f32 = @splat(-123);
+        model.convolve(layer, rows, actual[1..][0 .. layer.width * layer.output]);
+
+        for (0..layer.width) |bin| {
+            const radius = layer.kw / 2;
+            const first = bin -| radius;
+            const end = @min(layer.width, bin + radius + 1);
+            for (0..layer.output) |out| {
+                var sum: f32 = 0;
+                for (0..layer.kh) |t| {
+                    for (first..end) |src| {
+                        const tap = src + radius - bin;
+                        for (0..layer.input) |c| {
+                            const oi = out * layer.input + c;
+                            sum += rows[t][src * layer.input + c] * filters[(oi * layer.kh + t) * layer.kw + tap];
+                        }
+                    }
+                }
+                if (!layer.linear) {
+                    sum += bias[out];
+                    if (sum < 0) sum *= 0.2;
+                    saw_leaky = saw_leaky or (bias[out] < 0 and sum < 0 and sum > model.floor);
+                    saw_floor = saw_floor or sum < model.floor;
+                    sum = @max(sum, model.floor);
+                }
+                expected[1 + bin * layer.output + out] = sum;
+            }
+        }
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), std.mem.sliceAsBytes(&actual));
+    }
+    try testing.expect(saw_leaky and saw_floor);
+}
+
 test "valid time convolution reuses both previous rows and pool consumes distinct pairs" {
     const model = try testing.allocator.create(Model);
     defer testing.allocator.destroy(model);
