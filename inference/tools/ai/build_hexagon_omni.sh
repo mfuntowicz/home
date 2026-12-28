@@ -15,7 +15,7 @@ tmp=$(mktemp -d -- "$out/home_omni.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
 # Generate all DSP inputs with one native executable, even for a cross build.
-"$zig" build-exe "$root/src/engine/omni_generate.zig" -O fast -femit-bin="$tmp/omni-generate"
+"$zig" build-exe "$root/src/omni_generate.zig" -O fast -femit-bin="$tmp/omni-generate"
 "$tmp/omni-generate" > "$tmp/omni_model.h"
 "$tmp/omni-generate" --exp > "$tmp/omni_exp.inc"
 "$tmp/omni-generate" --silu > "$tmp/omni_silu.inc"

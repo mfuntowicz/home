@@ -19,7 +19,7 @@ import numpy as np
 import onnx
 
 
-PIN = Path(__file__).resolve().parents[2] / "config/ai/silero-vad.json"
+PIN = Path(__file__).resolve().parents[2] / "inference/config/ai/silero-vad.json"
 ALIGNMENT = 32
 METADATA = {
     "general.architecture": "silero_vad",

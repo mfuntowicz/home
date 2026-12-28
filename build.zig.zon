@@ -4,6 +4,7 @@
     .fingerprint = 0x71d60cd0a5b96600,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .inference = .{ .path = "inference" },
         .tls = .{
             .url = "https://codeload.github.com/ianic/tls.zig/tar.gz/498a3e2b977522fb67d7012122f2c8c0fc95e909",
             .hash = "tls-0.1.0-ER2e0sBx2wHmPVYh6E5s_LmlOEZFBaz30ICjbzH0soSU",
@@ -13,6 +14,7 @@
         "build.zig",
         "build.zig.zon",
         "dnsd",
+        "inference",
         "src",
         "tests",
     },

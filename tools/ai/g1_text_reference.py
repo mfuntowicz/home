@@ -143,7 +143,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOME = ROOT / 'tests/fixtures/omni-kit/home.json'
 CASES = HOME.with_name('cases.fr.jsonl')
 PROMPT = ROOT / 'config/ai/g1-text-prompt.json'
-MANIFEST = PROMPT.with_name('g0-manifest.json')
+MANIFEST = ROOT / 'inference/config/ai/g0-manifest.json'
 TARGETS = {'c1': 'k1', 'c2': 's1', 'c3': 's2', 'c4': 't1', 'c5': 't2'}
 DECODE = dict(temperature=0, seed=0, max_tokens=96, tool_choice='required',
               parallel_tool_calls=False, chat_template_kwargs={'enable_thinking': False},

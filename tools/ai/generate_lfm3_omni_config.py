@@ -2,11 +2,11 @@
 """Regenerate the LFM3-Omni voice graph offline (Python 3.11+, stdlib only).
 
     python3 tools/ai/generate_lfm3_omni_config.py ~/.local/share/home/ai-models/lfm3-omni \
-        --output src/engine/lfm3_omni_config.zig
+        --output inference/src/lfm3_omni_config.zig
 
 Inputs under that directory: base/config.json, backbone/LFM3-Omni-2B-Q{4,8}_0.gguf
 and mmproj/mmproj-LFM3-Omni-2B-Q{4,8}_0.gguf. Names, byte counts and SHA-256 are pinned by
-config/ai/g0-manifest.json. No weights or JSON are shipped in the graph.
+inference/config/ai/g0-manifest.json. No weights or JSON are shipped in the graph.
 """
 
 import argparse
@@ -17,7 +17,7 @@ from pathlib import Path
 import struct
 
 
-MANIFEST = Path(__file__).resolve().parents[2] / "config/ai/g0-manifest.json"
+MANIFEST = Path(__file__).resolve().parents[2] / "inference/config/ai/g0-manifest.json"
 
 
 @contextmanager

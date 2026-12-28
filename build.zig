@@ -393,58 +393,6 @@ fn addInvalidRegistryBuild(
     test_step.dependOn(&probe.step);
 }
 
-fn createZztokModule(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
-) *std.Build.Module {
-    // Keep host and -Dcpu features out of the dispatcher and every lower tier.
-    // Only the separately compiled objects may use their advertised ISA.
-    var query = target.query;
-    query.cpu_model = .baseline;
-    query.cpu_features_add = .empty;
-    query.cpu_features_sub = .empty;
-    const baseline = b.resolveTargetQuery(query);
-    const module = b.createModule(.{
-        .root_source_file = b.path("vendor/zztok/src/root.zig"),
-        .target = baseline,
-        .optimize = optimize,
-    });
-
-    const Tier = struct {
-        name: []const u8,
-        features: std.Target.Cpu.Feature.Set = .empty,
-    };
-    const scalar: []const Tier = &.{.{ .name = "scalar" }};
-    const tiers: []const Tier = switch (target.result.cpu.arch) {
-        .x86_64 => &.{
-            .{ .name = "sse2" },
-            .{ .name = "avx2", .features = std.Target.x86.featureSet(&.{.avx2}) },
-            .{ .name = "avx512", .features = std.Target.x86.featureSet(&.{ .avx512f, .avx512bw, .avx512vl, .avx512dq }) },
-        },
-        .aarch64 => if (target.result.os.tag == .linux) &.{
-            .{ .name = "scalar" },
-            .{ .name = "neon", .features = std.Target.aarch64.featureSet(&.{.neon}) },
-            .{ .name = "sve", .features = std.Target.aarch64.featureSet(&.{.sve}) },
-            .{ .name = "sve2", .features = std.Target.aarch64.featureSet(&.{ .sve, .sve2 }) },
-        } else scalar,
-        else => scalar,
-    };
-    for (tiers) |tier| {
-        query.cpu_features_add = tier.features;
-        module.addObject(b.addObject(.{
-            .name = b.fmt("zztok_{s}", .{tier.name}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.fmt("vendor/zztok/src/simd/tier_{s}.zig", .{tier.name})),
-                .target = if (tier.features.isEmpty()) baseline else b.resolveTargetQuery(query),
-                .optimize = optimize,
-                .pic = true,
-            }),
-        }));
-    }
-    return module;
-}
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -463,11 +411,38 @@ pub fn build(b: *std.Build) void {
     addDirectoryDependencies(b, "tests/fixtures/integrations");
     addDirectoryDependencies(b, "tests/fixtures/invalid");
 
-    const ring_wait = b.createModule(.{
-        .root_source_file = b.path("src/engine/platform/ring_wait.zig"),
+    const inference = b.dependency("inference", .{
         .target = target,
         .optimize = optimize,
+        .tools = true,
+        .hexagon = b.option(bool, "hexagon", "Include the V75 DSP image in install-omni") orelse false,
     });
+    const engine_mod = inference.module("inference");
+    const ring_wait = inference.module("ring_wait");
+    const g0_manifest = inference.path("config/ai/g0-manifest.json");
+
+    // Keep the existing command names, but use the package's artifacts,
+    // fixture paths, toolchain settings and argument handling directly.
+    const inference_steps = &inference.builder.top_level_steps;
+    for ([_][]const u8{
+        "install-speech",
+        "test-speech",
+        "test-speech-cli",
+        "test-speech-models",
+        "bench-audio",
+        "test-engine",
+        "bench-engine",
+        "h5-plan-tests",
+        "build-omni-bench",
+        "bench-omni",
+        "pack-omni",
+        "install-omni-device",
+        "test-hexagon",
+    }) |name| {
+        const step = inference_steps.get(name).?;
+        b.step(name, step.description).dependOn(&step.step);
+    }
+
     const home_mod = b.addModule("home", .{
         .root_source_file = b.path("src/home/root.zig"),
         .target = target,
@@ -486,117 +461,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     ai_mod.addImport("home", home_mod);
-    const zztok = createZztokModule(b, target, optimize);
-    const engine_mod = b.addModule("engine", .{
-        .root_source_file = b.path("src/engine/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    engine_mod.addImport("zztok", zztok);
-    engine_mod.addImport("ring_wait", ring_wait);
-    // LLVM/LLD preserve zztok's weak Linux pthread references without linking libc.
-    const engine_llvm: ?bool = if (target.result.os.tag == .linux) true else null;
-
-    // Both entry points use the same ISA objects. Speech alone needs no
-    // device loaders, worker, or libc.
-    const speech_mod = b.addModule("speech", .{
-        .root_source_file = b.path("src/engine/speech.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-    });
-    speech_mod.addImport("zztok", zztok);
-    const speech_install = b.step("install-speech", "Install the standalone speech tools and audio benchmark");
-    const speech_test_step = b.step("test-speech", "Run speech synthesis, wake detection, Silero VAD and audio format tests");
-    const speech_cli_tests = b.step("test-speech-cli", "Run standalone speech command-line tests");
-    speech_test_step.dependOn(speech_cli_tests);
-    const speech_tests = b.addTest(.{
-        .name = "speech_tests",
-        .root_module = speech_mod,
-        .use_llvm = engine_llvm,
-        .use_lld = engine_llvm,
-    });
-    const speech_test_run = b.addRunArtifact(speech_tests);
-    speech_test_run.setCwd(b.path("."));
-    // Run inherits these variables. Never reuse a cached result when the
-    // caller supplies external weights that may have changed in place.
-    speech_test_run.has_side_effects = b.graph.environ_map.get("HOME_OWW_DIR") != null or
-        b.graph.environ_map.get("HOME_NEUTTS_NANO") != null or
-        b.graph.environ_map.get("HOME_SILERO_VAD") != null;
-    speech_test_step.dependOn(&speech_test_run.step);
-    for ([_]struct { name: []const u8, path: []const u8 }{
-        .{ .name = "neutts", .path = "src/engine/speech_main.zig" },
-        .{ .name = "neutts-nano", .path = "src/engine/nano_main.zig" },
-        .{ .name = "openwakeword", .path = "src/engine/wake_main.zig" },
-        .{ .name = "silero-vad", .path = "src/engine/vad_main.zig" },
-    }) |tool| {
-        const root = b.createModule(.{
-            .root_source_file = b.path(tool.path),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = false,
-        });
-        root.addImport("speech", speech_mod);
-        const bin = b.addExecutable(.{
-            .name = tool.name,
-            .root_module = root,
-            .use_llvm = engine_llvm,
-            .use_lld = engine_llvm,
-        });
-        speech_install.dependOn(&b.addInstallArtifact(bin, .{}).step);
-        const cli_tests = b.addTest(.{
-            .name = b.fmt("{s}_cli_tests", .{tool.name}),
-            .root_module = root,
-            .use_llvm = engine_llvm,
-            .use_lld = engine_llvm,
-        });
-        speech_cli_tests.dependOn(&b.addRunArtifact(cli_tests).step);
-    }
-
-    const audio_bench_exe = b.addExecutable(.{
-        .name = "audio-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/audio_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = false,
-        }),
-        .use_llvm = engine_llvm,
-        .use_lld = engine_llvm,
-    });
-    speech_install.dependOn(&b.addInstallArtifact(audio_bench_exe, .{}).step);
-    // Reject surplus arguments before opening either model, without
-    // publishing a partial benchmark record to stdout.
-    const invalid_audio_bench = b.addRunArtifact(audio_bench_exe);
-    invalid_audio_bench.addArgs(&.{ "wake", "vad.gguf", "extra" });
-    invalid_audio_bench.expectExitCode(1);
-    invalid_audio_bench.expectStdErrMatch("usage: audio-bench");
-    invalid_audio_bench.expectStdOutEqual("");
-    speech_cli_tests.dependOn(&invalid_audio_bench.step);
-
-    const audio_bench_run = b.addRunArtifact(audio_bench_exe);
-    audio_bench_run.addPassthruArgs();
-    audio_bench_run.stdio = .inherit;
-    b.step("bench-audio", "Benchmark openWakeWord and Silero VAD (-- OWW_DIR SILERO_GGUF)").dependOn(&audio_bench_run.step);
-
-    const speech_models_mod = b.createModule(.{
-        .root_source_file = b.path("src/engine/speech_models_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-    });
-    speech_models_mod.addImport("speech", speech_mod);
-    const speech_models_run = b.addRunArtifact(b.addExecutable(.{
-        .name = "speech-models-test",
-        .root_module = speech_models_mod,
-        .use_llvm = engine_llvm,
-        .use_lld = engine_llvm,
-    }));
-    // Keep tampered copies away from user files. Reread external artifacts on every run.
-    _ = speech_models_run.addOutputDirectoryArg("speech-denials");
-    speech_models_run.addPassthruArgs();
-    speech_models_run.stdio = .inherit;
-    b.step("test-speech-models", "Check local speech models (-- WEIGHTS_DIR AMELIA_MTV OWW_DIR ALEXA_WAV)").dependOn(&speech_models_run.step);
 
     // The local worker can import the engine. The control process imports
     // only ai, so it never needs FastRPC, the tokenizer, or model access.
@@ -789,36 +653,9 @@ pub fn build(b: *std.Build) void {
     const voice_sim_step = b.step("voice-sim", "Replay the G2 synthetic home kit (-- --kit-dir DIR --out PATH)");
     voice_sim_step.dependOn(&voice_sim_run.step);
 
-    const engine_bench_exe = b.addExecutable(.{
-        .name = "engine-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/cpu_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    engine_bench_exe.root_module.addImport("ring_wait", ring_wait);
-    const engine_bench_run = b.addRunArtifact(engine_bench_exe);
-    engine_bench_run.stdio = .inherit;
-    const engine_bench_step = b.step("bench-engine", "Run engine CPU microbenchmarks");
-    engine_bench_step.dependOn(&engine_bench_run.step);
-
     // Linux FastRPC is resolved at runtime only on explicit Hexagon placement.
     const omni_dynamic_libc = target.result.os.tag == .linux;
-    const omni_bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/engine/omni_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = if (omni_dynamic_libc) true else null,
-    });
-    omni_bench_mod.addImport("engine", engine_mod);
-    const omni_bench_exe = b.addExecutable(.{
-        .name = "omni-bench",
-        .root_module = omni_bench_mod,
-        .linkage = if (omni_dynamic_libc) .dynamic else null,
-        .use_llvm = engine_llvm,
-        .use_lld = engine_llvm,
-    });
+    const engine_llvm: ?bool = if (omni_dynamic_libc) true else null;
     const omni_infer_mod = b.createModule(.{
         .root_source_file = b.path("src/ai/omni_main.zig"),
         .target = target,
@@ -828,7 +665,7 @@ pub fn build(b: *std.Build) void {
     omni_infer_mod.addImport("omni", omni_mod);
     omni_infer_mod.addImport("ai", ai_mod);
     omni_infer_mod.addImport("engine", engine_mod);
-    omni_infer_mod.addAnonymousImport("g0_manifest", .{ .root_source_file = b.path("config/ai/g0-manifest.json") });
+    omni_infer_mod.addAnonymousImport("g0_manifest", .{ .root_source_file = g0_manifest });
     const omni_infer_exe = b.addExecutable(.{
         .name = "omni-infer",
         .root_module = omni_infer_mod,
@@ -837,57 +674,18 @@ pub fn build(b: *std.Build) void {
         .use_lld = engine_llvm,
     });
     b.step("build-omni", "Compile the local Omni inference worker").dependOn(&omni_infer_exe.step);
-    b.step("build-omni-bench", "Compile the standalone LFM3-Omni benchmark").dependOn(&omni_bench_exe.step);
     const omni_infer_run = b.addRunArtifact(omni_infer_exe);
     omni_infer_run.addPassthruArgs();
     omni_infer_run.stdio = .inherit;
     b.step("infer-omni", "Complete one local stdin request with LFM3-Omni (CPU or --hexagon)").dependOn(&omni_infer_run.step);
-    const omni_bench_run = b.addRunArtifact(omni_bench_exe);
-    omni_bench_run.addPassthruArgs();
-    omni_bench_run.stdio = .inherit;
-    const omni_bench_step = b.step("bench-omni", "Run LFM3-Omni CPU, GPU or --hexagon benchmarks (env: HOME_LFM3_BACKBONE, HOME_LFM3_MMPROJ, HOME_LFM3_TOKENIZER)");
-    omni_bench_step.dependOn(&omni_bench_run.step);
-
-    const omni_pack_exe = b.addExecutable(.{
-        .name = "omni-pack",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/omni_pack.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-        .use_llvm = engine_llvm,
-        .use_lld = engine_llvm,
-    });
-    const omni_pack_run = b.addRunArtifact(omni_pack_exe);
-    omni_pack_run.addPassthruArgs();
-    omni_pack_run.stdio = .inherit;
-    b.step("pack-omni", "Prepack optional native weights (-- input.gguf output.hmx)").dependOn(&omni_pack_run.step);
 
     const omni_install = b.step("install-omni", "Install homed, the local Omni worker, benchmark and offline packer");
+    omni_install.dependOn(&inference_steps.get("install-omni").?.step);
     for ([_]*std.Build.Step.Compile{ exe, omni_infer_exe }) |bin| {
         const install = b.addInstallArtifact(bin, .{});
         b.getInstallStep().dependOn(&install.step);
         omni_install.dependOn(&install.step);
     }
-    for ([_]*std.Build.Step.Compile{ omni_bench_exe, omni_pack_exe }) |tool|
-        omni_install.dependOn(&b.addInstallArtifact(tool, .{}).step);
-
-    // Cross-build the DSP separately from the Linux target and only on
-    // demand. Always use the selected external Hexagon LLVM toolchain.
-    const dsp_build = b.addSystemCommand(&.{"sh"});
-    dsp_build.addFileArg(b.path("tools/ai/build_hexagon_omni.sh"));
-    dsp_build.setEnvironmentVariable("ZIG", b.graph.zig_exe);
-    dsp_build.has_side_effects = true;
-    const dsp_out = dsp_build.addOutputDirectoryArg("hexagon-omni");
-    if (b.option(bool, "hexagon", "Include the V75 DSP image in install-omni") orelse false) {
-        const skel = "libhome_omni_skel.so";
-        omni_install.dependOn(&b.addInstallLibFile(dsp_out.path(b, skel), skel).step);
-    }
-    const dsp_tests = b.addSystemCommand(&.{"sh"});
-    dsp_tests.addFileArg(b.path("tools/ai/test_hexagon_omni.sh"));
-    dsp_tests.addDirectoryArg(dsp_out);
-    dsp_tests.has_side_effects = true;
-    b.step("test-hexagon", "Build V75 operators and run their host numerical fixtures").dependOn(&dsp_tests.step);
 
     // dnsd shares one module instance per source file across executables and
     // tests. In particular, named `types` imports in different test roots must
@@ -1300,7 +1098,11 @@ pub fn build(b: *std.Build) void {
     });
     const omni_test_run = b.addRunArtifact(omni_tests);
     omni_test_run.setCwd(b.path("."));
-    omni_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
+    omni_test_run.addFileInput(g0_manifest);
+    for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE" }) |key| {
+        const path = b.graph.environ_map.get(key) orelse continue;
+        omni_test_run.addFileInput(if (std.fs.path.isAbsolute(path)) b.graph.cwdRelativePath(path) else b.path(path));
+    }
     ai_test_step.dependOn(&omni_test_run.step);
     test_step.dependOn(ai_test_step);
 
@@ -1329,40 +1131,7 @@ pub fn build(b: *std.Build) void {
     voice_test_step.dependOn(&g2_kit_run.step);
     test_step.dependOn(voice_test_step);
 
-    const engine_unit_tests = b.addTest(.{
-        .name = "engine_unit_tests",
-        .root_module = engine_mod,
-        .use_llvm = engine_llvm,
-        .use_lld = engine_llvm,
-    });
-    const engine_test_run = b.addRunArtifact(engine_unit_tests);
-    engine_test_run.setCwd(b.path("."));
-    engine_test_run.addFileInput(b.path("config/ai/g0-manifest.json"));
-    engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-tokenizer-cases.json"));
-    engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-audio-ref.json"));
-    engine_test_run.addFileInput(b.path("tests/fixtures/lfm3-codec-ref.json"));
-    for ([_][]const u8{ "HOME_LFM3_TOKENIZER", "HOME_LFM3_BACKBONE", "HOME_LFM3_MMPROJ" }) |key| {
-        const path = b.graph.environ_map.get(key) orelse continue;
-        const source = if (std.fs.path.isAbsolute(path)) b.graph.cwdRelativePath(path) else b.path(path);
-        engine_test_run.addFileInput(source);
-        if (std.mem.eql(u8, key, "HOME_LFM3_TOKENIZER") or std.mem.eql(u8, key, "HOME_LFM3_BACKBONE"))
-            omni_test_run.addFileInput(source);
-    }
-    const engine_test_step = b.step("test-engine", "Run engine and LFM3-Omni tests");
-    engine_test_step.dependOn(&engine_test_run.step);
-    test_step.dependOn(engine_test_step);
-    test_step.dependOn(speech_test_step);
-
-    const plan_tests = b.addTest(.{
-        .name = "h5_plan_tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/plan_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const plan_test_step = b.step("h5-plan-tests", "Run portable H5.2C0 plan and scheduler tests");
-    plan_test_step.dependOn(&b.addRunArtifact(plan_tests).step);
+    test_step.dependOn(&inference_steps.get("test").?.step);
 
     // Runtime tests compile a separate runtime module against the fixture
     // registry so driver lifecycle, adapters and transports are exercised.

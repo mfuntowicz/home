@@ -71,7 +71,7 @@ test "omni busy Hexagon shutdown is retryable and closed owners reject every ses
 
 fn pinnedBackbone(path: []const u8) !engine.lfm3.Asset {
     const cwd = std.Io.Dir.cwd();
-    const bytes = try cwd.readFileAlloc(testing.io, "config/ai/g0-manifest.json", testing.allocator, .limited(engine.manifest.max_bytes));
+    const bytes = try cwd.readFileAlloc(testing.io, "inference/config/ai/g0-manifest.json", testing.allocator, .limited(engine.manifest.max_bytes));
     defer testing.allocator.free(bytes);
     const pins = try engine.manifest.validate(bytes);
     const stat = try cwd.statFile(testing.io, path, .{ .follow_symlinks = false });

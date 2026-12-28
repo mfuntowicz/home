@@ -465,8 +465,8 @@ test "pinned CPU KVCache agrees at position 256 with the generated text layer co
         break :exe local;
     };
     const probe = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{
-        zig,                                       "run",                      "--dep",                                  "ops", "--dep", "omni",
-        "-Mroot=tools/ai/attention_reference.zig", "-Mops=src/engine/ops.zig", "-Momni=src/engine/lfm3_omni_config.zig",
+        zig,                                       "run",                         "--dep",                                     "ops", "--dep", "omni",
+        "-Mroot=tools/ai/attention_reference.zig", "-Mops=inference/src/ops.zig", "-Momni=inference/src/lfm3_omni_config.zig",
     } });
     defer testing.allocator.free(probe.stdout);
     defer testing.allocator.free(probe.stderr);
