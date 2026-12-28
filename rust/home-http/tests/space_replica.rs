@@ -107,28 +107,43 @@ fn snapshot_end(snapshot_id: &str, epoch: &str, revision: &str, parts: i64) -> R
 #[test]
 fn snapshot_parts_commit_atomically_and_filter_forbidden_records() {
     let mut replica = Replica::new();
-    assert!(matches!(replica.apply_board_frame(&hello("boot-1", "1")).unwrap(), ReplicaApply::None));
+    assert!(matches!(
+        replica.apply_board_frame(&hello("boot-1", "1")).unwrap(),
+        ReplicaApply::None
+    ));
     assert!(replica.snapshot().is_none());
 
     let mut part1 = snapshot_part(
         "snap-1",
         1,
         ("boot-1", "1"),
-        vec![area("living-room", "Living room"), area("raw", "192.168.1.10")],
+        vec![
+            area("living-room", "Living room"),
+            area("raw", "192.168.1.10"),
+        ],
         vec![
             device("dev-1", "Lamp"),
             device("dev-raw", "token=secret"),
             device("dev-mac", "AA:BB:CC:DD:EE:FF"),
         ],
-        vec![descriptor("dev-1/main/brightness"), descriptor("local-admin/secret")],
+        vec![
+            descriptor("dev-1/main/brightness"),
+            descriptor("local-admin/secret"),
+        ],
         vec![
             observation("dev-1/main/brightness", 10, "1"),
             observation("local-admin/secret", 99, "1"),
         ],
     );
     part1.request_id = "part-1".to_string();
-    assert!(matches!(replica.apply_board_frame(&part1).unwrap(), ReplicaApply::None));
-    assert!(replica.snapshot().is_none(), "partial snapshot must not commit");
+    assert!(matches!(
+        replica.apply_board_frame(&part1).unwrap(),
+        ReplicaApply::None
+    ));
+    assert!(
+        replica.snapshot().is_none(),
+        "partial snapshot must not commit"
+    );
 
     let part2 = snapshot_part(
         "snap-1",
@@ -145,16 +160,28 @@ fn snapshot_parts_commit_atomically_and_filter_forbidden_records() {
             ..observation("dev-2/main/brightness", 20, "1")
         }],
     );
-    assert!(matches!(replica.apply_board_frame(&part2).unwrap(), ReplicaApply::None));
+    assert!(matches!(
+        replica.apply_board_frame(&part2).unwrap(),
+        ReplicaApply::None
+    ));
 
     // Wrong terminal count is rejected and does not commit.
     let bad_end = snapshot_end("snap-1", "boot-1", "1", 1);
-    assert!(matches!(replica.apply_board_frame(&bad_end).unwrap(), ReplicaApply::Resync(_)));
+    assert!(matches!(
+        replica.apply_board_frame(&bad_end).unwrap(),
+        ReplicaApply::Resync(_)
+    ));
     assert!(replica.snapshot().is_none());
 
     // Rebuild the sequence and commit with the correct count.
-    assert!(matches!(replica.apply_board_frame(&part1).unwrap(), ReplicaApply::None));
-    assert!(matches!(replica.apply_board_frame(&part2).unwrap(), ReplicaApply::None));
+    assert!(matches!(
+        replica.apply_board_frame(&part1).unwrap(),
+        ReplicaApply::None
+    ));
+    assert!(matches!(
+        replica.apply_board_frame(&part2).unwrap(),
+        ReplicaApply::None
+    ));
     let end = snapshot_end("snap-1", "boot-1", "1", 2);
     match replica.apply_board_frame(&end).unwrap() {
         ReplicaApply::Ack(AckBody { epoch, revision }) => {
@@ -167,11 +194,26 @@ fn snapshot_parts_commit_atomically_and_filter_forbidden_records() {
     assert_eq!(snapshot.areas.len(), 1);
     assert_eq!(snapshot.areas[0].id, "living-room");
     assert_eq!(snapshot.devices.len(), 2);
-    assert!(snapshot.devices.iter().all(|d| d.id != "dev-raw" && d.id != "dev-mac"));
+    assert!(
+        snapshot
+            .devices
+            .iter()
+            .all(|d| d.id != "dev-raw" && d.id != "dev-mac")
+    );
     assert_eq!(snapshot.descriptors.len(), 2);
-    assert!(snapshot.descriptors.iter().all(|d| !d.target.contains("admin")));
+    assert!(
+        snapshot
+            .descriptors
+            .iter()
+            .all(|d| !d.target.contains("admin"))
+    );
     assert_eq!(snapshot.observations.len(), 2);
-    assert!(snapshot.observations.iter().all(|o| o.target != "local-admin/secret"));
+    assert!(
+        snapshot
+            .observations
+            .iter()
+            .all(|o| o.target != "local-admin/secret")
+    );
 }
 
 #[test]
@@ -198,25 +240,45 @@ fn display_words_are_not_secrets_and_unsafe_devices_leave_no_orphaned_capabiliti
         ],
         vec![
             descriptor("opaque"),
-            Descriptor { device_id: "ip".into(), ..descriptor("orphan") },
-            Descriptor { device_id: "missing".into(), ..descriptor("missing") },
+            Descriptor {
+                device_id: "ip".into(),
+                ..descriptor("orphan")
+            },
+            Descriptor {
+                device_id: "missing".into(),
+                ..descriptor("missing")
+            },
             descriptor("wrong-device"),
         ],
         vec![
             observation("opaque", 12, "1"),
-            Observation { device_id: "ip".into(), ..observation("orphan", 44, "2") },
-            Observation { device_id: "dev-2".into(), ..observation("wrong-device", 55, "3") },
+            Observation {
+                device_id: "ip".into(),
+                ..observation("orphan", 44, "2")
+            },
+            Observation {
+                device_id: "dev-2".into(),
+                ..observation("wrong-device", 55, "3")
+            },
         ],
     );
     replica.apply_board_frame(&part).unwrap();
-    replica.apply_board_frame(&snapshot_end("names", "boot-1", "7", 1)).unwrap();
+    replica
+        .apply_board_frame(&snapshot_end("names", "boot-1", "7", 1))
+        .unwrap();
     let snapshot = replica.snapshot().unwrap();
     assert_eq!(snapshot.areas, [area("living", "Living room setup")]);
-    assert_eq!(snapshot.devices, [
-        device("dev-1", "Badminton light"),
-        device("dev-2", "Discovery session"),
-    ]);
-    assert_eq!(snapshot.descriptors, [descriptor("opaque"), descriptor("wrong-device")]);
+    assert_eq!(
+        snapshot.devices,
+        [
+            device("dev-1", "Badminton light"),
+            device("dev-2", "Discovery session"),
+        ]
+    );
+    assert_eq!(
+        snapshot.descriptors,
+        [descriptor("opaque"), descriptor("wrong-device")]
+    );
     assert_eq!(snapshot.observations, [observation("opaque", 12, "1")]);
 
     let spoof = DeltaChange::Observation(Observation {
@@ -233,7 +295,10 @@ fn display_words_are_not_secrets_and_unsafe_devices_leave_no_orphaned_capabiliti
         }),
     );
     replica.apply_board_frame(&delta).unwrap();
-    assert_eq!(replica.snapshot().unwrap().observations, snapshot.observations);
+    assert_eq!(
+        replica.snapshot().unwrap().observations,
+        snapshot.observations
+    );
 }
 
 fn commit_snapshot(
@@ -295,14 +360,24 @@ fn deltas_require_contiguous_revision_and_drop_duplicates() {
         replica.apply_board_frame(&delta("5", 9)).unwrap(),
         ReplicaApply::None
     ));
-    assert_eq!(replica.snapshot().unwrap().observations[0].value, TypedValue::Int(1));
+    assert_eq!(
+        replica.snapshot().unwrap().observations[0].value,
+        TypedValue::Int(1)
+    );
 
     // Gap requires resync and stops serving state.
     match replica.apply_board_frame(&delta("7", 9)).unwrap() {
-        ReplicaApply::Resync(ResyncBody { reason, last_epoch, last_revision }) => {
+        ReplicaApply::Resync(ResyncBody {
+            reason,
+            last_epoch,
+            last_revision,
+        }) => {
             assert_eq!(reason, ResyncReason::Gap);
             assert_eq!(last_epoch.as_deref(), Some("boot-1"));
-            assert_eq!(last_revision.map(|r| r.as_str().to_string()).as_deref(), Some("5"));
+            assert_eq!(
+                last_revision.map(|r| r.as_str().to_string()).as_deref(),
+                Some("5")
+            );
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -310,12 +385,27 @@ fn deltas_require_contiguous_revision_and_drop_duplicates() {
 
     // The board may satisfy the resync cursor from its replay ring. Stay
     // read-only until contiguous replay reaches the observed high-water mark.
-    assert!(matches!(replica.apply_board_frame(&delta("6", 7)).unwrap(), ReplicaApply::Ack(_)));
+    assert!(matches!(
+        replica.apply_board_frame(&delta("6", 7)).unwrap(),
+        ReplicaApply::Ack(_)
+    ));
     assert!(!replica.is_ready());
-    assert!(matches!(replica.apply_board_frame(&delta("7", 9)).unwrap(), ReplicaApply::Ack(_)));
-    assert_eq!(replica.snapshot().unwrap().observations[0].value, TypedValue::Int(9));
-    assert!(matches!(replica.apply_board_frame(&delta("6", 7)).unwrap(), ReplicaApply::None));
-    assert_eq!(replica.snapshot().unwrap().observations[0].value, TypedValue::Int(9));
+    assert!(matches!(
+        replica.apply_board_frame(&delta("7", 9)).unwrap(),
+        ReplicaApply::Ack(_)
+    ));
+    assert_eq!(
+        replica.snapshot().unwrap().observations[0].value,
+        TypedValue::Int(9)
+    );
+    assert!(matches!(
+        replica.apply_board_frame(&delta("6", 7)).unwrap(),
+        ReplicaApply::None
+    ));
+    assert_eq!(
+        replica.snapshot().unwrap().observations[0].value,
+        TypedValue::Int(9)
+    );
 
     // Recover with a fresh snapshot, then contiguous delta applies.
     commit_snapshot(
@@ -332,7 +422,10 @@ fn deltas_require_contiguous_revision_and_drop_duplicates() {
         }
         other => panic!("unexpected: {other:?}"),
     }
-    assert_eq!(replica.snapshot().unwrap().observations[0].value, TypedValue::Int(7));
+    assert_eq!(
+        replica.snapshot().unwrap().observations[0].value,
+        TypedValue::Int(7)
+    );
 
     // Stale epoch triggers resync with stale_epoch.
     let stale = ReplicationFrame::new(
@@ -351,7 +444,13 @@ fn deltas_require_contiguous_revision_and_drop_duplicates() {
     // Disconnect clears readiness and returns a reconnect cursor.
     replica.mark_disconnected();
     assert!(replica.snapshot().is_none());
-    assert_eq!(replica.resync_body(ResyncReason::Reconnect).last_epoch.as_deref(), Some("boot-1"));
+    assert_eq!(
+        replica
+            .resync_body(ResyncReason::Reconnect)
+            .last_epoch
+            .as_deref(),
+        Some("boot-1")
+    );
 }
 
 #[test]
@@ -381,12 +480,18 @@ fn delta_availability_and_unknown_targets_are_filtered() {
             epoch: "boot-1".to_string(),
             revision: rev("2"),
             changes: vec![
-                DeltaChange::Availability { device_id: "dev-1".to_string(), available: false },
+                DeltaChange::Availability {
+                    device_id: "dev-1".to_string(),
+                    available: false,
+                },
                 DeltaChange::Observation(observation("hidden", 9, "2")),
             ],
         }),
     );
-    assert!(matches!(replica.apply_board_frame(&delta).unwrap(), ReplicaApply::Ack(_)));
+    assert!(matches!(
+        replica.apply_board_frame(&delta).unwrap(),
+        ReplicaApply::Ack(_)
+    ));
     let snapshot = replica.snapshot().unwrap();
     assert!(!snapshot.devices[0].available);
     assert!(snapshot.observations.iter().all(|o| o.target != "hidden"));

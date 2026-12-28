@@ -28,7 +28,7 @@ fn satInc(value: u64) u64 {
 }
 
 fn outcomeIndex(outcome: Outcome) usize {
-    return @intCast(@intFromEnum(outcome));
+    return @intCast(@backingInt(outcome));
 }
 
 // ---------------------------------------------------------------------------

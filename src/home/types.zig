@@ -202,7 +202,7 @@ pub const Logger = struct {
     redact_values: []const []const u8 = &.{},
 
     pub fn enabled(self: Logger, level: LogLevel) bool {
-        return @intFromEnum(level) >= @intFromEnum(self.min_level);
+        return @backingInt(level) >= @backingInt(self.min_level);
     }
 
     pub fn log(self: Logger, level: LogLevel, message: []const u8) void {

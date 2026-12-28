@@ -362,15 +362,15 @@ fn allZero(bytes: []const u8) bool {
 }
 
 fn validStatusCode(value: u8) bool {
-    return value >= @intFromEnum(Status.ok) and value <= @intFromEnum(Status.expired);
+    return value >= @backingInt(Status.ok) and value <= @backingInt(Status.expired);
 }
 
 fn validReasonCode(value: u16) bool {
-    return value <= @intFromEnum(Reason.invalid_source);
+    return value <= @backingInt(Reason.invalid_source);
 }
 
 fn validKindCode(value: u8) bool {
-    return value >= @intFromEnum(RequestKind.status) and value <= @intFromEnum(RequestKind.refresh_lists);
+    return value >= @backingInt(RequestKind.status) and value <= @backingInt(RequestKind.refresh_lists);
 }
 
 fn scopeKindCode(kind: types.ScopeKind) u8 {
@@ -618,7 +618,7 @@ pub fn encodeRequest(request: *const Request, out: []u8, max_frame_bytes: usize)
     @memset(out[0..frame_len], 0);
     @memcpy(out[0..4], &request_magic);
     putU16(out, 4, protocol_version);
-    out[request_kind_offset] = @intFromEnum(request.kind);
+    out[request_kind_offset] = @backingInt(request.kind);
     var flags: u8 = 0;
     if (request.expected_revision != null) flags |= flag_revision;
     if (request.deadline_ms != null) flags |= flag_deadline;
@@ -637,7 +637,7 @@ pub fn encodeRequest(request: *const Request, out: []u8, max_frame_bytes: usize)
     const payload = out[request_header_size..frame_len];
     payload[0] = scopeKindCode(request.scope.kind);
     payload[1] = if (request.metric) |metric| hostMetricCode(metric) else 0;
-    payload[2] = @intFromEnum(request.window);
+    payload[2] = @backingInt(request.window);
     putU16(payload, 4, request.limit);
     putU16(payload, 6, @intCast(domain_len));
     putU32(payload, 8, request.scope.id);
@@ -681,7 +681,7 @@ pub fn decodeRequest(bytes: []const u8, max_frame_bytes: usize) FrameError!Reque
     if (payload[3] != 0 or !allZero(payload[12..16])) return error.NonZeroReserved;
     const scope_kind = try decodeScopeKind(payload[0]);
     const metric = try decodeHostMetric(payload[1]);
-    if (payload[2] != @intFromEnum(ReportWindow.current)) return error.InvalidField;
+    if (payload[2] != @backingInt(ReportWindow.current)) return error.InvalidField;
     const domain_len: usize = getU16(payload, 6);
     if (domain_len > types.max_wire_name - 1) return error.InvalidDomain;
     if (payload_len != request_payload_prefix_size + domain_len) return error.InvalidPayloadLength;
@@ -689,7 +689,7 @@ pub fn decodeRequest(bytes: []const u8, max_frame_bytes: usize) FrameError!Reque
     const raw_decision_id = getU64(payload, 64);
     const raw_duration = getU64(payload, 72);
 
-    const kind: RequestKind = @enumFromInt(bytes[request_kind_offset]);
+    const kind: RequestKind = @fromBackingInt(@intCast(bytes[request_kind_offset]));
     var request = Request{
         .kind = kind,
         .request_id = getU64(bytes, request_request_id_offset),
@@ -833,7 +833,7 @@ fn encodeResponsePayload(response: *const Response, payload: []u8) FrameError!us
     putU64(payload, 56, response.pause_id);
     putU64(payload, 64, response.pause_deadline_ms orelse 0);
     payload[72] = if (response.changed) 1 else 0;
-    payload[73] = if (response.original_status) |status| @intFromEnum(status) else 0;
+    payload[73] = if (response.original_status) |status| @backingInt(status) else 0;
     var pos: usize = response_result_size;
 
     if (response.status != .ok) {
@@ -884,7 +884,7 @@ fn encodeResponsePayload(response: *const Response, payload: []u8) FrameError!us
             }
             @memset(payload[pos .. pos + rankings_header_size], 0);
             payload[pos] = hostMetricCode(rankings.metric);
-            payload[pos + 1] = @intFromEnum(rankings.window);
+            payload[pos + 1] = @backingInt(rankings.window);
             putU16(payload, pos + 2, rankings.count);
             pos += rankings_header_size;
             var index: usize = 0;
@@ -938,9 +938,9 @@ pub fn encodeResponse(response: *const Response, out: []u8, max_frame_bytes: usi
     @memset(out[0..response_header_size], 0);
     @memcpy(out[0..4], &response_magic);
     putU16(out, 4, protocol_version);
-    out[response_status_offset] = @intFromEnum(response.status);
-    out[response_kind_offset] = @intFromEnum(response.kind);
-    putU16(out, response_reason_offset, @intFromEnum(response.reason));
+    out[response_status_offset] = @backingInt(response.status);
+    out[response_kind_offset] = @backingInt(response.kind);
+    putU16(out, response_reason_offset, @backingInt(response.reason));
     putU32(out, response_payload_len_offset, @intCast(payload_len));
     putU64(out, response_request_id_offset, response.request_id);
     putU64(out, response_op_id_offset, response.op_id);
@@ -969,7 +969,7 @@ fn decodeResponseResult(payload: []const u8) FrameError!Response {
         .pause_id = getU64(payload, 56),
         .pause_deadline_ms = if (getU64(payload, 64) == 0) null else getU64(payload, 64),
         .changed = payload[72] == 1,
-        .original_status = if (original_status_code == 0) null else @as(Status, @enumFromInt(original_status_code)),
+        .original_status = if (original_status_code == 0) null else @as(Status, @fromBackingInt(@intCast(original_status_code))),
     };
 }
 
@@ -1001,9 +1001,9 @@ pub fn decodeResponse(bytes: []const u8, max_frame_bytes: usize) FrameError!Resp
     var response = try decodeResponseResult(payload);
     response.request_id = getU64(bytes, response_request_id_offset);
     response.op_id = getU64(bytes, response_op_id_offset);
-    response.kind = @enumFromInt(bytes[response_kind_offset]);
-    response.status = @enumFromInt(bytes[response_status_offset]);
-    response.reason = @enumFromInt(getU16(bytes, response_reason_offset));
+    response.kind = @fromBackingInt(@intCast(bytes[response_kind_offset]));
+    response.status = @fromBackingInt(@intCast(bytes[response_status_offset]));
+    response.reason = @fromBackingInt(@intCast(getU16(bytes, response_reason_offset)));
     response.revision = getU64(bytes, response_revision_offset);
     response.session_id = getU64(bytes, response_session_id_offset);
 
@@ -1059,7 +1059,7 @@ pub fn decodeResponse(bytes: []const u8, max_frame_bytes: usize) FrameError!Resp
             if (payload_len < pos + rankings_header_size) return error.InvalidResponsePayload;
             const header = payload[pos .. pos + rankings_header_size];
             if (!allZero(header[4..8])) return error.NonZeroReserved;
-            if (header[1] != @intFromEnum(ReportWindow.current)) return error.InvalidField;
+            if (header[1] != @backingInt(ReportWindow.current)) return error.InvalidField;
             const metric = (try decodeHostMetric(header[0])) orelse return error.InvalidField;
             const count: usize = getU16(header, 2);
             if (count > max_rankings) return error.InvalidResponsePayload;
@@ -1924,9 +1924,7 @@ fn statusForReason(reason: Reason) Status {
         .unauthorized_uid, .stale_session, .permission_denied, .confirmation_invalid => .denied,
         .duplicate_rule, .duplicate_exception, .operation_conflict => .conflict,
         .capacity_exceeded, .policy_overflow => .queue_full,
-        .history_disabled, .history_expired, .history_missing, .stats_unavailable, .stats_stale,
-        .host_missing, .cache_unavailable, .refresh_unavailable, .refresh_failed, .readback_mismatch,
-        .out_of_memory, .disconnected_peer => .unavailable,
+        .history_disabled, .history_expired, .history_missing, .stats_unavailable, .stats_stale, .host_missing, .cache_unavailable, .refresh_unavailable, .refresh_failed, .readback_mismatch, .out_of_memory, .disconnected_peer => .unavailable,
         .stale_revision => .stale,
         .expired_deadline, .expired_confirmation => .expired,
         .confirmation_required => .needs_confirmation,
@@ -2044,10 +2042,9 @@ fn validateExactDomain(domain: types.BoundedDomain) ?Reason {
     if (!canonical.eql(&domain)) return .invalid_domain;
     const text = domain.slice();
     const broad_suffixes = [_][]const u8{
-        "com.", "net.", "org.", "edu.", "gov.", "mil.", "int.", "io.", "ai.", "dev.", "app.",
-        "fr.", "de.", "uk.", "jp.", "au.", "br.", "co.uk.", "org.uk.", "ac.uk.", "com.au.",
-        "co.jp.", "com.br.", "com.fr.", "arpa.", "home.arpa.", "local.", "localhost.", "invalid.",
-        "test.", "example.",
+        "com.",    "net.",    "org.",  "edu.",       "gov.",   "mil.",       "int.",     "io.",     "ai.",      "dev.",    "app.",
+        "fr.",     "de.",     "uk.",   "jp.",        "au.",    "br.",        "co.uk.",   "org.uk.", "ac.uk.",   "com.au.", "co.jp.",
+        "com.br.", "com.fr.", "arpa.", "home.arpa.", "local.", "localhost.", "invalid.", "test.",   "example.",
     };
     for (broad_suffixes) |suffix| {
         if (std.mem.eql(u8, text, suffix)) return .public_suffix;

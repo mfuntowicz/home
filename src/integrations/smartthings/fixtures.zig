@@ -60,8 +60,8 @@ pub const washer_capture_json =
 
 pub const malformed_cbor = [_]u8{ 0xa1, 0x62, 'd', 'i', 0x61 };
 pub const duplicate_di_cbor = [_]u8{
-    0xa2, 0x62, 'd', 'i', 0x61, 'a',
-    0x62, 'd', 'i', 0x61, 'b',
+    0xa2, 0x62, 'd', 'i',  0x61, 'a',
+    0x62, 'd',  'i', 0x61, 'b',
 };
 
 fn jsonToCborValue(allocator: std.mem.Allocator, value: std.json.Value) h.DriverError!codec.Value {

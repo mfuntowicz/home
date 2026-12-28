@@ -76,7 +76,7 @@ test "recording discovery copies borrowed advertisement data" {
     var recorder = RecordingDiscovery.init(alloc);
     defer recorder.deinit();
     var sink = recorder.asSink();
-    const addresses = [_][]const u8{"192.0.2.10", "2001:db8::1"};
+    const addresses = [_][]const u8{ "192.0.2.10", "2001:db8::1" };
     try sink.candidate(.{
         .transport = .vendor,
         .interface = "wlan0",

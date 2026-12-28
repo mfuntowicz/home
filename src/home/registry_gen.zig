@@ -209,7 +209,6 @@ const ScanState = struct {
         return root_stat.kind == .file or root_stat.kind == .sym_link;
     }
 
-
     fn inspectIntegrationDir(self: *ScanState, integrations_dir: Io.Dir, name: []const u8) !void {
         var child = integrations_dir.openDir(self.io, name, .{ .access_sub_paths = true }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -784,7 +783,7 @@ fn fingerprintMembership(allocator: Allocator, records: []const MembershipRecord
     var hash = std.hash.Fnv1a_64.init();
     for (records) |record| {
         hash.update(record.name);
-        var kind = [_]u8{@intFromEnum(record.kind)};
+        var kind = [_]u8{@backingInt(record.kind)};
         hash.update(&kind);
         var root_flag = [_]u8{@intFromBool(record.has_root)};
         hash.update(&root_flag);

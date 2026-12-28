@@ -119,7 +119,7 @@ test "fake ble service exposes read subscribe unsubscribe and guarded write" {
     var value: h.GattValue = undefined;
     try std.testing.expectError(error.Unsupported, handle.read(endpoint, service_uuid, characteristic_uuid, &value));
 
-    try ble.setRead(service_uuid, characteristic_uuid, "endpoint-1", &.{ 77 }, 1234);
+    try ble.setRead(service_uuid, characteristic_uuid, "endpoint-1", &.{77}, 1234);
     try std.testing.expectError(error.Unsupported, handle.read(endpoint, characteristic_uuid, characteristic_uuid, &value));
     try std.testing.expectError(error.Unsupported, handle.read(endpoint, service_uuid, service_uuid, &value));
     try std.testing.expectError(error.Unsupported, handle.read(.{ .locator = "endpoint-2" }, service_uuid, characteristic_uuid, &value));
@@ -142,7 +142,7 @@ test "fake ble service exposes read subscribe unsubscribe and guarded write" {
         .endpoint = endpoint,
         .service_uuid = service_uuid,
         .characteristic_uuid = characteristic_uuid,
-        .value = &.{ 0x01 },
+        .value = &.{0x01},
         .command_id = command_id,
         .deadline_mono_ms = 5000,
     };

@@ -1,11 +1,11 @@
 mod support;
 
 use home_http::{api, ipc_client};
-use ipc_client::{CommandBody, Envelope, EnvelopeBody, EnvelopeKind, FrameError, Revision, TypedValue};
-use serde_json::{json, Value};
-use support::{
-    fixture_json, fixture_names, read_fixture, validate_with_schema,
+use ipc_client::{
+    CommandBody, Envelope, EnvelopeBody, EnvelopeKind, FrameError, Revision, TypedValue,
 };
+use serde_json::{Value, json};
+use support::{fixture_json, fixture_names, read_fixture, validate_with_schema};
 
 #[test]
 fn all_valid_api_fixtures_match_their_schemas() {
@@ -60,19 +60,38 @@ fn all_valid_ipc_and_rules_fixtures_match_their_schemas() {
 
 #[test]
 fn valid_request_fixtures_are_accepted_by_strict_validators() {
-    assert!(api::parse_command_request_json(&read_fixture("api/valid/command-request.json")).is_ok());
-    assert!(api::parse_scan_request_json(&read_fixture("api/valid/discovery-scan-request.json")).is_ok());
+    assert!(
+        api::parse_command_request_json(&read_fixture("api/valid/command-request.json")).is_ok()
+    );
+    assert!(
+        api::parse_scan_request_json(&read_fixture("api/valid/discovery-scan-request.json"))
+            .is_ok()
+    );
     assert!(api::parse_setup_request_json(&read_fixture("api/valid/setup-request.json")).is_ok());
-    assert!(api::parse_setup_step_request_json(&read_fixture("api/valid/setup-step-request.json")).is_ok());
+    assert!(
+        api::parse_setup_step_request_json(&read_fixture("api/valid/setup-step-request.json"))
+            .is_ok()
+    );
     assert!(api::parse_ignore_request_json(&read_fixture("api/valid/ignore-request.json")).is_ok());
     let locator = fixture_json("api/valid/locator-confirm-request.json");
     let parsed = ipc_client::LocatorConfirmation::parse(
         ipc_client::parse_strict_json(&serde_json::to_vec(&locator).unwrap()).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), locator);
-    assert!(api::parse_instance_patch_request_json(&read_fixture("api/valid/instance-patch-request.json")).is_ok());
-    assert!(api::parse_rule_put_request_json(&read_fixture("api/valid/rule-put-request.json")).is_ok());
-    assert!(api::parse_rule_delete_request_json(&read_fixture("api/valid/rule-delete-request.json")).is_ok());
+    assert!(
+        api::parse_instance_patch_request_json(&read_fixture(
+            "api/valid/instance-patch-request.json"
+        ))
+        .is_ok()
+    );
+    assert!(
+        api::parse_rule_put_request_json(&read_fixture("api/valid/rule-put-request.json")).is_ok()
+    );
+    assert!(
+        api::parse_rule_delete_request_json(&read_fixture("api/valid/rule-delete-request.json"))
+            .is_ok()
+    );
     assert!(api::parse_rule_json(&read_fixture("rules/valid/hall-evening.json")).is_ok());
 
     let query = fixture_json("api/valid/history-query.json");
@@ -127,18 +146,36 @@ fn invalid_api_fixtures_are_rejected_by_strict_validators() {
             "api-responses.schema.json"
         } else {
             let value = ipc_client::parse_strict_json(&bytes).unwrap();
-            assert!(ipc_client::LocatorConfirmation::parse(value).is_err(), "{name}");
+            assert!(
+                ipc_client::LocatorConfirmation::parse(value).is_err(),
+                "{name}"
+            );
             "api-requests.schema.json"
         };
-        assert!(validate_with_schema(schema, &serde_json::from_slice(&bytes).unwrap()).is_err(), "{name}");
+        assert!(
+            validate_with_schema(schema, &serde_json::from_slice(&bytes).unwrap()).is_err(),
+            "{name}"
+        );
     }
     for (kind, names) in [
         ("setup", ["setup-unknown-field", "setup-wrong-type"]),
-        ("setup-step", ["setup-step-unknown-field", "setup-step-wrong-type"]),
+        (
+            "setup-step",
+            ["setup-step-unknown-field", "setup-step-wrong-type"],
+        ),
         ("ignore", ["unknown-request-field", "ignore-wrong-type"]),
-        ("instance-patch", ["instance-patch-unknown-field", "instance-patch-wrong-type"]),
-        ("rule-put", ["rule-put-unknown-field", "rule-put-wrong-type"]),
-        ("rule-delete", ["rule-delete-unknown-field", "rule-delete-wrong-type"]),
+        (
+            "instance-patch",
+            ["instance-patch-unknown-field", "instance-patch-wrong-type"],
+        ),
+        (
+            "rule-put",
+            ["rule-put-unknown-field", "rule-put-wrong-type"],
+        ),
+        (
+            "rule-delete",
+            ["rule-delete-unknown-field", "rule-delete-wrong-type"],
+        ),
     ] {
         for name in names {
             let path = format!("api/invalid/{name}.json");
@@ -154,7 +191,10 @@ fn invalid_api_fixtures_are_rejected_by_strict_validators() {
             };
             assert!(rejected, "{path} must fail strict parsing");
             let value = serde_json::from_slice(&bytes).unwrap();
-            assert!(validate_with_schema("api-requests.schema.json", &value).is_err(), "{path}");
+            assert!(
+                validate_with_schema("api-requests.schema.json", &value).is_err(),
+                "{path}"
+            );
         }
     }
 }
@@ -163,13 +203,18 @@ fn invalid_api_fixtures_are_rejected_by_strict_validators() {
 fn valid_ipc_fixtures_round_trip_strictly() {
     for name in fixture_names("ipc/valid") {
         let bytes = read_fixture(&format!("ipc/valid/{name}"));
-        let envelope = ipc_client::parse_frame(&bytes)
-            .unwrap_or_else(|err| panic!("ipc/valid/{name}: {err}"));
+        let envelope =
+            ipc_client::parse_frame(&bytes).unwrap_or_else(|err| panic!("ipc/valid/{name}: {err}"));
         let encoded = ipc_client::encode_frame(&envelope)
             .unwrap_or_else(|err| panic!("encode {name}: {err}"));
-        if matches!(envelope.kind, EnvelopeKind::Commands | EnvelopeKind::Discovery
-            | EnvelopeKind::Rules | EnvelopeKind::History | EnvelopeKind::Instances)
-        {
+        if matches!(
+            envelope.kind,
+            EnvelopeKind::Commands
+                | EnvelopeKind::Discovery
+                | EnvelopeKind::Rules
+                | EnvelopeKind::History
+                | EnvelopeKind::Instances
+        ) {
             assert_eq!(
                 serde_json::from_slice::<Value>(&encoded[4..]).unwrap(),
                 serde_json::from_slice::<Value>(&bytes).unwrap(),
@@ -213,7 +258,9 @@ fn snapshot_ownership_survives_chunking_and_is_required_on_both_item_types() {
     let mut assembler = ipc_client::SnapshotAssembler::default();
     let mut push = |part: Value| {
         let frame = ipc_client::parse_frame(&serde_json::to_vec(&part).unwrap()).unwrap();
-        let EnvelopeBody::Snapshot(body) = frame.body else { unreachable!() };
+        let EnvelopeBody::Snapshot(body) = frame.body else {
+            unreachable!()
+        };
         assembler.push(body).unwrap()
     };
     assert!(push(first).is_none());
@@ -222,7 +269,10 @@ fn snapshot_ownership_survives_chunking_and_is_required_on_both_item_types() {
     assert_eq!(snapshot.observations[0].device_id, snapshot.devices[0].id);
     for field in ["descriptors", "observations"] {
         let mut bad = frame.clone();
-        bad["body"][field][0].as_object_mut().unwrap().remove("device_id");
+        bad["body"][field][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("device_id");
         assert!(ipc_client::parse_frame(&serde_json::to_vec(&bad).unwrap()).is_err());
         for id in [json!(""), json!(null), json!(1)] {
             bad["body"][field][0]["device_id"] = id;
@@ -245,7 +295,10 @@ fn typed_form_rejects_legacy_and_ambiguous_enum_options() {
         json!([{"value":"heat", "label":"Heat"}, {"value":"heat", "label":"Other"}]),
     ] {
         frame["body"]["step"]["fields"][0]["options"] = options;
-        assert!(ipc_client::parse_frame(&serde_json::to_vec(&frame).unwrap()).is_err(), "{frame}");
+        assert!(
+            ipc_client::parse_frame(&serde_json::to_vec(&frame).unwrap()).is_err(),
+            "{frame}"
+        );
     }
 }
 
@@ -253,9 +306,15 @@ fn typed_form_rejects_legacy_and_ambiguous_enum_options() {
 fn optional_ipc_traceparent_is_preserved_and_validated_in_both_directions() {
     let mut frame = fixture_json("ipc/valid/setup-typed-form.json");
     let mut envelope = ipc_client::parse_frame(&serde_json::to_vec(&frame).unwrap()).unwrap();
-    assert_eq!(envelope.traceparent.as_deref(), frame["traceparent"].as_str());
+    assert_eq!(
+        envelope.traceparent.as_deref(),
+        frame["traceparent"].as_str()
+    );
     let encoded = ipc_client::encode_frame(&envelope).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&encoded[4..]).unwrap(), frame);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&encoded[4..]).unwrap(),
+        frame
+    );
     for bad in [
         "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
@@ -266,7 +325,10 @@ fn optional_ipc_traceparent_is_preserved_and_validated_in_both_directions() {
         "00-a-b-01",
     ] {
         frame["traceparent"] = json!(bad);
-        assert!(ipc_client::parse_frame(&serde_json::to_vec(&frame).unwrap()).is_err(), "{bad}");
+        assert!(
+            ipc_client::parse_frame(&serde_json::to_vec(&frame).unwrap()).is_err(),
+            "{bad}"
+        );
         envelope.traceparent = Some(bad.to_string());
         assert!(ipc_client::encode_frame(&envelope).is_err(), "{bad}");
     }
@@ -288,10 +350,9 @@ fn invalid_ipc_fixtures_are_rejected_for_documented_rules() {
             "temperature-not-in-tenths.json" => {
                 assert_eq!(result.unwrap_err(), FrameError::NonIntegerNumber)
             }
-            "v-not-1.json" => assert_eq!(
-                result.unwrap_err(),
-                FrameError::InvalidEnvelope("v_not_1")
-            ),
+            "v-not-1.json" => {
+                assert_eq!(result.unwrap_err(), FrameError::InvalidEnvelope("v_not_1"))
+            }
             "unknown-envelope-field.json" => assert_eq!(
                 result.unwrap_err(),
                 FrameError::InvalidEnvelope("unknown_field")
@@ -425,7 +486,10 @@ fn rule_grammar_accepts_edges_and_rejects_strict_violations() {
         "then": (0..64).map(|_| json!({"cap": "lamp-1", "set": true})).collect::<Vec<_>>(),
     });
     assert!(parse(many.clone()).is_ok());
-    many["then"].as_array_mut().unwrap().push(json!({"cap": "lamp-1", "set": true}));
+    many["then"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"cap": "lamp-1", "set": true}));
     assert!(parse(many).is_err());
 }
 

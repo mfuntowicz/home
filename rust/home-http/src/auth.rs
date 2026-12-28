@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose, Engine as _};
+use base64::{Engine as _, engine::general_purpose};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -108,7 +108,9 @@ impl AuthConfig {
     }
 
     fn remote_relying_party(&self) -> Option<(&str, &str)> {
-        self.remote_origin.as_deref().zip(self.remote_rp_id.as_deref())
+        self.remote_origin
+            .as_deref()
+            .zip(self.remote_rp_id.as_deref())
     }
 }
 
@@ -138,7 +140,9 @@ pub enum AuthError {
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Configuration(reason) => write!(f, "authentication configuration error: {reason}"),
+            Self::Configuration(reason) => {
+                write!(f, "authentication configuration error: {reason}")
+            }
             Self::InvalidCode => f.write_str("invalid enrollment code"),
             Self::CodeExpired => f.write_str("enrollment code expired"),
             Self::AlreadyEnrolled => f.write_str("owner passkey is already enrolled"),
@@ -307,9 +311,7 @@ impl AuthService {
         let origin = Url::parse(&config.rp_origin)
             .map_err(|_| AuthError::Configuration("rp_origin must be a valid URL".into()))?;
         if origin.scheme() != "https" {
-            return Err(AuthError::Configuration(
-                "rp_origin must use https".into(),
-            ));
+            return Err(AuthError::Configuration("rp_origin must use https".into()));
         }
         if origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some() {
             return Err(AuthError::Configuration(
@@ -317,7 +319,9 @@ impl AuthService {
             ));
         }
         let builder = WebauthnBuilder::new(&config.rp_id, &origin)
-            .map_err(|_| AuthError::Configuration("rp_id must be an effective domain of rp_origin".into()))?
+            .map_err(|_| {
+                AuthError::Configuration("rp_id must be an effective domain of rp_origin".into())
+            })?
             .rp_name("Home")
             .allow_subdomains(false)
             .allow_any_port(false)
@@ -583,7 +587,8 @@ impl AuthService {
         let mut inner = self.inner.lock().expect("auth lock");
         let expired = {
             let session = inner.sessions.get(token)?;
-            let idle_expired = now.saturating_sub(session.last_seen_ms) > self.config.session_idle_ms;
+            let idle_expired =
+                now.saturating_sub(session.last_seen_ms) > self.config.session_idle_ms;
             now >= session.expires_at_ms || idle_expired
         };
         if expired {
@@ -629,9 +634,7 @@ impl AuthService {
     }
 
     pub fn clear_session_cookie() -> String {
-        format!(
-            "{SESSION_COOKIE_NAME}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-        )
+        format!("{SESSION_COOKIE_NAME}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
     }
 
     pub fn session_max_age_secs(&self) -> u64 {
@@ -691,10 +694,7 @@ impl AuthService {
         })
     }
 
-    pub fn remote_prepare_challenge(
-        &self,
-        request: RemoteChallenge<'_>,
-    ) -> Result<(), AuthError> {
+    pub fn remote_prepare_challenge(&self, request: RemoteChallenge<'_>) -> Result<(), AuthError> {
         let RemoteChallenge {
             principal,
             credential_id,
@@ -749,17 +749,15 @@ impl AuthService {
                 .collect()
         };
         for stale in stale {
-            inner
-                .remote_challenge_order
-                .retain(|id| *id != stale);
+            inner.remote_challenge_order.retain(|id| *id != stale);
         }
         if inner.remote_challenges.len() >= MAX_PENDING_CEREMONIES {
             return Err(AuthError::RemoteTooManyChallenges);
         }
+        inner.remote_challenge_order.retain(|id| id != challenge_id);
         inner
             .remote_challenge_order
-            .retain(|id| id != challenge_id);
-        inner.remote_challenge_order.push_back(challenge_id.to_string());
+            .push_back(challenge_id.to_string());
         inner.remote_challenges.insert(
             challenge_id.to_string(),
             PendingRemoteChallenge {
@@ -809,9 +807,7 @@ impl AuthService {
         let Some(pending) = inner.remote_challenges.remove(challenge_id) else {
             return Err(AuthError::RemoteChallengeInvalid);
         };
-        inner
-            .remote_challenge_order
-            .retain(|id| id != challenge_id);
+        inner.remote_challenge_order.retain(|id| id != challenge_id);
         if pending.principal != principal
             || pending.credential_id != credential_id
             || credential.credential_id != credential_id
@@ -833,9 +829,10 @@ impl AuthService {
             .map_err(|_| AuthError::RemoteVerificationFailed)?;
         let mut state_value =
             serde_json::to_value(&state).map_err(|_| AuthError::RemoteVerificationFailed)?;
-        state_value["ast"]["challenge"] = serde_json::Value::String(general_purpose::URL_SAFE_NO_PAD.encode(&pending.challenge));
-        let state: PasskeyAuthentication = serde_json::from_value(state_value)
-            .map_err(|_| AuthError::RemoteVerificationFailed)?;
+        state_value["ast"]["challenge"] =
+            serde_json::Value::String(general_purpose::URL_SAFE_NO_PAD.encode(&pending.challenge));
+        let state: PasskeyAuthentication =
+            serde_json::from_value(state_value).map_err(|_| AuthError::RemoteVerificationFailed)?;
         let result = webauthn
             .finish_passkey_authentication(response, &state)
             .map_err(|_| AuthError::RemoteVerificationFailed)?;
@@ -854,7 +851,10 @@ impl AuthService {
             principal: credential.principal.clone(),
         };
         if changed || result.needs_update() {
-            store_remote_credential(self.config.remote_state_file.as_deref(), &updated_credential)?;
+            store_remote_credential(
+                self.config.remote_state_file.as_deref(),
+                &updated_credential,
+            )?;
         }
         inner.remote_credential = Some(updated_credential);
         Ok(VerifiedRemoteAssertion {
@@ -971,15 +971,16 @@ fn cleanup_sessions(inner: &mut AuthInner, now: u64, idle_ms: u64) {
         .sessions
         .iter()
         .filter(|(_, session)| {
-            now >= session.expires_at_ms
-                || now.saturating_sub(session.last_seen_ms) > idle_ms
+            now >= session.expires_at_ms || now.saturating_sub(session.last_seen_ms) > idle_ms
         })
         .map(|(token, _)| token.clone())
         .collect();
     for token in stale {
         inner.sessions.remove(&token);
     }
-    inner.session_order.retain(|token| inner.sessions.contains_key(token));
+    inner
+        .session_order
+        .retain(|token| inner.sessions.contains_key(token));
 }
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -1006,8 +1007,8 @@ fn load_passkey(path: &Path) -> Result<Option<Passkey>, AuthError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(AuthError::StateStore(err.kind().to_string())),
     };
-    let persisted: PersistedPasskey =
-        serde_json::from_slice(&bytes).map_err(|_| AuthError::StateStore("invalid state file".into()))?;
+    let persisted: PersistedPasskey = serde_json::from_slice(&bytes)
+        .map_err(|_| AuthError::StateStore("invalid state file".into()))?;
     if persisted.v != 1 {
         return Err(AuthError::StateStore("unsupported state version".into()));
     }
@@ -1069,7 +1070,9 @@ fn build_remote_config(config: &AuthConfig) -> Result<Option<Webauthn>, AuthErro
         || remote_rp_id.contains(':')
         || remote_rp_id.len() > 255
     {
-        return Err(AuthError::Configuration("remote rp_id must be a bare hostname".into()));
+        return Err(AuthError::Configuration(
+            "remote rp_id must be a bare hostname".into(),
+        ));
     }
     let origin = Url::parse(remote_origin)
         .map_err(|_| AuthError::Configuration("remote origin must be a valid URL".into()))?;
@@ -1099,9 +1102,7 @@ fn build_remote_config(config: &AuthConfig) -> Result<Option<Webauthn>, AuthErro
     Ok(Some(webauthn))
 }
 
-fn load_remote_credential(
-    path: &Path,
-) -> Result<Option<RemoteCredential>, AuthError> {
+fn load_remote_credential(path: &Path) -> Result<Option<RemoteCredential>, AuthError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1119,8 +1120,7 @@ fn load_remote_credential(
             "remote credential principal mismatch".into(),
         ));
     }
-    let credential_id =
-        general_purpose::URL_SAFE_NO_PAD.encode(persisted.passkey.cred_id());
+    let credential_id = general_purpose::URL_SAFE_NO_PAD.encode(persisted.passkey.cred_id());
     let fingerprint = remote_credential_fingerprint(&credential_id);
     Ok(Some(RemoteCredential {
         passkey: persisted.passkey,

@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, RawQuery, Request, State};
@@ -30,15 +31,14 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use axum::Router;
 use futures_util::stream::{self, StreamExt as _};
 use futures_util::{Sink, SinkExt as _};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use tokio_rustls::server::TlsAcceptor;
 use tower_http::services::ServeDir;
 
@@ -50,10 +50,10 @@ use crate::oidc::{
 };
 use crate::replica::{Replica, ReplicaApply, ReplicaSnapshot};
 use crate::replication::{
-    encode_frame, parse_frame_for_direction, AuthorizeBody, Clock, CommandBody, DeltaChange,
-    Direction, HeartbeatBody, ReplicationBody, ReplicationFrame, ResyncReason, ResultBody,
-    DEVICE_CREDENTIAL_HEADER, FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, MAX_FRAME_BYTES,
-    OFFLINE_AFTER_MS,
+    AuthorizeBody, Clock, CommandBody, DEVICE_CREDENTIAL_HEADER, DeltaChange, Direction,
+    FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, HeartbeatBody, MAX_FRAME_BYTES,
+    OFFLINE_AFTER_MS, ReplicationBody, ReplicationFrame, ResultBody, ResyncReason, encode_frame,
+    parse_frame_for_direction,
 };
 use crate::static_csp;
 use crate::tls;
@@ -337,7 +337,10 @@ impl HfSpaceVerifier {
 
     fn forwarded_identity(&self, headers: &HeaderMap) -> Result<String, HfAuthError> {
         let values: Vec<&HeaderValue> = headers
-            .get_all(HeaderName::from_bytes(self.forwarded_header.as_bytes()).map_err(|_| HfAuthError::Unavailable)?)
+            .get_all(
+                HeaderName::from_bytes(self.forwarded_header.as_bytes())
+                    .map_err(|_| HfAuthError::Unavailable)?,
+            )
             .iter()
             .collect();
         if values.len() != 1 {
@@ -346,10 +349,7 @@ impl HfSpaceVerifier {
         let text = values[0]
             .to_str()
             .map_err(|_| HfAuthError::MissingForwardedIdentity)?;
-        if text.is_empty()
-            || text.len() > 256
-            || text.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
+        if text.is_empty() || text.len() > 256 || text.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(HfAuthError::MissingForwardedIdentity);
         }
         Ok(text.to_string())
@@ -364,7 +364,10 @@ impl HfTokenVerifier for HfSpaceVerifier {
     ) -> BoxFuture<'a, Result<HfIdentity, HfAuthError>> {
         Box::pin(async move {
             let forwarded_user = self.forwarded_identity(headers)?;
-            if token.is_empty() || token.len() > 8192 || token.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            if token.is_empty()
+                || token.len() > 8192
+                || token.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+            {
                 return Err(HfAuthError::InvalidToken);
             }
             let url = format!(
@@ -388,8 +391,8 @@ impl HfTokenVerifier for HfSpaceVerifier {
             if response.status() != StatusCode::OK {
                 return Err(HfAuthError::InvalidToken);
             }
-            let body: Value = serde_json::from_slice(response.body())
-                .map_err(|_| HfAuthError::Unavailable)?;
+            let body: Value =
+                serde_json::from_slice(response.body()).map_err(|_| HfAuthError::Unavailable)?;
             let is_private = body
                 .get("private")
                 .and_then(Value::as_bool)
@@ -495,9 +498,10 @@ impl Freshness {
         // The board stamps a generation at issue + 10s. Compare grant deadlines
         // in that clock domain, never against Space UTC. A local clock rollback
         // cannot extend the monotonic receipt window.
-        let age = self.received_at.elapsed().max(Duration::from_millis(
-            now_ms.checked_sub(self.received_ms)?,
-        ));
+        let age = self
+            .received_at
+            .elapsed()
+            .max(Duration::from_millis(now_ms.checked_sub(self.received_ms)?));
         if age >= Duration::from_millis(MAX_FRESHNESS_MS as u64)
             || self.expires_utc_ms < MAX_FRESHNESS_MS
         {
@@ -525,7 +529,9 @@ impl CommandRecord {
     fn mark_unknown(&mut self, command_id: &str, replica: &Replica, events: &EventHub) {
         self.status.clear();
         self.status.push_str("unknown");
-        let revision = replica.revision().expect("pending command has a replica cursor");
+        let revision = replica
+            .revision()
+            .expect("pending command has a replica cursor");
         events.push_command_result(replica.epoch(), revision, command_id, &self.status);
     }
 }
@@ -561,7 +567,10 @@ impl RateLimits {
             GENERAL_MIN_INTERVAL_MS
         };
         let window = self.target.entry(target.to_string()).or_default();
-        if window.back().is_some_and(|last| now.saturating_sub(*last) < min_interval) {
+        if window
+            .back()
+            .is_some_and(|last| now.saturating_sub(*last) < min_interval)
+        {
             return false;
         }
         window.push_back(now);
@@ -639,7 +648,13 @@ impl EventHub {
         let _ = inner.tx.send(event);
     }
 
-    fn push_command_result(&self, epoch: &str, revision: &Revision, command_id: &str, status: &str) {
+    fn push_command_result(
+        &self,
+        epoch: &str,
+        revision: &Revision,
+        command_id: &str,
+        status: &str,
+    ) {
         self.push("command_result", |event_id| {
             json!({
                 "type": "command_result",
@@ -654,7 +669,9 @@ impl EventHub {
 
     fn push_delta(&self, epoch: &str, revision: &Revision, changes: Vec<DeltaChange>) {
         if !changes.is_empty() {
-            self.push("delta", |event_id| delta_data(event_id, epoch, revision, &changes));
+            self.push("delta", |event_id| {
+                delta_data(event_id, epoch, revision, &changes)
+            });
         }
     }
 
@@ -693,22 +710,52 @@ impl EventHub {
         let missed_inventory = cursor.is_some_and(|id| id < inner.last_resync_id);
         drop(inner);
         if missed_inventory {
-            let data = resync_data(&format!("evt-{id_number}"), replica.epoch(), replica.revision()?);
-            return Some((vec![SseEvent { id_number, kind: "resync", data }], rx));
+            let data = resync_data(
+                &format!("evt-{id_number}"),
+                replica.epoch(),
+                replica.revision()?,
+            );
+            return Some((
+                vec![SseEvent {
+                    id_number,
+                    kind: "resync",
+                    data,
+                }],
+                rx,
+            ));
         }
         let snapshot = replica.snapshot()?;
         if snapshot.observations.is_empty() && snapshot.devices.is_empty() {
             return None;
         }
-        let changes: Vec<_> = snapshot.observations.into_iter()
+        let changes: Vec<_> = snapshot
+            .observations
+            .into_iter()
             .map(DeltaChange::Observation)
-            .chain(snapshot.devices.into_iter().map(|device| DeltaChange::Availability {
-                device_id: device.id,
-                available: device.available,
-            }))
+            .chain(
+                snapshot
+                    .devices
+                    .into_iter()
+                    .map(|device| DeltaChange::Availability {
+                        device_id: device.id,
+                        available: device.available,
+                    }),
+            )
             .collect();
-        let data = delta_data(&format!("evt-{id_number}"), &snapshot.epoch, &snapshot.revision, &changes);
-        Some((vec![SseEvent { id_number, kind: "delta", data }], rx))
+        let data = delta_data(
+            &format!("evt-{id_number}"),
+            &snapshot.epoch,
+            &snapshot.revision,
+            &changes,
+        );
+        Some((
+            vec![SseEvent {
+                id_number,
+                kind: "delta",
+                data,
+            }],
+            rx,
+        ))
     }
 }
 
@@ -733,7 +780,11 @@ fn delta_data(event_id: &str, epoch: &str, revision: &Revision, changes: &[Delta
 
 fn parse_event_id(text: &str) -> Option<u64> {
     let raw = text.strip_prefix("evt-")?;
-    if raw.is_empty() || raw.len() > 19 || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty()
+        || raw.len() > 19
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     raw.parse().ok().filter(|&id| id <= i64::MAX as u64)
@@ -792,12 +843,16 @@ impl ControlState {
         // connection resets. Only a strictly newer token can restore control.
         let freshness = self.freshness.as_ref()?;
         let board_now = freshness.board_now_ms(now_ms)?;
-        let grant = self.grants.iter().filter(|grant| {
-            grant.expires_utc_ms > board_now
-                && grant.principal_id == principal_id
-                && grant_id.is_none_or(|id| grant.grant_id == id)
-                && grant.scope.iter().any(|item| item == target)
-        }).max_by_key(|grant| grant.expires_utc_ms)?;
+        let grant = self
+            .grants
+            .iter()
+            .filter(|grant| {
+                grant.expires_utc_ms > board_now
+                    && grant.principal_id == principal_id
+                    && grant_id.is_none_or(|id| grant.grant_id == id)
+                    && grant.scope.iter().any(|item| item == target)
+            })
+            .max_by_key(|grant| grant.expires_utc_ms)?;
         Some((grant, freshness))
     }
 
@@ -919,7 +974,11 @@ impl SpaceState {
 
     /// Rotates the device credential and invalidates the previous connection.
     pub fn rotate_device_credential(&self, credential: String) {
-        *self.inner.device_credential.lock().expect("credential lock") = credential;
+        *self
+            .inner
+            .device_credential
+            .lock()
+            .expect("credential lock") = credential;
         self.inner.device_revoked.store(false, Ordering::SeqCst);
         self.inner.close_active_board();
     }
@@ -931,7 +990,8 @@ impl SpaceState {
 
     fn random_hex(bytes: usize) -> Result<String, SpaceApiError> {
         let mut buffer = vec![0u8; bytes];
-        getrandom::fill(&mut buffer).map_err(|_| SpaceApiError::unavailable("Entropy unavailable."))?;
+        getrandom::fill(&mut buffer)
+            .map_err(|_| SpaceApiError::unavailable("Entropy unavailable."))?;
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(bytes * 2);
         for byte in buffer {
@@ -974,13 +1034,17 @@ impl SpaceState {
         let now = self.inner.clock.now_ms();
         let mut sessions = self.inner.sessions.lock().expect("sessions lock");
         let Some(session) = sessions.get(&token).cloned() else {
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         };
         if now >= session.expires_at_ms
             || now.saturating_sub(session.last_seen_ms) >= self.inner.config.session_idle_ms
         {
             sessions.remove(&token);
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         }
         if let Some(existing) = sessions.get_mut(&token) {
             existing.last_seen_ms = now;
@@ -1009,14 +1073,17 @@ impl SpaceState {
         if self.inner.device_revoked.load(Ordering::SeqCst) {
             return false;
         }
-        let current = self.inner.device_credential.lock().expect("credential lock");
+        let current = self
+            .inner
+            .device_credential
+            .lock()
+            .expect("credential lock");
         !current.is_empty() && secrets_equal(presented, &current)
     }
 
     async fn authenticate_machine(&self, headers: &HeaderMap) -> Result<HfIdentity, SpaceApiError> {
         if headers.contains_key(ORIGIN)
-            || headers
-                .contains_key(HeaderName::from_static("sec-fetch-site"))
+            || headers.contains_key(HeaderName::from_static("sec-fetch-site"))
         {
             return Err(SpaceApiError::forbidden(
                 "Machine routes do not accept browser requests.",
@@ -1027,32 +1094,41 @@ impl SpaceState {
             .iter()
             .collect();
         if device_values.len() != 1 {
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         }
         let presented = device_values[0]
             .to_str()
             .map_err(|_| SpaceApiError::unauthenticated("Authentication is required."))?;
         if !self.verify_device_credential(presented) {
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         }
         let auth_values: Vec<&HeaderValue> = headers.get_all(AUTHORIZATION).iter().collect();
         if auth_values.len() != 1 {
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         }
         let auth = auth_values[0]
             .to_str()
             .map_err(|_| SpaceApiError::unauthenticated("Authentication is required."))?;
         let Some(token) = auth.strip_prefix("Bearer ") else {
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         };
         if token.is_empty() || token.len() > 8192 || token.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-            return Err(SpaceApiError::unauthenticated("Authentication is required."));
+            return Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            ));
         }
         if self.inner.config.require_forwarded_identity {
-            let header_name = HeaderName::from_bytes(
-                self.inner.config.forwarded_identity_header.as_bytes(),
-            )
-            .map_err(|_| SpaceApiError::unauthenticated("Authentication is required."))?;
+            let header_name =
+                HeaderName::from_bytes(self.inner.config.forwarded_identity_header.as_bytes())
+                    .map_err(|_| SpaceApiError::unauthenticated("Authentication is required."))?;
             let forwarded: Vec<&HeaderValue> = headers.get_all(header_name).iter().collect();
             if forwarded.len() != 1
                 || forwarded[0]
@@ -1060,7 +1136,9 @@ impl SpaceState {
                     .map(|value| value.is_empty())
                     .unwrap_or(true)
             {
-                return Err(SpaceApiError::unauthenticated("Authentication is required."));
+                return Err(SpaceApiError::unauthenticated(
+                    "Authentication is required.",
+                ));
             }
         }
         match self.inner.hf_verifier.verify(token, headers).await {
@@ -1068,7 +1146,9 @@ impl SpaceState {
             Err(HfAuthError::NotPrivateSpace) => Err(SpaceApiError::forbidden(
                 "The private Space upgrade could not be verified.",
             )),
-            Err(_) => Err(SpaceApiError::unauthenticated("Authentication is required.")),
+            Err(_) => Err(SpaceApiError::unauthenticated(
+                "Authentication is required.",
+            )),
         }
     }
 
@@ -1090,11 +1170,13 @@ impl SpaceState {
     }
 
     fn make_resync_frame(&self, reason: ResyncReason) -> ReplicationFrame {
-        let body = self.inner.replica.lock().expect("replica lock").resync_body(reason);
-        ReplicationFrame::new(
-            self.next_frame_id("resync"),
-            ReplicationBody::Resync(body),
-        )
+        let body = self
+            .inner
+            .replica
+            .lock()
+            .expect("replica lock")
+            .resync_body(reason);
+        ReplicationFrame::new(self.next_frame_id("resync"), ReplicationBody::Resync(body))
     }
 
     fn make_heartbeat_frame(&self) -> ReplicationFrame {
@@ -1138,11 +1220,16 @@ impl SpaceState {
         }
         record.status = body.status.clone();
         if terminal {
-            control.pending_targets.retain(|_, pending| pending.command_id != body.command_id);
+            control
+                .pending_targets
+                .retain(|_, pending| pending.command_id != body.command_id);
         }
         if let Some(revision) = replica.revision() {
             self.inner.events.push_command_result(
-                replica.epoch(), revision, &body.command_id, &body.status,
+                replica.epoch(),
+                revision,
+                &body.command_id,
+                &body.status,
             );
         }
     }
@@ -1170,9 +1257,9 @@ impl SpaceState {
         }
         // Do not change either the connection token or the live grant until
         // the entire replacement has passed validation.
-        control.grants.retain(|old| {
-            old.expires_utc_ms > board_now && old.grant_id != grant.grant_id
-        });
+        control
+            .grants
+            .retain(|old| old.expires_utc_ms > board_now && old.grant_id != grant.grant_id);
         if control.grants.len() >= MAX_ASSERTION_GRANTS {
             control.grants.remove(0);
         }
@@ -1212,7 +1299,12 @@ impl SpaceState {
                 freshness_expires_utc_ms,
             }) => {
                 self.handle_board_grant(
-                    ActiveGrant { grant_id, principal_id, scope, expires_utc_ms },
+                    ActiveGrant {
+                        grant_id,
+                        principal_id,
+                        scope,
+                        expires_utc_ms,
+                    },
                     Freshness {
                         token: freshness_token,
                         expires_utc_ms: freshness_expires_utc_ms,
@@ -1226,22 +1318,22 @@ impl SpaceState {
                 self.handle_board_revoke(&grant_id);
                 Ok(None)
             }
-            ReplicationBody::Authorize(AuthorizeBody::Assertion { .. }) => {
-                Err(())
-            }
+            ReplicationBody::Authorize(AuthorizeBody::Assertion { .. }) => Err(()),
             _ => {
                 let mut replica = self.inner.replica.lock().expect("replica lock");
                 if let ReplicationBody::Hello(hello) = &frame.body
-                    && !replica.epoch().is_empty() && replica.epoch() != hello.epoch
+                    && !replica.epoch().is_empty()
+                    && replica.epoch() != hello.epoch
                 {
                     // Report uncertainty against the last valid cursor before
                     // the new epoch clears the replica and its authority.
-                    self.inner.control.lock().expect("control lock")
+                    self.inner
+                        .control
+                        .lock()
+                        .expect("control lock")
                         .reset_connection(&replica, &self.inner.events);
                 }
-                let apply = replica
-                    .apply_board_frame(&frame)
-                    .map_err(|_| ())?;
+                let apply = replica.apply_board_frame(&frame).map_err(|_| ())?;
                 match apply {
                     ReplicaApply::Ack(ack) => {
                         match &frame.body {
@@ -1251,10 +1343,14 @@ impl SpaceState {
                                 self.inner.events.push_resync(&ack.epoch, &ack.revision);
                             }
                             ReplicationBody::Delta(delta) => {
-                                let changes = delta.changes.iter()
+                                let changes = delta
+                                    .changes
+                                    .iter()
                                     .filter_map(|change| replica.sanitize_delta_change(change))
                                     .collect();
-                                self.inner.events.push_delta(&ack.epoch, &ack.revision, changes);
+                                self.inner
+                                    .events
+                                    .push_delta(&ack.epoch, &ack.revision, changes);
                             }
                             _ => {}
                         }
@@ -1307,10 +1403,14 @@ impl SpaceState {
             ));
         }
         let Some(link) = board_guard.as_ref() else {
-            return Err(SpaceApiError::unavailable("The board is disconnected or busy."));
+            return Err(SpaceApiError::unavailable(
+                "The board is disconnected or busy.",
+            ));
         };
         if !replica.is_ready() {
-            return Err(SpaceApiError::unavailable("The board is disconnected or busy."));
+            return Err(SpaceApiError::unavailable(
+                "The board is disconnected or busy.",
+            ));
         }
         if !self.inner.remote_control_enabled.load(Ordering::SeqCst) {
             return Err(SpaceApiError::forbidden(
@@ -1357,7 +1457,9 @@ impl SpaceState {
         }
         let grant_id = grant.grant_id.clone();
         let freshness_token = freshness.token.clone();
-        if !control.rate.allow_identity(&session.identity.principal_id, now_ms)
+        if !control
+            .rate
+            .allow_identity(&session.identity.principal_id, now_ms)
             || !control.rate.allow_target(&request.target, hvac, now_ms)
         {
             return Err(SpaceApiError::rate_limited("Too many requests."));
@@ -1377,7 +1479,9 @@ impl SpaceState {
         encode_frame(&frame)
             .map_err(|_| SpaceApiError::invalid_request("Request validation failed."))?;
         if link.tx.try_send(frame).is_err() {
-            return Err(SpaceApiError::unavailable("The board is disconnected or busy."));
+            return Err(SpaceApiError::unavailable(
+                "The board is disconnected or busy.",
+            ));
         }
         control.pending_targets.insert(
             request.target,
@@ -1415,7 +1519,10 @@ impl SpaceInner {
             link.shutdown();
         }
         let mut replica = self.replica.lock().expect("replica lock");
-        self.control.lock().expect("control lock").reset_connection(&replica, &self.events);
+        self.control
+            .lock()
+            .expect("control lock")
+            .reset_connection(&replica, &self.events);
         replica.mark_disconnected();
     }
 
@@ -1424,7 +1531,11 @@ impl SpaceInner {
         let mut control = self.control.lock().expect("control lock");
         let now = self.clock.now_ms();
         control.expire_commands(now, &replica, &self.events);
-        let first = control.pending_targets.values().map(|pending| pending.sent_at_ms).min()?;
+        let first = control
+            .pending_targets
+            .values()
+            .map(|pending| pending.sent_at_ms)
+            .min()?;
         let remaining = PENDING_COMMAND_TTL_MS.saturating_sub(now.saturating_sub(first));
         Some(tokio::time::Instant::now() + Duration::from_millis(remaining))
     }
@@ -1454,7 +1565,10 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
                     return None;
                 }
                 let value = value.trim();
-                if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if value.is_empty()
+                    || value.len() > 128
+                    || !value.bytes().all(|b| b.is_ascii_hexdigit())
+                {
                     return None;
                 }
                 token = Some(value.to_string());
@@ -1469,7 +1583,9 @@ fn http_only_cookie(name: &str, token: &str, max_age_secs: u64) -> String {
 }
 
 fn csrf_cookie(token: &str, max_age_secs: u64) -> String {
-    format!("{SPACE_CSRF_COOKIE_NAME}={token}; Path=/; Secure; SameSite=Lax; Max-Age={max_age_secs}")
+    format!(
+        "{SPACE_CSRF_COOKIE_NAME}={token}; Path=/; Secure; SameSite=Lax; Max-Age={max_age_secs}"
+    )
 }
 
 fn is_hvac_target(target: &str, descriptor: &Descriptor) -> bool {
@@ -1495,15 +1611,21 @@ fn validate_descriptor_value(value: &TypedValue, descriptor: &Descriptor) -> boo
         return false;
     }
     match descriptor.unit.as_str() {
-        "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
+        "boolean" | "symbol"
+            if descriptor.access == "action" && matches!(value, TypedValue::Null) =>
+        {
+            true
+        }
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" | "count" | "Mbps" => match value {
-            TypedValue::Int(number) => {
-                descriptor.min.map(|min| *number >= min).unwrap_or(true)
-                    && descriptor.max.map(|max| *number <= max).unwrap_or(true)
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" | "count" | "Mbps" => {
+            match value {
+                TypedValue::Int(number) => {
+                    descriptor.min.map(|min| *number >= min).unwrap_or(true)
+                        && descriptor.max.map(|max| *number <= max).unwrap_or(true)
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         "rgb" => matches!(value, TypedValue::Rgb(_)),
         "symbol" => match value {
             TypedValue::Str(symbol) => descriptor
@@ -1537,9 +1659,14 @@ fn validate_remote_value(
         ));
     }
     if !validate_descriptor_value(value, descriptor)
-        || policy.allowed_values.as_ref().is_some_and(|allowed| !allowed.contains(value))
+        || policy
+            .allowed_values
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(value))
     {
-        return Err(SpaceApiError::invalid_value("The capability value is invalid."));
+        return Err(SpaceApiError::invalid_value(
+            "The capability value is invalid.",
+        ));
     }
     if descriptor.kind == "target_temperature" && (policy.min.is_none() || policy.max.is_none()) {
         return Err(SpaceApiError::forbidden(
@@ -1550,12 +1677,19 @@ fn validate_remote_value(
         if policy.min.is_some_and(|min| *number < min)
             || policy.max.is_some_and(|max| *number > max)
         {
-            return Err(SpaceApiError::invalid_value("The capability value is invalid."));
+            return Err(SpaceApiError::invalid_value(
+                "The capability value is invalid.",
+            ));
         }
         if descriptor.kind == "target_temperature"
-            && descriptor.min.zip(descriptor.max).is_some_and(|(min, max)| !(min..=max).contains(number))
+            && descriptor
+                .min
+                .zip(descriptor.max)
+                .is_some_and(|(min, max)| !(min..=max).contains(number))
         {
-            return Err(SpaceApiError::invalid_value("The capability value is invalid."));
+            return Err(SpaceApiError::invalid_value(
+                "The capability value is invalid.",
+            ));
         }
     }
     Ok(())
@@ -1594,7 +1728,8 @@ async fn get_login(State(state): State<SpaceState>) -> Response {
         let mut logins = state.inner.pending_logins.lock().expect("logins lock");
         logins.retain(|_, entry| entry.expires_at_ms > now);
         if logins.len() >= state.inner.config.max_pending_logins.max(1) {
-            return SpaceApiError::unavailable("Too many pending authentication flows.").into_response();
+            return SpaceApiError::unavailable("Too many pending authentication flows.")
+                .into_response();
         }
         logins.insert(
             state_key,
@@ -1608,9 +1743,14 @@ async fn get_login(State(state): State<SpaceState>) -> Response {
     let mut response = Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(LOCATION, redirect.redirect_url)
-        .header(SET_COOKIE, http_only_cookie(
-            LOGIN_COOKIE_NAME, &binding, (state.inner.config.login_ttl_ms / 1000).max(1),
-        ))
+        .header(
+            SET_COOKIE,
+            http_only_cookie(
+                LOGIN_COOKIE_NAME,
+                &binding,
+                (state.inner.config.login_ttl_ms / 1000).max(1),
+            ),
+        )
         .body(Body::empty())
         .unwrap_or_else(|_| SpaceApiError::internal().into_response());
     response
@@ -1647,11 +1787,7 @@ async fn complete_login(state: &SpaceState, headers: &HeaderMap, query: Option<&
     let Some(code) = params.get("code") else {
         return SpaceApiError::invalid_request("Request validation failed.").into_response();
     };
-    if state_param.is_empty()
-        || state_param.len() > 256
-        || code.is_empty()
-        || code.len() > 2048
-    {
+    if state_param.is_empty() || state_param.len() > 256 || code.is_empty() || code.len() > 2048 {
         return SpaceApiError::invalid_request("Request validation failed.").into_response();
     }
     let now = state.inner.clock.now_ms();
@@ -1674,7 +1810,9 @@ async fn complete_login(state: &SpaceState, headers: &HeaderMap, query: Option<&
     }
     let pending = entry.pending;
     let timeout = Duration::from_millis(state.inner.config.request_timeout_ms.max(1));
-    let identity = match tokio::time::timeout(timeout, state.inner.oidc.finish_login(pending, code)).await {
+    let identity = match tokio::time::timeout(timeout, state.inner.oidc.finish_login(pending, code))
+        .await
+    {
         Ok(Ok(identity)) => identity,
         Ok(Err(err)) => return map_oidc_error(err).into_response(),
         Err(_) => return SpaceApiError::unavailable("Authentication timed out.").into_response(),
@@ -1708,10 +1846,18 @@ async fn post_logout(State(state): State<SpaceState>, headers: HeaderMap) -> Res
     if let Err(error) = SpaceState::require_csrf(&headers, &session) {
         return error.into_response();
     }
-    state.inner.sessions.lock().expect("sessions lock").remove(&session.token);
+    state
+        .inner
+        .sessions
+        .lock()
+        .expect("sessions lock")
+        .remove(&session.token);
     let mut response = Response::builder()
         .status(StatusCode::NO_CONTENT)
-        .header(SET_COOKIE, http_only_cookie(SPACE_SESSION_COOKIE_NAME, "", 0))
+        .header(
+            SET_COOKIE,
+            http_only_cookie(SPACE_SESSION_COOKIE_NAME, "", 0),
+        )
         .body(Body::empty())
         .unwrap_or_else(|_| SpaceApiError::internal().into_response());
     response
@@ -1747,10 +1893,7 @@ async fn get_snapshot(State(state): State<SpaceState>, headers: HeaderMap) -> Re
     }
 }
 
-async fn get_events(
-    State(state): State<SpaceState>,
-    headers: HeaderMap,
-) -> Response {
+async fn get_events(State(state): State<SpaceState>, headers: HeaderMap) -> Response {
     if let Err(error) = state.authenticate_browser(&headers) {
         return error.into_response();
     }
@@ -1766,7 +1909,11 @@ async fn get_events(
     if last_event_id.is_some_and(|id| id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic())) {
         return SpaceApiError::invalid_request("Invalid event cursor.").into_response();
     }
-    let Some((replay, rx)) = state.inner.events.subscribe(last_event_id, &state.inner.replica) else {
+    let Some((replay, rx)) = state
+        .inner
+        .events
+        .subscribe(last_event_id, &state.inner.replica)
+    else {
         return SpaceApiError::unavailable("The board is disconnected or busy.").into_response();
     };
     let replay_stream = stream::iter(
@@ -1778,7 +1925,10 @@ async fn get_events(
     // Lagged streams close rather than skipping a second gap.
     let live_stream = stream::unfold((rx, _permit), |(mut rx, permit)| async move {
         let event = rx.recv().await.ok()?;
-        Some((Ok::<Event, Infallible>(sse_event_to_axum(event)), (rx, permit)))
+        Some((
+            Ok::<Event, Infallible>(sse_event_to_axum(event)),
+            (rx, permit),
+        ))
     });
     Sse::new(replay_stream.chain(live_stream))
         .keep_alive(
@@ -1829,11 +1979,7 @@ async fn get_command(
     json_response(StatusCode::OK, &body)
 }
 
-async fn post_command(
-    State(state): State<SpaceState>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
+async fn post_command(State(state): State<SpaceState>, headers: HeaderMap, body: Body) -> Response {
     let session = match state.authenticate_browser(&headers) {
         Ok(session) => session,
         Err(error) => return error.into_response(),
@@ -1844,7 +1990,11 @@ async fn post_command(
     let value = match read_json_body(
         &headers,
         body,
-        state.inner.config.max_command_body_bytes.min(MAX_BODY_LIMIT),
+        state
+            .inner
+            .config
+            .max_command_body_bytes
+            .min(MAX_BODY_LIMIT),
     )
     .await
     {
@@ -1868,7 +2018,8 @@ async fn post_command(
 async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Response {
     let (mut parts, _body) = req.into_parts();
     if parts.uri.query().is_some() {
-        return SpaceApiError::invalid_request("Query parameters are not accepted.").into_response();
+        return SpaceApiError::invalid_request("Query parameters are not accepted.")
+            .into_response();
     }
     if let Err(error) = state.authenticate_machine(&parts.headers).await {
         return error.into_response();
@@ -2002,7 +2153,10 @@ async fn handle_board_ws(
         };
         // A cancelled or timed-out send is ambiguous. Drop this transport;
         // never retry the frame or let it block replacement indefinitely.
-        if send_board_ws(&mut socket, &frame, idle_deadline, &mut shutdown_rx).await.is_err() {
+        if send_board_ws(&mut socket, &frame, idle_deadline, &mut shutdown_rx)
+            .await
+            .is_err()
+        {
             break;
         }
     }
@@ -2023,7 +2177,12 @@ struct SpaceApiError {
 }
 
 impl SpaceApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>, retryable: bool) -> Self {
+    fn new(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
         Self {
             status,
             code,
@@ -2050,7 +2209,12 @@ impl SpaceApiError {
     }
 
     fn invalid_value(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", message, false)
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_value",
+            message,
+            false,
+        )
     }
 
     fn rate_limited(message: impl Into<String>) -> Self {
@@ -2058,11 +2222,21 @@ impl SpaceApiError {
     }
 
     fn unavailable(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message, true)
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            message,
+            true,
+        )
     }
 
     fn internal() -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Internal error.", false)
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Internal error.",
+            false,
+        )
     }
 }
 
@@ -2082,7 +2256,9 @@ impl IntoResponse for SpaceApiError {
             .body(Body::from(body.to_string()))
             .unwrap_or_else(|_| Response::new(Body::empty()));
         if let Some(seconds) = self.retry_after_secs {
-            response.headers_mut().insert("retry-after", HeaderValue::from(seconds));
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from(seconds));
         }
         response
     }
@@ -2090,9 +2266,9 @@ impl IntoResponse for SpaceApiError {
 
 fn map_oidc_error(error: OidcError) -> SpaceApiError {
     match error {
-        OidcError::IdentityNotAllowed => SpaceApiError::forbidden(
-            "The principal is not allowed to perform this operation.",
-        ),
+        OidcError::IdentityNotAllowed => {
+            SpaceApiError::forbidden("The principal is not allowed to perform this operation.")
+        }
         OidcError::InvalidIdToken | OidcError::MissingIdToken | OidcError::TokenExchange => {
             SpaceApiError::unauthenticated("Authentication failed.")
         }
@@ -2104,7 +2280,10 @@ fn map_oidc_error(error: OidcError) -> SpaceApiError {
 }
 
 fn next_request_id() -> String {
-    format!("space-req-{}", REQUEST_COUNTER.fetch_add(1, Ordering::SeqCst) + 1)
+    format!(
+        "space-req-{}",
+        REQUEST_COUNTER.fetch_add(1, Ordering::SeqCst) + 1
+    )
 }
 
 fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
@@ -2205,9 +2384,7 @@ fn parse_id_field(value: Option<StrictJson>) -> Result<String, SpaceApiError> {
 }
 
 fn valid_id(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 256
-        && !text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    !text.is_empty() && text.len() <= 256 && !text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
 }
 
 async fn read_json_body(
@@ -2250,9 +2427,9 @@ async fn read_json_body(
             ));
         }
     }
-    let bytes: Bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
-        SpaceApiError::invalid_request("Request body exceeds the payload budget.")
-    })?;
+    let bytes: Bytes = axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| SpaceApiError::invalid_request("Request body exceeds the payload budget."))?;
     if bytes.is_empty() {
         return Err(SpaceApiError::invalid_request("Request body is required."));
     }
@@ -2269,7 +2446,10 @@ fn parse_query(query: Option<&str>) -> Result<HashMap<String, String>, SpaceApiE
         return Err(SpaceApiError::invalid_request("Request validation failed."));
     }
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if !matches!(key.as_ref(), "state" | "code" | "error" | "error_description") {
+        if !matches!(
+            key.as_ref(),
+            "state" | "code" | "error" | "error_description"
+        ) {
             return Err(SpaceApiError::invalid_request("Request validation failed."));
         }
         if out.insert(key.to_string(), value.to_string()).is_some() {
@@ -2281,8 +2461,12 @@ fn parse_query(query: Option<&str>) -> Result<HashMap<String, String>, SpaceApiE
 
 fn apply_security_headers(path: &str, mut response: Response, html_csp: &HeaderValue) -> Response {
     let html_response = static_csp::is_html(
-        response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-    ) || (response.status() == StatusCode::NOT_MODIFIED && static_csp::is_html_path(path));
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    ) || (response.status() == StatusCode::NOT_MODIFIED
+        && static_csp::is_html_path(path));
     let headers = response.headers_mut();
     let csp = if html_response {
         html_csp.clone()
@@ -2290,7 +2474,10 @@ fn apply_security_headers(path: &str, mut response: Response, html_csp: &HeaderV
         HeaderValue::from_static(static_csp::STRICT)
     };
     headers.insert(HeaderName::from_static("content-security-policy"), csp);
-    headers.insert(HeaderName::from_static("x-frame-options"), HeaderValue::from_static("DENY"));
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
@@ -2326,7 +2513,9 @@ fn validate_host_origin(state: &SpaceState, req: &Request) -> Result<(), SpaceAp
         .map_err(|_| SpaceApiError::invalid_request("Host validation failed."))?;
     if host.is_empty()
         || host.len() > 255
-        || host.bytes().any(|byte| byte <= 0x20 || matches!(byte, b'/' | b'@' | b'\\'))
+        || host
+            .bytes()
+            .any(|byte| byte <= 0x20 || matches!(byte, b'/' | b'@' | b'\\'))
     {
         return Err(SpaceApiError::invalid_request("Host validation failed."));
     }
@@ -2347,9 +2536,7 @@ fn validate_host_origin(state: &SpaceState, req: &Request) -> Result<(), SpaceAp
         if headers.contains_key(ORIGIN)
             || headers.contains_key(HeaderName::from_static("sec-fetch-site"))
         {
-            return Err(SpaceApiError::forbidden(
-                "Origin validation failed.",
-            ));
+            return Err(SpaceApiError::forbidden("Origin validation failed."));
         }
         return Ok(());
     }
@@ -2387,8 +2574,12 @@ fn validate_host_origin(state: &SpaceState, req: &Request) -> Result<(), SpaceAp
         // documents are public; all `/v1/` API requests still require
         // same-origin/none fetch metadata (or the bound OIDC callback).
         let is_document_navigation = req.method() == Method::GET
-            && headers.get("sec-fetch-mode").is_some_and(|mode| mode == "navigate")
-            && headers.get("sec-fetch-dest").is_some_and(|dest| dest == "document");
+            && headers
+                .get("sec-fetch-mode")
+                .is_some_and(|mode| mode == "navigate")
+            && headers
+                .get("sec-fetch-dest")
+                .is_some_and(|dest| dest == "document");
         let oidc_redirect = is_document_navigation && path == "/v1/auth/callback";
         let static_document = is_document_navigation && !path.starts_with("/v1/");
         let cross_site_navigation =
@@ -2424,7 +2615,13 @@ fn validate_body_framing(state: &SpaceState, req: &Request) -> Result<(), SpaceA
         let length: u64 = text
             .parse()
             .map_err(|_| SpaceApiError::invalid_request("Request validation failed."))?;
-        if length > state.inner.config.max_general_body_bytes.max(MAX_BODY_LIMIT) as u64 {
+        if length
+            > state
+                .inner
+                .config
+                .max_general_body_bytes
+                .max(MAX_BODY_LIMIT) as u64
+        {
             return Err(SpaceApiError::invalid_request(
                 "Request body exceeds the payload budget.",
             ));
@@ -2500,7 +2697,10 @@ pub fn build_router(state: SpaceState) -> Router {
         .merge(machine_routes)
         .merge(hidden_routes)
         .fallback_service(ServeDir::new(state.inner.config.static_dir.clone()))
-        .layer(middleware::from_fn_with_state((state.clone(), html_csp), security_gate))
+        .layer(middleware::from_fn_with_state(
+            (state.clone(), html_csp),
+            security_gate,
+        ))
         .with_state(state)
 }
 
@@ -2580,17 +2780,22 @@ fn space_tls_config(
     let key_file = get("HOME_HTTP_TLS_KEY_FILE")?;
     let (cert, key) = if cert.is_some() || key.is_some() {
         if cert_file.is_some() || key_file.is_some() {
-            return Err(SpaceError::Config("cannot mix inline TLS PEM and TLS files"));
+            return Err(SpaceError::Config(
+                "cannot mix inline TLS PEM and TLS files",
+            ));
         }
         (
-            cert.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_CERT_PEM"))?.into_bytes(),
-            key.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_KEY_PEM"))?.into_bytes(),
+            cert.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_CERT_PEM"))?
+                .into_bytes(),
+            key.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_KEY_PEM"))?
+                .into_bytes(),
         )
     } else {
         let cert_file = cert_file.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_CERT_FILE"))?;
         let key_file = key_file.ok_or(SpaceError::MissingEnv("HOME_HTTP_TLS_KEY_FILE"))?;
         (
-            std::fs::read(cert_file).map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_CERT_FILE"))?,
+            std::fs::read(cert_file)
+                .map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_CERT_FILE"))?,
             std::fs::read(key_file).map_err(|_| SpaceError::ReadFile("HOME_HTTP_TLS_KEY_FILE"))?,
         )
     };
@@ -2647,11 +2852,13 @@ fn oidc_config_from_env() -> Result<OidcConfig, SpaceError> {
 }
 
 fn space_config_from_env() -> Result<(SpaceConfig, String, String, String), SpaceError> {
-    let static_dir = env_optional("HOME_HTTP_STATIC_DIR")?.unwrap_or_else(|| "ui/build".to_string());
-    let listen = env_optional("HOME_HTTP_SPACE_ADDR")?.unwrap_or_else(|| "0.0.0.0:7860".to_string());
+    let static_dir =
+        env_optional("HOME_HTTP_STATIC_DIR")?.unwrap_or_else(|| "ui/build".to_string());
+    let listen =
+        env_optional("HOME_HTTP_SPACE_ADDR")?.unwrap_or_else(|| "0.0.0.0:7860".to_string());
     let host = env_required("HOME_HTTP_SPACE_HOST")?;
-    let origin = env_optional("HOME_HTTP_SPACE_ORIGIN")?
-        .unwrap_or_else(|| format!("https://{host}"));
+    let origin =
+        env_optional("HOME_HTTP_SPACE_ORIGIN")?.unwrap_or_else(|| format!("https://{host}"));
     let credential = env_secret(
         "HOME_HTTP_DEVICE_CREDENTIAL",
         "HOME_HTTP_DEVICE_CREDENTIAL_FILE",
@@ -2660,9 +2867,8 @@ fn space_config_from_env() -> Result<(SpaceConfig, String, String, String), Spac
         .allow_host(host.clone())
         .allow_origin(origin.clone());
     config.device_credential = credential;
-    config.behind_ingress = parse_behind_ingress(
-        env_exact("HOME_HTTP_SPACE_BEHIND_INGRESS")?.as_deref(),
-    )?;
+    config.behind_ingress =
+        parse_behind_ingress(env_exact("HOME_HTTP_SPACE_BEHIND_INGRESS")?.as_deref())?;
     config.remote_control_enabled = env_optional("HOME_HTTP_REMOTE_CONTROL_ENABLED")?
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
@@ -2779,21 +2985,25 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_board_write_respects_idle_deadline_and_link_shutdown() {
-        let frame = ReplicationFrame::new("ack", ReplicationBody::Ack(crate::replication::AckBody {
-            epoch: "boot-1".into(),
-            revision: Revision::parse("1").unwrap(),
-        }));
+        let frame = ReplicationFrame::new(
+            "ack",
+            ReplicationBody::Ack(crate::replication::AckBody {
+                epoch: "boot-1".into(),
+                revision: Revision::parse("1").unwrap(),
+            }),
+        );
         for shutdown in [false, true] {
             let stalled = futures_util::sink::unfold((), |(), _: Message| {
                 std::future::pending::<Result<(), ()>>()
             });
             let mut socket = std::pin::pin!(stalled);
             let (tx, mut rx) = oneshot::channel();
-            let deadline = Instant::now() + if shutdown {
-                Duration::from_secs(60)
-            } else {
-                Duration::from_millis(10)
-            };
+            let deadline = Instant::now()
+                + if shutdown {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_millis(10)
+                };
             let send = send_board_ws(&mut socket, &frame, deadline, &mut rx);
             let interrupt = async {
                 if shutdown {
@@ -2809,7 +3019,9 @@ mod tests {
                     result = &mut send => result,
                     _ = interrupt => send.await,
                 }
-            }).await.expect("backpressure must not pin the board link");
+            })
+            .await
+            .expect("backpressure must not pin the board link");
             assert!(result.is_err());
             if !shutdown {
                 assert!(Instant::now() >= deadline);
@@ -2817,17 +3029,33 @@ mod tests {
         }
     }
 
-    const CERT: (&str, &str) = ("HOME_HTTP_TLS_CERT_PEM", include_str!("../tests/fixtures/localhost.pem"));
-    const KEY: (&str, &str) = ("HOME_HTTP_TLS_KEY_PEM", include_str!("../tests/fixtures/localhost-key.pem"));
+    const CERT: (&str, &str) = (
+        "HOME_HTTP_TLS_CERT_PEM",
+        include_str!("../tests/fixtures/localhost.pem"),
+    );
+    const KEY: (&str, &str) = (
+        "HOME_HTTP_TLS_KEY_PEM",
+        include_str!("../tests/fixtures/localhost-key.pem"),
+    );
     const CERT_FILE: (&str, &str) = (
-        "HOME_HTTP_TLS_CERT_FILE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/localhost.pem"),
+        "HOME_HTTP_TLS_CERT_FILE",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/localhost.pem"),
     );
     const KEY_FILE: (&str, &str) = (
-        "HOME_HTTP_TLS_KEY_FILE", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/localhost-key.pem"),
+        "HOME_HTTP_TLS_KEY_FILE",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/localhost-key.pem"
+        ),
     );
 
     fn tls_config(vars: &[(&str, &str)]) -> Result<rustls::ServerConfig, SpaceError> {
-        space_tls_config(|name| Ok(vars.iter().find(|(key, _)| *key == name).map(|(_, v)| (*v).to_owned())))
+        space_tls_config(|name| {
+            Ok(vars
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, v)| (*v).to_owned()))
+        })
     }
 
     #[test]
@@ -2835,7 +3063,10 @@ mod tests {
         for pair in [[CERT, KEY], [CERT_FILE, KEY_FILE]] {
             let config = tls_config(&pair).unwrap();
             let provider = rustls::crypto::aws_lc_rs::default_provider();
-            assert!(std::ptr::eq(config.crypto_provider().key_provider, provider.key_provider));
+            assert!(std::ptr::eq(
+                config.crypto_provider().key_provider,
+                provider.key_provider
+            ));
             assert_eq!(config.max_early_data_size, 0);
             assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
         }
@@ -2849,11 +3080,26 @@ mod tests {
         for single in [CERT, KEY, CERT_FILE, KEY_FILE] {
             assert!(tls_config(&[single]).is_err());
         }
-        assert!(matches!(tls_config(&[CERT, KEY, CERT_FILE]), Err(SpaceError::Config(_))));
-        assert!(matches!(tls_config(&[CERT, KEY, KEY_FILE]), Err(SpaceError::Config(_))));
-        assert!(matches!(tls_config(&[CERT, KEY, CERT_FILE, KEY_FILE]), Err(SpaceError::Config(_))));
-        assert!(matches!(tls_config(&[CERT, (KEY.0, "invalid secret")]), Err(SpaceError::Tls(_))));
-        assert!(matches!(tls_config(&[(CERT.0, "not a certificate"), KEY]), Err(SpaceError::Tls(_))));
+        assert!(matches!(
+            tls_config(&[CERT, KEY, CERT_FILE]),
+            Err(SpaceError::Config(_))
+        ));
+        assert!(matches!(
+            tls_config(&[CERT, KEY, KEY_FILE]),
+            Err(SpaceError::Config(_))
+        ));
+        assert!(matches!(
+            tls_config(&[CERT, KEY, CERT_FILE, KEY_FILE]),
+            Err(SpaceError::Config(_))
+        ));
+        assert!(matches!(
+            tls_config(&[CERT, (KEY.0, "invalid secret")]),
+            Err(SpaceError::Tls(_))
+        ));
+        assert!(matches!(
+            tls_config(&[(CERT.0, "not a certificate"), KEY]),
+            Err(SpaceError::Tls(_))
+        ));
     }
 
     #[test]
@@ -2867,7 +3113,10 @@ mod tests {
         }
         for value in ["", " ", "on", "off", "2", "y", "n", " true", "true "] {
             assert!(
-                matches!(parse_behind_ingress(Some(value)), Err(SpaceError::Config(_))),
+                matches!(
+                    parse_behind_ingress(Some(value)),
+                    Err(SpaceError::Config(_))
+                ),
                 "{value:?}"
             );
         }
@@ -2947,10 +3196,7 @@ mod tests {
             Err(SpaceError::MissingEnv("HOME_HTTP_OIDC_ISSUER"))
         ));
 
-        let vars = oidc_vars([
-            ("HOME_HTTP_OIDC_ISSUER", ""),
-            ("OPENID_PROVIDER_URL", ""),
-        ]);
+        let vars = oidc_vars([("HOME_HTTP_OIDC_ISSUER", ""), ("OPENID_PROVIDER_URL", "")]);
         assert!(matches!(
             oidc_config_from_vars(&vars),
             Err(SpaceError::MissingEnv("HOME_HTTP_OIDC_ISSUER"))

@@ -71,10 +71,10 @@ pub const cloud_put_fan = "PUT /onecta/v1/fan";
 
 pub fn isRequest(key: []const u8) bool {
     const keys = [_][]const u8{
-        local_get_model,     local_get_control,     local_get_sensor,
-        local_get_group,     local_set_control,     cloud_get_model,
-        cloud_get_control,   cloud_get_sensor,      cloud_get_group,
-        cloud_put_mode,      cloud_put_temperature, cloud_put_fan,
+        local_get_model,   local_get_control,     local_get_sensor,
+        local_get_group,   local_set_control,     cloud_get_model,
+        cloud_get_control, cloud_get_sensor,      cloud_get_group,
+        cloud_put_mode,    cloud_put_temperature, cloud_put_fan,
     };
     for (keys) |candidate| {
         if (std.mem.eql(u8, key, candidate)) return true;
@@ -258,7 +258,6 @@ fn readFault(state: *DaikinState, allocator: std.mem.Allocator, operation: []con
     outcome.changed = true;
     return .{ .outcome = outcome, .changed = true };
 }
-
 
 const ParsedField = struct { key: []const u8, value: []const u8 };
 
@@ -456,8 +455,8 @@ pub fn handle(
 fn applyRequest(state: *DaikinState, arena_allocator: std.mem.Allocator, body: []const u8) !void {
     if (std.mem.indexOfScalar(u8, body, '&') != null) {
         const allowed = [_][]const u8{
-            "pow", "mode", "stemp", "fan", "shum", "dt1", "dt2", "dt3", "dt4",
-            "dh1", "dh2", "dh3", "dh4", "swing", "f_rate", "active", "lockout", "protect",
+            "pow", "mode", "stemp", "fan", "shum",  "dt1",    "dt2",    "dt3",     "dt4",
+            "dh1", "dh2",  "dh3",   "dh4", "swing", "f_rate", "active", "lockout", "protect",
         };
         const fields = try parseFields(arena_allocator, body, &allowed);
         for (allowed) |key| _ = try required(fields, key);

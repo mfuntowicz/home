@@ -825,9 +825,14 @@ test "owner permission pairs only protected GATT services, pins security and dro
     defer host.deinit();
     startHost(&fake, &host, &clock);
     const request = ble.EnrollmentRequest{
-        .integration_id = "battery_driver", .driver_index = 0,
-        .external_device = "battery-a", .endpoint = "battery-a", .device_path = fx.Fixtures.device_path_a,
-        .identity = .verified_device, .verification_token = "owner-ok", .pair_if_required = true,
+        .integration_id = "battery_driver",
+        .driver_index = 0,
+        .external_device = "battery-a",
+        .endpoint = "battery-a",
+        .device_path = fx.Fixtures.device_path_a,
+        .identity = .verified_device,
+        .verification_token = "owner-ok",
+        .pair_if_required = true,
     };
     try host.enroll(request, clock.mono_ms);
     fake.pair_error = "org.bluez.Error.AuthenticationFailed";
@@ -889,8 +894,11 @@ test "a suspended bonded rotation cannot retry against an unpaired public locato
     defer host.deinit();
     startHost(&fake, &host, &clock);
     try host.enroll(.{
-        .integration_id = "battery_driver", .driver_index = 0,
-        .external_device = "battery-a", .endpoint = "battery-a", .device_path = devices.device_path_a,
+        .integration_id = "battery_driver",
+        .driver_index = 0,
+        .external_device = "battery-a",
+        .endpoint = "battery-a",
+        .device_path = devices.device_path_a,
         .identity = .bluez_bonded,
     }, clock.mono_ms);
     host.suspendForReconciliation("battery-a", clock.mono_ms + 1);
@@ -919,8 +927,11 @@ test "a bonded rotation proof cannot substitute an unrelated paired device" {
     defer host.deinit();
     startHost(&fake, &host, &clock);
     try host.enroll(.{
-        .integration_id = "battery_driver", .driver_index = 0,
-        .external_device = "battery-a", .endpoint = "battery-a", .device_path = fx.Fixtures.device_path_a,
+        .integration_id = "battery_driver",
+        .driver_index = 0,
+        .external_device = "battery-a",
+        .endpoint = "battery-a",
+        .device_path = fx.Fixtures.device_path_a,
         .identity = .bluez_bonded,
     }, clock.mono_ms);
     try fake.emitInterfacesRemoved(fx.Fixtures.device_path_a, &.{"org.bluez.Device1"});

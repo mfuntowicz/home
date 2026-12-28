@@ -893,7 +893,7 @@ test "malformed bootstrap and event envelopes emit no partial observations" {
 
     const bad_events = [_][]const u8{
         fx.events_malformed_envelope, fx.events_duplicate_key, "{", "{\"data\":[]}",
-        fx.events_malformed_entries, fx.events_oversized_id,
+        fx.events_malformed_entries,  fx.events_oversized_id,
         \\[{"id":"valid","type":"ring","camera":"cam-synthetic-0001"},{"id":"broken","type":"motion","camera":"cam-synthetic-0001","start":10,"end":2}]
         ,
         \\[{"id":"valid","type":"motion","camera":"cam-synthetic-0001","start":1},{"id":"broken","type":"doorbellRing"}]

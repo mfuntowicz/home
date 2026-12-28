@@ -1,27 +1,26 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::{Body, BodyDataStream};
 use axum::http::request::Builder;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::Router;
 use futures_util::StreamExt as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tower::ServiceExt as _;
 
 use crate::api::{self, ApiConfig, AppState};
 use crate::auth::{AuthConfig, AuthService, FixedClock};
 use crate::ipc_client::{
-    Area, Descriptor, Device, DiscoveryBody, Envelope, EnvelopeBody, EnvelopeKind,
-    IpcClient, IpcConfig, Observation, ResultBody, Revision, SetupBody, SetupStep, SnapshotBody,
-    TypedValue,
+    Area, Descriptor, Device, DiscoveryBody, Envelope, EnvelopeBody, EnvelopeKind, IpcClient,
+    IpcConfig, Observation, ResultBody, Revision, SetupBody, SetupStep, SnapshotBody, TypedValue,
 };
-use crate::support::{wait_until, FrameHandler, MockBoard, MockPeer, SoftAuthenticator};
+use crate::support::{FrameHandler, MockBoard, MockPeer, SoftAuthenticator, wait_until};
 
 pub const TEST_HOST: &str = "home.test:8443";
 pub const TEST_ORIGIN: &str = "https://home.test:8443";
@@ -36,7 +35,10 @@ pub const STATIC_INDEX: &str = r#"<!doctype html><head><title>Home</title>
 pub fn assert_static_csp(headers: &HeaderMap) {
     let csp = headers["content-security-policy"].to_str().unwrap();
     let directives: Vec<_> = csp.split(';').map(str::trim).collect();
-    assert!(directives.contains(&"script-src 'self' 'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='"));
+    assert!(
+        directives
+            .contains(&"script-src 'self' 'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='")
+    );
     assert!(directives.contains(&"style-src 'self' 'unsafe-inline'"));
     assert!(directives.contains(&"frame-ancestors 'none'"));
     assert!(directives.contains(&"object-src 'none'"));
@@ -52,8 +54,7 @@ fn unique_static_dir() -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("assets")).expect("create static dir");
-    std::fs::write(dir.join("index.html"), STATIC_INDEX)
-        .expect("write index");
+    std::fs::write(dir.join("index.html"), STATIC_INDEX).expect("write index");
     std::fs::write(dir.join("assets/app.js"), "console.log('home');").expect("write asset");
     dir
 }
@@ -63,10 +64,17 @@ pub fn revision(value: &str) -> Revision {
 }
 
 pub fn reply_body(peer: &MockPeer, request: &Envelope, body: Value) {
-    let kind = if body.get("code").is_some() { "error" } else { request.kind.as_str() };
-    peer.send_payload(&serde_json::to_vec(&json!({
-        "v": 1, "kind": kind, "request_id": request.request_id, "body": body
-    })).unwrap());
+    let kind = if body.get("code").is_some() {
+        "error"
+    } else {
+        request.kind.as_str()
+    };
+    peer.send_payload(
+        &serde_json::to_vec(&json!({
+            "v": 1, "kind": kind, "request_id": request.request_id, "body": body
+        }))
+        .unwrap(),
+    );
 }
 
 pub fn board_error(code: &str) -> Value {
@@ -76,103 +84,127 @@ pub fn board_error(code: &str) -> Value {
 pub fn default_board_handler() -> FrameHandler {
     let ignored = std::sync::atomic::AtomicBool::new(false);
     let page = crate::support::fixture_json("api/valid/discovery-response.json");
-    Arc::new(move |envelope: Envelope, peer: MockPeer| match &envelope.body {
-        EnvelopeBody::Command(command) => {
-            peer.send(&Envelope::new(
-                EnvelopeKind::Result,
-                envelope.request_id.clone(),
-                EnvelopeBody::Result(ResultBody {
-                    command_id: command.command_id.clone(),
-                    status: "accepted".to_string(),
-                }),
-            ));
-        }
-        EnvelopeBody::Discovery(DiscoveryBody::Scan { .. }) => {
-            peer.send(&Envelope::new(
-                EnvelopeKind::Discovery,
-                envelope.request_id.clone(),
-                EnvelopeBody::Discovery(DiscoveryBody::ScanStarted {
-                    scan_id: "scan-1".to_string(),
-                    diagnostics: Default::default(),
-                }),
-            ));
-        }
-        EnvelopeBody::Discovery(DiscoveryBody::Candidates { .. }) => {
-            let mut candidates = page["candidates"].clone();
-            if ignored.load(Ordering::Relaxed) {
-                candidates = json!([]);
+    Arc::new(
+        move |envelope: Envelope, peer: MockPeer| match &envelope.body {
+            EnvelopeBody::Command(command) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Result,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Result(ResultBody {
+                        command_id: command.command_id.clone(),
+                        status: "accepted".to_string(),
+                    }),
+                ));
             }
-            reply_body(&peer, &envelope, json!({"action":"candidates", "candidates": candidates}));
-        }
-        EnvelopeBody::Discovery(DiscoveryBody::SetIgnore { candidate_id, ignored: flag }) => {
-            assert_eq!(candidate_id, "cand-hue-1");
-            ignored.store(*flag, Ordering::Relaxed);
-            reply_body(&peer, &envelope, json!({
-                "action":"ignore_result", "candidate_id":candidate_id, "ignored":flag,
-            }));
-        }
-        EnvelopeBody::Discovery(DiscoveryBody::IgnoredRequest) => {
-            let mut candidates = page["ignored"].clone();
-            if ignored.load(Ordering::Relaxed) {
-                candidates.as_array_mut().unwrap().push(page["candidates"][0].clone());
+            EnvelopeBody::Discovery(DiscoveryBody::Scan { .. }) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Discovery,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Discovery(DiscoveryBody::ScanStarted {
+                        scan_id: "scan-1".to_string(),
+                        diagnostics: Default::default(),
+                    }),
+                ));
             }
-            reply_body(&peer, &envelope, json!({"action":"ignored", "candidates": candidates}));
-        }
-        EnvelopeBody::Discovery(DiscoveryBody::PendingLocatorsRequest) => {
-            reply_body(&peer, &envelope, json!({
-                "action":"pending_locators", "locators":page["pending_locators"]
-            }));
-        }
-        EnvelopeBody::Setup(SetupBody::Start { .. }) => {
-            peer.send(&Envelope::new(
-                EnvelopeKind::Setup,
-                envelope.request_id.clone(),
-                EnvelopeBody::Setup(SetupBody::Step {
-                    setup_id: "setup-1".to_string(),
-                    step: SetupStep::PhysicalButton {
-                        step_token: "step-1".to_string(),
-                        text: "Press the button on the Hue bridge.".to_string(),
-                    },
-                }),
-            ));
-        }
-        EnvelopeBody::Setup(SetupBody::Advance {
-            setup_id,
-            step_token,
-            ..
-        }) => {
-            let step = if step_token == "step-1" {
-                SetupStep::Completion {
-                    step_token: "step-2".to_string(),
-                    instance_id: "hue-bridge-1".to_string(),
+            EnvelopeBody::Discovery(DiscoveryBody::Candidates { .. }) => {
+                let mut candidates = page["candidates"].clone();
+                if ignored.load(Ordering::Relaxed) {
+                    candidates = json!([]);
                 }
-            } else {
-                SetupStep::RecoverableFailure {
-                    step_token: step_token.clone(),
-                    message: "Stale step.".to_string(),
-                    retryable: false,
+                reply_body(
+                    &peer,
+                    &envelope,
+                    json!({"action":"candidates", "candidates": candidates}),
+                );
+            }
+            EnvelopeBody::Discovery(DiscoveryBody::SetIgnore {
+                candidate_id,
+                ignored: flag,
+            }) => {
+                assert_eq!(candidate_id, "cand-hue-1");
+                ignored.store(*flag, Ordering::Relaxed);
+                reply_body(
+                    &peer,
+                    &envelope,
+                    json!({
+                        "action":"ignore_result", "candidate_id":candidate_id, "ignored":flag,
+                    }),
+                );
+            }
+            EnvelopeBody::Discovery(DiscoveryBody::IgnoredRequest) => {
+                let mut candidates = page["ignored"].clone();
+                if ignored.load(Ordering::Relaxed) {
+                    candidates
+                        .as_array_mut()
+                        .unwrap()
+                        .push(page["candidates"][0].clone());
                 }
-            };
-            peer.send(&Envelope::new(
-                EnvelopeKind::Setup,
-                envelope.request_id.clone(),
-                EnvelopeBody::Setup(SetupBody::Step {
-                    setup_id: setup_id.clone(),
-                    step,
-                }),
-            ));
-        }
-        EnvelopeBody::Setup(SetupBody::Cancel { setup_id }) => {
-            peer.send(&Envelope::new(
-                EnvelopeKind::Setup,
-                envelope.request_id.clone(),
-                EnvelopeBody::Setup(SetupBody::Cancel {
-                    setup_id: setup_id.clone(),
-                }),
-            ));
-        }
-        _ => {}
-    })
+                reply_body(
+                    &peer,
+                    &envelope,
+                    json!({"action":"ignored", "candidates": candidates}),
+                );
+            }
+            EnvelopeBody::Discovery(DiscoveryBody::PendingLocatorsRequest) => {
+                reply_body(
+                    &peer,
+                    &envelope,
+                    json!({
+                        "action":"pending_locators", "locators":page["pending_locators"]
+                    }),
+                );
+            }
+            EnvelopeBody::Setup(SetupBody::Start { .. }) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Setup,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Setup(SetupBody::Step {
+                        setup_id: "setup-1".to_string(),
+                        step: SetupStep::PhysicalButton {
+                            step_token: "step-1".to_string(),
+                            text: "Press the button on the Hue bridge.".to_string(),
+                        },
+                    }),
+                ));
+            }
+            EnvelopeBody::Setup(SetupBody::Advance {
+                setup_id,
+                step_token,
+                ..
+            }) => {
+                let step = if step_token == "step-1" {
+                    SetupStep::Completion {
+                        step_token: "step-2".to_string(),
+                        instance_id: "hue-bridge-1".to_string(),
+                    }
+                } else {
+                    SetupStep::RecoverableFailure {
+                        step_token: step_token.clone(),
+                        message: "Stale step.".to_string(),
+                        retryable: false,
+                    }
+                };
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Setup,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Setup(SetupBody::Step {
+                        setup_id: setup_id.clone(),
+                        step,
+                    }),
+                ));
+            }
+            EnvelopeBody::Setup(SetupBody::Cancel { setup_id }) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Setup,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Setup(SetupBody::Cancel {
+                        setup_id: setup_id.clone(),
+                    }),
+                ));
+            }
+            _ => {}
+        },
+    )
 }
 
 pub fn snapshot_envelope(
@@ -282,7 +314,11 @@ pub fn snapshot_with_climate(epoch: &str, rev: &str) -> Envelope {
                 max: None,
                 step: None,
                 precision: None,
-                enum_values: Some(vec!["off".to_string(), "heat".to_string(), "cool".to_string()]),
+                enum_values: Some(vec![
+                    "off".to_string(),
+                    "heat".to_string(),
+                    "cool".to_string(),
+                ]),
             },
             Descriptor {
                 target: "doorbell".to_string(),
@@ -344,9 +380,8 @@ impl TestEnv {
         ipc_config.reconnect_min = Duration::from_millis(10);
         ipc_config.reconnect_max = Duration::from_millis(40);
         setup(&mut api_config, &mut auth_config, &mut ipc_config);
-        let auth = Arc::new(
-            AuthService::new(auth_config, clock.clone()).expect("auth configuration"),
-        );
+        let auth =
+            Arc::new(AuthService::new(auth_config, clock.clone()).expect("auth configuration"));
         let ipc = IpcClient::start(ipc_config);
         let state = AppState::new(ipc.clone(), auth.clone(), api_config);
         let app = api::build_router(state.clone());
@@ -441,10 +476,7 @@ impl TestEnv {
     }
 
     /// Waits for the IPC connection and pushes the given snapshot through the mock board.
-    pub async fn connect_and_snapshot(
-        &mut self,
-        snapshot: Option<Envelope>,
-    ) -> MockPeer {
+    pub async fn connect_and_snapshot(&mut self, snapshot: Option<Envelope>) -> MockPeer {
         let peer = tokio::time::timeout(Duration::from_secs(2), self.peers.recv())
             .await
             .expect("timed out waiting for board connection")
@@ -507,7 +539,10 @@ pub async fn enroll_owner(env: &TestEnv, authenticator: &SoftAuthenticator) -> B
         )
         .await;
     assert_eq!(status, StatusCode::OK, "enroll start: {body}");
-    let ceremony_id = body["ceremony_id"].as_str().expect("ceremony_id").to_string();
+    let ceremony_id = body["ceremony_id"]
+        .as_str()
+        .expect("ceremony_id")
+        .to_string();
     let credential = authenticator.registration_response(&body);
     let (status, headers, body) = env
         .send_json(
@@ -596,7 +631,9 @@ impl SseReader {
             if let Some(frame) = self.parse_frame() {
                 return Some(frame);
             }
-            let next = tokio::time::timeout(timeout, self.stream.next()).await.ok()??;
+            let next = tokio::time::timeout(timeout, self.stream.next())
+                .await
+                .ok()??;
             match next {
                 Ok(bytes) => self.buffer.push_str(&String::from_utf8_lossy(&bytes)),
                 Err(_) => return None,
@@ -605,9 +642,7 @@ impl SseReader {
     }
 }
 
-pub async fn read_response(
-    response: axum::response::Response,
-) -> (StatusCode, HeaderMap, Value) {
+pub async fn read_response(response: axum::response::Response) -> (StatusCode, HeaderMap, Value) {
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
@@ -616,9 +651,8 @@ pub async fn read_response(
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            Value::String(String::from_utf8_lossy(&bytes).to_string())
-        })
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
     };
     (status, headers, value)
 }

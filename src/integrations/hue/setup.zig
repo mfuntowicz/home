@@ -230,8 +230,12 @@ test "Hue skips an invalid first probe and never replays a possibly delivered pa
         var probe = Probe{ .malformed_first = malformed_first };
         var flow = fx.FakeFlow{};
         flow.init(integration_id, .{ .advertisement = .{
-            .transport = .mdns, .service_type = "_hue._tcp.local.", .instance_name = "Hue",
-            .addresses = &.{ "192.0.2.10", Probe.ula, "192.0.2.11" }, .port = 443, .attributes = fx.discovery_txt,
+            .transport = .mdns,
+            .service_type = "_hue._tcp.local.",
+            .instance_name = "Hue",
+            .addresses = &.{ "192.0.2.10", Probe.ula, "192.0.2.11" },
+            .port = 443,
+            .attributes = fx.discovery_txt,
         } });
         flow.flow.transport = .{ .ptr = &probe, .send_fn = Probe.send };
         _ = try flow.dispatchSetup(root, .start);

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{RawQuery, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -166,7 +166,9 @@ pub async fn start_tls_router_on(tcp: TcpListener, router: Router) -> TestServer
 }
 
 pub async fn start_tls_router(router: Router) -> TestServer {
-    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind test TLS");
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test TLS");
     start_tls_router_on(tcp, router).await
 }
 
@@ -287,11 +289,10 @@ async fn authorize(
     State(state): State<Arc<Mutex<OidcInner>>>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let query: HashMap<String, String> = url::form_urlencoded::parse(
-        raw_query.as_deref().unwrap_or("").as_bytes(),
-    )
-    .map(|(key, value)| (key.to_string(), value.to_string()))
-    .collect();
+    let query: HashMap<String, String> =
+        url::form_urlencoded::parse(raw_query.as_deref().unwrap_or("").as_bytes())
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
     let mut inner = state.lock().expect("oidc lock");
     let client_id = query.get("client_id").cloned().unwrap_or_default();
     let redirect_uri = query.get("redirect_uri").cloned().unwrap_or_default();
@@ -299,7 +300,10 @@ async fn authorize(
     let state_param = query.get("state").cloned().unwrap_or_default();
     let nonce = query.get("nonce").cloned().unwrap_or_default();
     let challenge = query.get("code_challenge").cloned().unwrap_or_default();
-    let method = query.get("code_challenge_method").cloned().unwrap_or_default();
+    let method = query
+        .get("code_challenge_method")
+        .cloned()
+        .unwrap_or_default();
     let scope = query.get("scope").cloned().unwrap_or_default();
     inner.requests.push(RecordedRequest {
         method: "GET".to_string(),
@@ -315,7 +319,11 @@ async fn authorize(
         || challenge.is_empty()
         || !scope.split_whitespace().any(|item| item == "openid")
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_request"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_request"})),
+        )
+            .into_response();
     }
     inner.next_code += 1;
     let code = format!("code-{}", inner.next_code);
@@ -334,11 +342,7 @@ async fn authorize(
         urlencode(&code),
         urlencode(&state_param)
     );
-    (
-        StatusCode::FOUND,
-        [(header::LOCATION, location)],
-    )
-        .into_response()
+    (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
 }
 
 fn urlencode(value: &str) -> String {
@@ -351,7 +355,13 @@ async fn token(
 ) -> Response {
     let body = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
         Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_request"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_request"})),
+            )
+                .into_response();
+        }
     };
     let form: HashMap<String, String> = url::form_urlencoded::parse(&body)
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -368,7 +378,11 @@ async fn token(
     let redirect_uri = form.get("redirect_uri").cloned().unwrap_or_default();
     let verifier = form.get("code_verifier").cloned().unwrap_or_default();
     let Some(pending) = inner.pending.remove(&code) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
     };
     if grant_type != "authorization_code"
         || client_id != inner.client_id
@@ -376,14 +390,23 @@ async fn token(
         || redirect_uri != pending.redirect_uri
         || verifier.is_empty()
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
     }
     let computed = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(verifier));
     if computed.as_str() != pending.code_challenge {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
     }
     if inner.settings.omit_id_token {
-        return Json(json!({"access_token": "test-access", "token_type": "Bearer"})).into_response();
+        return Json(json!({"access_token": "test-access", "token_type": "Bearer"}))
+            .into_response();
     }
     let issuer = inner
         .settings
@@ -423,7 +446,13 @@ async fn token(
         None,
     ) {
         Ok(token) => token,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "signing"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "signing"})),
+            )
+                .into_response();
+        }
     };
     let mut token_text = id_token.to_string();
     if inner.settings.tamper_signature {
@@ -458,7 +487,11 @@ async fn jwks(State(state): State<Arc<Mutex<OidcInner>>>) -> Response {
 }
 
 /// Builds an axum request with the standard Host header expected by Space tests.
-pub fn space_request(method: axum::http::Method, uri: &str, host: &str) -> axum::http::request::Builder {
+pub fn space_request(
+    method: axum::http::Method,
+    uri: &str,
+    host: &str,
+) -> axum::http::request::Builder {
     axum::http::Request::builder()
         .method(method)
         .uri(uri)
@@ -505,12 +538,18 @@ pub async fn raw_https_get_location(url: &str) -> Result<String, String> {
     let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|err| err.to_string())?;
-    let server_name = rustls::pki_types::ServerName::try_from(host).map_err(|err| err.to_string())?;
-    let mut tls = connector.connect(server_name, tcp).await.map_err(|err| err.to_string())?;
+    let server_name =
+        rustls::pki_types::ServerName::try_from(host).map_err(|err| err.to_string())?;
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|err| err.to_string())?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
     );
-    tls.write_all(request.as_bytes()).await.map_err(|err| err.to_string())?;
+    tls.write_all(request.as_bytes())
+        .await
+        .map_err(|err| err.to_string())?;
     tls.flush().await.map_err(|err| err.to_string())?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];

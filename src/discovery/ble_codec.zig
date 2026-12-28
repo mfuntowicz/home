@@ -916,7 +916,7 @@ pub fn buildMessage(allocator: std.mem.Allocator, msg_type: MessageType, serial:
     if (out.items.len > max_bytes) return error.MessageTooLarge;
     const fields_len: u32 = @intCast(fields.buf.items.len);
     out.items[0] = 'l';
-    out.items[1] = @intFromEnum(msg_type);
+    out.items[1] = @backingInt(msg_type);
     out.items[2] = 0;
     out.items[3] = 1;
     writeLe32(out.items[4..8], @intCast(body.len));
@@ -1016,7 +1016,7 @@ pub fn parseMessage(data: []const u8, max_bytes: usize) Error!Message {
     if (data[0] != 'l') return error.InvalidHeader;
     const type_value = data[1];
     if (type_value < 1 or type_value > 4) return error.InvalidHeader;
-    const msg_type: MessageType = @enumFromInt(type_value);
+    const msg_type: MessageType = @fromBackingInt(@intCast(type_value));
     const flags = data[2];
     if ((flags & ~@as(u8, 0x07)) != 0) return error.InvalidHeader;
     if (data[3] != 1) return error.InvalidHeader;
@@ -1181,7 +1181,8 @@ test "BlueZ GetManagedObjects includes element alignment for a final empty prope
         "\x18\x00\x00\x00org.bluez.HealthManager1\x00\x00\x00\x00" ++
         "\x00\x00\x00\x00\x00\x00\x00\x00";
     const frame = try buildMessage(std.testing.allocator, .method_return, 7, .{
-        .reply_serial = 1, .signature = "a{oa{sa{sv}}}",
+        .reply_serial = 1,
+        .signature = "a{oa{sa{sv}}}",
     }, body, 256);
     defer std.testing.allocator.free(frame);
     const message = try parseMessage(frame, 256);

@@ -967,12 +967,10 @@ pub fn parseDevices(arena: std.mem.Allocator, body: []const u8) ParseError![]Dev
         const is_rts = hasPrefixIgnoreCase(controllable_name, "rts:") or
             hasPrefixIgnoreCase(device_url, "rts://");
         const is_cover = isCoverDevice(ui_class, controllable_name);
-        const has_feedback = is_cover and !is_rts and (
-            hasPrefixIgnoreCase(controllable_name, "io:") or
+        const has_feedback = is_cover and !is_rts and (hasPrefixIgnoreCase(controllable_name, "io:") or
             hasPrefixIgnoreCase(controllable_name, "rtd:") or
             hasStateName(states, "core:ClosureState") or
-            hasStateName(states, "core:PositionState")
-        );
+            hasStateName(states, "core:PositionState"));
         const position = if (has_feedback) try positionFromStates(states) else null;
 
         try devices.append(arena, .{
@@ -1127,7 +1125,7 @@ pub fn parseEvents(arena: std.mem.Allocator, body: []const u8) ParseError!Parsed
     };
 }
 
-pub fn encodeCommand(scratch: []u8, kind: h.Kind, value: h.Value) error{InvalidConfig, Unsupported}![]const u8 {
+pub fn encodeCommand(scratch: []u8, kind: h.Kind, value: h.Value) error{ InvalidConfig, Unsupported }![]const u8 {
     return switch (kind) {
         .cover_position => blk: {
             const integer = switch (value) {
@@ -1174,9 +1172,9 @@ pub fn writeAuthFailure(body: []const u8, arena: std.mem.Allocator) bool {
     for ([_][]const u8{ "error", "errorCode", "message" }) |field| {
         const text = requiredString(object, field) catch continue;
         for ([_][]const u8{
-            "unauthorized", "invalid_token", "expired_token", "token_invalid", "token_expired",
-            "invalid token", "expired token", "token invalid", "token expired",
-            "token is invalid", "token is expired", "token has expired",
+            "unauthorized",     "invalid_token",     "expired_token", "token_invalid", "token_expired",
+            "invalid token",    "expired token",     "token invalid", "token expired", "token is invalid",
+            "token is expired", "token has expired",
         }) |marker| {
             if (std.ascii.eqlIgnoreCase(text, marker)) return true;
         }

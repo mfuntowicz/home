@@ -386,7 +386,7 @@ pub const ClimateMode = enum {
 pub fn parseClimateMode(symbol: []const u8) ?ClimateMode {
     const info = @typeInfo(ClimateMode).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
-        if (std.mem.eql(u8, symbol, name)) return @enumFromInt(value);
+        if (std.mem.eql(u8, symbol, name)) return @fromBackingInt(@intCast(value));
     }
     return null;
 }

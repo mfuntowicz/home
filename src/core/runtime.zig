@@ -225,7 +225,6 @@ fn replicationPrincipalText(id: [16]u8, buf: *[37]u8) []const u8 {
     return buf[0..37];
 }
 
-
 pub const default_ble_adapters = [_][]const u8{"hci0"};
 pub const ble_candidate_ttl_ms: u64 = 10 * 60 * 1000;
 pub const max_ble_candidates: usize = 256;
@@ -859,7 +858,8 @@ pub const Simulator = struct {
     }
 
     fn formatState(self: *Simulator) void {
-        const body = std.fmt.bufPrint(&self.response_buf,
+        const body = std.fmt.bufPrint(
+            &self.response_buf,
             "power={d}\nbrightness={d}\ntemperature={d}\nbattery={d}\n",
             .{
                 @intFromBool(self.state.power),
@@ -2624,8 +2624,12 @@ pub const Runtime = struct {
             const identity = try bleCandidateIdentity(allocator, device);
             errdefer allocator.free(identity);
             record.* = .{
-                .candidate_id = id, .device_key = key, .identity = identity,
-                .generation = device.generation, .stable_identity = device.stable(), .advertisement = advertisement,
+                .candidate_id = id,
+                .device_key = key,
+                .identity = identity,
+                .generation = device.generation,
+                .stable_identity = device.stable(),
+                .advertisement = advertisement,
             };
             try record.matches.ensureTotalCapacity(allocator, matches.len);
             self.ble_candidates.appendAssumeCapacity(record);
@@ -2835,8 +2839,12 @@ pub const Runtime = struct {
         }
         self.blePump();
         const entry = try self.prepareBleDriver(pending.instance_id, pending.driver_index, pending.settings, .{
-            .integration_id = pending.integration, .external_id = pending.external_id, .endpoint = pending.endpoint,
-            .config_version = pending.config_version, .settings = pending.settings, .secret = pending.secret,
+            .integration_id = pending.integration,
+            .external_id = pending.external_id,
+            .endpoint = pending.endpoint,
+            .config_version = pending.config_version,
+            .settings = pending.settings,
+            .secret = pending.secret,
         });
         pending.settings = &.{};
         self.activateBleDriver(entry);
@@ -3441,7 +3449,6 @@ pub const Runtime = struct {
             self.engine.policy.setClimateUnitLastValidSetpoint(unit.id, value) catch {};
         }
     }
-
 
     fn validateBootDestination(self: *Runtime, arena: std.mem.Allocator, driver_index: usize, spec: InstanceSpec) !void {
         const manifest = self.manifestAt(driver_index) orelse return error.InvalidConfig;
@@ -4540,7 +4547,8 @@ pub const Runtime = struct {
         // work, so a later pump never inherits an unrelated IPC request.
         if (span.context()) |context| {
             self.command_traces.put(self.allocator, core.state.idKey(record.target), .{
-                .command_id = record.command_id, .context = context,
+                .command_id = record.command_id,
+                .context = context,
             }) catch self.trace.count(.trace_discarded, 1);
         }
         return result;
@@ -5599,7 +5607,6 @@ pub const Runtime = struct {
             }
         }
 
-
         // Poll driver-owned push streams.
         for (self.drivers.items) |entry| {
             if (!entry.initialized) continue;
@@ -6568,7 +6575,8 @@ pub const Runtime = struct {
         if (!std.mem.eql(u8, &expected_fp, fingerprint)) return error.Denied;
         const connection_id = self.replication_connection_id orelse return error.Denied;
         var assertion_buf: [640]u8 = undefined;
-        const assertion_json = std.fmt.bufPrint(&assertion_buf,
+        const assertion_json = std.fmt.bufPrint(
+            &assertion_buf,
             "{{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"remote-verify\",\"body\":{{\"phase\":\"assertion\",\"principal_id\":\"{s}\",\"credential_id\":\"{s}\",\"challenge_id\":\"{s}\",\"origin\":\"{s}\",\"rp_id\":\"{s}\",\"assertion\":\"{s}\"}}}}",
             .{ owned.principal, owned.credential_id, challenge_id, owned.origin, owned.rp_id, fingerprint },
         ) catch return error.Internal;
@@ -7110,7 +7118,9 @@ pub const Runtime = struct {
             for (pending.addresses) |address| {
                 self.discovery_engine.validateDestinationForIntegration(view.integration_id, .{
                     .protocol = destinationProtocolForIntegration(view.integration_id, port, true),
-                    .interface = pending.interface, .address = address, .port = port,
+                    .interface = pending.interface,
+                    .address = address,
+                    .port = port,
                 }) catch continue;
                 try locators.append(arena, .{
                     .key = key,
@@ -7351,8 +7361,11 @@ pub const Runtime = struct {
             if (pending.driver_index != driver_index or !std.mem.eql(u8, bleAdapterFromDeviceKey(pending.endpoint), candidate.advertisement.interface)) continue;
             if (self.bleRestoreInProgress(pending.instance_id)) continue;
             out[n] = .{
-                .instance_id = pending.instance_id, .endpoint = pending.endpoint, .external_id = pending.external_id,
-                .pending = true, .require_paired = pending.binding.paired,
+                .instance_id = pending.instance_id,
+                .endpoint = pending.endpoint,
+                .external_id = pending.external_id,
+                .pending = true,
+                .require_paired = pending.binding.paired,
             };
             n += 1;
         }
@@ -7622,7 +7635,8 @@ pub const Runtime = struct {
                 if (!candidate.stable_identity) {
                     const fields = try flow.allocator.alloc(h.FormField, 1);
                     fields[0] = .{
-                        .id = "pair_for_identity", .kind = .boolean,
+                        .id = "pair_for_identity",
+                        .kind = .boolean,
                         .label = "I verified this sensor. Pair it to establish a stable identity.",
                     };
                     return .{ .form = .{ .token = flow.nextToken(), .title = "Pair BLE sensor", .fields = fields } };
@@ -7828,8 +7842,11 @@ pub const Runtime = struct {
     fn buildBleSettingsJson(allocator: std.mem.Allocator, ad: h.Advertisement, identity: []const u8, device: ble_host.DeviceIdentity) ![]u8 {
         const fingerprint = std.fmt.bytesToHex(BleBinding.peer(device), .lower);
         return std.json.Stringify.valueAlloc(allocator, .{
-            .transport = "ble", .service_type = ad.service_type, .identity = identity,
-            .ble_peer = @as([]const u8, &fingerprint), .ble_paired = device.paired,
+            .transport = "ble",
+            .service_type = ad.service_type,
+            .identity = identity,
+            .ble_peer = @as([]const u8, &fingerprint),
+            .ble_paired = device.paired,
         }, .{});
     }
 
@@ -7869,8 +7886,10 @@ pub const Runtime = struct {
         if (view.state != .connected) return error.Offline;
         if (session.reconcile_instance) |selected| {
             try self.commitBleRotation(session, .{
-                .instance_id = selected, .external_id = identity,
-                .endpoint = attempt.endpoint, .pending = attempt.mode == .restore,
+                .instance_id = selected,
+                .external_id = identity,
+                .endpoint = attempt.endpoint,
+                .pending = attempt.mode == .restore,
             }, device);
         } else {
             if (self.instanceExistsFor(session.integration, identity)) return error.DuplicateInstance;
@@ -7933,11 +7952,15 @@ pub const Runtime = struct {
             const token = try bleVerificationToken(self.allocator, target.external_id);
             defer self.allocator.free(token);
             try host.enroll(.{
-                .integration_id = session.integration, .driver_index = session.driver_index, .external_device = target.external_id,
-                .endpoint = target.endpoint, .device_path = path,
+                .integration_id = session.integration,
+                .driver_index = session.driver_index,
+                .external_device = target.external_id,
+                .endpoint = target.endpoint,
+                .device_path = path,
                 .identity = if (device.address_type == .random) .bluez_bonded else .verified_device,
                 .verification_token = token,
-                .pair = require_pair, .pair_if_required = true,
+                .pair = require_pair,
+                .pair_if_required = true,
                 .security = .{ .require_paired = require_pair, .require_encryption = require_pair },
             }, now);
         } else {
@@ -7974,8 +7997,11 @@ pub const Runtime = struct {
         errdefer allocator.free(owned_settings);
         const active = self.findDriverByInstance(selected);
         const entry = active orelse try self.prepareBleDriver(selected, session.driver_index, owned_settings, .{
-            .integration_id = session.integration, .external_id = target.external_id,
-            .endpoint = target.endpoint, .config_version = loaded.config_version, .settings = owned_settings,
+            .integration_id = session.integration,
+            .external_id = target.external_id,
+            .endpoint = target.endpoint,
+            .config_version = loaded.config_version,
+            .settings = owned_settings,
             .secret = if (spec.secret_scope) |scope| .{ .scope = scope, .key = spec.secret_key.? } else null,
         });
         errdefer if (active == null) {
@@ -7985,10 +8011,16 @@ pub const Runtime = struct {
         if (target.pending) _ = try self.addBleEnrollmentRef(target.endpoint, session.integration, target.external_id, selected, session.driver_index);
         errdefer if (target.pending) self.removeBleEnrollmentRef(target.endpoint);
         self.storage.?.putInstance(.{
-            .id = selected, .integration = session.integration, .external_id = target.external_id,
-            .config_version = loaded.config_version, .config_json = config_json,
-            .secret_ref = loaded.secret_ref, .alias = loaded.alias,
-            .revision = loaded.revision + 1, .enabled = true, .tombstoned = false,
+            .id = selected,
+            .integration = session.integration,
+            .external_id = target.external_id,
+            .config_version = loaded.config_version,
+            .config_json = config_json,
+            .secret_ref = loaded.secret_ref,
+            .alias = loaded.alias,
+            .revision = loaded.revision + 1,
+            .enabled = true,
+            .tombstoned = false,
             .updated_utc_ms = self.clock_view.utc_ms,
         }) catch return error.StorageFailed;
         if (target.pending) {
@@ -8704,7 +8736,6 @@ pub const Runtime = struct {
             self.logger.warn("measurement summary write failed: {s}", .{@errorName(err)});
         };
     }
-
 
     pub fn deinit(self: *Runtime) void {
         if (self.deinitialized) return;

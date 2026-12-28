@@ -17,17 +17,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::time::{Instant, timeout, timeout_at};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_EXTENSIONS};
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_EXTENSIONS};
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use url::Url;
 
 use crate::replication::{
-    Clock, Direction, SystemClock, parse_frame_for_direction, DEVICE_CREDENTIAL_HEADER,
-    FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, MAX_FRAME_BYTES, OFFLINE_AFTER_MS,
-    RECONNECT_MAX_MS, RECONNECT_MIN_MS,
+    Clock, DEVICE_CREDENTIAL_HEADER, Direction, FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS,
+    MAX_FRAME_BYTES, OFFLINE_AFTER_MS, RECONNECT_MAX_MS, RECONNECT_MIN_MS, SystemClock,
+    parse_frame_for_direction,
 };
 use crate::tls;
 
@@ -115,7 +115,8 @@ impl ConnectConfig {
             .or(optional_env("HOME_HTTP_CONNECT_ENDPOINT")?)
             .or(optional_env("HOME_HTTP_SPACE_URL")?)
             .ok_or(ConnectError::MissingEnv("HOME_HTTP_SPACE_WSS_URL"))?;
-        let endpoint = Url::parse(&endpoint_raw).map_err(|_| ConnectError::Config("invalid endpoint URL"))?;
+        let endpoint =
+            Url::parse(&endpoint_raw).map_err(|_| ConnectError::Config("invalid endpoint URL"))?;
         let board_socket = optional_env("HOME_HTTP_REMOTE_SOCKET")?
             .or(optional_env("HOME_HTTP_IPC_SOCKET")?)
             .unwrap_or_else(|| DEFAULT_REMOTE_SOCKET.to_string());
@@ -131,7 +132,8 @@ impl ConnectConfig {
         )?;
         let mut roots = production_roots();
         if let Some(path) = optional_env("HOME_HTTP_SPACE_CA_FILE")? {
-            let pem = std::fs::read(&path).map_err(|_| ConnectError::ReadFile("HOME_HTTP_SPACE_CA_FILE"))?;
+            let pem = std::fs::read(&path)
+                .map_err(|_| ConnectError::ReadFile("HOME_HTTP_SPACE_CA_FILE"))?;
             add_pem_roots(&mut roots, &pem)?;
         }
         let config = Self {
@@ -170,7 +172,9 @@ impl ConnectConfig {
             return Err(ConnectError::Config("endpoint must contain a host"));
         }
         if !self.allow_test_endpoint && self.endpoint.port().is_some_and(|port| port != 443) {
-            return Err(ConnectError::Config("production endpoint must use port 443"));
+            return Err(ConnectError::Config(
+                "production endpoint must use port 443",
+            ));
         }
         if self.board_socket.as_os_str().is_empty() {
             return Err(ConnectError::Config("remote socket path is required"));
@@ -187,7 +191,10 @@ impl ConnectConfig {
         }
         if self.forwarded_user.is_empty()
             || self.forwarded_user.len() > 256
-            || self.forwarded_user.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
+            || self
+                .forwarded_user
+                .bytes()
+                .any(|byte| !(0x21..=0x7e).contains(&byte))
         {
             return Err(ConnectError::Config("invalid forwarded user"));
         }
@@ -206,7 +213,9 @@ impl ConnectConfig {
         tls::client_config_with_roots(roots).map_err(|_| ConnectError::Tls("client configuration"))
     }
 
-    fn ws_request(&self) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ConnectError> {
+    fn ws_request(
+        &self,
+    ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ConnectError> {
         let mut request = self
             .endpoint
             .as_str()
@@ -263,7 +272,9 @@ impl ConnectConfig {
         .await
         .map_err(|_| ConnectError::WebSocket("handshake timeout"))?
         .map_err(map_ws_error)?;
-        if response.status() != tokio_tungstenite::tungstenite::http::StatusCode::SWITCHING_PROTOCOLS {
+        if response.status()
+            != tokio_tungstenite::tungstenite::http::StatusCode::SWITCHING_PROTOCOLS
+        {
             return Err(ConnectError::WebSocket("unexpected upgrade status"));
         }
         if response.headers().contains_key(SEC_WEBSOCKET_EXTENSIONS) {
@@ -318,7 +329,10 @@ fn optional_env(name: &'static str) -> Result<Option<String>, ConnectError> {
     }
 }
 
-fn secret_from_env(value_name: &'static str, file_name: &'static str) -> Result<String, ConnectError> {
+fn secret_from_env(
+    value_name: &'static str,
+    file_name: &'static str,
+) -> Result<String, ConnectError> {
     if let Some(value) = optional_env(value_name)? {
         if value.is_empty() {
             return Err(ConnectError::Config("secret environment variable is empty"));
@@ -387,7 +401,10 @@ impl ReconnectBackoff {
             .max(self.min_ms);
         let unit = jitter_unit.clamp(0.0, 1.0);
         let jitter = (base as f64 * 0.5 * unit) as u64;
-        let delay = base.saturating_add(jitter).min(self.max_ms).max(self.min_ms);
+        let delay = base
+            .saturating_add(jitter)
+            .min(self.max_ms)
+            .max(self.min_ms);
         self.attempt = self.attempt.saturating_add(1);
         Duration::from_millis(delay)
     }
@@ -471,7 +488,10 @@ async fn read_board_message(board: &mut ReadHalf<'_>) -> Result<Message, Connect
         return Err(ConnectError::Protocol("invalid_board_frame_length"));
     }
     let mut payload = vec![0; len];
-    board.read_exact(&mut payload).await.map_err(|_| ConnectError::Closed)?;
+    board
+        .read_exact(&mut payload)
+        .await
+        .map_err(|_| ConnectError::Closed)?;
     parse_frame_for_direction(&payload, Direction::BoardToSpace)
         .map_err(|_| ConnectError::Protocol("invalid_board_frame"))?;
     // Preserve the board's IDs, epoch, cursor and grant data byte-for-byte.
@@ -577,7 +597,12 @@ mod tests {
         let delays: Vec<u64> = (0..9)
             .map(|_| backoff.next_delay(0.0).as_millis() as u64)
             .collect();
-        assert_eq!(delays, vec![1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]);
+        assert_eq!(
+            delays,
+            vec![
+                1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000
+            ]
+        );
         let mut jittered = ReconnectBackoff::new(1_000, 60_000);
         let first = jittered.next_delay(1.0).as_millis() as u64;
         assert!((1_000..=1_500).contains(&first));

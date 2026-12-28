@@ -1,22 +1,32 @@
-mod support;
 mod http_support;
+mod support;
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use home_http::{api, auth, ipc_client};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
 use http_support::{
-    board_error, default_board_handler, enroll_owner, read_response, reply_body, BrowserSession,
-    TestEnv, TEST_HOST, TEST_ORIGIN,
+    BrowserSession, TEST_HOST, TEST_ORIGIN, TestEnv, board_error, default_board_handler,
+    enroll_owner, read_response, reply_body,
 };
-use support::{fixture_json, read_fixture, validate_with_schema, SoftAuthenticator};
+use support::{SoftAuthenticator, fixture_json, read_fixture, validate_with_schema};
 
 fn assert_error_shape(body: &Value, code: &str) {
     assert_eq!(body["code"], code, "unexpected error body {body}");
-    assert!(body["request_id"].as_str().map(|id| !id.is_empty()).unwrap_or(false));
-    assert!(body["message"].as_str().map(|message| !message.is_empty()).unwrap_or(false));
+    assert!(
+        body["request_id"]
+            .as_str()
+            .map(|id| !id.is_empty())
+            .unwrap_or(false)
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .map(|message| !message.is_empty())
+            .unwrap_or(false)
+    );
     assert!(body["retryable"].is_boolean());
     validate_with_schema("api-error.schema.json", body)
         .unwrap_or_else(|err| panic!("error body schema: {err}"));
@@ -149,7 +159,11 @@ async fn host_origin_csrf_headers_and_static_serving_are_enforced() {
         .body(Body::from(command.clone()))
         .unwrap();
     let response = env.send(request).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN, "missing Origin rejected");
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "missing Origin rejected"
+    );
 
     let request = env
         .builder(Method::POST, "/v1/commands")
@@ -160,19 +174,23 @@ async fn host_origin_csrf_headers_and_static_serving_are_enforced() {
         .body(Body::from(command))
         .unwrap();
     let response = env.send(request).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN, "cross-site Origin rejected");
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "cross-site Origin rejected"
+    );
 
     // Static Svelte build is served locally with hardening headers.
-    let request = env
-        .builder(Method::GET, "/")
-        .body(Body::empty())
-        .unwrap();
+    let request = env.builder(Method::GET, "/").body(Body::empty()).unwrap();
     let (status, headers, body) = read_response(env.send(request).await).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.as_str().unwrap_or("").contains("Home"));
     http_support::assert_static_csp(&headers);
     assert!(headers.contains_key("cache-control"));
-    let request = env.builder(Method::GET, "/index.html").body(Body::empty()).unwrap();
+    let request = env
+        .builder(Method::GET, "/index.html")
+        .body(Body::empty())
+        .unwrap();
     let response = env.send(request).await;
     assert_eq!(response.status(), StatusCode::OK);
     http_support::assert_static_csp(response.headers());
@@ -248,8 +266,15 @@ async fn not_modified_static_document_keeps_the_html_csp() {
 #[tokio::test]
 async fn static_policy_is_cached_per_router_and_missing_meta_keeps_the_strict_header() {
     let mut env = TestEnv::new("api-static-csp", default_board_handler()).await;
-    std::fs::write(env.static_dir.join("index.html"), "<head><title>Home</title></head>").unwrap();
-    let request = env.builder(Method::GET, "/index.html").body(Body::empty()).unwrap();
+    std::fs::write(
+        env.static_dir.join("index.html"),
+        "<head><title>Home</title></head>",
+    )
+    .unwrap();
+    let request = env
+        .builder(Method::GET, "/index.html")
+        .body(Body::empty())
+        .unwrap();
     let cached = env.send(request).await;
     assert_eq!(cached.status(), StatusCode::OK);
     http_support::assert_static_csp(cached.headers());
@@ -258,7 +283,9 @@ async fn static_policy_is_cached_per_router_and_missing_meta_keeps_the_strict_he
     let request = env.builder(Method::GET, "/").body(Body::empty()).unwrap();
     let strict = env.send(request).await;
     assert_eq!(strict.status(), StatusCode::OK);
-    let policy = strict.headers()["content-security-policy"].to_str().unwrap();
+    let policy = strict.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
     assert!(policy.contains("script-src 'self'; style-src 'self';"));
     assert!(policy.contains("frame-ancestors 'none'"));
     assert!(!policy.contains("unsafe-inline"));
@@ -284,8 +311,14 @@ async fn api_routes_match_protocol_fixtures_and_validation() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, fixture_json("api/valid/snapshot-response.json"));
-    assert_eq!(body["descriptors"][0]["device_id"], body["devices"][0]["id"]);
-    assert_eq!(body["observations"][0]["device_id"], body["devices"][0]["id"]);
+    assert_eq!(
+        body["descriptors"][0]["device_id"],
+        body["devices"][0]["id"]
+    );
+    assert_eq!(
+        body["observations"][0]["device_id"],
+        body["devices"][0]["id"]
+    );
     validate_with_schema("api-responses.schema.json", &body).unwrap();
 
     let (status, _, body) = env
@@ -319,12 +352,7 @@ async fn api_routes_match_protocol_fixtures_and_validation() {
     assert_error_shape(&body, "invalid_request");
 
     let (status, _, body) = env
-        .send_json(
-            Method::POST,
-            "/v1/discovery/scans",
-            Some(&session),
-            None,
-        )
+        .send_json(Method::POST, "/v1/discovery/scans", Some(&session), None)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_error_shape(&body, "invalid_request");
@@ -347,7 +375,10 @@ async fn api_routes_match_protocol_fixtures_and_validation() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["candidates"].as_array().unwrap().len(), 0);
     let page = fixture_json("api/valid/discovery-response.json");
-    assert_eq!(body["ignored"], json!([page["ignored"][0], page["candidates"][0]]));
+    assert_eq!(
+        body["ignored"],
+        json!([page["ignored"][0], page["candidates"][0]])
+    );
     assert_eq!(body["pending_locators"], page["pending_locators"]);
     validate_with_schema("api-responses.schema.json", &body).unwrap();
 
@@ -417,12 +448,7 @@ async fn api_routes_match_protocol_fixtures_and_validation() {
     assert_error_shape(&body, "invalid_request");
 
     let (status, _, body) = env
-        .send_json(
-            Method::DELETE,
-            "/v1/setup/setup-1",
-            Some(&session),
-            None,
-        )
+        .send_json(Method::DELETE, "/v1/setup/setup-1", Some(&session), None)
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, fixture_json("api/valid/setup-cancel-response.json"));
@@ -496,7 +522,11 @@ async fn admin_session(
             return;
         }
         assert_eq!(request.kind.as_str(), kind);
-        let (expected, reply) = steps.lock().unwrap().next().expect("unexpected IPC request");
+        let (expected, reply) = steps
+            .lock()
+            .unwrap()
+            .next()
+            .expect("unexpected IPC request");
         assert_eq!(serde_json::to_value(&request.body).unwrap(), expected);
         reply_body(&peer, &request, reply);
     });
@@ -521,25 +551,43 @@ async fn rules_use_board_revisions_and_reference_validation() {
     delete_ipc["expected_revision"] = delete["expected_revision"].clone();
     let mut invalid = ipc_body("rules-put");
     invalid["rule"]["then"][0]["cap"] = json!("missing-target");
-    let (env, session) = admin_session("rules", "rules", vec![
-        (ipc_body("rules-list"), list.clone()),
-        (put_ipc.clone(), updated),
-        (put_ipc, board_error("conflict")),
-        (delete_ipc.clone(), ipc_body("rules-delete-response")),
-        (delete_ipc, board_error("conflict")),
-        (ipc_body("rules-list"), json!({"action":"list","rules":[],"revisions":{}})),
-        (invalid.clone(), board_error("invalid_value")),
-        (ipc_body("rules-put"), ipc_body("rules-put-response")),
-    ]).await;
-    let (status, _, page) = env.send_json(Method::GET, "/v1/rules", Some(&session), None).await;
+    let (env, session) = admin_session(
+        "rules",
+        "rules",
+        vec![
+            (ipc_body("rules-list"), list.clone()),
+            (put_ipc.clone(), updated),
+            (put_ipc, board_error("conflict")),
+            (delete_ipc.clone(), ipc_body("rules-delete-response")),
+            (delete_ipc, board_error("conflict")),
+            (
+                ipc_body("rules-list"),
+                json!({"action":"list","rules":[],"revisions":{}}),
+            ),
+            (invalid.clone(), board_error("invalid_value")),
+            (ipc_body("rules-put"), ipc_body("rules-put-response")),
+        ],
+    )
+    .await;
+    let (status, _, page) = env
+        .send_json(Method::GET, "/v1/rules", Some(&session), None)
+        .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(page, json!({"rules":list["rules"],"revisions":list["revisions"]}));
+    assert_eq!(
+        page,
+        json!({"rules":list["rules"],"revisions":list["revisions"]})
+    );
     validate_with_schema("api-responses.schema.json", &page).unwrap();
     for (uri, request) in [
         ("/v1/rules/other-rule", put.clone()),
-        (path, json!({"expected_revision":"3", "rule":fixture_json("rules/invalid/unknown-rule-field.json")})),
+        (
+            path,
+            json!({"expected_revision":"3", "rule":fixture_json("rules/invalid/unknown-rule-field.json")}),
+        ),
     ] {
-        let (status, _, error) = env.send_json(Method::PUT, uri, Some(&session), Some(request)).await;
+        let (status, _, error) = env
+            .send_json(Method::PUT, uri, Some(&session), Some(request))
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_error_shape(&error, "invalid_request");
     }
@@ -547,23 +595,33 @@ async fn rules_use_board_revisions_and_reference_validation() {
         (Method::PUT, put, "rule-put-response"),
         (Method::DELETE, delete, "rule-delete-response"),
     ] {
-        let (status, _, body) = env.send_json(method.clone(), path, Some(&session), Some(request.clone())).await;
+        let (status, _, body) = env
+            .send_json(method.clone(), path, Some(&session), Some(request.clone()))
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, fixture_json(&format!("api/valid/{response}.json")));
         validate_with_schema("api-responses.schema.json", &body).unwrap();
-        let (status, _, error) = env.send_json(method, path, Some(&session), Some(request)).await;
+        let (status, _, error) = env
+            .send_json(method, path, Some(&session), Some(request))
+            .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_error_shape(&error, "conflict");
     }
-    let (_, _, page) = env.send_json(Method::GET, "/v1/rules", Some(&session), None).await;
+    let (_, _, page) = env
+        .send_json(Method::GET, "/v1/rules", Some(&session), None)
+        .await;
     assert_eq!(page, json!({"rules":[],"revisions":{}}));
     let bad = json!({"expected_revision":"0","rule":invalid["rule"]});
-    let (status, _, error) = env.send_json(Method::PUT, path, Some(&session), Some(bad)).await;
+    let (status, _, error) = env
+        .send_json(Method::PUT, path, Some(&session), Some(bad))
+        .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_error_shape(&error, "invalid_value");
     assert!(!error.to_string().contains("private device detail"));
     let create = json!({"expected_revision":"0","rule":list["rules"][0]});
-    let (status, _, body) = env.send_json(Method::PUT, path, Some(&session), Some(create)).await;
+    let (status, _, body) = env
+        .send_json(Method::PUT, path, Some(&session), Some(create))
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["revision"], "1");
 }
@@ -578,38 +636,63 @@ async fn instances_use_board_metadata_and_distinguish_omitted_and_cleared_areas(
     let mut reauth = ipc_body("instances-patched");
     let mut assign = clear.clone();
     assign["patch"] = json!({"area_id":list["instances"][0]["area_id"],"enabled":true});
-    let (env, session) = admin_session("instances", "instances", vec![
-        (ipc_body("instances-list"), list.clone()),
-        (disable.clone(), disabled.clone()),
-        (clear.clone(), reauth.clone()),
-        (assign.clone(), json!({"action":"patched","instance":list["instances"][0]})),
-        (disable.clone(), board_error("invalid_value")),
-    ]).await;
-    let (status, _, page) = env.send_json(Method::GET, "/v1/instances", Some(&session), None).await;
+    let (env, session) = admin_session(
+        "instances",
+        "instances",
+        vec![
+            (ipc_body("instances-list"), list.clone()),
+            (disable.clone(), disabled.clone()),
+            (clear.clone(), reauth.clone()),
+            (
+                assign.clone(),
+                json!({"action":"patched","instance":list["instances"][0]}),
+            ),
+            (disable.clone(), board_error("invalid_value")),
+        ],
+    )
+    .await;
+    let (status, _, page) = env
+        .send_json(Method::GET, "/v1/instances", Some(&session), None)
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page, json!({"instances":list["instances"]}));
     validate_with_schema("api-responses.schema.json", &page).unwrap();
     for (uri, patch) in [
-        (path, json!({})), (path, json!({"area_id":"invalid"})),
+        (path, json!({})),
+        (path, json!({"area_id":"invalid"})),
         ("/v1/instances/missing", json!({"enabled":true})),
     ] {
-        let (status, _, error) = env.send_json(Method::PATCH, uri, Some(&session), Some(patch)).await;
+        let (status, _, error) = env
+            .send_json(Method::PATCH, uri, Some(&session), Some(patch))
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_error_shape(&error, "invalid_request");
     }
     // IPC requires a nullable area; REST omits it when unset.
-    reauth["instance"].as_object_mut().unwrap().remove("area_id");
+    reauth["instance"]
+        .as_object_mut()
+        .unwrap()
+        .remove("area_id");
     for (patch, expected) in [
         (&disable["patch"], &disabled["instance"]),
         (&clear["patch"], &reauth["instance"]),
         (&assign["patch"], &list["instances"][0]),
     ] {
-        let (status, _, body) = env.send_json(Method::PATCH, path, Some(&session), Some(patch.clone())).await;
+        let (status, _, body) = env
+            .send_json(Method::PATCH, path, Some(&session), Some(patch.clone()))
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"instance":expected}));
         validate_with_schema("api-responses.schema.json", &body).unwrap();
     }
-    let (status, _, error) = env.send_json(Method::PATCH, path, Some(&session), Some(disable["patch"].clone())).await;
+    let (status, _, error) = env
+        .send_json(
+            Method::PATCH,
+            path,
+            Some(&session),
+            Some(disable["patch"].clone()),
+        )
+        .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_error_shape(&error, "invalid_value");
 }
@@ -620,27 +703,63 @@ async fn board_limits_ignored_identities_but_allows_restore_and_returns_persiste
     restore["ignored"] = json!(false);
     let mut restored = ipc_body("discovery-ignore-result");
     restored["ignored"] = json!(false);
-    let (env, session) = admin_session("ignore", "discovery", vec![
-        (ipc_body("discovery-candidates"), ipc_body("discovery-candidates-response")),
-        (ipc_body("discovery-ignored"), ipc_body("discovery-ignored-response")),
-        (ipc_body("discovery-pending-locators"), json!({"action":"pending_locators","locators":[]})),
-        (ipc_body("discovery-set-ignore"), board_error("rate_limited")),
-        (restore, restored),
-    ]).await;
-    let (status, _, page) = env.send_json(Method::GET, "/v1/discovery", Some(&session), None).await;
+    let (env, session) = admin_session(
+        "ignore",
+        "discovery",
+        vec![
+            (
+                ipc_body("discovery-candidates"),
+                ipc_body("discovery-candidates-response"),
+            ),
+            (
+                ipc_body("discovery-ignored"),
+                ipc_body("discovery-ignored-response"),
+            ),
+            (
+                ipc_body("discovery-pending-locators"),
+                json!({"action":"pending_locators","locators":[]}),
+            ),
+            (
+                ipc_body("discovery-set-ignore"),
+                board_error("rate_limited"),
+            ),
+            (restore, restored),
+        ],
+    )
+    .await;
+    let (status, _, page) = env
+        .send_json(Method::GET, "/v1/discovery", Some(&session), None)
+        .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(page, json!({
-        "candidates":ipc_body("discovery-candidates-response")["candidates"],
-        "ignored":ipc_body("discovery-ignored-response")["candidates"],
-        "pending_locators":[],
-    }));
+    assert_eq!(
+        page,
+        json!({
+            "candidates":ipc_body("discovery-candidates-response")["candidates"],
+            "ignored":ipc_body("discovery-ignored-response")["candidates"],
+            "pending_locators":[],
+        })
+    );
     validate_with_schema("api-responses.schema.json", &page).unwrap();
     let path = "/v1/discovery/cand-hue-1/ignore";
-    let (status, _, error) = env.send_json(Method::POST, path, Some(&session), Some(json!({"ignored":true}))).await;
+    let (status, _, error) = env
+        .send_json(
+            Method::POST,
+            path,
+            Some(&session),
+            Some(json!({"ignored":true})),
+        )
+        .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_error_shape(&error, "rate_limited");
     assert_eq!(error["retryable"], true);
-    let (status, _, body) = env.send_json(Method::POST, path, Some(&session), Some(json!({"ignored":false}))).await;
+    let (status, _, body) = env
+        .send_json(
+            Method::POST,
+            path,
+            Some(&session),
+            Some(json!({"ignored":false})),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"candidate_id":"cand-hue-1","ignored":false}));
 }
@@ -653,32 +772,71 @@ async fn locator_confirmation_requires_owner_csrf_and_the_exact_reviewed_tuple()
     stale["address"] = json!("192.0.2.12");
     let mut stale_ipc = ipc_body("discovery-confirm-locator");
     stale_ipc["address"] = stale["address"].clone();
-    let (env, session) = admin_session("confirm", "discovery", vec![
-        (stale_ipc, board_error("conflict")),
-        (ipc_body("discovery-confirm-locator"), board_error("invalid_value")),
-        (ipc_body("discovery-confirm-locator"), ipc_body("discovery-locator-confirmed")),
-    ]).await;
-    let (status, _, _) = env.send_json(Method::POST, path, None, Some(tuple.clone())).await;
+    let (env, session) = admin_session(
+        "confirm",
+        "discovery",
+        vec![
+            (stale_ipc, board_error("conflict")),
+            (
+                ipc_body("discovery-confirm-locator"),
+                board_error("invalid_value"),
+            ),
+            (
+                ipc_body("discovery-confirm-locator"),
+                ipc_body("discovery-locator-confirmed"),
+            ),
+        ],
+    )
+    .await;
+    let (status, _, _) = env
+        .send_json(Method::POST, path, None, Some(tuple.clone()))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let missing_csrf = env.builder(Method::POST, path)
-        .header("origin", TEST_ORIGIN).header("cookie", &session.cookie)
+    let missing_csrf = env
+        .builder(Method::POST, path)
+        .header("origin", TEST_ORIGIN)
+        .header("cookie", &session.cookie)
         .header("content-type", "application/json")
-        .body(Body::from(tuple.to_string())).unwrap();
+        .body(Body::from(tuple.to_string()))
+        .unwrap();
     assert_eq!(env.send(missing_csrf).await.status(), StatusCode::FORBIDDEN);
     for (request, expected, code) in [
-        (fixture_json("api/invalid/locator-confirm-control-key.json"), StatusCode::BAD_REQUEST, "invalid_request"),
-        (fixture_json("api/invalid/locator-confirm-unknown-field.json"), StatusCode::BAD_REQUEST, "invalid_request"),
-        (fixture_json("api/invalid/locator-confirm-bad-port.json"), StatusCode::BAD_REQUEST, "invalid_request"),
+        (
+            fixture_json("api/invalid/locator-confirm-control-key.json"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            fixture_json("api/invalid/locator-confirm-unknown-field.json"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            fixture_json("api/invalid/locator-confirm-bad-port.json"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
         (stale, StatusCode::CONFLICT, "conflict"),
-        (tuple.clone(), StatusCode::UNPROCESSABLE_ENTITY, "invalid_value"),
+        (
+            tuple.clone(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_value",
+        ),
     ] {
-        let (status, _, error) = env.send_json(Method::POST, path, Some(&session), Some(request)).await;
+        let (status, _, error) = env
+            .send_json(Method::POST, path, Some(&session), Some(request))
+            .await;
         assert_eq!(status, expected, "{error}");
         assert_error_shape(&error, code);
     }
-    let (status, _, body) = env.send_json(Method::POST, path, Some(&session), Some(tuple)).await;
+    let (status, _, body) = env
+        .send_json(Method::POST, path, Some(&session), Some(tuple))
+        .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, fixture_json("api/valid/locator-confirm-response.json"));
+    assert_eq!(
+        body,
+        fixture_json("api/valid/locator-confirm-response.json")
+    );
 }
 
 #[tokio::test]
@@ -704,7 +862,10 @@ async fn setup_typed_form_preserves_display_labels_and_wire_values() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, fixture_json("api/valid/setup-typed-form-response.json"));
+    assert_eq!(
+        body,
+        fixture_json("api/valid/setup-typed-form-response.json")
+    );
     validate_with_schema("api-responses.schema.json", &body).unwrap();
 }
 
@@ -722,29 +883,49 @@ async fn durable_history_pages_use_board_samples_and_forward_cursors_unchanged()
     let resolutions = ["raw", "5m", "1h", "hourly", "daily"];
     for resolution in resolutions {
         first["resolution"] = json!(resolution);
-        steps.push((first.clone(), json!({"action":"rows", "rows":[], "next_cursor":null})));
+        steps.push((
+            first.clone(),
+            json!({"action":"rows", "rows":[], "next_cursor":null}),
+        ));
     }
     steps.push((first, board_error("invalid_request")));
     let (env, session) = admin_session("history", "history", steps).await;
-    let uri = format!("/v1/history?capability={capability}&start_utc_ms=1766352000000&end_utc_ms=1766352120000&resolution=");
+    let uri = format!(
+        "/v1/history?capability={capability}&start_utc_ms=1766352000000&end_utc_ms=1766352120000&resolution="
+    );
     let mut suffix = String::new();
     for name in ["history-rows", "history-rows-next"] {
-        let (status, _, body) = env.send_json(
-            Method::GET, &format!("{uri}1m{suffix}"), Some(&session), None,
-        ).await;
+        let (status, _, body) = env
+            .send_json(
+                Method::GET,
+                &format!("{uri}1m{suffix}"),
+                Some(&session),
+                None,
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let expected = ipc_body(name);
-        assert_eq!(body, json!({
-            "capability":capability,"resolution":"1m",
-            "cursor":expected["next_cursor"],"rows":expected["rows"]
-        }));
+        assert_eq!(
+            body,
+            json!({
+                "capability":capability,"resolution":"1m",
+                "cursor":expected["next_cursor"],"rows":expected["rows"]
+            })
+        );
         validate_with_schema("api-responses.schema.json", &body).unwrap();
         if let Some(cursor) = body["cursor"].as_str() {
             suffix = format!("&cursor={cursor}");
         }
     }
     for resolution in resolutions {
-        let (status, _, body) = env.send_json(Method::GET, &format!("{uri}{resolution}"), Some(&session), None).await;
+        let (status, _, body) = env
+            .send_json(
+                Method::GET,
+                &format!("{uri}{resolution}"),
+                Some(&session),
+                None,
+            )
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["resolution"], resolution);
         assert_eq!(body["rows"], json!([]));
@@ -772,13 +953,9 @@ async fn durable_history_pages_use_board_samples_and_forward_cursors_unchanged()
 #[tokio::test]
 async fn api_capacity_and_payload_budgets_are_enforced() {
     let hanging_board: support::FrameHandler = std::sync::Arc::new(|_, _| {});
-    let mut env = TestEnv::with_setup(
-        "api-budgets",
-        hanging_board,
-        |api_config, _, _| {
-            api_config.request_timeout = std::time::Duration::from_millis(50);
-        },
-    )
+    let mut env = TestEnv::with_setup("api-budgets", hanging_board, |api_config, _, _| {
+        api_config.request_timeout = std::time::Duration::from_millis(50);
+    })
     .await;
     let _peer = env.connect_and_snapshot(None).await;
     let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
@@ -883,15 +1060,11 @@ async fn static_assets_traversal_is_not_served() {
 #[tokio::test]
 async fn concurrent_request_budget_rejects_overload() {
     let hanging_board: support::FrameHandler = std::sync::Arc::new(|_, _| {});
-    let mut env = TestEnv::with_setup(
-        "api-inflight",
-        hanging_board,
-        |api_config, _, ipc| {
-            api_config.max_inflight_requests = 1;
-            api_config.request_timeout = std::time::Duration::from_secs(2);
-            ipc.request_timeout = std::time::Duration::from_millis(400);
-        },
-    )
+    let mut env = TestEnv::with_setup("api-inflight", hanging_board, |api_config, _, ipc| {
+        api_config.max_inflight_requests = 1;
+        api_config.request_timeout = std::time::Duration::from_secs(2);
+        ipc.request_timeout = std::time::Duration::from_millis(400);
+    })
     .await;
     let _peer = env.connect_and_snapshot(None).await;
     let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
@@ -903,9 +1076,7 @@ async fn concurrent_request_budget_rejects_overload() {
         .header("cookie", &session.cookie)
         .body(Body::empty())
         .unwrap();
-    let first = tokio::spawn(async move {
-        app.oneshot(request).await.expect("first response")
-    });
+    let first = tokio::spawn(async move { app.oneshot(request).await.expect("first response") });
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
     let started = tokio::time::Instant::now();

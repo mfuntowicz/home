@@ -699,7 +699,9 @@ test "runtime discovers a single BLE candidate without connecting or pairing" {
     const alloc = arena.allocator();
     const path = try std.fs.path.join(alloc, &.{ root, "local.sock" });
     const ignore = try std.json.Stringify.valueAlloc(alloc, .{
-        .v = 1, .kind = "discovery", .request_id = "hide-ble",
+        .v = 1,
+        .kind = "discovery",
+        .request_id = "hide-ble",
         .body = .{ .action = "set_ignore", .candidate_id = candidate.candidate_id, .ignored = true },
     }, .{});
     try std.testing.expect((try ipc.exchangeForTest(alloc, rt.server.?, path, ignore)).body.discovery.ignore_result.ignored);
@@ -1004,7 +1006,8 @@ test "runtime wires hallway rule through pipeline, timers, overrides, restart sk
     try std.testing.expect(std.mem.find(u8, explained, "correlation=") != null);
     try std.testing.expect(std.mem.find(u8, explained, "cause_chain=") != null);
     const ai_explained = try runtime.runtime_ai.explainCli(alloc, std.testing.io, .{
-        .db_path = db_path, .sim_fake = true,
+        .db_path = db_path,
+        .sim_fake = true,
     }, .{ .rule_id = "hallway" });
     defer alloc.free(ai_explained);
     const evidence = try std.json.parseFromSlice(std.json.Value, alloc, ai_explained, .{});
@@ -2186,9 +2189,7 @@ test "runtime hosts Daikin simulator climate bounds one-click conflicts timeout 
     const clock_path = try std.fs.path.join(alloc, &.{ root, "sim-clock.json" });
     defer alloc.free(clock_path);
 
-    const config_text = try stage4DaikinConfig("unit-living",
-        "[{\"unit_id\":\"unit-living\",\"room\":\"Living room\",\"outdoor_group\":\"OUT-1\"},{\"unit_id\":\"unit-bed\",\"room\":\"Bedroom\",\"outdoor_group\":\"OUT-1\"}]"
-    );
+    const config_text = try stage4DaikinConfig("unit-living", "[{\"unit_id\":\"unit-living\",\"room\":\"Living room\",\"outdoor_group\":\"OUT-1\"},{\"unit_id\":\"unit-bed\",\"room\":\"Bedroom\",\"outdoor_group\":\"OUT-1\"}]");
     defer alloc.free(config_text);
     try writeTestText(config_path, config_text);
     try writeTestText(state_path, stage4_daikin_runtime_state);
@@ -2727,15 +2728,23 @@ const TestHome = struct {
 
     fn admin(self: *TestHome, rt: *runtime.Runtime, kind: ipc.EnvelopeKind, body: anytype) !ipc.Body {
         const request = try std.json.Stringify.valueAlloc(self.arena.allocator(), .{
-            .v = 1, .kind = @tagName(kind), .request_id = "owner", .body = body,
+            .v = 1,
+            .kind = @tagName(kind),
+            .request_id = "owner",
+            .body = body,
         }, .{});
         return (try self.exchange(rt, request)).body;
     }
 
     fn history(self: *TestHome, rt: *runtime.Runtime, target: []const u8, resolution: []const u8, cursor: ?[]const u8, limit: u32) !ipc.Body {
         return self.admin(rt, .history, .{
-            .action = "query", .target = target, .start_utc_ms = 1, .end_utc_ms = 200_000,
-            .resolution = resolution, .cursor = cursor, .limit = limit,
+            .action = "query",
+            .target = target,
+            .start_utc_ms = 1,
+            .end_utc_ms = 200_000,
+            .resolution = resolution,
+            .cursor = cursor,
+            .limit = limit,
         });
     }
 
@@ -2890,7 +2899,8 @@ test "device transport v1 frames a bound request, owns the decoded response and 
     try std.testing.expectEqualStrings("{\"accepted\":true}", reply.body);
     // The borrowed body must remain readable while serializing the next send.
     try transport.send(.{
-        .key = "POST /state", .body = reply.body,
+        .key = "POST /state",
+        .body = reply.body,
         .http_peer = .{ .endpoint = "192.168.1.20", .port = 80 },
     }, &reply);
     try server.finish();
@@ -3027,13 +3037,13 @@ test "production runtime uses HOME_TRANSPORT_SOCKET for bound plain Daikin reque
             ,
         },
         .{ .reply =
-            \\{"version":1,"request_id":2,"ok":true,"status":200,"body":"ret=OK,model=FTXM25R,sw=1.2.3,controller=BRP069B41,outdoor_group=OUT-1"}
+        \\{"version":1,"request_id":2,"ok":true,"status":200,"body":"ret=OK,model=FTXM25R,sw=1.2.3,controller=BRP069B41,outdoor_group=OUT-1"}
         },
         .{ .reply =
-            \\{"version":1,"request_id":3,"ok":true,"status":200,"body":"ret=OK,pow=0,mode=heat,stemp=25.0,fan=low,active=0"}
+        \\{"version":1,"request_id":3,"ok":true,"status":200,"body":"ret=OK,pow=0,mode=heat,stemp=25.0,fan=low,active=0"}
         },
         .{ .reply =
-            \\{"version":1,"request_id":4,"ok":true,"status":200,"body":"ret=OK,htemp=21.5,otemp=12.0"}
+        \\{"version":1,"request_id":4,"ok":true,"status":200,"body":"ret=OK,htemp=21.5,otemp=12.0"}
         },
     });
     defer server.deinit();
@@ -3044,10 +3054,19 @@ test "production runtime uses HOME_TRANSPORT_SOCKET for bound plain Daikin reque
     try rt.startServer();
     const form = try startManualDaikin(&home, rt);
     const denied = try submitDaikinForm(&home, rt, form, .{
-        .device_id = "unit-cloud", .protocol = "onecta_cloud", .cloud_account = "onecta-account-1",
-        .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
-        .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240",
-        .onecta_token = "fixture-onecta-token", .cloud_consent = true,
+        .device_id = "unit-cloud",
+        .protocol = "onecta_cloud",
+        .cloud_account = "onecta-account-1",
+        .model = "FTXM25R",
+        .firmware = "1.2.3",
+        .controller = "BRP069B41",
+        .outdoor_group = "OUT-1",
+        .room = "Living room",
+        .enabled = true,
+        .min_temperature = "160",
+        .max_temperature = "240",
+        .onecta_token = "fixture-onecta-token",
+        .cloud_consent = true,
     });
     try std.testing.expectEqualStrings("ONECTA cloud transport is unavailable.", denied.recoverable_failure.message);
     try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances WHERE external_id='unit-cloud';"));
@@ -3085,7 +3104,7 @@ test "production setup binds a lowercase Hue certificate identity and verifies S
             ,
         },
         .{ .reply =
-            \\{"version":1,"request_id":3,"ok":true,"status":200,"body":"{\"data\":[],\"errors\":[]}","verified_peer_id":"001788fffe123456"}
+        \\{"version":1,"request_id":3,"ok":true,"status":200,"body":"{\"data\":[],\"errors\":[]}","verified_peer_id":"001788fffe123456"}
         },
         .{
             .request =
@@ -3098,27 +3117,41 @@ test "production setup binds a lowercase Hue certificate identity and verifies S
     });
     defer server.deinit();
     _ = try rt.discovery_engine.onAdvertisement(.{
-        .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-        .instance_name = "Hue bridge", .addresses = &.{"192.168.1.10"}, .port = 443,
-        .attributes = "bridgeid=001788FFFE123456", .expires_mono_ms = 60_000,
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_hue._tcp.local.",
+        .instance_name = "Hue bridge",
+        .addresses = &.{"192.168.1.10"},
+        .port = 443,
+        .attributes = "bridgeid=001788FFFE123456",
+        .expires_mono_ms = 60_000,
     });
     const list = .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) };
     const hue = (try home.admin(rt, .discovery, list)).discovery.candidates.candidates[0];
     const button = (try home.admin(rt, .setup, .{ .action = "start", .integration = "hue", .candidate_id = hue.id })).setup.step;
     const paired = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = button.setup_id, .step_token = button.step.physical_button.step_token,
+        .action = "advance",
+        .setup_id = button.setup_id,
+        .step_token = button.step.physical_button.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step.step;
     try std.testing.expect(paired == .completion);
     _ = try rt.discovery_engine.onAdvertisement(.{
-        .transport = .mdns, .interface = "eth0", .service_type = "_kizboxdev._tcp.local.",
-        .instance_name = "TaHoma", .addresses = &.{"192.168.1.20"}, .port = 8443,
-        .attributes = "gatewayid=tahoma-fixture-001;model=TaHomaSwitch;dm=1", .expires_mono_ms = 60_000,
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_kizboxdev._tcp.local.",
+        .instance_name = "TaHoma",
+        .addresses = &.{"192.168.1.20"},
+        .port = 8443,
+        .attributes = "gatewayid=tahoma-fixture-001;model=TaHomaSwitch;dm=1",
+        .expires_mono_ms = 60_000,
     });
     const somfy = (try home.admin(rt, .discovery, list)).discovery.candidates.candidates[0];
     const form = (try home.admin(rt, .setup, .{ .action = "start", .integration = "somfy", .candidate_id = somfy.id })).setup.step;
     const rejected = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = form.setup_id, .step_token = form.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = form.setup_id,
+        .step_token = form.step.typed_form.step_token,
         .input = .{ .type = "fields", .values = .{ .developer_token = "tahoma-dev-token-fixture-01" } },
     })).setup.step.step;
     try server.finish();
@@ -3165,7 +3198,9 @@ test "manual overrides gate admission and pending dispatch through durable expir
     var request = core.CommandRequest.absolute(core.Actor.localOwner(), @splat(1), power.id, .{ .boolean = true }, null, 31_000);
     try std.testing.expectEqual(core.CommandStatus.accepted, (try rt.engine.submitCommand(request)).status);
     try rt.setOverride(.{
-        .id = "hold", .owner = "owner", .capability_id = power.id,
+        .id = "hold",
+        .owner = "owner",
+        .capability_id = power.id,
         .expires_utc_ms = stage3_utc_base + 1_000,
     }, rt.engine.clock);
     try home.tick(rt, 1);
@@ -3173,18 +3208,29 @@ test "manual overrides gate admission and pending dispatch through durable expir
     request.command_id = @splat(2);
     try std.testing.expectEqual(core.Reason.manual_override, (try rt.engine.submitCommand(request)).reason);
     const write = h.Write{
-        .command_id = request.command_id, .key = power.key(), .value = .{ .boolean = true },
+        .command_id = request.command_id,
+        .key = power.key(),
+        .value = .{ .boolean = true },
         .deadline_mono_ms = request.deadline_mono_ms,
     };
     try std.testing.expectError(error.Unauthorized, rt.engine.ports.executor.execute(.{
-        .command_id = write.command_id, .target = power.id, .capability = power.id,
-        .key = write.key, .value = write.value, .write = write,
-        .deadline_mono_ms = write.deadline_mono_ms, .now_mono_ms = rt.engine.clock.mono_ms,
+        .command_id = write.command_id,
+        .target = power.id,
+        .capability = power.id,
+        .key = write.key,
+        .value = write.value,
+        .write = write,
+        .deadline_mono_ms = write.deadline_mono_ms,
+        .now_mono_ms = rt.engine.clock.mono_ms,
     }));
     try std.testing.expectError(error.Unauthorized, rt.engine.ports.readback.read(.{
-        .command_id = write.command_id, .target = power.id, .capability = power.id,
-        .key = write.key, .desired = write.value,
-        .deadline_mono_ms = write.deadline_mono_ms, .now_mono_ms = rt.engine.clock.mono_ms,
+        .command_id = write.command_id,
+        .target = power.id,
+        .capability = power.id,
+        .key = write.key,
+        .desired = write.value,
+        .deadline_mono_ms = write.deadline_mono_ms,
+        .now_mono_ms = rt.engine.clock.mono_ms,
     }));
     rt.storage.?.setInjectedFailure(.disk_full);
     try std.testing.expectError(error.StorageFailed, rt.clearOverride(power.id));
@@ -3211,7 +3257,8 @@ test "remote RGB policy round trips exact colors and cannot release the kill swi
     const target = std.fmt.bytesToHex(rgb.id.bytes, .lower);
     const palette = [_][3]u8{ .{ 7, 81, 255 }, .{ 88, 55, 14 } };
     const set = .{
-        .action = "set_targets", .enabled = true,
+        .action = "set_targets",
+        .enabled = true,
         .targets = .{.{ .target = target[0..], .allowed_values = .{ .{ 7, 81, 255 }, .{ 88, 55, 14 } } }},
     };
     try std.testing.expect((try home.admin(rt, .remote, set)).remote == .ok);
@@ -3394,10 +3441,19 @@ test "failed credential fsync keeps the previous file and rolls back pairing" {
     rt.io.vtable = &fault_io;
     defer rt.io = original_io;
     const result = try submitDaikinForm(&home, rt, form, .{
-        .device_id = "unit-living", .protocol = "onecta_cloud", .cloud_account = "onecta-account-1",
-        .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
-        .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240",
-        .onecta_token = "fixture-onecta-token", .cloud_consent = true,
+        .device_id = "unit-living",
+        .protocol = "onecta_cloud",
+        .cloud_account = "onecta-account-1",
+        .model = "FTXM25R",
+        .firmware = "1.2.3",
+        .controller = "BRP069B41",
+        .outdoor_group = "OUT-1",
+        .room = "Living room",
+        .enabled = true,
+        .min_temperature = "160",
+        .max_temperature = "240",
+        .onecta_token = "fixture-onecta-token",
+        .cloud_consent = true,
     });
     try std.testing.expectEqualStrings("Device credential could not be stored.", result.recoverable_failure.message);
     try std.testing.expectEqualStrings(original, try readTestText(home.arena.allocator(), path));
@@ -3422,8 +3478,10 @@ test "boot applies LAN destination policy to both owner config and persisted ins
         const rt = try home.start();
         defer rt.deinit();
         try rt.storage.?.putInstance(.{
-            .id = core.state.instanceId("hue", "001788fffe123456"), .integration = "hue",
-            .external_id = "001788fffe123456", .config_json = config,
+            .id = core.state.instanceId("hue", "001788fffe123456"),
+            .integration = "hue",
+            .external_id = "001788fffe123456",
+            .config_json = config,
         });
     }
     try std.testing.expectError(error.InvalidConfig, home.start());
@@ -3453,7 +3511,8 @@ test "owner IPC rules validate, hot reload, survive restart and retain optimisti
         try std.testing.expectEqualStrings("conflict", (try home.admin(rt, .rules, put)).@"error".code);
         inline for (.{ .{ .cap = "missing", .set = true }, .{ .cap = "motion-1", .set = true }, .{ .scene = "missing" } }) |step| {
             const invalid = try home.admin(rt, .rules, .{
-                .action = "put", .expected_revision = "0",
+                .action = "put",
+                .expected_revision = "0",
                 .rule = .{ .v = 1, .id = "bad", .when = trigger, .then = .{step} },
             });
             try std.testing.expectEqualStrings("invalid_value", invalid.@"error".code);
@@ -3502,9 +3561,9 @@ test "owner edits and deletes of file-seeded rules take precedence on subsequent
         const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
         var target_buf: [32]u8 = undefined;
         const replacement = .{
-            .action = "put", .expected_revision = "1",
-            .rule = .{ .v = 1, .id = "hallway", .when = .{ .cap = "motion-1", .becomes = true },
-                .then = .{.{ .cap = runtime.encodePublicId(power.id, &target_buf), .set = false }} },
+            .action = "put",
+            .expected_revision = "1",
+            .rule = .{ .v = 1, .id = "hallway", .when = .{ .cap = "motion-1", .becomes = true }, .then = .{.{ .cap = runtime.encodePublicId(power.id, &target_buf), .set = false }} },
         };
         rt.storage.?.setInjectedFailure(.disk_full);
         const failure = try home.admin(rt, .rules, replacement);
@@ -3553,8 +3612,11 @@ test "owner IPC history reads durable samples across restart, pages ties and ret
         _ = runtime.encodePublicId(cap.id, &target_buf);
         for ([_]u64{ 10_000, 10_000, 66_000, 130_000 }, 0..) |ts, i| {
             _ = try rt.storage.?.observe(.{
-                .capability_id = cap.id, .value = .{ .boolean = i == 1 or i == 3 },
-                .quality = if (i == 1) .estimated else .confirmed, .observed_utc_ms = ts, .observation_seq = i,
+                .capability_id = cap.id,
+                .value = .{ .boolean = i == 1 or i == 3 },
+                .quality = if (i == 1) .estimated else .confirmed,
+                .observed_utc_ms = ts,
+                .observation_seq = i,
             });
         }
     }
@@ -3587,8 +3649,13 @@ test "owner IPC history reads durable samples across restart, pages ties and ret
     try std.testing.expectEqualStrings("invalid_value", (try home.history(rt, &target_buf, "1m", "cursor-5", 2)).@"error".code);
     try std.testing.expectEqualStrings("invalid_request", (try home.history(rt, &target_buf, "raw", null, 2_001)).@"error".code);
     const inverted = try home.admin(rt, .history, .{
-        .action = "query", .target = @as([]const u8, &target_buf), .start_utc_ms = 9, .end_utc_ms = 8,
-        .resolution = "raw", .cursor = @as(?[]const u8, null), .limit = 1,
+        .action = "query",
+        .target = @as([]const u8, &target_buf),
+        .start_utc_ms = 9,
+        .end_utc_ms = 8,
+        .resolution = "raw",
+        .cursor = @as(?[]const u8, null),
+        .limit = 1,
     });
     try std.testing.expectEqualStrings("invalid_value", inverted.@"error".code);
 }
@@ -3608,14 +3675,22 @@ test "history buckets return the last typed value from retained hourly and daily
     _ = try storage.observe(.{ .capability_id = cap.id, .observed_utc_ms = 5, .observation_seq = 1, .value = .{ .integer = 20 } });
     _ = try storage.observe(.{ .capability_id = cap.id, .observed_utc_ms = 30_000, .observation_seq = 2, .value = .{ .integer = 80 }, .quality = .estimated });
     _ = try storage.buildHistorySummaries(.{
-        .now_ms = 2 * day, .range_start_utc_ms = 0, .range_end_utc_ms = day, .capability_id = cap.id,
+        .now_ms = 2 * day,
+        .range_start_utc_ms = 0,
+        .range_end_utc_ms = day,
+        .capability_id = cap.id,
     });
     _ = try storage.purgeHistory(.{ .now_ms = 32 * day });
     try std.testing.expectEqual(@as(usize, 0), (try home.history(rt, target, "raw", null, 2)).history.rows.rows.len);
     for ([_][]const u8{ "1h", "daily" }) |resolution| {
         const page = (try home.admin(rt, .history, .{
-            .action = "query", .target = target, .start_utc_ms = 0, .end_utc_ms = day - 1,
-            .resolution = resolution, .cursor = @as(?[]const u8, null), .limit = 1,
+            .action = "query",
+            .target = target,
+            .start_utc_ms = 0,
+            .end_utc_ms = day - 1,
+            .resolution = resolution,
+            .cursor = @as(?[]const u8, null),
+            .limit = 1,
         })).history.rows;
         try std.testing.expectEqual(@as(usize, 1), page.rows.len);
         try std.testing.expectEqual(@as(i64, 80), page.rows[0].value.integer);
@@ -3645,7 +3720,9 @@ test "owner IPC instance settings commit together and block local and rule write
         try std.testing.expectEqualStrings("hue", instance.integration);
         try std.testing.expect(instance.enabled and instance.status == .connected and instance.area_id == null);
         const patch = .{ .action = "patch", .instance_id = instance.id, .patch = .{
-            .area_id = area, .enabled = false, .request_reauthentication = true,
+            .area_id = area,
+            .enabled = false,
+            .request_reauthentication = true,
         } };
         rt.storage.?.setInjectedFailure(.disk_full);
         const failed = try home.admin(rt, .instances, patch);
@@ -3666,11 +3743,15 @@ test "owner IPC instance settings commit together and block local and rule write
     try std.testing.expect(!current.enabled and current.status == .reauth_required);
     try std.testing.expectEqualStrings(area, current.area_id.?);
     const invalid_area = try home.admin(rt, .instances, .{
-        .action = "patch", .instance_id = current.id, .patch = .{ .area_id = "00000000000000000000000000000000", .enabled = true },
+        .action = "patch",
+        .instance_id = current.id,
+        .patch = .{ .area_id = "00000000000000000000000000000000", .enabled = true },
     });
     try std.testing.expectEqualStrings("invalid_value", invalid_area.@"error".code);
     const partial = try home.admin(rt, .instances, .{
-        .action = "patch", .instance_id = current.id, .patch = .{ .request_reauthentication = false },
+        .action = "patch",
+        .instance_id = current.id,
+        .patch = .{ .request_reauthentication = false },
     });
     const disabled = partial.instances.patched.instance;
     try std.testing.expect(!disabled.enabled and disabled.status == .disconnected);
@@ -3679,14 +3760,21 @@ test "owner IPC instance settings commit together and block local and rule write
     const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
     for ([_]core.Actor{ core.Actor.localOwner(), .{ .channel = .rule, .principal = .{ .kind = .rule } } }, 1..) |actor, i| {
         const outcome = try rt.engine.submitCommand(core.CommandRequest.absolute(
-            actor, @splat(@intCast(i)), power.id, .{ .boolean = true }, power.state.revision, rt.clock_view.mono_ms + 10_000,
+            actor,
+            @splat(@intCast(i)),
+            power.id,
+            .{ .boolean = true },
+            power.state.revision,
+            rt.clock_view.mono_ms + 10_000,
         ));
         try std.testing.expectEqual(core.CommandStatus.rejected, outcome.status);
     }
     try home.tick(rt, 50);
     try std.testing.expectEqual(@as(u64, 0), rt.simulator.?.writeCount());
     const restored = try home.admin(rt, .instances, .{ .action = "patch", .instance_id = current.id, .patch = .{
-        .area_id = @as(?[]const u8, null), .request_reauthentication = false, .enabled = true,
+        .area_id = @as(?[]const u8, null),
+        .request_reauthentication = false,
+        .enabled = true,
     } });
     const view = restored.instances.patched.instance;
     try std.testing.expect(view.enabled and view.status == .connected and view.area_id == null);
@@ -3705,9 +3793,14 @@ test "discovery ignores survive restart by identity and can be restored at a new
         defer rt.deinit();
         try rt.startServer();
         _ = try rt.discovery_engine.onAdvertisement(.{
-            .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-            .instance_name = "other", .addresses = &.{address}, .port = 443,
-            .attributes = "bridgeid=001788fffeabcdef", .expires_mono_ms = 60_000,
+            .transport = .mdns,
+            .interface = "eth0",
+            .service_type = "_hue._tcp.local.",
+            .instance_name = "other",
+            .addresses = &.{address},
+            .port = 443,
+            .attributes = "bridgeid=001788fffeabcdef",
+            .expires_mono_ms = 60_000,
         });
         if (i == 0) {
             const found = (try home.admin(rt, .discovery, candidates)).discovery.candidates.candidates;
@@ -3762,9 +3855,12 @@ test "inventory reconciliation replaces projected topology and prunes abandoned 
     const removed = findRuntimeCapabilityByEndpoint(rt, "motion-1", .motion).?.id;
     const alloc = std.testing.allocator;
     try rt.replication_challenges.put(alloc, try alloc.dupe(u8, "expired"), .{
-        .principal = try alloc.dupe(u8, "principal"), .credential_id = try alloc.dupe(u8, "credential"),
-        .origin = try alloc.dupe(u8, "origin"), .rp_id = try alloc.dupe(u8, "rp"),
-        .challenge = @splat(1), .expires_mono_ms = rt.clock_view.mono_ms + 100,
+        .principal = try alloc.dupe(u8, "principal"),
+        .credential_id = try alloc.dupe(u8, "credential"),
+        .origin = try alloc.dupe(u8, "origin"),
+        .rp_id = try alloc.dupe(u8, "rp"),
+        .challenge = @splat(1),
+        .expires_mono_ms = rt.clock_view.mono_ms + 100,
     });
     try writeTestText(home.options.simulator_state_path.?,
         \\{"version":1,"writes":0,"hue":{"bridge_name":"Stage3 Bridge","lights":[
@@ -3799,8 +3895,10 @@ test "local command status resolves the socket owner and persists without replay
         const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
         var target_buf: [32]u8 = undefined;
         const command = try home.admin(rt, .command, .{
-            .command_id = "018fd7e6-40b5-75a0-972d-44c2f78ccd78", .target = runtime.encodePublicId(power.id, &target_buf),
-            .value = true, .expected_epoch = rt.epoch,
+            .command_id = "018fd7e6-40b5-75a0-972d-44c2f78ccd78",
+            .target = runtime.encodePublicId(power.id, &target_buf),
+            .value = true,
+            .expected_epoch = rt.epoch,
             .expected_revision = try std.fmt.allocPrint(home.arena.allocator(), "{d}", .{power.state.revision}),
         });
         try std.testing.expectEqual(ipc.CommandStatus.confirmed, command.result.status);
@@ -3840,7 +3938,9 @@ test "periodic inventory reconciliation preserves approved domains, scopes and l
     const id = cap.id;
     const policy = &rt.engine.policy;
     try policy.configureTarget(id, cap.descriptor, .{ .integer_range = .{ .min = 15, .max = 45 } }, .{
-        .local = true, .rule = true, .ai = true,
+        .local = true,
+        .rule = true,
+        .ai = true,
     });
     try policy.configureTarget(id, cap.descriptor, .{ .integer_range = .{ .min = 20, .max = 35 } }, .{ .remote = true });
     try rt.replication.?.setRemoteEnabled(true);
@@ -3894,7 +3994,8 @@ test "a runtime tick publishes a burst while SQLite is locked and reaps only com
     const stats = rt.storage.?.stats();
     try std.testing.expectEqual(@as(usize, 0), stats.pending_ops);
     try std.testing.expectEqual(before + 1, stats.last_commit_seq);
-    try std.testing.expectEqual(@as(i64, 2), try dbCount(rt,
+    try std.testing.expectEqual(@as(i64, 2), try dbCount(
+        rt,
         "SELECT count(*) FROM latest WHERE observed_utc_ms = 1700000000010 AND reported_int IN (77,23);",
     ));
 }
@@ -4071,9 +4172,7 @@ test "a climate command blocked behind an uncommitted outcome waits for a bounde
     var home = TestHome.init();
     defer home.deinit();
     try home.prepare();
-    const config = try stage4DaikinConfig("unit-living",
-        "[{\"unit_id\":\"unit-living\",\"room\":\"Living room\",\"outdoor_group\":\"OUT-1\"},{\"unit_id\":\"unit-bed\",\"room\":\"Bedroom\",\"outdoor_group\":\"OUT-1\"}]"
-    );
+    const config = try stage4DaikinConfig("unit-living", "[{\"unit_id\":\"unit-living\",\"room\":\"Living room\",\"outdoor_group\":\"OUT-1\"},{\"unit_id\":\"unit-bed\",\"room\":\"Bedroom\",\"outdoor_group\":\"OUT-1\"}]");
     defer std.testing.allocator.free(config);
     try writeTestText(home.options.config_path.?, config);
     try writeTestText(home.options.simulator_state_path.?, stage4_daikin_runtime_state);
@@ -4115,7 +4214,9 @@ fn startManualDaikin(home: *TestHome, rt: *runtime.Runtime) !ipc.SetupBody {
 
 fn submitDaikinForm(home: *TestHome, rt: *runtime.Runtime, form: ipc.SetupBody, values: anytype) !ipc.SetupStep {
     const result = try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = form.step.setup_id, .step_token = form.step.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = form.step.setup_id,
+        .step_token = form.step.step.typed_form.step_token,
         .input = .{ .type = "fields", .values = values },
     });
     return result.setup.step.step;
@@ -4147,21 +4248,43 @@ test "manual Daikin LAN validates the destination, persists the typed form witho
         const duplicate = try home.admin(rt, .setup, .{ .action = "start", .integration = "daikin", .candidate_id = "manual" });
         try std.testing.expectEqualStrings("invalid_request", duplicate.@"error".code);
         const denied = try submitDaikinForm(&home, rt, start, .{
-            .device_id = "bad-id", .protocol = "local_lan", .host = "fe80::1%eth0", .port = "80",
-            .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
-            .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240", .local_opt_in = true,
+            .device_id = "bad-id",
+            .protocol = "local_lan",
+            .host = "fe80::1%eth0",
+            .port = "80",
+            .model = "FTXM25R",
+            .firmware = "1.2.3",
+            .controller = "BRP069B41",
+            .outdoor_group = "OUT-1",
+            .room = "Living room",
+            .enabled = true,
+            .min_temperature = "160",
+            .max_temperature = "240",
+            .local_opt_in = true,
         });
         try std.testing.expectEqualStrings("Device endpoint is not allowed.", denied.recoverable_failure.message);
         try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM instances;"));
         const retry = (try home.admin(rt, .setup, .{
-            .action = "advance", .setup_id = start.step.setup_id, .step_token = denied.recoverable_failure.step_token,
+            .action = "advance",
+            .setup_id = start.step.setup_id,
+            .step_token = denied.recoverable_failure.step_token,
             .input = .{ .type = "retry" },
         })).setup;
         const completed = try submitDaikinForm(&home, rt, retry, .{
-            .device_id = "unit-living", .protocol = "local_lan", .host = "192.0.2.20",
-            .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
-            .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240",
-            .group_members = "unit-living:Living room;unit-bed:Bedroom", .local_opt_in = true, .cloud_consent = false,
+            .device_id = "unit-living",
+            .protocol = "local_lan",
+            .host = "192.0.2.20",
+            .model = "FTXM25R",
+            .firmware = "1.2.3",
+            .controller = "BRP069B41",
+            .outdoor_group = "OUT-1",
+            .room = "Living room",
+            .enabled = true,
+            .min_temperature = "160",
+            .max_temperature = "240",
+            .group_members = "unit-living:Living room;unit-bed:Bedroom",
+            .local_opt_in = true,
+            .cloud_consent = false,
         });
         try std.testing.expect(runtime.decodePublicId(completed.completion.instance_id).?.eql(core.state.instanceId("daikin", "unit-living")));
         const config_json = (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='daikin' AND secret_ref IS NULL;")).?;
@@ -4194,16 +4317,27 @@ test "manual ONECTA requires consent and stores the token only under the instanc
         var form = try startManualDaikin(&home, rt);
         const completed = for ([_]bool{ false, true }) |consent| {
             const result = try submitDaikinForm(&home, rt, form, .{
-                .device_id = "unit-living", .protocol = "onecta_cloud", .cloud_account = "onecta-account-1",
-                .model = "FTXM25R", .firmware = "1.2.3", .controller = "BRP069B41", .outdoor_group = "OUT-1",
-                .room = "Living room", .enabled = true, .min_temperature = "160", .max_temperature = "240",
-                .onecta_token = "fixture-onecta-token", .cloud_consent = consent,
+                .device_id = "unit-living",
+                .protocol = "onecta_cloud",
+                .cloud_account = "onecta-account-1",
+                .model = "FTXM25R",
+                .firmware = "1.2.3",
+                .controller = "BRP069B41",
+                .outdoor_group = "OUT-1",
+                .room = "Living room",
+                .enabled = true,
+                .min_temperature = "160",
+                .max_temperature = "240",
+                .onecta_token = "fixture-onecta-token",
+                .cloud_consent = consent,
             });
             if (consent) break result;
             try std.testing.expect(result.recoverable_failure.retryable);
             try std.testing.expect(std.mem.find(u8, try readTestText(alloc, home.options.secret_store_path.?), "fixture-onecta-token") == null);
             form = (try home.admin(rt, .setup, .{
-                .action = "advance", .setup_id = form.step.setup_id, .step_token = result.recoverable_failure.step_token,
+                .action = "advance",
+                .setup_id = form.step.setup_id,
+                .step_token = result.recoverable_failure.step_token,
                 .input = .{ .type = "retry" },
             })).setup;
         } else unreachable;
@@ -4237,9 +4371,14 @@ test "Hue pairing requires the selected bridge identity and persists the issued 
     const original_file = try home.tmp.dir.statFile(std.testing.io, "credentials", .{});
     for ([_][]const u8{ "001788fffe654321", bridge_id }, 0..) |identity, i| {
         _ = try rt.discovery_engine.onAdvertisement(.{
-            .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-            .instance_name = "Hue bridge", .addresses = &.{"192.0.2.10"}, .port = 443,
-            .attributes = try std.fmt.allocPrint(alloc, "bridgeid={s}", .{identity}), .expires_mono_ms = 60_000,
+            .transport = .mdns,
+            .interface = "eth0",
+            .service_type = "_hue._tcp.local.",
+            .instance_name = "Hue bridge",
+            .addresses = &.{"192.0.2.10"},
+            .port = 443,
+            .attributes = try std.fmt.allocPrint(alloc, "bridgeid={s}", .{identity}),
+            .expires_mono_ms = 60_000,
         });
         const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
         const candidate = for (candidates) |item| {
@@ -4247,7 +4386,9 @@ test "Hue pairing requires the selected bridge identity and persists the issued 
         } else return error.TestUnexpectedResult;
         const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "hue", .candidate_id = candidate.id })).setup.step;
         const result = (try home.admin(rt, .setup, .{
-            .action = "advance", .setup_id = start.setup_id, .step_token = start.step.physical_button.step_token,
+            .action = "advance",
+            .setup_id = start.setup_id,
+            .step_token = start.step.physical_button.step_token,
             .input = .{ .type = "confirmation", .confirmed = true },
         })).setup.step.step;
         if (i == 0) {
@@ -4316,15 +4457,22 @@ test "Hue setup skips a blocked link-local address and persists only the reachab
     var peer = Peer{ .base = rt.transport };
     rt.transport = .{ .ptr = &peer, .send_fn = Peer.send };
     const ad = h.Advertisement{
-        .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-        .instance_name = "Hue bridge", .addresses = &.{ "169.254.10.59", Peer.ula, "192.0.2.10" }, .port = 443,
-        .attributes = "bridgeid=001788fffe123456;modelid=BSB002", .expires_mono_ms = 60_000,
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_hue._tcp.local.",
+        .instance_name = "Hue bridge",
+        .addresses = &.{ "169.254.10.59", Peer.ula, "192.0.2.10" },
+        .port = 443,
+        .attributes = "bridgeid=001788fffe123456;modelid=BSB002",
+        .expires_mono_ms = 60_000,
     };
     _ = try rt.discovery_engine.onAdvertisement(ad);
     const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
     const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "hue", .candidate_id = candidates[0].id })).setup.step;
     const result = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.physical_button.step_token,
+        .action = "advance",
+        .setup_id = start.setup_id,
+        .step_token = start.step.physical_button.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step.step;
     try std.testing.expect(result == .completion);
@@ -4360,15 +4508,22 @@ test "Somfy setup does not disclose or persist a developer token for a mismatchi
     var watch = Watch{ .base = rt.transport };
     rt.transport = .{ .ptr = &watch, .send_fn = Watch.send };
     _ = try rt.discovery_engine.onAdvertisement(.{
-        .transport = .mdns, .interface = "eth0", .service_type = "_kizboxdev._tcp.local.",
-        .instance_name = "Wrong gateway", .addresses = &.{"192.0.2.20"}, .port = 8443,
-        .attributes = "gatewayid=tahoma-fixture-999;model=TaHomaSwitch;dm=1", .expires_mono_ms = 60_000,
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_kizboxdev._tcp.local.",
+        .instance_name = "Wrong gateway",
+        .addresses = &.{"192.0.2.20"},
+        .port = 8443,
+        .attributes = "gatewayid=tahoma-fixture-999;model=TaHomaSwitch;dm=1",
+        .expires_mono_ms = 60_000,
     });
     const candidates = (try home.admin(rt, .discovery, .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) })).discovery.candidates.candidates;
     const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "somfy", .candidate_id = candidates[0].id })).setup.step;
     const token = "tahoma-dev-token-fixture-01";
     const failed = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = start.setup_id,
+        .step_token = start.step.typed_form.step_token,
         .input = .{ .type = "fields", .values = .{ .developer_token = token } },
     })).setup.step.step;
     try std.testing.expect(failed.recoverable_failure.retryable);
@@ -4466,7 +4621,9 @@ fn startShellyManual(home: *TestHome, rt: *runtime.Runtime) !ipc.SetupBody {
 
 fn submitShellyFields(home: *TestHome, rt: *runtime.Runtime, form: ipc.SetupBody, values: anytype) !ipc.SetupStep {
     const result = try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = form.step.setup_id, .step_token = form.step.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = form.step.setup_id,
+        .step_token = form.step.step.typed_form.step_token,
         .input = .{ .type = "fields", .values = values },
     });
     return result.setup.step.step;
@@ -4474,7 +4631,9 @@ fn submitShellyFields(home: *TestHome, rt: *runtime.Runtime, form: ipc.SetupBody
 
 fn retryShellyForm(home: *TestHome, rt: *runtime.Runtime, setup_id: []const u8, token: []const u8) !ipc.SetupBody {
     const result = try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = setup_id, .step_token = token,
+        .action = "advance",
+        .setup_id = setup_id,
+        .step_token = token,
         .input = .{ .type = "retry" },
     });
     try std.testing.expect(result == .setup and result.setup == .step and result.setup.step.step == .typed_form);
@@ -4561,7 +4720,9 @@ test "manual Shelly setup requires opt-in probes plain HTTP port 80 and refreshe
 
         const retry = try retryShellyForm(&home, rt, start.step.setup_id, missing.recoverable_failure.step_token);
         const completed = try submitShellyFields(&home, rt, retry, .{
-            .host = "192.0.2.30", .port = "80", .local_opt_in = true,
+            .host = "192.0.2.30",
+            .port = "80",
+            .local_opt_in = true,
         });
         try std.testing.expect(completed == .completion);
         try std.testing.expect(runtime.decodePublicId(completed.completion.instance_id).?.eql(core.state.instanceId("shelly", shelly_test_id)));
@@ -4600,7 +4761,12 @@ test "manual Shelly setup requires opt-in probes plain HTTP port 80 and refreshe
             }
         }
         try expectShellyValues(rt, instance_id, .{
-            .power_0 = -124, .power_1 = 342, .energy_0 = 1000, .returned_0 = 251, .energy_1 = 2001, .returned_1 = 0,
+            .power_0 = -124,
+            .power_1 = 342,
+            .energy_0 = 1000,
+            .returned_0 = 251,
+            .energy_1 = 2001,
+            .returned_1 = 0,
         });
         try std.testing.expectEqual(h.Quality.confirmed, (try shellyCapability(rt, instance_id, "em1:0", .power_flow)).state.quality);
 
@@ -4609,7 +4775,12 @@ test "manual Shelly setup requires opt-in probes plain HTTP port 80 and refreshe
         try home.tick(rt, 1_000);
         try std.testing.expect(fake.status_requests > status_before);
         try expectShellyValues(rt, instance_id, .{
-            .power_0 = -456, .power_1 = -12, .energy_0 = 1011, .returned_0 = 401, .energy_1 = 2005, .returned_1 = 96,
+            .power_0 = -456,
+            .power_1 = -12,
+            .energy_0 = 1011,
+            .returned_0 = 401,
+            .energy_1 = 2005,
+            .returned_1 = 96,
         });
         try fake.expectClean();
     }
@@ -4737,7 +4908,9 @@ test "manual Shelly setup rejects invalid host and non-HTTP port" {
 
     const start = try startShellyManual(&home, rt);
     const bad_host = try submitShellyFields(&home, rt, start, .{
-        .host = "http://192.0.2.30", .port = "80", .local_opt_in = true,
+        .host = "http://192.0.2.30",
+        .port = "80",
+        .local_opt_in = true,
     });
     try std.testing.expect(bad_host == .recoverable_failure);
     try std.testing.expect(bad_host.recoverable_failure.retryable);
@@ -4745,7 +4918,9 @@ test "manual Shelly setup rejects invalid host and non-HTTP port" {
 
     const retry = try retryShellyForm(&home, rt, start.step.setup_id, bad_host.recoverable_failure.step_token);
     const bad_port = try submitShellyFields(&home, rt, retry, .{
-        .host = "192.0.2.30", .port = "443", .local_opt_in = true,
+        .host = "192.0.2.30",
+        .port = "443",
+        .local_opt_in = true,
     });
     try std.testing.expect(bad_port == .recoverable_failure);
     try std.testing.expect(bad_port.recoverable_failure.retryable);
@@ -4778,7 +4953,10 @@ const SetupClient = struct {
 
     fn submit(self: SetupClient, home: *TestHome, rt: *runtime.Runtime, body: anytype) !void {
         const json = try std.json.Stringify.valueAlloc(home.arena.allocator(), .{
-            .v = 1, .kind = "setup", .request_id = "async-approval", .body = body,
+            .v = 1,
+            .kind = "setup",
+            .request_id = "async-approval",
+            .body = body,
             .traceparent = "00-55555555555555555555555555555555-1234567890abcdef-01",
         }, .{});
         var prefix: [4]u8 = undefined;
@@ -4833,7 +5011,9 @@ test "BLE approval waits across ticks for ServicesResolved and rolls back on tim
         var open = true;
         defer if (open) client.close();
         try client.submit(&home, rt, .{
-            .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+            .action = "advance",
+            .setup_id = step.setup_id,
+            .step_token = step.step.information.step_token,
             .input = .{ .type = "confirmation", .confirmed = true },
         });
         const host = rt.ble_host.?;
@@ -4922,7 +5102,9 @@ test "BLE approval after the original advertisement expires requires a live refr
         try home.tick(rt, runtime.ble_candidate_ttl_ms - 500);
         try home.tick(rt, runtime.ble_candidate_ttl_ms + 1);
         const outcome = (try home.admin(rt, .setup, .{
-            .action = "advance", .setup_id = start.setup_id, .step_token = start.step.information.step_token,
+            .action = "advance",
+            .setup_id = start.setup_id,
+            .step_token = start.step.information.step_token,
             .input = .{ .type = "confirmation", .confirmed = true },
         })).setup.step.step;
         if (refresh) {
@@ -4941,9 +5123,13 @@ test "a completed BLE setup publishes the device and descriptors without a resta
     try home.prepare();
     try home.bluez.addAdapter(ble_fx.Fixtures.adapter_path, true, false);
     try home.bluez.addBatteryPeripheral(
-        ble_fx.Fixtures.device_path_a, ble_fx.Fixtures.address_a,
-        ble_fx.Fixtures.service_path_a, ble_fx.Fixtures.characteristic_path_a,
-        false, false, false,
+        ble_fx.Fixtures.device_path_a,
+        ble_fx.Fixtures.address_a,
+        ble_fx.Fixtures.service_path_a,
+        ble_fx.Fixtures.characteristic_path_a,
+        false,
+        false,
+        false,
     );
     const rt = try home.start();
     defer rt.deinit();
@@ -4952,7 +5138,9 @@ test "a completed BLE setup publishes the device and descriptors without a resta
     const instance_id = core.state.instanceId("battery", candidate.identity);
     const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = candidate.candidate_id })).setup.step;
     const result = try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.information.step_token,
+        .action = "advance",
+        .setup_id = start.setup_id,
+        .step_token = start.step.information.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     });
     try std.testing.expect(runtime.decodePublicId(result.setup.step.step.completion.instance_id).?.eql(instance_id));
@@ -4992,7 +5180,9 @@ test "a public device identity follows the BlueZ address property, not the path,
         break;
     } else return error.TestUnexpectedResult;
     const result = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+        .action = "advance",
+        .setup_id = step.setup_id,
+        .step_token = step.step.information.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step.step;
     try std.testing.expect(result == .recoverable_failure);
@@ -5021,7 +5211,9 @@ test "a random BLE suggestion requires explicit bonding and resumes by pinned id
         try std.testing.expectEqualStrings("pair_for_identity", start.step.typed_form.fields[0].name);
         try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
         const result = (try home.admin(rt, .setup, .{
-            .action = "advance", .setup_id = start.setup_id, .step_token = start.step.typed_form.step_token,
+            .action = "advance",
+            .setup_id = start.setup_id,
+            .step_token = start.step.typed_form.step_token,
             .input = .{ .type = "fields", .values = .{ .pair_for_identity = true } },
         })).setup.step.step;
         instance_id = runtime.decodePublicId(result.completion.instance_id).?;
@@ -5065,7 +5257,9 @@ test "runtime pairs protected BLE only after owner confirmation and rolls back a
     try std.testing.expectEqual(@as(usize, 0), home.bluez.countCalls("Pair"));
     home.bluez.pair_error = "org.bluez.Error.AuthenticationFailed";
     const failed = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+        .action = "advance",
+        .setup_id = step.setup_id,
+        .step_token = step.step.information.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step;
     try std.testing.expect(failed.step.recoverable_failure.retryable);
@@ -5075,11 +5269,15 @@ test "runtime pairs protected BLE only after owner confirmation and rolls back a
     try std.testing.expectEqual(@as(usize, 0), rt.ble_host.?.trackedEnrollmentCount());
     home.bluez.pair_error = null;
     step = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = failed.setup_id, .step_token = failed.step.recoverable_failure.step_token,
+        .action = "advance",
+        .setup_id = failed.setup_id,
+        .step_token = failed.step.recoverable_failure.step_token,
         .input = .{ .type = "retry" },
     })).setup.step;
     const done = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = step.setup_id, .step_token = step.step.information.step_token,
+        .action = "advance",
+        .setup_id = step.setup_id,
+        .step_token = step.step.information.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step;
     try std.testing.expect(done.step == .completion);
@@ -5110,14 +5308,18 @@ test "owner reconciles a rotating BLE locator without a second instance, credent
     } else return error.TestUnexpectedResult;
     const start = (try home.admin(rt, .setup, .{ .action = "start", .integration = "battery", .candidate_id = stable.candidate_id })).setup.step;
     const first = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = start.setup_id, .step_token = start.step.information.step_token,
+        .action = "advance",
+        .setup_id = start.setup_id,
+        .step_token = start.step.information.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step.step.completion;
     const credentials = try readTestText(alloc, home.options.secret_store_path.?);
     const choose = .{ .action = "start", .integration = "battery", .candidate_id = rotating.candidate_id };
     const unstabilized = (try home.admin(rt, .setup, choose)).setup.step;
     const denied = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = unstabilized.setup_id, .step_token = unstabilized.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = unstabilized.setup_id,
+        .step_token = unstabilized.step.typed_form.step_token,
         .input = .{ .type = "confirmation", .confirmed = true },
     })).setup.step.step;
     try std.testing.expect(denied == .recoverable_failure);
@@ -5136,7 +5338,9 @@ test "owner reconciles a rotating BLE locator without a second instance, credent
     const client = try SetupClient.open(&home);
     defer client.close();
     try client.submit(&home, rt, .{
-        .action = "advance", .setup_id = form.setup_id, .step_token = form.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = form.setup_id,
+        .step_token = form.step.typed_form.step_token,
         .input = .{ .type = "fields", .values = .{ .reconcile_instance = first.instance_id } },
     });
     try home.tick(rt, 20);
@@ -5150,11 +5354,15 @@ test "owner reconciles a rotating BLE locator without a second instance, credent
     try std.testing.expect(host.enrollmentView(fx.device_path_a).?.rotation_pending);
     try std.testing.expectEqualStrings(unresolved, (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='battery';")).?);
     const retry = (try home.admin(rt, .setup, .{
-        .action = "advance", .setup_id = form.setup_id, .step_token = timeout.step_token,
+        .action = "advance",
+        .setup_id = form.setup_id,
+        .step_token = timeout.step_token,
         .input = .{ .type = "retry" },
     })).setup.step;
     try client.submit(&home, rt, .{
-        .action = "advance", .setup_id = retry.setup_id, .step_token = retry.step.typed_form.step_token,
+        .action = "advance",
+        .setup_id = retry.setup_id,
+        .step_token = retry.step.typed_form.step_token,
         .input = .{ .type = "fields", .values = .{ .reconcile_instance = first.instance_id } },
     });
     try std.testing.expect(!client.readable());
@@ -5181,9 +5389,13 @@ test "failed BLE setup rolls back the credential and keeps the remaining redacti
     try home.prepare();
     try home.bluez.addAdapter(ble_fx.Fixtures.adapter_path, true, false);
     try home.bluez.addBatteryPeripheral(
-        ble_fx.Fixtures.device_path_a, ble_fx.Fixtures.address_a,
-        ble_fx.Fixtures.service_path_a, ble_fx.Fixtures.characteristic_path_a,
-        false, false, false,
+        ble_fx.Fixtures.device_path_a,
+        ble_fx.Fixtures.address_a,
+        ble_fx.Fixtures.service_path_a,
+        ble_fx.Fixtures.characteristic_path_a,
+        false,
+        false,
+        false,
     );
     const rt = try home.start();
     defer rt.deinit();
@@ -5287,14 +5499,23 @@ test "a pending locator cannot be confirmed after its advertisement expires" {
     defer rt.deinit();
     try rt.startServer();
     _ = try rt.discovery_engine.onAdvertisement(.{
-        .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-        .instance_name = "claimed bridge", .addresses = &.{"192.168.1.99"}, .port = 443,
-        .attributes = "bridgeid=001788fffe123456;name=untrusted", .expires_mono_ms = 60_000,
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_hue._tcp.local.",
+        .instance_name = "claimed bridge",
+        .addresses = &.{"192.168.1.99"},
+        .port = 443,
+        .attributes = "bridgeid=001788fffe123456;name=untrusted",
+        .expires_mono_ms = 60_000,
     });
     const pending = (try home.admin(rt, .discovery, .{ .action = "pending_locators" })).discovery.pending_locators_result.locators[0];
     try home.tick(rt, pending.expires_mono_ms);
     const expired = try home.admin(rt, .discovery, .{
-        .action = "confirm_locator", .key = pending.key, .interface = pending.interface, .address = pending.address, .port = pending.port,
+        .action = "confirm_locator",
+        .key = pending.key,
+        .interface = pending.interface,
+        .address = pending.address,
+        .port = pending.port,
     });
     try std.testing.expectEqualStrings("conflict", expired.@"error".code);
     try std.testing.expectEqualStrings("192.0.2.10", try home.endpoint(rt));
@@ -5308,9 +5529,14 @@ test "spoofed Hue TXT never migrates credentials and confirmation is bound to th
     const rt = try home.start();
     defer rt.deinit();
     const claim = try rt.discovery_engine.onAdvertisement(.{
-        .transport = .mdns, .interface = "eth0", .service_type = "_hue._tcp.local.",
-        .instance_name = "claimed bridge", .addresses = &.{ "169.254.10.59", "192.168.1.99", "fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f" }, .port = 443,
-        .attributes = "bridgeid=001788fffe123456;name=untrusted", .expires_mono_ms = 60_000,
+        .transport = .mdns,
+        .interface = "eth0",
+        .service_type = "_hue._tcp.local.",
+        .instance_name = "claimed bridge",
+        .addresses = &.{ "169.254.10.59", "192.168.1.99", "fdbb:c479:da2b:4da6:eeb5:faff:fea3:102f" },
+        .port = 443,
+        .attributes = "bridgeid=001788fffe123456;name=untrusted",
+        .expires_mono_ms = 60_000,
     });
     try std.testing.expect(claim.status == .verification_required);
     const key = claim.key.?;
@@ -5331,12 +5557,20 @@ test "spoofed Hue TXT never migrates credentials and confirmation is bound to th
     try std.testing.expectEqualStrings("001788fffe123456", locator.identity);
     try std.testing.expect(runtime.decodePublicId(locator.instance_id).?.eql(rt.drivers.items[0].instance_id));
     const mismatch = try home.admin(rt, .discovery, .{
-        .action = "confirm_locator", .key = locator.key, .interface = locator.interface, .address = "192.168.1.98", .port = locator.port,
+        .action = "confirm_locator",
+        .key = locator.key,
+        .interface = locator.interface,
+        .address = "192.168.1.98",
+        .port = locator.port,
     });
     try std.testing.expectEqualStrings("conflict", mismatch.@"error".code);
     try std.testing.expectEqualStrings("192.0.2.10", try home.endpoint(rt));
     const confirm = .{
-        .action = "confirm_locator", .key = locator.key, .interface = locator.interface, .address = locator.address, .port = locator.port,
+        .action = "confirm_locator",
+        .key = locator.key,
+        .interface = locator.interface,
+        .address = locator.address,
+        .port = locator.port,
     };
     try std.testing.expect((try home.admin(rt, .discovery, confirm)).discovery == .locator_confirmed);
     try std.testing.expectEqualStrings("conflict", (try home.admin(rt, .discovery, confirm)).@"error".code);
@@ -5444,13 +5678,21 @@ test "restart reconciles in-flight effects from fresh observations without repla
         const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?.id;
         const brightness = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .brightness).?.id;
         _ = try rt.storage.?.commitCommandIntent(.{
-            .principal = "owner", .command_id = @splat(1), .fingerprint = @splat(1),
-            .capability_id = power, .status = .submitted, .desired = .{ .boolean = true },
+            .principal = "owner",
+            .command_id = @splat(1),
+            .fingerprint = @splat(1),
+            .capability_id = power,
+            .status = .submitted,
+            .desired = .{ .boolean = true },
             .created_utc_ms = stage3_utc_base,
         });
         _ = try rt.storage.?.commitCommandIntent(.{
-            .principal = "owner", .command_id = @splat(2), .fingerprint = @splat(2),
-            .capability_id = brightness, .status = .accepted, .desired = .{ .integer = 99 },
+            .principal = "owner",
+            .command_id = @splat(2),
+            .fingerprint = @splat(2),
+            .capability_id = brightness,
+            .status = .accepted,
+            .desired = .{ .integer = 99 },
             .created_utc_ms = stage3_utc_base,
         });
         break :blk power;
@@ -5465,8 +5707,12 @@ test "restart reconciles in-flight effects from fresh observations without repla
         try std.testing.expectEqual(@as(i64, 0), try dbCount(rt, "SELECT count(*) FROM latest WHERE pending_command_id IS NOT NULL;"));
         try std.testing.expectEqual(@as(u64, 0), rt.simulator.?.writeCount());
         _ = try rt.storage.?.commitCommandIntent(.{
-            .principal = "owner", .command_id = @splat(3), .fingerprint = @splat(3),
-            .capability_id = power_id, .status = .submitted, .desired = .{ .boolean = true },
+            .principal = "owner",
+            .command_id = @splat(3),
+            .fingerprint = @splat(3),
+            .capability_id = power_id,
+            .status = .submitted,
+            .desired = .{ .boolean = true },
             .created_utc_ms = stage3_utc_base + 1_000,
         });
     }
@@ -5513,8 +5759,12 @@ test "operations exports rotate correlations without changing them within an exp
     home.options.archive_ops_export_salt = @as([16]u8, @splat(1));
     home.options.archive_seal_interval_ms = 100;
     var sample = @import("archive").ops.TraceSample{
-        .trace_id = @splat(0x55), .ts_utc_ms = stage3_utc_base,
-        .service = "core", .operation = "command_dispatch", .outcome = "ok", .duration_us = 42,
+        .trace_id = @splat(0x55),
+        .ts_utc_ms = stage3_utc_base,
+        .service = "core",
+        .operation = "command_dispatch",
+        .outcome = "ok",
+        .duration_us = 42,
     };
     const alloc = home.arena.allocator();
     const day_two = blk: {
@@ -5567,7 +5817,9 @@ test "trusted IPC traces link validation, durability and dispatch without export
     try settleObservations(rt);
     rt.trace.deinit();
     rt.trace = try h.Trace.init(std.testing.allocator, .{
-        .seed = 1, .success_sample_every = 1, .sink = .{ .ptr = &capture, .emit_fn = TraceCapture.emit },
+        .seed = 1,
+        .success_sample_every = 1,
+        .sink = .{ .ptr = &capture, .emit_fn = TraceCapture.emit },
     });
     try rt.startServer();
     const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
@@ -5594,7 +5846,7 @@ test "trusted IPC traces link validation, durability and dispatch without export
     var counts: [h.trace.operation_count]usize = @splat(0);
     for (capture.records[0..capture.len]) |record| {
         if (!std.mem.eql(u8, &record.trace_id, &parent.trace_id)) continue;
-        counts[@intFromEnum(record.operation)] += 1;
+        counts[@backingInt(record.operation)] += 1;
         if (record.operation == .ipc_request) {
             try std.testing.expectEqual(parent.span_id, record.parent_span_id.?);
             try std.testing.expectEqual(response.span_id, record.span_id);
@@ -5607,9 +5859,9 @@ test "trusted IPC traces link validation, durability and dispatch without export
         }
     }
     for ([_]h.trace.Operation{ .ipc_request, .command_validate, .command_accept, .command_dispatch, .command_readback, .model_call }) |operation| {
-        try std.testing.expectEqual(@as(usize, 1), counts[@intFromEnum(operation)]);
+        try std.testing.expectEqual(@as(usize, 1), counts[@backingInt(operation)]);
     }
-    try std.testing.expect(counts[@intFromEnum(h.trace.Operation.storage_transaction)] >= 1);
+    try std.testing.expect(counts[@backingInt(h.trace.Operation.storage_transaction)] >= 1);
 }
 
 test "IPC refuses zero trace or parent span IDs and starts an independent trace on untrusted ingress" {
@@ -5632,7 +5884,9 @@ test "IPC refuses zero trace or parent span IDs and starts an independent trace 
     var trace = try h.Trace.init(std.testing.allocator, .{ .seed = 42 });
     defer trace.deinit();
     var server = try ipc.Server.init(std.testing.allocator, .{
-        .socket_dir = root, .enable_local = false, .trace = &trace,
+        .socket_dir = root,
+        .enable_local = false,
+        .trace = &trace,
         .remote_peers = &.{.{ .uid = @intCast(std.os.linux.getuid()), .identity = .remote_connector }},
     });
     defer server.deinit();

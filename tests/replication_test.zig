@@ -186,22 +186,14 @@ test "replication codec rejects escaped duplicate keys, unknown fields, bad valu
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\",\"\\u0065poch\":\"boot-2\"}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\",\"raw\":\"unexpected\"}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\"},\"extra\":1}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"unknown\",\"request_id\":\"r\",\"body\":{}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"01\"}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"9223372036854775808\"}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"heartbeat\",\"request_id\":\"r\",\"body\":{\"sent_utc_ms\":-1,\"epoch\":\"boot-1\",\"revision\":\"1\"}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"heartbeat\",\"request_id\":\"r\",\"body\":{\"sent_utc_ms\":1,\"epoch\":\"boot-1\",\"revision\":\"1\"}} trailing");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\",\"\\u0065poch\":\"boot-2\"}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\",\"raw\":\"unexpected\"}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\"},\"extra\":1}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"unknown\",\"request_id\":\"r\",\"body\":{}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"01\"}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"ack\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"9223372036854775808\"}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"heartbeat\",\"request_id\":\"r\",\"body\":{\"sent_utc_ms\":-1,\"epoch\":\"boot-1\",\"revision\":\"1\"}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"heartbeat\",\"request_id\":\"r\",\"body\":{\"sent_utc_ms\":1,\"epoch\":\"boot-1\",\"revision\":\"1\"}} trailing");
     try expectDecodeError(arena, &[_]u8{ 0x7b, 0x22, 0x76, 0x22, 0x3a, 0x31, 0xff, 0x7d });
 
     // Nested depth is bounded before schema traversal.
@@ -218,18 +210,12 @@ test "replication codec rejects escaped duplicate keys, unknown fields, bad valu
     try testing.expect(std.meta.isError(deep_result));
 
     // Delta changes are non-empty and typed; authorization scopes are unique.
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"delta\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\",\"changes\":[]}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"snapshot_part\",\"request_id\":\"r\",\"body\":{\"snapshot_id\":\"s\",\"part\":1,\"epoch\":\"e\",\"revision\":\"0\",\"areas\":[],\"devices\":[],\"descriptors\":[{\"target\":\"t\",\"kind\":\"power\",\"unit\":\"none\",\"access\":\"read\"}],\"observations\":[]}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"delta\",\"request_id\":\"r\",\"body\":{\"epoch\":\"e\",\"revision\":\"1\",\"changes\":[{\"type\":\"observation\",\"target\":\"t\",\"device_id\":\"\",\"value\":true,\"quality\":\"confirmed\",\"observed_utc_ms\":1,\"revision\":\"1\"}]}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"" ++ test_grant_id ++ "\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[],\"expires_utc_ms\":0,\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"freshness_expires_utc_ms\":0}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"" ++ test_grant_id ++ "\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[\"t\",\"t\"],\"expires_utc_ms\":0,\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"freshness_expires_utc_ms\":0}}");
-    try expectDecodeError(arena,
-        "{\"v\":1,\"kind\":\"result\",\"request_id\":\"r\",\"body\":{\"command_id\":\"c\",\"status\":\"pending\"}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"delta\",\"request_id\":\"r\",\"body\":{\"epoch\":\"boot-1\",\"revision\":\"1\",\"changes\":[]}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"snapshot_part\",\"request_id\":\"r\",\"body\":{\"snapshot_id\":\"s\",\"part\":1,\"epoch\":\"e\",\"revision\":\"0\",\"areas\":[],\"devices\":[],\"descriptors\":[{\"target\":\"t\",\"kind\":\"power\",\"unit\":\"none\",\"access\":\"read\"}],\"observations\":[]}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"delta\",\"request_id\":\"r\",\"body\":{\"epoch\":\"e\",\"revision\":\"1\",\"changes\":[{\"type\":\"observation\",\"target\":\"t\",\"device_id\":\"\",\"value\":true,\"quality\":\"confirmed\",\"observed_utc_ms\":1,\"revision\":\"1\"}]}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"" ++ test_grant_id ++ "\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[],\"expires_utc_ms\":0,\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"freshness_expires_utc_ms\":0}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"authorize\",\"request_id\":\"r\",\"body\":{\"phase\":\"grant\",\"grant_id\":\"" ++ test_grant_id ++ "\",\"principal_id\":\"p\",\"policy_version\":\"1\",\"scope\":[\"t\",\"t\"],\"expires_utc_ms\":0,\"freshness_token\":\"" ++ test_freshness_token ++ "\",\"freshness_expires_utc_ms\":0}}");
+    try expectDecodeError(arena, "{\"v\":1,\"kind\":\"result\",\"request_id\":\"r\",\"body\":{\"command_id\":\"c\",\"status\":\"pending\"}}");
 }
 
 fn frameWithAuthorize(
@@ -339,7 +325,6 @@ test "replication authorize phases enforce board and Space directions" {
     };
     try testing.expectError(error.InvalidValue, replication.encodeFrame(arena, bad_command));
 }
-
 
 fn containsMarker(snapshot: replication.ProjectedSnapshot, marker: []const u8) bool {
     for (snapshot.areas) |area| {
@@ -499,7 +484,6 @@ test "replication delta projection reports visibility without inventing hidden c
     try testing.expect(projected == .observation);
     try testing.expectEqualStrings("light-1/power", projected.observation.target);
 }
-
 
 const FakeEntropy = struct {
     state: u64 = 0x1234_5678_9abc_def0,
@@ -845,7 +829,6 @@ test "replication scope changes create a new random epoch and restart clears in-
     try testing.expectEqual(@as(usize, 0), restarted.grantCount());
     try testing.expectEqual(@as(usize, 0), restarted.challengeCount());
 }
-
 
 const FakeVerifier = struct {
     calls: usize = 0,
@@ -1441,7 +1424,6 @@ test "replacement snapshots retain outstanding command results ahead of the new 
     try testing.expectEqual(@as(u64, 1), (try fixture.pop()).body.snapshot_end.revision);
 }
 
-
 test "channel replacement and reconnect filter the latest deep-owned inventory" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1452,8 +1434,12 @@ test "channel replacement and reconnect filter the latest deep-owned inventory" 
     _ = try fixture.authorize("cred-1", "light-1/power");
     const previous_epoch = try fixture.arena.dupe(u8, board.epoch());
     _ = try board.applyStateChange(.{ .observation = .{
-        .target = "light-1/power", .device_id = "light-1", .value = .{ .boolean = false },
-        .quality = .confirmed, .observed_utc_ms = 200, .revision = 2,
+        .target = "light-1/power",
+        .device_id = "light-1",
+        .value = .{ .boolean = false },
+        .quality = .confirmed,
+        .observed_utc_ms = 200,
+        .revision = 2,
     } }, .lighting);
     try board.setChannel(.lighting, false);
     try testing.expect(!std.mem.eql(u8, previous_epoch, board.epoch()));
@@ -1467,7 +1453,9 @@ test "channel replacement and reconnect filter the latest deep-owned inventory" 
         try testing.expectEqual(@as(usize, 2), part.descriptors.len);
         try testing.expectEqual(@as(usize, 2), part.observations.len);
         try testing.expect(!containsMarker(.{
-            .devices = part.devices, .descriptors = part.descriptors, .observations = part.observations,
+            .devices = part.devices,
+            .descriptors = part.descriptors,
+            .observations = part.observations,
         }, "light-1"));
         try testing.expectEqualStrings("motion-1/motion", part.observations[1].target);
         try testing.expectEqual(@as(u64, 0), (try fixture.pop()).body.snapshot_end.revision);
@@ -1670,8 +1658,12 @@ test "disconnected inventory and hidden deltas are reprojected only when their c
     try board.replaceProjectedState(.{
         .devices = &.{.{ .device = .{ .id = "lamp", .instance_id = "hub", .name = &name }, .channel = .lighting }},
         .observations = &.{.{ .observation = .{
-            .target = "lamp/power", .device_id = "lamp", .value = .{ .boolean = false },
-            .quality = .confirmed, .observed_utc_ms = 10, .revision = 7,
+            .target = "lamp/power",
+            .device_id = "lamp",
+            .value = .{ .boolean = false },
+            .quality = .confirmed,
+            .observed_utc_ms = 10,
+            .revision = 7,
         } }},
     });
     @memset(&name, 'X');
@@ -1684,8 +1676,12 @@ test "disconnected inventory and hidden deltas are reprojected only when their c
     try testing.expectEqual(@as(usize, 0), hidden.observations.len);
     _ = try popFrame(&board, testing.allocator, alloc);
     const update = replication.DeltaChange{ .observation = .{
-        .target = "lamp/power", .device_id = "lamp", .value = .{ .boolean = true },
-        .quality = .confirmed, .observed_utc_ms = 20, .revision = 8,
+        .target = "lamp/power",
+        .device_id = "lamp",
+        .value = .{ .boolean = true },
+        .quality = .confirmed,
+        .observed_utc_ms = 20,
+        .revision = 8,
     } };
     try testing.expect(!(try board.applyStateChange(update, .sensors)).visible);
     try testing.expect(!(try board.applyStateChange(update, .lighting)).visible);
@@ -1757,8 +1753,12 @@ test "journal retry capacity blocks other targets before intent or dispatch" {
     try board.registerTarget("light-2/power", .{ .bytes = @splat(0x43) }, descriptor);
     try board.enableRemoteTarget("light-2/power", descriptor, .{ .boolean = true });
     _ = try board.applyStateChange(.{ .observation = .{
-        .target = "light-2/power", .device_id = "light-2", .value = .{ .boolean = false },
-        .quality = .confirmed, .observed_utc_ms = 1, .revision = 1,
+        .target = "light-2/power",
+        .device_id = "light-2",
+        .value = .{ .boolean = false },
+        .quality = .confirmed,
+        .observed_utc_ms = 1,
+        .revision = 1,
     } }, .lighting);
     _ = try fixture.pop();
     const first = try fixture.authorize("cred-1", "light-1/power");
@@ -1788,13 +1788,18 @@ test "a first visible report publishes a newly visible parent before its availab
     defer board.deinit();
     try board.setChannel(.lighting, false);
     try board.startStream(.{ .devices = &.{.{
-        .device = .{ .id = "lamp", .instance_id = "hub", .name = "Lamp" }, .channel = .lighting,
+        .device = .{ .id = "lamp", .instance_id = "hub", .name = "Lamp" },
+        .channel = .lighting,
     }} });
     _ = try board.connect("owner");
     while (board.takeOutbound()) |bytes| testing.allocator.free(bytes);
     const added = try board.applyStateChange(.{ .observation = .{
-        .target = "lamp/battery", .device_id = "lamp", .value = .{ .integer = 70 },
-        .quality = .confirmed, .observed_utc_ms = 10, .revision = 1,
+        .target = "lamp/battery",
+        .device_id = "lamp",
+        .value = .{ .integer = 70 },
+        .quality = .confirmed,
+        .observed_utc_ms = 10,
+        .revision = 1,
     } }, .sensors);
     try testing.expect(added.visible);
     try testing.expectEqual(added.revision, (try popFrame(&board, testing.allocator, alloc)).body.hello.revision);

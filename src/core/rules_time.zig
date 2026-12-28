@@ -20,7 +20,7 @@ pub const Day = enum(u3) {
     sun = 6,
 
     pub fn bit(self: Day) u7 {
-        return @as(u7, 1) << @intFromEnum(self);
+        return @as(u7, 1) << @backingInt(self);
     }
 };
 
@@ -30,7 +30,7 @@ pub const days = [_][]const u8{ "mon", "tue", "wed", "thu", "fri", "sat", "sun" 
 
 pub fn parseDay(text: []const u8) ?Day {
     for (days, 0..) |name, index| {
-        if (std.mem.eql(u8, name, text)) return @enumFromInt(index);
+        if (std.mem.eql(u8, name, text)) return @fromBackingInt(@intCast(index));
     }
     return null;
 }
@@ -142,13 +142,13 @@ pub fn civilFromDays(days_since_epoch: i64) CivilDate {
 /// 1970-01-01 was a Thursday: Monday=0 ... Sunday=6.
 pub fn weekdayFromDays(days_since_epoch: i64) Day {
     const index: u3 = @intCast(floorMod(days_since_epoch + 3, 7));
-    return @enumFromInt(index);
+    return @fromBackingInt(@intCast(index));
 }
 
 fn lastSundayDays(year: i32, month: u8) i64 {
     const last_day: u8 = daysInMonth(year, month);
     const last = daysFromCivil(year, month, last_day);
-    const weekday_index: i64 = @intFromEnum(weekdayFromDays(last)); // Monday=0, Sunday=6
+    const weekday_index: i64 = @backingInt(weekdayFromDays(last)); // Monday=0, Sunday=6
     const offset: i64 = @rem(weekday_index + 1, 7);
     return last - offset;
 }

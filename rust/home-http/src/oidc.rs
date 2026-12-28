@@ -16,7 +16,9 @@ use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
 };
 use openidconnect::http::header::{ACCEPT, CONTENT_LENGTH, HOST, LOCATION, TRANSFER_ENCODING};
-use openidconnect::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use openidconnect::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
+};
 use openidconnect::{
     AsyncHttpClient, AuthUrl, AuthorizationCode, ClientId, CsrfToken, EndpointNotSet, EndpointSet,
     HttpRequest, HttpResponse, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
@@ -96,7 +98,9 @@ fn roots_with_pem(pem: &[u8]) -> Result<RootCertStore, OidcError> {
         return Err(OidcError::Config("CA PEM contained no certificates"));
     }
     for cert in certs {
-        roots.add(cert).map_err(|_| OidcError::Config("invalid CA certificate"))?;
+        roots
+            .add(cert)
+            .map_err(|_| OidcError::Config("invalid CA certificate"))?;
     }
     Ok(roots)
 }
@@ -155,9 +159,7 @@ impl HttpsClient {
             .ok_or(OidcError::Config("missing host"))?
             .to_string();
         let port = url.port_or_known_default().unwrap_or(443);
-        let authority = url
-            .authority()
-            .to_string();
+        let authority = url.authority().to_string();
 
         let method = request.method().clone();
         let path = request
@@ -183,7 +185,10 @@ impl HttpsClient {
             let value = value
                 .to_str()
                 .map_err(|_| OidcError::Http("invalid request header"))?;
-            if value.bytes().any(|byte| byte == b'\r' || byte == b'\n' || byte == 0) {
+            if value
+                .bytes()
+                .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
                 return Err(OidcError::Http("invalid request header"));
             }
             head.push_str(name.as_str());
@@ -201,10 +206,13 @@ impl HttpsClient {
         let server_name = rustls::pki_types::ServerName::try_from(host)
             .map_err(|_| OidcError::Http("invalid server name"))?;
 
-        let tcp = tokio::time::timeout(self.timeout, TcpStream::connect((authority_host(&url)?, port)))
-            .await
-            .map_err(|_| OidcError::Http("connect timeout"))?
-            .map_err(|_| OidcError::Http("connect failed"))?;
+        let tcp = tokio::time::timeout(
+            self.timeout,
+            TcpStream::connect((authority_host(&url)?, port)),
+        )
+        .await
+        .map_err(|_| OidcError::Http("connect timeout"))?
+        .map_err(|_| OidcError::Http("connect failed"))?;
         let mut stream = tokio::time::timeout(self.timeout, connector.connect(server_name, tcp))
             .await
             .map_err(|_| OidcError::Http("TLS timeout"))?
@@ -235,9 +243,7 @@ impl HttpsClient {
             buffer: Vec::new(),
             max_body: self.max_response_bytes,
         };
-        reader
-            .read_response(self.timeout)
-            .await
+        reader.read_response(self.timeout).await
     }
 }
 
@@ -397,7 +403,9 @@ fn parse_response_head(head: &[u8]) -> Result<(u16, HeaderMap), OidcError> {
         if line.is_empty() {
             continue;
         }
-        let (name, value) = line.split_once(':').ok_or(OidcError::Http("invalid header"))?;
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(OidcError::Http("invalid header"))?;
         let name = HeaderName::from_bytes(name.trim().as_bytes())
             .map_err(|_| OidcError::Http("invalid header name"))?;
         let value = header_value(value.trim())?;
@@ -537,7 +545,11 @@ impl OidcConfig {
             authorization_endpoint: authorization_endpoint.into(),
             token_endpoint: token_endpoint.into(),
             jwks_uri: jwks_uri.into(),
-            scopes: vec!["openid".to_string(), "profile".to_string(), "email".to_string()],
+            scopes: vec![
+                "openid".to_string(),
+                "profile".to_string(),
+                "email".to_string(),
+            ],
             allowed_identities: Vec::new(),
         }
     }
@@ -552,7 +564,9 @@ impl OidcConfig {
             return Err(OidcError::Config("invalid client id"));
         }
         if self.allowed_identities.is_empty() {
-            return Err(OidcError::Config("an explicit identity allowlist is required"));
+            return Err(OidcError::Config(
+                "an explicit identity allowlist is required",
+            ));
         }
         let issuer_url = validate_https_url(&self.issuer, false)?;
         let _ = issuer_url;
@@ -561,10 +575,14 @@ impl OidcConfig {
         validate_https_url(&self.jwks_uri, false)?;
         let redirect = validate_https_url(&self.redirect_uri, false)?;
         if redirect.path().is_empty() {
-            return Err(OidcError::Config("redirect URI must include the callback path"));
+            return Err(OidcError::Config(
+                "redirect URI must include the callback path",
+            ));
         }
         if self.redirect_uri.contains('#') {
-            return Err(OidcError::Config("redirect URI must not contain a fragment"));
+            return Err(OidcError::Config(
+                "redirect URI must not contain a fragment",
+            ));
         }
         for allowed in &self.allowed_identities {
             if allowed.issuer.is_empty()
@@ -727,17 +745,12 @@ impl OidcProvider {
             .request_async(&*self.http)
             .await
             .map_err(|_| OidcError::TokenExchange)?;
-        let id_token = token_response
-            .id_token()
-            .ok_or(OidcError::MissingIdToken)?;
-        let verifier = self
-            .client
-            .id_token_verifier()
-            .set_allowed_algs([
-                CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                CoreJwsSigningAlgorithm::EcdsaP256Sha256,
-                CoreJwsSigningAlgorithm::EdDsa,
-            ]);
+        let id_token = token_response.id_token().ok_or(OidcError::MissingIdToken)?;
+        let verifier = self.client.id_token_verifier().set_allowed_algs([
+            CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+            CoreJwsSigningAlgorithm::EdDsa,
+        ]);
         let claims = id_token
             .claims(&verifier, &pending.nonce)
             .map_err(|_| OidcError::InvalidIdToken)?;
@@ -755,10 +768,7 @@ impl OidcProvider {
     }
 }
 
-async fn fetch_jwks(
-    jwks_uri: &str,
-    http: &HttpsClient,
-) -> Result<CoreJsonWebKeySet, OidcError> {
+async fn fetch_jwks(jwks_uri: &str, http: &HttpsClient) -> Result<CoreJsonWebKeySet, OidcError> {
     validate_https_url(jwks_uri, false)?;
     let request = Request::builder()
         .method(Method::GET)

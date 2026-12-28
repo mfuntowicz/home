@@ -1,21 +1,20 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixListener;
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 
 use crate::ipc_client::{self, Envelope, FrameError};
 
-const B64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub fn b64url_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
@@ -429,10 +428,7 @@ pub struct MockBoard {
 }
 
 impl MockBoard {
-    pub fn start(
-        name: &str,
-        handler: FrameHandler,
-    ) -> (Self, mpsc::UnboundedReceiver<MockPeer>) {
+    pub fn start(name: &str, handler: FrameHandler) -> (Self, mpsc::UnboundedReceiver<MockPeer>) {
         let path = unique_socket_path(name);
         let listener = UnixListener::bind(&path).expect("bind mock IPC socket");
         let connections = Arc::new(AtomicU64::new(0));
@@ -537,8 +533,8 @@ pub fn protocol_dir() -> PathBuf {
 
 pub fn validate_with_schema(schema_name: &str, value: &Value) -> Result<(), String> {
     let path = protocol_dir().join("schemas").join(schema_name);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|err| format!("read {}: {err}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
     let schema: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
     let validator = jsonschema::validator_for(&schema).map_err(|err| err.to_string())?;
     validator

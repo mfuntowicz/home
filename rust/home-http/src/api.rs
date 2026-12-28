@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE, TRANSFER_ENCODING};
+use axum::http::header::{
+    CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE, TRANSFER_ENCODING,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,21 +17,21 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use futures_util::stream::{self, StreamExt as _};
 use serde::Serialize;
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, Semaphore};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, broadcast};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::auth::{
-    AuthenticatedSession, AuthError, AuthService, Clock, RemoteChallenge, SessionInfo, CSRF_HEADER_NAME,
-    OWNER_PRINCIPAL, SESSION_COOKIE_NAME,
+    AuthError, AuthService, AuthenticatedSession, CSRF_HEADER_NAME, Clock, OWNER_PRINCIPAL,
+    RemoteChallenge, SESSION_COOKIE_NAME, SessionInfo,
 };
 use crate::ipc_client::{
-    self, board_command_id, Candidate, CommandBody, Descriptor, Device, DiscoveryBody, EnvelopeBody,
-    FieldValue, FrameError, HistoryRow, InstancePatch, IpcCallError, IpcClient, Observation,
-    ResultBody, Revision, Rule, SetupBody, SetupInput, SetupStep, Snapshot, StrictJson, TypedValue,
-    parse_hex32, parse_rule_value,
+    self, Candidate, CommandBody, Descriptor, Device, DiscoveryBody, EnvelopeBody, FieldValue,
+    FrameError, HistoryRow, InstancePatch, IpcCallError, IpcClient, Observation, ResultBody,
+    Revision, Rule, SetupBody, SetupInput, SetupStep, Snapshot, StrictJson, TypedValue,
+    board_command_id, parse_hex32, parse_rule_value,
 };
 use crate::static_csp;
 
@@ -66,10 +68,7 @@ const REMOTE_RATE_WINDOW_MS: u64 = 60_000;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_request_id() -> String {
-    format!(
-        "req-{}",
-        REQUEST_COUNTER.fetch_add(1, Ordering::SeqCst) + 1
-    )
+    format!("req-{}", REQUEST_COUNTER.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
 #[derive(Debug, Clone)]
@@ -114,21 +113,11 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            message,
-            false,
-        )
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request", message, false)
     }
 
     pub fn unauthenticated(message: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            message,
-            false,
-        )
+        Self::new(StatusCode::UNAUTHORIZED, "unauthenticated", message, false)
     }
 
     pub fn forbidden(message: impl Into<String>) -> Self {
@@ -140,7 +129,12 @@ impl ApiError {
     }
 
     pub fn invalid_value(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", message, false)
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_value",
+            message,
+            false,
+        )
     }
 
     pub fn rate_limited(message: impl Into<String>) -> Self {
@@ -178,12 +172,8 @@ impl ApiError {
 
     fn from_ipc(err: IpcCallError) -> Self {
         match err {
-            IpcCallError::NotConnected => {
-                Self::unavailable("The board is disconnected or busy.")
-            }
-            IpcCallError::SentUncertain => {
-                Self::unavailable("The board is disconnected or busy.")
-            }
+            IpcCallError::NotConnected => Self::unavailable("The board is disconnected or busy."),
+            IpcCallError::SentUncertain => Self::unavailable("The board is disconnected or busy."),
             IpcCallError::Protocol(_) => Self::unavailable("The board is disconnected or busy."),
             IpcCallError::Remote { code, .. } => Self::from_remote_code(&code),
         }
@@ -231,7 +221,10 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("no-store"),
         );
         if let Some(seconds) = self.retry_after_secs {
-            headers.insert(HeaderName::from_static("retry-after"), HeaderValue::from(seconds));
+            headers.insert(
+                HeaderName::from_static("retry-after"),
+                HeaderValue::from(seconds),
+            );
         }
         response
     }
@@ -264,9 +257,7 @@ fn validation_error() -> ApiError {
 }
 
 fn validate_id(id: &str) -> Result<(), ApiError> {
-    if id.is_empty()
-        || id.len() > MAX_ID_LEN
-        || id.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    if id.is_empty() || id.len() > MAX_ID_LEN || id.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
     {
         return Err(validation_error());
     }
@@ -678,18 +669,14 @@ pub fn parse_history_query(query: Option<&str>) -> Result<HistoryQuery, FrameErr
             }
         }
     }
-    let capability = fields
-        .remove("capability")
-        .ok_or_else(bad_request_json)?;
+    let capability = fields.remove("capability").ok_or_else(bad_request_json)?;
     if capability.is_empty()
         || capability.len() > MAX_ID_LEN
         || capability.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
     {
         return Err(bad_request_json());
     }
-    let start_raw = fields
-        .remove("start_utc_ms")
-        .ok_or_else(bad_request_json)?;
+    let start_raw = fields.remove("start_utc_ms").ok_or_else(bad_request_json)?;
     let end_raw = fields.remove("end_utc_ms").ok_or_else(bad_request_json)?;
     let start_utc_ms = parse_timestamp_param(&start_raw).map_err(|_| bad_request_json())?;
     let end_utc_ms = parse_timestamp_param(&end_raw).map_err(|_| bad_request_json())?;
@@ -820,7 +807,10 @@ struct CommandAttempt<'a> {
 impl Drop for CommandAttempt<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.command_id {
-            self.commands.lock().expect("commands lock").mark_unknown(id);
+            self.commands
+                .lock()
+                .expect("commands lock")
+                .mark_unknown(id);
         }
     }
 }
@@ -936,24 +926,40 @@ impl CommandState {
         // A retry reads an existing outcome, not the current descriptor.
         // Validate only a new ID, before reserving its target or rate budget.
         let descriptor = snapshot.and_then(|snapshot| {
-            snapshot.descriptors.iter().find(|item| item.target == request.target)
+            snapshot
+                .descriptors
+                .iter()
+                .find(|item| item.target == request.target)
         });
         if let Some(descriptor) = descriptor
             && let Err(error) = validate_command_value(&request.value, descriptor)
         {
             return BeginOutcome::Error(error);
         }
-        if self.pending.contains_key(&request.target) || self.reported_pending.contains_key(&request.target) {
+        if self.pending.contains_key(&request.target)
+            || self.reported_pending.contains_key(&request.target)
+        {
             return BeginOutcome::RateLimited(1_000);
         }
-        if self.pending.len() >= MAX_PENDING_COMMANDS || self.reported_pending.len() >= MAX_PENDING_COMMANDS {
+        if self.pending.len() >= MAX_PENDING_COMMANDS
+            || self.reported_pending.len() >= MAX_PENDING_COMMANDS
+        {
             return BeginOutcome::Busy;
         }
-        let (target_limit, target_window, min_interval) = if is_hvac_target(&request.target, descriptor) {
-            (HVAC_TARGET_LIMIT, HVAC_TARGET_WINDOW_MS, HVAC_MIN_INTERVAL_MS)
-        } else {
-            (COMMAND_TARGET_LIMIT, COMMAND_TARGET_WINDOW_MS, COMMAND_MIN_INTERVAL_MS)
-        };
+        let (target_limit, target_window, min_interval) =
+            if is_hvac_target(&request.target, descriptor) {
+                (
+                    HVAC_TARGET_LIMIT,
+                    HVAC_TARGET_WINDOW_MS,
+                    HVAC_MIN_INTERVAL_MS,
+                )
+            } else {
+                (
+                    COMMAND_TARGET_LIMIT,
+                    COMMAND_TARGET_WINDOW_MS,
+                    COMMAND_MIN_INTERVAL_MS,
+                )
+            };
         if let Err(retry) = Self::check_history(
             &mut self.identity_history,
             principal,
@@ -969,9 +975,13 @@ impl CommandState {
                 now.saturating_sub(*stamp) < COMMAND_TARGET_WINDOW_MS.max(HVAC_TARGET_WINDOW_MS)
             })
         });
-        if let Err(retry) =
-            Self::check_history(&mut self.target_history, &request.target, now, target_limit, target_window)
-        {
+        if let Err(retry) = Self::check_history(
+            &mut self.target_history,
+            &request.target,
+            now,
+            target_limit,
+            target_window,
+        ) {
             return BeginOutcome::RateLimited(retry);
         }
         if let Some(&last) = self.target_history[&request.target].back()
@@ -1012,10 +1022,14 @@ impl CommandState {
         }
         // At most MAX_PENDING_COMMANDS records are pinned, so there is always
         // an evictable entry. Do not rotate live IDs out of their original order.
-        let index = self.order.iter().position(|id| {
-            let record = &self.records[id];
-            !record.in_flight && self.pending.get(&record.target) != Some(id)
-        }).expect("pending limit below record limit");
+        let index = self
+            .order
+            .iter()
+            .position(|id| {
+                let record = &self.records[id];
+                !record.in_flight && self.pending.get(&record.target) != Some(id)
+            })
+            .expect("pending limit below record limit");
         let id = self.order.remove(index).expect("record index");
         self.records.remove(&id);
     }
@@ -1107,12 +1121,18 @@ fn uncertain_command_churn_evicts_old_ids_without_losing_live_reservations() {
         expected_epoch: "epoch".into(),
         expected_revision: Revision::from_u64(1).unwrap(),
     };
-    assert!(matches!(state.begin("owner", &request, None, 0), BeginOutcome::Proceed));
+    assert!(matches!(
+        state.begin("owner", &request, None, 0),
+        BeginOutcome::Proceed
+    ));
     for i in 0..MAX_COMMAND_RECORDS {
         let now = (i as u64 + 1) * COMMAND_IDENTITY_WINDOW_MS;
         request.command_id = format!("cmd-{i}");
         request.target = format!("target-{i}");
-        assert!(matches!(state.begin("owner", &request, None, now), BeginOutcome::Proceed));
+        assert!(matches!(
+            state.begin("owner", &request, None, now),
+            BeginOutcome::Proceed
+        ));
         state.mark_unknown(&request.command_id);
     }
     let now = MAX_COMMAND_RECORDS as u64 * COMMAND_IDENTITY_WINDOW_MS;
@@ -1123,7 +1143,10 @@ fn uncertain_command_churn_evicts_old_ids_without_losing_live_reservations() {
     ));
     request.target = "live-target".into();
     request.command_id = "also-live".into();
-    assert!(matches!(state.begin("owner", &request, None, now), BeginOutcome::RateLimited(_)));
+    assert!(matches!(
+        state.begin("owner", &request, None, now),
+        BeginOutcome::RateLimited(_)
+    ));
 }
 
 fn status_for_error(error: &ApiError) -> &'static str {
@@ -1151,8 +1174,22 @@ struct InstanceView {
 
 impl From<ipc_client::Instance> for InstanceView {
     fn from(instance: ipc_client::Instance) -> Self {
-        let ipc_client::Instance { id, integration, name, area_id, enabled, status } = instance;
-        Self { id, integration, name, area_id, enabled, status }
+        let ipc_client::Instance {
+            id,
+            integration,
+            name,
+            area_id,
+            enabled,
+            status,
+        } = instance;
+        Self {
+            id,
+            integration,
+            name,
+            area_id,
+            enabled,
+            status,
+        }
     }
 }
 
@@ -1195,11 +1232,7 @@ impl EventHub {
         }
     }
 
-    fn push(
-        &self,
-        kind: &'static str,
-        build: impl FnOnce(&str) -> Value,
-    ) -> SseEvent {
+    fn push(&self, kind: &'static str, build: impl FnOnce(&str) -> Value) -> SseEvent {
         let mut inner = self.inner.lock().expect("event hub lock");
         inner.next_id += 1;
         let id_number = inner.next_id;
@@ -1274,10 +1307,19 @@ impl EventHub {
         let mut replay = Vec::new();
         if let Some(raw) = last_event_id {
             let cursor = parse_event_id(raw).and_then(|id| {
-                inner.next_id.checked_sub(id).filter(|count| *count <= inner.ring.len() as u64)
+                inner
+                    .next_id
+                    .checked_sub(id)
+                    .filter(|count| *count <= inner.ring.len() as u64)
             });
             if let Some(count) = cursor {
-                replay.extend(inner.ring.iter().skip(inner.ring.len() - count as usize).cloned());
+                replay.extend(
+                    inner
+                        .ring
+                        .iter()
+                        .skip(inner.ring.len() - count as usize)
+                        .cloned(),
+                );
             } else if inner.next_id != 0 {
                 // This is a private checkpoint through the current high-water
                 // mark. Consuming a new ID here would leave a hole for every
@@ -1316,7 +1358,12 @@ fn parse_event_id(raw: &str) -> Option<u64> {
     Some(value)
 }
 
-fn build_delta_data(event_id: &str, epoch: &str, revision: &Revision, changes: Vec<Value>) -> Value {
+fn build_delta_data(
+    event_id: &str,
+    epoch: &str,
+    revision: &Revision,
+    changes: Vec<Value>,
+) -> Value {
     json!({
         "type": "delta",
         "event_id": event_id,
@@ -1447,7 +1494,9 @@ impl AppState {
         if devices != snapshot.devices.as_slice() {
             let mut by_id = HashMap::with_capacity(devices.len());
             for device in devices {
-                by_id.entry(device.id.as_str()).or_insert((device.available, false));
+                by_id
+                    .entry(device.id.as_str())
+                    .or_insert((device.available, false));
             }
             for device in &snapshot.devices {
                 if let Some((available, seen)) = by_id.get_mut(device.id.as_str()) {
@@ -1465,15 +1514,21 @@ impl AppState {
                     availability_events.push((device.id.as_str(), false));
                 }
             }
-            changes.extend(availability_events.iter().map(|&(id, available)| {
-                availability_change_json(id, available)
-            }));
+            changes.extend(
+                availability_events
+                    .iter()
+                    .map(|&(id, available)| availability_change_json(id, available)),
+            );
         }
         self.events
             .push_delta(&snapshot.epoch, &snapshot.revision, changes);
         for (device_id, available) in availability_events {
-            self.events
-                .push_availability(&snapshot.epoch, &snapshot.revision, device_id, available);
+            self.events.push_availability(
+                &snapshot.epoch,
+                &snapshot.revision,
+                device_id,
+                available,
+            );
         }
         *guard = Some(snapshot);
     }
@@ -1500,7 +1555,8 @@ impl AppState {
             Some(snapshot) => (&snapshot.epoch, &snapshot.revision),
             None => (&record.expected_epoch, &record.expected_revision),
         };
-        self.events.push_command_result(epoch, revision, &record.command_id, &record.status);
+        self.events
+            .push_command_result(epoch, revision, &record.command_id, &record.status);
     }
 
     /// Total events published since startup, including those evicted from the replay ring.
@@ -1603,8 +1659,12 @@ fn spawn_event_pump(state: &Arc<AppState>) {
 
 fn apply_security_headers(path: &str, mut response: Response, html_csp: &HeaderValue) -> Response {
     let html_response = static_csp::is_html(
-        response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-    ) || (response.status() == StatusCode::NOT_MODIFIED && static_csp::is_html_path(path));
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    ) || (response.status() == StatusCode::NOT_MODIFIED
+        && static_csp::is_html_path(path));
     let headers = response.headers_mut();
     let csp = if html_response {
         html_csp.clone()
@@ -1791,9 +1851,7 @@ async fn security_gate(
 fn extract_session_token(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let mut token: Option<String> = None;
     for value in headers.get_all(COOKIE).iter() {
-        let text = value
-            .to_str()
-            .map_err(|_| validation_error())?;
+        let text = value.to_str().map_err(|_| validation_error())?;
         for segment in text.split(';') {
             let segment = segment.trim();
             if segment.is_empty() {
@@ -1826,12 +1884,12 @@ fn authenticate_headers(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedSession, ApiError> {
-    let token = extract_session_token(headers)?.ok_or_else(|| {
-        ApiError::unauthenticated("Authentication is required.")
-    })?;
-    state.auth.authenticate_session(&token).ok_or_else(|| {
-        ApiError::unauthenticated("Authentication is required.")
-    })
+    let token = extract_session_token(headers)?
+        .ok_or_else(|| ApiError::unauthenticated("Authentication is required."))?;
+    state
+        .auth
+        .authenticate_session(&token)
+        .ok_or_else(|| ApiError::unauthenticated("Authentication is required."))
 }
 
 fn require_csrf(headers: &HeaderMap, session: &AuthenticatedSession) -> Result<(), ApiError> {
@@ -1871,17 +1929,14 @@ async fn browser_auth(
     next.run(req).await
 }
 
-async fn machine_auth(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn machine_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if req.headers().contains_key(ORIGIN)
         || req
             .headers()
             .contains_key(HeaderName::from_static("sec-fetch-site"))
     {
-        return ApiError::forbidden("Machine routes do not accept browser requests.").into_response();
+        return ApiError::forbidden("Machine routes do not accept browser requests.")
+            .into_response();
     }
     let expected = state.config.machine_token.as_deref();
     let authorization = req
@@ -1921,9 +1976,7 @@ async fn read_json_body(
     if content_types.len() != 1 {
         return Err(validation_error());
     }
-    let content_type = content_types[0]
-        .to_str()
-        .map_err(|_| validation_error())?;
+    let content_type = content_types[0].to_str().map_err(|_| validation_error())?;
     let mut parts = content_type.split(';');
     let essence = parts.next().unwrap_or("").trim();
     if !essence.eq_ignore_ascii_case("application/json") {
@@ -1948,9 +2001,9 @@ async fn read_json_body(
             ));
         }
     }
-    let bytes: Bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
-        ApiError::invalid_request("Request body exceeds the payload budget.")
-    })?;
+    let bytes: Bytes = axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| ApiError::invalid_request("Request body exceeds the payload budget."))?;
     if bytes.is_empty() {
         return Err(ApiError::invalid_request("Request body is required."));
     }
@@ -2017,11 +2070,7 @@ fn parse_last_event_id(headers: &HeaderMap) -> Result<Option<String>, ApiError> 
     if text.is_empty() {
         return Ok(None);
     }
-    if text.len() > 128
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic())
-    {
+    if text.len() > 128 || !text.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(validation_error());
     }
     Ok(Some(text.to_string()))
@@ -2039,20 +2088,22 @@ async fn get_events(
         .try_acquire_owned()
         .map_err(|_| ApiError::unavailable("Too many event streams."))?;
     let fallback_state = state.clone();
-    let subscription = state.events.subscribe(last_event_id.as_deref(), move |event_id| {
-        let snapshot = fallback_state.ipc.snapshot()?;
-        let changes = full_state_changes(&snapshot);
-        if changes.is_empty() {
-            None
-        } else {
-            Some(build_delta_data(
-                event_id,
-                &snapshot.epoch,
-                &snapshot.revision,
-                changes,
-            ))
-        }
-    });
+    let subscription = state
+        .events
+        .subscribe(last_event_id.as_deref(), move |event_id| {
+            let snapshot = fallback_state.ipc.snapshot()?;
+            let changes = full_state_changes(&snapshot);
+            if changes.is_empty() {
+                None
+            } else {
+                Some(build_delta_data(
+                    event_id,
+                    &snapshot.epoch,
+                    &snapshot.revision,
+                    changes,
+                ))
+            }
+        });
     let replay = subscription.replay;
     let last_sent = subscription.last_sent;
     let replay_stream = stream::iter(
@@ -2118,7 +2169,10 @@ fn command_accepted_response(command_id: &str, status: &str) -> Response {
 
 fn is_hvac_target(target: &str, descriptor: Option<&Descriptor>) -> bool {
     if descriptor.is_some_and(|descriptor| {
-        matches!(descriptor.kind.as_str(), "climate_mode" | "target_temperature" | "fan_mode")
+        matches!(
+            descriptor.kind.as_str(),
+            "climate_mode" | "target_temperature" | "fan_mode"
+        )
     }) {
         return true;
     }
@@ -2153,16 +2207,22 @@ fn validate_command_value(value: &TypedValue, descriptor: &Descriptor) -> Result
     }
     let unit = descriptor.unit.as_str();
     let valid = match unit {
-        "boolean" | "symbol" if descriptor.access == "action" && matches!(value, TypedValue::Null) => true,
+        "boolean" | "symbol"
+            if descriptor.access == "action" && matches!(value, TypedValue::Null) =>
+        {
+            true
+        }
         "boolean" => matches!(value, TypedValue::Bool(_)),
-        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" | "count" | "Mbps" => match value {
-            TypedValue::Int(number) => {
-                let min_ok = descriptor.min.map(|min| *number >= min).unwrap_or(true);
-                let max_ok = descriptor.max.map(|max| *number <= max).unwrap_or(true);
-                min_ok && max_ok
+        "percent" | "tenths_c" | "mired" | "lux" | "Wh" | "seconds" | "count" | "Mbps" => {
+            match value {
+                TypedValue::Int(number) => {
+                    let min_ok = descriptor.min.map(|min| *number >= min).unwrap_or(true);
+                    let max_ok = descriptor.max.map(|max| *number <= max).unwrap_or(true);
+                    min_ok && max_ok
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         "rgb" => matches!(value, TypedValue::Rgb(_)),
         "symbol" => match value {
             TypedValue::Str(symbol) => descriptor
@@ -2201,30 +2261,26 @@ async fn post_command(
     req: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_command_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_command_body_bytes).await?;
     let request = parse_command_request_value(value).map_err(|_| validation_error())?;
     let snapshot = state.ipc.snapshot();
     let now = state.clock.now_ms();
-    let outcome = state.commands_at(now).begin(&session.principal, &request, snapshot.as_deref(), now);
+    let outcome =
+        state
+            .commands_at(now)
+            .begin(&session.principal, &request, snapshot.as_deref(), now);
     match outcome {
         BeginOutcome::Conflict => {
             return Err(ApiError::conflict(
                 "The target revision or command ID conflicts.",
-            ))
+            ));
         }
         BeginOutcome::Busy => {
-            return Err(ApiError::unavailable(
-                "The board is disconnected or busy.",
-            ))
+            return Err(ApiError::unavailable("The board is disconnected or busy."));
         }
         BeginOutcome::RateLimited(retry_ms) => {
             return Err(ApiError::rate_limited("Too many requests.")
-                .with_retry_after(retry_ms.div_ceil(1000)))
+                .with_retry_after(retry_ms.div_ceil(1000)));
         }
         BeginOutcome::StoredOk { command_id, status } => {
             return Ok(command_accepted_response(&command_id, &status));
@@ -2249,14 +2305,21 @@ async fn post_command(
     match reply {
         Ok(envelope) => {
             let EnvelopeBody::Result(result) = envelope.body else {
-                state.commands.lock().expect("commands lock").mark_unknown(&request.command_id);
+                state
+                    .commands
+                    .lock()
+                    .expect("commands lock")
+                    .mark_unknown(&request.command_id);
                 return Ok(command_accepted_response(&request.command_id, "unknown"));
             };
             state.handle_result_event(&result);
             if let Some(error) = command_error_exit_value(&result.status) {
                 return Err(error);
             }
-            Ok(command_accepted_response(&request.command_id, &result.status))
+            Ok(command_accepted_response(
+                &request.command_id,
+                &result.status,
+            ))
         }
         Err(IpcCallError::NotConnected) => {
             state
@@ -2264,9 +2327,7 @@ async fn post_command(
                 .lock()
                 .expect("commands lock")
                 .cancel(&request.command_id);
-            Err(ApiError::unavailable(
-                "The board is disconnected or busy.",
-            ))
+            Err(ApiError::unavailable("The board is disconnected or busy."))
         }
         Err(IpcCallError::SentUncertain) | Err(IpcCallError::Protocol(_)) => {
             state
@@ -2295,7 +2356,8 @@ async fn get_command(
 ) -> Result<Response, ApiError> {
     validate_id(&id)?;
     let commands = state.commands_at(state.clock.now_ms());
-    let record = commands.lookup_scoped(&id, &session.principal)
+    let record = commands
+        .lookup_scoped(&id, &session.principal)
         .ok_or_else(|| {
             ApiError::forbidden("The principal is not allowed to perform this operation.")
         })?;
@@ -2330,13 +2392,17 @@ async fn get_history(
     if !ipc_client::valid_hex32(&query.capability) {
         return Err(validation_error());
     }
-    let (rows, cursor) = state.ipc.query_history(
-        &query.capability,
-        query.start_utc_ms as u64,
-        query.end_utc_ms as u64,
-        &query.resolution,
-        query.cursor,
-    ).await.map_err(ApiError::from_ipc)?;
+    let (rows, cursor) = state
+        .ipc
+        .query_history(
+            &query.capability,
+            query.start_utc_ms as u64,
+            query.end_utc_ms as u64,
+            &query.resolution,
+            query.cursor,
+        )
+        .await
+        .map_err(ApiError::from_ipc)?;
     let response = HistoryResponse {
         capability: query.capability,
         resolution: query.resolution,
@@ -2346,17 +2412,20 @@ async fn get_history(
     Ok(json_response(StatusCode::OK, &response))
 }
 
-async fn get_discovery(
-    State(state): State<Arc<AppState>>,
-) -> Result<Response, ApiError> {
+async fn get_discovery(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
     let (candidates, ignored, pending_locators) = tokio::try_join!(
         state.ipc.candidates(),
         state.ipc.ignored(),
         state.ipc.pending_locators(),
-    ).map_err(ApiError::from_ipc)?;
+    )
+    .map_err(ApiError::from_ipc)?;
     Ok(json_response(
         StatusCode::OK,
-        &DiscoveryResponse { candidates, ignored, pending_locators },
+        &DiscoveryResponse {
+            candidates,
+            ignored,
+            pending_locators,
+        },
     ))
 }
 
@@ -2372,12 +2441,7 @@ async fn post_discovery_scan(
     req: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &[]).map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
@@ -2392,7 +2456,10 @@ async fn post_discovery_scan(
         EnvelopeBody::Discovery(DiscoveryBody::ScanStarted { scan_id, .. }) => scan_id,
         _ => return Err(protocol_error()),
     };
-    Ok(json_response(StatusCode::ACCEPTED, &ScanResponse { scan_id }))
+    Ok(json_response(
+        StatusCode::ACCEPTED,
+        &ScanResponse { scan_id },
+    ))
 }
 
 #[derive(Serialize)]
@@ -2407,17 +2474,17 @@ async fn post_discovery_ignore(
 ) -> Result<Response, ApiError> {
     validate_id(&id)?;
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &["ignored"]).map_err(|_| validation_error())?;
-    let ignored = take_field(&mut map, "ignored", parse_json_bool).map_err(|_| validation_error())?;
+    let ignored =
+        take_field(&mut map, "ignored", parse_json_bool).map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
-    state.ipc.set_ignore(&id, ignored).await.map_err(ApiError::from_ipc)?;
+    state
+        .ipc
+        .set_ignore(&id, ignored)
+        .await
+        .map_err(ApiError::from_ipc)?;
     Ok(json_response(
         StatusCode::OK,
         &IgnoreResponse {
@@ -2439,12 +2506,18 @@ async fn post_confirm_locator(
     req: Request,
 ) -> Result<Response, ApiError> {
     if session.principal != OWNER_PRINCIPAL {
-        return Err(ApiError::forbidden("The principal is not allowed to perform this operation."));
+        return Err(ApiError::forbidden(
+            "The principal is not allowed to perform this operation.",
+        ));
     }
     let (parts, body) = req.into_parts();
     let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let locator = ipc_client::LocatorConfirmation::parse(value).map_err(|_| validation_error())?;
-    state.ipc.confirm_locator(locator).await.map_err(ApiError::from_ipc)?;
+    state
+        .ipc
+        .confirm_locator(locator)
+        .await
+        .map_err(ApiError::from_ipc)?;
     Ok(json_response(StatusCode::OK, &json!({ "confirmed": true })))
 }
 
@@ -2465,21 +2538,16 @@ async fn post_setup(
     req: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &["integration", "candidate_id"]).map_err(|_| validation_error())?;
-    let integration = take_field(&mut map, "integration", parse_json_string)
-        .map_err(|_| validation_error())?;
+    let integration =
+        take_field(&mut map, "integration", parse_json_string).map_err(|_| validation_error())?;
     if !ipc_client::valid_integration_id(&integration) {
         return Err(validation_error());
     }
-    let candidate_id = take_field(&mut map, "candidate_id", parse_json_id)
-        .map_err(|_| validation_error())?;
+    let candidate_id =
+        take_field(&mut map, "candidate_id", parse_json_id).map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
     let response = state
         .ipc
@@ -2506,18 +2574,13 @@ async fn post_setup_step(
 ) -> Result<Response, ApiError> {
     validate_id(&id)?;
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &["step_token", "input"]).map_err(|_| validation_error())?;
     let step_token =
         take_field(&mut map, "step_token", parse_json_id).map_err(|_| validation_error())?;
-    let input = take_field(&mut map, "input", parse_setup_input_value)
-        .map_err(|_| validation_error())?;
+    let input =
+        take_field(&mut map, "input", parse_setup_input_value).map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
     let response = state
         .ipc
@@ -2573,8 +2636,14 @@ struct InstancesResponse {
 }
 
 async fn get_instances(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let instances = state.ipc.list_instances().await.map_err(ApiError::from_ipc)?
-        .into_iter().map(InstanceView::from).collect();
+    let instances = state
+        .ipc
+        .list_instances()
+        .await
+        .map_err(ApiError::from_ipc)?
+        .into_iter()
+        .map(InstanceView::from)
+        .collect();
     Ok(json_response(
         StatusCode::OK,
         &InstancesResponse { instances },
@@ -2595,14 +2664,14 @@ async fn patch_instance(
         return Err(validation_error());
     }
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let patch = InstancePatch::parse(value, parse_hex32).map_err(|_| validation_error())?;
-    let instance = state.ipc.patch_instance(&id, patch).await.map_err(ApiError::from_ipc)?.into();
+    let instance = state
+        .ipc
+        .patch_instance(&id, patch)
+        .await
+        .map_err(ApiError::from_ipc)?
+        .into();
     Ok(json_response(
         StatusCode::OK,
         &InstancePatchResponse { instance },
@@ -2620,12 +2689,7 @@ async fn put_rule(
     req: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &["expected_revision", "rule"]).map_err(|_| validation_error())?;
     let expected_revision = take_field(&mut map, "expected_revision", parse_json_revision)
@@ -2635,7 +2699,11 @@ async fn put_rule(
     if rule.id != id {
         return Err(validation_error());
     }
-    let updated = state.ipc.put_rule(&id, rule, expected_revision).await.map_err(ApiError::from_ipc)?;
+    let updated = state
+        .ipc
+        .put_rule(&id, rule, expected_revision)
+        .await
+        .map_err(ApiError::from_ipc)?;
     Ok(json_response(StatusCode::OK, &updated))
 }
 
@@ -2654,24 +2722,20 @@ async fn delete_rule(
         return Err(validation_error());
     }
     let (parts, body) = req.into_parts();
-    let value = read_json_body(
-        &parts.headers,
-        body,
-        state.config.max_general_body_bytes,
-    )
-    .await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &["expected_revision"]).map_err(|_| validation_error())?;
     let expected_revision = take_field(&mut map, "expected_revision", parse_json_revision)
         .map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
-    state.ipc.delete_rule(&id, expected_revision).await.map_err(ApiError::from_ipc)?;
+    state
+        .ipc
+        .delete_rule(&id, expected_revision)
+        .await
+        .map_err(ApiError::from_ipc)?;
     Ok(json_response(
         StatusCode::OK,
-        &RuleDeleteResponse {
-            id,
-            deleted: true,
-        },
+        &RuleDeleteResponse { id, deleted: true },
     ))
 }
 
@@ -2726,15 +2790,11 @@ fn auth_error_to_api(error: AuthError) -> ApiError {
         AuthError::InvalidCode | AuthError::CodeExpired => {
             ApiError::unauthenticated("The enrollment code is invalid or expired.")
         }
-        AuthError::VerificationFailed => {
-            ApiError::unauthenticated("Authentication failed.")
-        }
+        AuthError::VerificationFailed => ApiError::unauthenticated("Authentication failed."),
         AuthError::RegistrationInvalid => {
             ApiError::invalid_request("The credential response was rejected.")
         }
-        AuthError::AlreadyEnrolled => {
-            ApiError::conflict("An owner passkey is already enrolled.")
-        }
+        AuthError::AlreadyEnrolled => ApiError::conflict("An owner passkey is already enrolled."),
         AuthError::NotEnrolled => ApiError::conflict("No owner passkey is enrolled."),
         AuthError::CeremonyInvalid | AuthError::CeremonyExpired => {
             ApiError::invalid_request("The authentication ceremony is invalid or expired.")
@@ -2776,8 +2836,7 @@ fn session_info_response(state: &AppState, info: SessionInfo) -> Response {
 fn parse_code_body(value: StrictJson) -> Result<String, ApiError> {
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &["code"]).map_err(|_| validation_error())?;
-    let code =
-        take_field(&mut map, "code", parse_json_string).map_err(|_| validation_error())?;
+    let code = take_field(&mut map, "code", parse_json_string).map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
     if code.is_empty() || code.len() > 256 {
         return Err(validation_error());
@@ -2792,9 +2851,10 @@ fn parse_credential_body(
     let mut map = parse_json_object(value).map_err(|_| validation_error())?;
     ensure_only_fields(&map, &[id_field, "credential"]).map_err(|_| validation_error())?;
     let id = take_field(&mut map, id_field, parse_json_id).map_err(|_| validation_error())?;
-    let credential =
-        take_field(&mut map, "credential", |value| Ok(strict_to_serde_json(value)))
-            .map_err(|_| validation_error())?;
+    let credential = take_field(&mut map, "credential", |value| {
+        Ok(strict_to_serde_json(value))
+    })
+    .map_err(|_| validation_error())?;
     finish_fields(map).map_err(|_| validation_error())?;
     Ok((id, credential))
 }
@@ -2964,7 +3024,9 @@ struct RemotePolicyRequest {
     targets: Vec<ipc_client::RemoteTargetPolicy>,
 }
 
-fn parse_remote_target_policy(value: StrictJson) -> Result<ipc_client::RemoteTargetPolicy, FrameError> {
+fn parse_remote_target_policy(
+    value: StrictJson,
+) -> Result<ipc_client::RemoteTargetPolicy, FrameError> {
     let mut map = parse_json_object(value)?;
     ensure_only_fields(&map, &["target", "allowed_values"])?;
     let target = take_field(&mut map, "target", parse_json_id)?;
@@ -2997,10 +3059,7 @@ fn parse_remote_policy_request(value: StrictJson) -> Result<RemotePolicyRequest,
 
 fn parse_remote_origin(value: StrictJson) -> Result<String, FrameError> {
     let text = parse_json_string(value)?;
-    if text.is_empty()
-        || text.len() > 512
-        || text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-    {
+    if text.is_empty() || text.len() > 512 || text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
         return Err(bad_request_json());
     }
     Ok(text)
@@ -3013,7 +3072,9 @@ struct RemoteEnrollStartRequest {
     rp_id: String,
 }
 
-fn parse_remote_enroll_start_request(value: StrictJson) -> Result<RemoteEnrollStartRequest, FrameError> {
+fn parse_remote_enroll_start_request(
+    value: StrictJson,
+) -> Result<RemoteEnrollStartRequest, FrameError> {
     let mut map = parse_json_object(value)?;
     ensure_only_fields(&map, &["credential_id", "origin", "rp_id"])?;
     let request = RemoteEnrollStartRequest {
@@ -3040,7 +3101,9 @@ fn parse_remote_enroll_finish_request(
     let request = RemoteEnrollFinishRequest {
         challenge_id: take_field(&mut map, "challenge_id", parse_hex32)?,
         credential_id: take_field(&mut map, "credential_id", parse_json_id)?,
-        response: take_field(&mut map, "response", |value| Ok(strict_to_serde_json(value)))?,
+        response: take_field(&mut map, "response", |value| {
+            Ok(strict_to_serde_json(value))
+        })?,
     };
     finish_fields(map)?;
     Ok(request)
@@ -3209,7 +3272,11 @@ async fn get_remote(
         REMOTE_STATUS_LIMIT,
         REMOTE_RATE_WINDOW_MS,
     )?;
-    let status = state.ipc.remote_status().await.map_err(ApiError::from_ipc)?;
+    let status = state
+        .ipc
+        .remote_status()
+        .await
+        .map_err(ApiError::from_ipc)?;
     Ok(json_response(StatusCode::OK, &status))
 }
 
@@ -3225,8 +3292,7 @@ async fn put_remote_policy(
         REMOTE_RATE_WINDOW_MS,
     )?;
     let (parts, body) = req.into_parts();
-    let value =
-        read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let request = parse_remote_policy_request(value).map_err(|_| validation_error())?;
     let Some(snapshot) = state.ipc.snapshot() else {
         return Err(protocol_error());
@@ -3253,10 +3319,8 @@ async fn post_remote_enroll_start(
         AUTH_RATE_WINDOW_MS,
     )?;
     let (parts, body) = req.into_parts();
-    let value =
-        read_json_body(&parts.headers, body, state.config.max_auth_body_bytes).await?;
-    let request =
-        parse_remote_enroll_start_request(value).map_err(|_| validation_error())?;
+    let value = read_json_body(&parts.headers, body, state.config.max_auth_body_bytes).await?;
+    let request = parse_remote_enroll_start_request(value).map_err(|_| validation_error())?;
     if !state.auth.remote_configured() {
         return Err(ApiError::conflict("Remote control is not configured."));
     }
@@ -3272,9 +3336,15 @@ async fn post_remote_enroll_start(
         return Err(ApiError::conflict("No remote credential is enrolled."));
     };
     if request.credential_id != credential.credential_id {
-        return Err(ApiError::forbidden("The remote credential is not enrolled."));
+        return Err(ApiError::forbidden(
+            "The remote credential is not enrolled.",
+        ));
     }
-    let status = state.ipc.remote_status().await.map_err(ApiError::from_ipc)?;
+    let status = state
+        .ipc
+        .remote_status()
+        .await
+        .map_err(ApiError::from_ipc)?;
     if !status.enabled || status.kill_switch {
         return Err(ApiError::forbidden("Remote control is disabled."));
     }
@@ -3326,10 +3396,8 @@ async fn post_remote_enroll_finish(
         AUTH_RATE_WINDOW_MS,
     )?;
     let (parts, body) = req.into_parts();
-    let value =
-        read_json_body(&parts.headers, body, state.config.max_auth_body_bytes).await?;
-    let request =
-        parse_remote_enroll_finish_request(value).map_err(|_| validation_error())?;
+    let value = read_json_body(&parts.headers, body, state.config.max_auth_body_bytes).await?;
+    let request = parse_remote_enroll_finish_request(value).map_err(|_| validation_error())?;
     let credential: PublicKeyCredential = serde_json::from_value(request.response)
         .map_err(|_| ApiError::invalid_request("The credential response was rejected."))?;
     let verified = state
@@ -3370,10 +3438,13 @@ async fn post_remote_revoke(
         REMOTE_RATE_WINDOW_MS,
     )?;
     let (parts, body) = req.into_parts();
-    let value =
-        read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let grant_id = parse_remote_revoke_request(value).map_err(|_| validation_error())?;
-    state.ipc.remote_revoke(grant_id).await.map_err(ApiError::from_ipc)?;
+    state
+        .ipc
+        .remote_revoke(grant_id)
+        .await
+        .map_err(ApiError::from_ipc)?;
     state.auth.remote_clear_challenges();
     Ok(json_response(StatusCode::OK, &json!({ "ok": true })))
 }
@@ -3390,8 +3461,7 @@ async fn post_remote_kill_switch(
         REMOTE_RATE_WINDOW_MS,
     )?;
     let (parts, body) = req.into_parts();
-    let value =
-        read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
+    let value = read_json_body(&parts.headers, body, state.config.max_general_body_bytes).await?;
     let engage = parse_remote_kill_switch_request(value).map_err(|_| validation_error())?;
     state
         .ipc
@@ -3407,17 +3477,11 @@ async fn post_remote_kill_switch(
 // ---------------------------------------------------------------------------
 
 async fn get_machine_ping() -> Result<Response, ApiError> {
-    Ok(json_response(
-        StatusCode::OK,
-        &json!({ "status": "ok" }),
-    ))
+    Ok(json_response(StatusCode::OK, &json!({ "status": "ok" })))
 }
 
 async fn liveness() -> Result<Response, ApiError> {
-    Ok(json_response(
-        StatusCode::OK,
-        &json!({ "status": "ok" }),
-    ))
+    Ok(json_response(StatusCode::OK, &json!({ "status": "ok" })))
 }
 
 // ---------------------------------------------------------------------------
@@ -3458,10 +3522,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/remote/enroll/finish", post(post_remote_enroll_finish))
         .route("/v1/remote/revoke", post(post_remote_revoke))
         .route("/v1/remote/kill-switch", post(post_remote_kill_switch))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            browser_auth,
-        ));
+        .route_layer(middleware::from_fn_with_state(state.clone(), browser_auth));
 
     let auth_routes = Router::new()
         .route("/v1/auth/session", get(auth_session_status))
@@ -3476,10 +3537,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     let machine_routes = Router::new()
         .route("/v1/machine/ping", get(get_machine_ping))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            machine_auth,
-        ));
+        .route_layer(middleware::from_fn_with_state(state.clone(), machine_auth));
 
     Router::new()
         .route("/healthz", get(liveness))

@@ -11,9 +11,9 @@ use serde::Serialize;
 
 use crate::ipc_client::{Area, Descriptor, Device, Observation, Revision};
 use crate::replication::{
-    AckBody, AuthorizeBody, DeltaBody, DeltaChange, HeartbeatBody, HelloBody, ReplicationBody,
-    ReplicationError, ReplicationFrame, ResyncBody, ResyncReason, SnapshotEndBody,
-    SnapshotPartBody, MAX_SNAPSHOT_ITEMS, MAX_SNAPSHOT_PARTS,
+    AckBody, AuthorizeBody, DeltaBody, DeltaChange, HeartbeatBody, HelloBody, MAX_SNAPSHOT_ITEMS,
+    MAX_SNAPSHOT_PARTS, ReplicationBody, ReplicationError, ReplicationFrame, ResyncBody,
+    ResyncReason, SnapshotEndBody, SnapshotPartBody,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,12 +112,13 @@ impl Replica {
             DeltaChange::Availability {
                 device_id,
                 available,
-            } => self.devices.contains_key(device_id).then(|| {
-                DeltaChange::Availability {
+            } => self
+                .devices
+                .contains_key(device_id)
+                .then(|| DeltaChange::Availability {
                     device_id: device_id.clone(),
                     available: *available,
-                }
-            }),
+                }),
         }
     }
 
@@ -126,7 +127,9 @@ impl Replica {
     }
 
     pub(crate) fn target_revision(&self, target: &str) -> Option<&Revision> {
-        self.observations.get(target).map(|observation| &observation.revision)
+        self.observations
+            .get(target)
+            .map(|observation| &observation.revision)
     }
 
     fn accepts_observation(&self, observation: &Observation) -> bool {
@@ -281,16 +284,21 @@ impl Replica {
             self.ready = false;
             return self.resync(ResyncReason::Gap);
         }
-        pending.areas.extend(body.areas.iter().filter_map(sanitize_area));
+        pending
+            .areas
+            .extend(body.areas.iter().filter_map(sanitize_area));
         pending
             .devices
             .extend(body.devices.iter().filter_map(sanitize_device));
         pending
             .descriptors
             .extend(body.descriptors.iter().filter_map(sanitize_descriptor));
-        pending
-            .observations
-            .extend(body.observations.iter().filter(|item| safe_observation(item)).cloned());
+        pending.observations.extend(
+            body.observations
+                .iter()
+                .filter(|item| safe_observation(item))
+                .cloned(),
+        );
         ReplicaApply::None
     }
 
@@ -312,8 +320,13 @@ impl Replica {
         for area in pending.areas {
             areas.insert(area.id.clone(), area);
         }
-        let orphaned: Vec<_> = areas.values()
-            .filter(|area| area.parent_id.as_ref().is_some_and(|id| !areas.contains_key(id)))
+        let orphaned: Vec<_> = areas
+            .values()
+            .filter(|area| {
+                area.parent_id
+                    .as_ref()
+                    .is_some_and(|id| !areas.contains_key(id))
+            })
             .map(|area| area.id.clone())
             .collect();
         for id in orphaned {
@@ -332,7 +345,8 @@ impl Replica {
         }
         let mut observations = BTreeMap::new();
         for observation in pending.observations {
-            if descriptors.get(&observation.target)
+            if descriptors
+                .get(&observation.target)
                 .is_some_and(|descriptor| descriptor.device_id == observation.device_id)
             {
                 observations.insert(observation.target.clone(), observation);
@@ -474,7 +488,10 @@ fn safe_observation(observation: &Observation) -> bool {
         && safe_text(&observation.target)
         && safe_value(&observation.value)
         && observation.desired.as_ref().is_none_or(safe_value)
-        && observation.pending_command_id.as_deref().is_none_or(safe_text)
+        && observation
+            .pending_command_id
+            .as_deref()
+            .is_none_or(safe_text)
 }
 
 /// Control-plane names are forbidden in structured fields, not in room labels.
@@ -494,24 +511,37 @@ fn safe_replica_text(text: &str, display_name: bool) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    if lower.contains('@') || lower.contains("//") || lower.contains('\\')
-        || lower.contains("bearer ") || lower.contains("-----begin ")
-        || lower.contains("local.sock") || lower.contains("remote.sock")
+    if lower.contains('@')
+        || lower.contains("//")
+        || lower.contains('\\')
+        || lower.contains("bearer ")
+        || lower.contains("-----begin ")
+        || lower.contains("local.sock")
+        || lower.contains("remote.sock")
     {
         return false;
     }
-    if !display_name && lower.split('/').any(|field| {
-        credential_field(field) || matches!(field,
-            "sqlite" | "local_admin" | "local-admin" | "admin" | "setup" | "discovery")
-            || ["select ", "insert ", "update ", "delete ", "drop "].iter()
-                .any(|verb| field.starts_with(verb))
-    }) {
+    if !display_name
+        && lower.split('/').any(|field| {
+            credential_field(field)
+                || matches!(
+                    field,
+                    "sqlite" | "local_admin" | "local-admin" | "admin" | "setup" | "discovery"
+                )
+                || ["select ", "insert ", "update ", "delete ", "drop "]
+                    .iter()
+                    .any(|verb| field.starts_with(verb))
+        })
+    {
         return false;
     }
     // Detect actual key/value material, not substrings of ordinary words.
     for (index, _) in lower.match_indices(['=', ':']) {
-        let key = lower[..index].trim_end().rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .next().unwrap_or_default();
+        let key = lower[..index]
+            .trim_end()
+            .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .next()
+            .unwrap_or_default();
         if credential_field(key) {
             return false;
         }
@@ -520,20 +550,41 @@ fn safe_replica_text(text: &str, display_name: bool) -> bool {
 }
 
 fn credential_field(key: &str) -> bool {
-    matches!(key, "password" | "passwd" | "secret" | "credential" | "credentials"
-        | "token" | "authorization" | "api_key" | "apikey" | "cookie" | "session" | "private_key")
-        || key.ends_with("_token") || key.ends_with("_secret")
+    matches!(
+        key,
+        "password"
+            | "passwd"
+            | "secret"
+            | "credential"
+            | "credentials"
+            | "token"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "cookie"
+            | "session"
+            | "private_key"
+    ) || key.ends_with("_token")
+        || key.ends_with("_secret")
 }
 
 fn contains_network_identifier(text: &str) -> bool {
-    if text.contains('.') && text.split(|c: char| !c.is_ascii_digit() && c != '.').any(|token| {
-        let mut octets = token.trim_matches('.').split('.');
-        (0..4).all(|_| octets.next().is_some_and(|n| n.len() <= 3 && n.parse::<u8>().is_ok()))
-            && octets.next().is_none()
-    }) {
+    if text.contains('.')
+        && text
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .any(|token| {
+                let mut octets = token.trim_matches('.').split('.');
+                (0..4).all(|_| {
+                    octets
+                        .next()
+                        .is_some_and(|n| n.len() <= 3 && n.parse::<u8>().is_ok())
+                }) && octets.next().is_none()
+            })
+    {
         return true;
     }
-    if text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.' | ':'))
+    if text
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.' | ':'))
         .any(|token| {
             let host = token.trim_end_matches('.');
             if host == "localhost" {
@@ -546,21 +597,30 @@ fn contains_network_identifier(text: &str) -> bool {
                 return true;
             }
             host.rsplit_once('.').is_some_and(|(name, suffix)| {
-                !name.is_empty() && suffix.len() >= 2 && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+                !name.is_empty()
+                    && suffix.len() >= 2
+                    && suffix.bytes().all(|b| b.is_ascii_alphabetic())
             })
         })
     {
         return true;
     }
-    if text.contains(':') && text.split(|c: char| !c.is_ascii_hexdigit() && c != ':')
-        .any(|token| token.parse::<std::net::Ipv6Addr>().is_ok())
+    if text.contains(':')
+        && text
+            .split(|c: char| !c.is_ascii_hexdigit() && c != ':')
+            .any(|token| token.parse::<std::net::Ipv6Addr>().is_ok())
     {
         return true;
     }
     text.as_bytes().windows(17).any(|mac| {
-        matches!(mac[2], b':' | b'-') && mac.iter().enumerate().all(|(index, &byte)| {
-            if index % 3 == 2 { byte == mac[2] } else { byte.is_ascii_hexdigit() }
-        })
+        matches!(mac[2], b':' | b'-')
+            && mac.iter().enumerate().all(|(index, &byte)| {
+                if index % 3 == 2 {
+                    byte == mac[2]
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
     })
 }
 

@@ -1083,14 +1083,32 @@ fn checkCounters(fields: []const JsonField, names: []const []const u8) ValidateE
 }
 
 const BleDisabledReason = enum {
-    none, no_adapter_selected, adapter_absent, adapter_blocked, adapter_powered_off,
-    unauthorized, bluez_unavailable, bus_disconnected, passive_scan_unsupported, discovery_failed,
+    none,
+    no_adapter_selected,
+    adapter_absent,
+    adapter_blocked,
+    adapter_powered_off,
+    unauthorized,
+    bluez_unavailable,
+    bus_disconnected,
+    passive_scan_unsupported,
+    discovery_failed,
 };
 const BleAdapterState = enum { absent, blocked, unauthorized, powered_off, disabled, ready, scanning };
 const BleEnrollmentState = enum { disconnected, connecting, connected, backoff, stale, failed };
 const BleEnrollmentReason = enum {
-    none, owner_disconnect, connect_failed, service_lost, bluez_restart, bus_disconnected,
-    adapter_disabled, security_rejected, revoked, rotation_required, device_removed, call_failed,
+    none,
+    owner_disconnect,
+    connect_failed,
+    service_lost,
+    bluez_restart,
+    bus_disconnected,
+    adapter_disabled,
+    security_rejected,
+    revoked,
+    rotation_required,
+    device_removed,
+    call_failed,
 };
 
 fn enumField(comptime E: type, fields: []const JsonField, name: []const u8) ValidateError!E {
@@ -1120,12 +1138,13 @@ fn validateDiscoveryDiagnostics(fields: []const JsonField) ValidateError!void {
     const adapters = try expectArray(try requireField(ble, "adapters"));
     const stats = try expectObject(try requireField(ble, "stats"));
     if (stats.len != 0) try checkCounters(stats, &.{
-        "bus_connects", "bus_disconnects", "bluez_restarts", "adapter_start_denied", "adapter_start_failures",
-        "enrollments", "enroll_rejections", "pair_attempts", "pair_failures", "connect_attempts", "connect_failures",
-        "disconnects", "gatt_reads", "gatt_read_failures", "gatt_subscribes", "gatt_unsubscribes", "gatt_writes",
-        "gatt_unauthorized_writes", "security_rejections", "stale_notifications_dropped", "duplicate_reports",
-        "freshness_events", "malformed_reports", "reports_emitted", "reports_matched", "reports_unmatched",
-        "callback_drops", "callback_errors", "tracked_devices", "tracked_enrollments", "pump_count", "stale_events",
+        "bus_connects",      "bus_disconnects",   "bluez_restarts",           "adapter_start_denied", "adapter_start_failures",
+        "enrollments",       "enroll_rejections", "pair_attempts",            "pair_failures",        "connect_attempts",
+        "connect_failures",  "disconnects",       "gatt_reads",               "gatt_read_failures",   "gatt_subscribes",
+        "gatt_unsubscribes", "gatt_writes",       "gatt_unauthorized_writes", "security_rejections",  "stale_notifications_dropped",
+        "duplicate_reports", "freshness_events",  "malformed_reports",        "reports_emitted",      "reports_matched",
+        "reports_unmatched", "callback_drops",    "callback_errors",          "tracked_devices",      "tracked_enrollments",
+        "pump_count",        "stale_events",
     });
     if (stats.len == 0 and (enabled or scanning or active or selected != 0 or adapters.len != 0 or reason != .bluez_unavailable)) return error.InvalidValue;
     for (adapters) |item| {
@@ -1157,9 +1176,8 @@ fn validateDiscoveryDiagnostics(fields: []const JsonField) ValidateError!void {
 fn parseCandidate(allocator: std.mem.Allocator, value: JsonValue) ValidateError!Candidate {
     const fields = try expectObject(value);
     try allowFields(fields, &.{
-        "id", "integration", "transport", "interface", "service_type", "instance_name",
-        "addresses", "port", "attributes", "expires_mono_ms",
-        "integrations", "driver_selection_required",
+        "id",        "integration", "transport",  "interface",       "service_type", "instance_name",
+        "addresses", "port",        "attributes", "expires_mono_ms", "integrations", "driver_selection_required",
     });
     const id = try expectNonEmptyString(try requireField(fields, "id"));
     const integration = try expectString(try requireField(fields, "integration"));
@@ -3424,9 +3442,6 @@ pub const Server = struct {
 
 const testing = std.testing;
 
-
-
-
 fn tmpAbsolutePath(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator) ![]u8 {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(std.testing.io, &buf);
@@ -3630,7 +3645,7 @@ const CommandRecorder = struct {
         self.peer_uid = call.peer_uid;
         self.request_id_len = @min(call.request_id.len, self.request_id_copy.len);
         @memcpy(self.request_id_copy[0..self.request_id_len], call.request_id[0..self.request_id_len]);
-                switch (call.body) {
+        switch (call.body) {
             .command => |body| {
                 self.command_id_len = @min(body.command_id.len, self.command_id_copy.len);
                 @memcpy(self.command_id_copy[0..self.command_id_len], body.command_id[0..self.command_id_len]);
@@ -3685,7 +3700,6 @@ test "valid command fixture dispatches over local socket and responds" {
     try testing.expectEqualStrings("req-ipc-command-1", parsed.value.object.get("request_id").?.string);
 }
 
-
 const StatKind = enum { dispatched, malformed, oversize, oversized_command, rejected_peers, denied, accepted };
 
 fn waitForStat(server: *Server, kind: StatKind, want: u64) !void {
@@ -3737,7 +3751,7 @@ const KindRecorder = struct {
 
     fn handle(context: ?*anyopaque, call: *Call) HandlerError!void {
         const self: *KindRecorder = @ptrCast(@alignCast(context.?));
-        self.counts[@intFromEnum(call.kind)] += 1;
+        self.counts[@backingInt(call.kind)] += 1;
         self.origin = call.origin;
         self.identity = call.identity;
         self.peer_uid = call.peer_uid;
@@ -3832,7 +3846,7 @@ fn runValidFixtures(alloc: std.mem.Allocator) !void {
     }
     try testing.expectEqual(@as(u64, 0), server.stats().malformed_frames);
     try testing.expectEqual(valid_files.len, recorder.total());
-    try testing.expectEqual(@as(usize, 2), recorder.counts[@intFromEnum(EnvelopeKind.snapshot)]);
+    try testing.expectEqual(@as(usize, 2), recorder.counts[@backingInt(EnvelopeKind.snapshot)]);
 
     const invalid_files = [_][]const u8{
         "protocol/v1/ipc/invalid/bad-envelope-kind.json",
@@ -3889,24 +3903,24 @@ test "all valid IPC fixtures dispatch and all invalid fixtures close the stream"
 
 test "the IPC codec accepts owner requests and responses and rejects malformed bodies" {
     const valid = [_][]const u8{
-        "commands-status", "commands-status-response", "history-query", "history-query-next", "history-rows", "history-rows-next",
-        "instances-list", "instances-list-response", "instances-patch", "instances-patch-enabled", "instances-patched", "instances-patched-disabled",
-        "rules-delete", "rules-delete-response", "rules-list", "rules-list-response", "rules-put", "rules-put-response",
-        "discovery-candidates", "discovery-candidates-response", "discovery-confirm-locator", "discovery-history-unavailable",
-        "discovery-ignore-result", "discovery-ignored", "discovery-ignored-response", "discovery-locator-confirmed",
-        "discovery-pending-locators", "discovery-pending-locators-response", "discovery-scan", "discovery-scan-started", "discovery-set-ignore",
+        "commands-status",            "commands-status-response",      "history-query",              "history-query-next",                  "history-rows",            "history-rows-next",
+        "instances-list",             "instances-list-response",       "instances-patch",            "instances-patch-enabled",             "instances-patched",       "instances-patched-disabled",
+        "rules-delete",               "rules-delete-response",         "rules-list",                 "rules-list-response",                 "rules-put",               "rules-put-response",
+        "discovery-candidates",       "discovery-candidates-response", "discovery-confirm-locator",  "discovery-history-unavailable",       "discovery-ignore-result", "discovery-ignored",
+        "discovery-ignored-response", "discovery-locator-confirmed",   "discovery-pending-locators", "discovery-pending-locators-response", "discovery-scan",          "discovery-scan-started",
+        "discovery-set-ignore",
     };
     const invalid = [_][]const u8{
-        "commands-status-bad-id", "commands-status-unknown-action", "commands-status-unknown-field", "commands-status-unknown-status",
-        "discovery-candidates-unknown-counter", "discovery-confirm-locator-bad-port", "discovery-duplicate-integrations", "discovery-history-wrong-type",
-        "discovery-confirm-locator-odd-key", "discovery-pending-locators-uppercase-key",
-        "discovery-ignore-result-missing-id", "discovery-ignored-bad-candidate", "discovery-ignored-extra-status", "discovery-locator-confirmed-extra-field",
-        "discovery-missing-driver-selection", "discovery-pending-locators-bad-instance", "discovery-pending-locators-missing-identity",
-        "discovery-scan-unknown-ble-field", "discovery-set-ignore-wrong-type", "history-query-bad-target", "history-query-limit",
-        "history-query-missing-cursor", "history-query-unknown-resolution", "history-rows-bad-quality", "history-rows-bad-rgb", "history-rows-negative-time",
-        "instances-list-bad-status", "instances-patch-bad-area", "instances-patch-bad-id", "instances-patch-empty", "instances-patch-unknown-field",
-        "instances-patched-missing-area", "rules-delete-false", "rules-delete-missing-id", "rules-list-bad-revision", "rules-list-missing-revisions",
-        "rules-put-mixed-revisions", "rules-put-numeric-revision", "rules-put-unknown-action-field",
+        "commands-status-bad-id",                      "commands-status-unknown-action",           "commands-status-unknown-field",      "commands-status-unknown-status",
+        "discovery-candidates-unknown-counter",        "discovery-confirm-locator-bad-port",       "discovery-duplicate-integrations",   "discovery-history-wrong-type",
+        "discovery-confirm-locator-odd-key",           "discovery-pending-locators-uppercase-key", "discovery-ignore-result-missing-id", "discovery-ignored-bad-candidate",
+        "discovery-ignored-extra-status",              "discovery-locator-confirmed-extra-field",  "discovery-missing-driver-selection", "discovery-pending-locators-bad-instance",
+        "discovery-pending-locators-missing-identity", "discovery-scan-unknown-ble-field",         "discovery-set-ignore-wrong-type",    "history-query-bad-target",
+        "history-query-limit",                         "history-query-missing-cursor",             "history-query-unknown-resolution",   "history-rows-bad-quality",
+        "history-rows-bad-rgb",                        "history-rows-negative-time",               "instances-list-bad-status",          "instances-patch-bad-area",
+        "instances-patch-bad-id",                      "instances-patch-empty",                    "instances-patch-unknown-field",      "instances-patched-missing-area",
+        "rules-delete-false",                          "rules-delete-missing-id",                  "rules-list-bad-revision",            "rules-list-missing-revisions",
+        "rules-put-mixed-revisions",                   "rules-put-numeric-revision",               "rules-put-unknown-action-field",
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4022,8 +4036,8 @@ test "a pipelined client yields to a second ready client without losing frames" 
     );
 
     _ = try server.poll(0);
-    const busy = &recorder.counts[@intFromEnum(EnvelopeKind.rules)];
-    try testing.expectEqual(1, recorder.counts[@intFromEnum(EnvelopeKind.instances)]);
+    const busy = &recorder.counts[@backingInt(EnvelopeKind.rules)];
+    try testing.expectEqual(1, recorder.counts[@backingInt(EnvelopeKind.instances)]);
     try testing.expect(busy.* > 0 and busy.* < batch.len);
     for (0..batch.len) |_| {
         if (busy.* == batch.len) break;
@@ -4085,9 +4099,7 @@ test "command frames over 8 KiB are rejected before dispatch and correlated" {
     const long_target = try alloc.alloc(u8, 9000);
     defer alloc.free(long_target);
     @memset(long_target, 'x');
-    const json = try std.fmt.allocPrint(alloc,
-        "{{\"v\":1,\"kind\":\"command\",\"request_id\":\"req-oversized\",\"body\":{{\"command_id\":\"cmd-big\",\"target\":\"{s}\",\"value\":\"heat\",\"expected_epoch\":\"boot\",\"expected_revision\":\"1\"}}}}",
-        .{long_target});
+    const json = try std.fmt.allocPrint(alloc, "{{\"v\":1,\"kind\":\"command\",\"request_id\":\"req-oversized\",\"body\":{{\"command_id\":\"cmd-big\",\"target\":\"{s}\",\"value\":\"heat\",\"expected_epoch\":\"boot\",\"expected_revision\":\"1\"}}}}", .{long_target});
     defer alloc.free(json);
     try testing.expect(json.len > max_command_frame_bytes and json.len < max_frame_bytes);
 
@@ -4328,7 +4340,7 @@ test "remote socket derives origin, restricts kinds, ignores supplied role field
     defer alloc.free(snapshot_fixture);
     try sendFrame(remote_client, snapshot_fixture);
     try waitForStat(&server, .dispatched, 2);
-    try testing.expectEqual(@as(usize, 1), remote_snapshot_recorder.counts[@intFromEnum(EnvelopeKind.snapshot)]);
+    try testing.expectEqual(@as(usize, 1), remote_snapshot_recorder.counts[@backingInt(EnvelopeKind.snapshot)]);
     try testing.expectEqual(Origin.remote, remote_snapshot_recorder.origin);
     try testing.expectEqual(Identity.remote_connector, remote_snapshot_recorder.identity);
 }
@@ -4358,9 +4370,7 @@ test "handler denial errors are sanitized and correlated" {
         .{ .target = "internal", .request_id = "req-internal", .code = "internal", .retryable = false },
     };
     for (cases) |case| {
-        const json = try std.fmt.allocPrint(alloc,
-            "{{\"v\":1,\"kind\":\"command\",\"request_id\":\"{s}\",\"body\":{{\"command_id\":\"cmd\",\"target\":\"{s}\",\"value\":\"heat\",\"expected_epoch\":\"boot\",\"expected_revision\":\"1\"}}}}",
-            .{ case.request_id, case.target });
+        const json = try std.fmt.allocPrint(alloc, "{{\"v\":1,\"kind\":\"command\",\"request_id\":\"{s}\",\"body\":{{\"command_id\":\"cmd\",\"target\":\"{s}\",\"value\":\"heat\",\"expected_epoch\":\"boot\",\"expected_revision\":\"1\"}}}}", .{ case.request_id, case.target });
         defer alloc.free(json);
         try sendFrame(client, json);
         const response = try pumpServerUntilFrame(&server, client, alloc);
@@ -4420,7 +4430,7 @@ test "archive and inference identities are restricted to non-command handlers" {
     defer _ = linux.close(client);
     try sendFrame(client, result_fixture);
     try waitForStat(&server, .dispatched, 1);
-    try testing.expectEqual(@as(usize, 1), recorder.counts[@intFromEnum(EnvelopeKind.result)]);
+    try testing.expectEqual(@as(usize, 1), recorder.counts[@backingInt(EnvelopeKind.result)]);
     try testing.expectEqual(Identity.archive_worker, recorder.identity);
     try sendFrame(client, command_fixture);
     const denied = try pumpServerUntilFrame(&server, client, alloc);

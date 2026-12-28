@@ -82,7 +82,7 @@ pub const DatasetRegistry = struct {
     pub fn validate(self: DatasetRegistry) !void {
         for (self.configs, 0..) |cfg, i| {
             if (!cfg.enabled) continue;
-            if (cfg.stream != @as(schema.Stream, @enumFromInt(i))) return error.StreamMismatch;
+            if (cfg.stream != @as(schema.Stream, @fromBackingInt(@intCast(i)))) return error.StreamMismatch;
             // No arbitrary Bucket SQL and no server-side copy: projections
             // always read the local spool.
             if (cfg.source != .local_spool) return error.InvalidProjectionSource;
@@ -92,7 +92,7 @@ pub const DatasetRegistry = struct {
     }
 
     pub fn get(self: DatasetRegistry, stream: schema.Stream) StreamProjectionConfig {
-        return self.configs[@intFromEnum(stream)];
+        return self.configs[@backingInt(stream)];
     }
 };
 
@@ -272,7 +272,7 @@ pub const DatasetProjector = struct {
 
     pub fn projectAll(self: *DatasetProjector) !void {
         inline for (0..schema.stream_count) |index| {
-            try self.projectStream(@enumFromInt(index));
+            try self.projectStream(@fromBackingInt(@intCast(index)));
         }
     }
 };

@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aws_lc_sys as ffi;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -155,8 +155,16 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, (u64, DtlsError)> {
     let (allowed, operation) = match wire.operation {
         Operation::Open => {
             let allowed: &[&str] = &[
-                "v", "request_id", "protocol", "operation", "endpoint", "port", "timeout_ms",
-                "mtu", "certificate_chain_pem", "private_key_pem",
+                "v",
+                "request_id",
+                "protocol",
+                "operation",
+                "endpoint",
+                "port",
+                "timeout_ms",
+                "mtu",
+                "certificate_chain_pem",
+                "private_key_pem",
             ];
             let Some(endpoint) = wire.endpoint else {
                 return Err((request_id, DtlsError::InvalidConfig));
@@ -167,7 +175,10 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, (u64, DtlsError)> {
             {
                 return Err((request_id, DtlsError::InvalidConfig));
             }
-            let port = wire.port.ok_or(DtlsError::InvalidConfig).map_err(|e| (request_id, e))?;
+            let port = wire
+                .port
+                .ok_or(DtlsError::InvalidConfig)
+                .map_err(|e| (request_id, e))?;
             let timeout_ms = wire
                 .timeout_ms
                 .filter(|value| (1..=60_000).contains(value))
@@ -205,7 +216,12 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, (u64, DtlsError)> {
         }
         Operation::Send => {
             let allowed: &[&str] = &[
-                "v", "request_id", "protocol", "operation", "session_id", "payload_b64",
+                "v",
+                "request_id",
+                "protocol",
+                "operation",
+                "session_id",
+                "payload_b64",
                 "timeout_ms",
             ];
             let session_id = wire
@@ -238,8 +254,14 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, (u64, DtlsError)> {
         }
         Operation::Poll => {
             let allowed: &[&str] = &[
-                "v", "request_id", "protocol", "operation", "session_id", "after_seq",
-                "wait_ms", "max_events",
+                "v",
+                "request_id",
+                "protocol",
+                "operation",
+                "session_id",
+                "after_seq",
+                "wait_ms",
+                "max_events",
             ];
             let session_id = wire
                 .session_id
@@ -271,7 +293,12 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, (u64, DtlsError)> {
         }
         Operation::Close => {
             let allowed: &[&str] = &[
-                "v", "request_id", "protocol", "operation", "session_id", "timeout_ms",
+                "v",
+                "request_id",
+                "protocol",
+                "operation",
+                "session_id",
+                "timeout_ms",
             ];
             let session_id = wire
                 .session_id
@@ -298,7 +325,10 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, (u64, DtlsError)> {
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err((request_id, DtlsError::InvalidConfig));
     }
-    Ok(ParsedRequest { request_id, operation })
+    Ok(ParsedRequest {
+        request_id,
+        operation,
+    })
 }
 
 #[derive(Serialize)]
@@ -444,7 +474,9 @@ struct PollSnapshot {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Default for Registry {
@@ -520,19 +552,21 @@ impl DtlsService {
                     ok: true,
                 })
             }),
-            ValidOperation::MintCertificate => match tokio::task::spawn_blocking(mint_certificate_pems).await {
-                Ok(inner) => inner.map(|(certificate_pem, private_key_pem)| {
-                    json(&MintResponse {
-                        v: 2,
-                        request_id,
-                        protocol: "dtls",
-                        ok: true,
-                        certificate_pem_b64: STANDARD.encode(certificate_pem),
-                        private_key_pem_b64: STANDARD.encode(private_key_pem),
-                    })
-                }),
-                Err(_) => Err(DtlsError::Transport),
-            },
+            ValidOperation::MintCertificate => {
+                match tokio::task::spawn_blocking(mint_certificate_pems).await {
+                    Ok(inner) => inner.map(|(certificate_pem, private_key_pem)| {
+                        json(&MintResponse {
+                            v: 2,
+                            request_id,
+                            protocol: "dtls",
+                            ok: true,
+                            certificate_pem_b64: STANDARD.encode(certificate_pem),
+                            private_key_pem_b64: STANDARD.encode(private_key_pem),
+                        })
+                    }),
+                    Err(_) => Err(DtlsError::Transport),
+                }
+            }
         };
         match result {
             Ok(payload) => payload,
@@ -547,7 +581,11 @@ impl DtlsService {
         }
         registry.opening += 1;
         let session_id = registry.next_id;
-        registry.next_id = if session_id == u64::MAX { 1 } else { session_id + 1 };
+        registry.next_id = if session_id == u64::MAX {
+            1
+        } else {
+            session_id + 1
+        };
         Ok((
             session_id,
             OpenReservation {
@@ -577,7 +615,9 @@ impl DtlsService {
         let udp = UdpSocket::bind(bind_address)
             .await
             .map_err(|_| DtlsError::Transport)?;
-        udp.connect(address).await.map_err(|_| DtlsError::Transport)?;
+        udp.connect(address)
+            .await
+            .map_err(|_| DtlsError::Transport)?;
         let mut connection = SslConnection::new_client(
             request.certificate_chain_pem.as_bytes(),
             request.private_key_pem.as_bytes(),
@@ -603,12 +643,7 @@ impl DtlsService {
             changed: Notify::new(),
             commands,
         });
-        let task = tokio::spawn(run_session(
-            Arc::clone(&session),
-            connection,
-            udp,
-            receiver,
-        ));
+        let task = tokio::spawn(run_session(Arc::clone(&session), connection, udp, receiver));
         let mut registry = lock(&self.registry);
         registry.opening = registry.opening.saturating_sub(1);
         reservation.active = false;
@@ -616,7 +651,9 @@ impl DtlsService {
             task.abort();
             return Err(DtlsError::Busy);
         }
-        registry.sessions.insert(session_id, SessionEntry { session, task });
+        registry
+            .sessions
+            .insert(session_id, SessionEntry { session, task });
         Ok(OpenInfo {
             session_id,
             dtls_version,
@@ -627,7 +664,13 @@ impl DtlsService {
     async fn send(&self, request: SendRequest) -> Result<(), DtlsError> {
         let session = {
             let registry = lock(&self.registry);
-            Arc::clone(&registry.sessions.get(&request.session_id).ok_or(DtlsError::Closed)?.session)
+            Arc::clone(
+                &registry
+                    .sessions
+                    .get(&request.session_id)
+                    .ok_or(DtlsError::Closed)?
+                    .session,
+            )
         };
         if lock(&session.state).terminated {
             return Err(DtlsError::Closed);
@@ -656,7 +699,13 @@ impl DtlsService {
     async fn poll(&self, request: PollRequest) -> Result<PollSnapshot, DtlsError> {
         let session = {
             let registry = lock(&self.registry);
-            Arc::clone(&registry.sessions.get(&request.session_id).ok_or(DtlsError::Closed)?.session)
+            Arc::clone(
+                &registry
+                    .sessions
+                    .get(&request.session_id)
+                    .ok_or(DtlsError::Closed)?
+                    .session,
+            )
         };
         let deadline = Instant::now() + Duration::from_millis(request.wait_ms.into());
         loop {
@@ -677,7 +726,11 @@ impl DtlsService {
             }
             if Instant::now() >= deadline {
                 let mut state = lock(&session.state);
-                return Ok(poll_snapshot(&mut state, request.after_seq, request.max_events));
+                return Ok(poll_snapshot(
+                    &mut state,
+                    request.after_seq,
+                    request.max_events,
+                ));
             }
             tokio::select! {
                 _ = notified => {}
@@ -692,7 +745,10 @@ impl DtlsService {
     async fn close(&self, request: CloseRequest) -> Result<(), DtlsError> {
         let entry = {
             let mut registry = lock(&self.registry);
-            registry.sessions.remove(&request.session_id).ok_or(DtlsError::Closed)?
+            registry
+                .sessions
+                .remove(&request.session_id)
+                .ok_or(DtlsError::Closed)?
         };
         let (reply, response) = oneshot::channel();
         let sent = tokio::time::timeout(
@@ -731,7 +787,11 @@ impl Drop for DtlsService {
     fn drop(&mut self) {
         let sessions = {
             let mut registry = lock(&self.registry);
-            registry.sessions.drain().map(|(_, entry)| entry).collect::<Vec<_>>()
+            registry
+                .sessions
+                .drain()
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
         };
         for entry in sessions {
             {
@@ -783,7 +843,11 @@ fn poll_snapshot(state: &mut SessionState, after_seq: u64, max_events: u8) -> Po
     } else {
         None
     };
-    while state.events.front().is_some_and(|event| event.seq <= after_seq) {
+    while state
+        .events
+        .front()
+        .is_some_and(|event| event.seq <= after_seq)
+    {
         if let Some(event) = state.events.pop_front() {
             state.event_bytes = state.event_bytes.saturating_sub(event.payload.len());
         }
@@ -978,7 +1042,9 @@ fn valid_dtls_endpoint(raw: &str, allow_loopback: bool) -> bool {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -1003,7 +1069,9 @@ fn metadata_ipv6(ip: Ipv6Addr) -> bool {
     }
     if ip.is_unicast_link_local() {
         let octets = ip.octets();
-        return metadata_ipv4(Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]));
+        return metadata_ipv4(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
     }
     false
 }
@@ -1025,7 +1093,10 @@ fn local_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
         || (octets[0] == 172 && (16..=31).contains(&octets[1]))
         || (octets[0] == 192 && octets[1] == 168)
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || matches!(octets, [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _])
+        || matches!(
+            octets,
+            [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _]
+        )
 }
 
 fn valid_resolved_address(address: SocketAddr, allow_loopback: bool) -> bool {
@@ -1045,8 +1116,7 @@ fn valid_resolved_address(address: SocketAddr, allow_loopback: bool) -> bool {
                 return local_ipv4(mapped, allow_loopback);
             }
             let segments = ip.segments();
-            (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+            (segments[0] & 0xfe00) == 0xfc00 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         }
     }
 }
@@ -1271,7 +1341,11 @@ impl SslConnection {
             }
             let mut chunk = vec![0u8; pending.min(8192)];
             let read = unsafe {
-                ffi::BIO_read(self.wbio, chunk.as_mut_ptr().cast::<c_void>(), chunk.len() as c_int)
+                ffi::BIO_read(
+                    self.wbio,
+                    chunk.as_mut_ptr().cast::<c_void>(),
+                    chunk.len() as c_int,
+                )
             };
             if read <= 0 {
                 return Err(DtlsError::Transport);
@@ -1280,10 +1354,9 @@ impl SslConnection {
         }
         let mut offset = 0usize;
         while self.outgoing.len() - offset >= 13 {
-            let length = u16::from_be_bytes([
-                self.outgoing[offset + 11],
-                self.outgoing[offset + 12],
-            ]) as usize;
+            let length =
+                u16::from_be_bytes([self.outgoing[offset + 11], self.outgoing[offset + 12]])
+                    as usize;
             let total = 13 + length;
             if self.outgoing.len() - offset < total {
                 break;
@@ -1380,7 +1453,9 @@ impl SslConnection {
             match error {
                 ffi::SSL_ERROR_WANT_READ => return Ok(()),
                 ffi::SSL_ERROR_WANT_WRITE => {
-                    self.drain_outgoing(udp, None).await.map_err(|_| CloseReason::Transport)?;
+                    self.drain_outgoing(udp, None)
+                        .await
+                        .map_err(|_| CloseReason::Transport)?;
                 }
                 ffi::SSL_ERROR_ZERO_RETURN => return Err(CloseReason::Peer),
                 _ => return Err(CloseReason::Transport),
@@ -1388,11 +1463,7 @@ impl SslConnection {
         }
     }
 
-    async fn shutdown(
-        &mut self,
-        udp: &UdpSocket,
-        timeout_ms: u32,
-    ) -> Result<(), DtlsError> {
+    async fn shutdown(&mut self, udp: &UdpSocket, timeout_ms: u32) -> Result<(), DtlsError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
         loop {
             if Instant::now() >= deadline {
@@ -1438,7 +1509,11 @@ fn c_string(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 struct CtxGuard(*mut ffi::SSL_CTX);
@@ -1535,12 +1610,7 @@ fn configure_certificate(
     loop {
         unsafe { ffi::ERR_clear_error() };
         let certificate = unsafe {
-            ffi::PEM_read_bio_X509(
-                certificate_bio.0,
-                ptr::null_mut(),
-                None,
-                ptr::null_mut(),
-            )
+            ffi::PEM_read_bio_X509(certificate_bio.0, ptr::null_mut(), None, ptr::null_mut())
         };
         if certificate.is_null() {
             unsafe { ffi::ERR_clear_error() };
@@ -1610,8 +1680,7 @@ fn configure_certificate(
                 return Err(DtlsError::InvalidConfig);
             }
         }
-        if ffi::SSL_CTX_use_PrivateKey(ctx, key.0) != 1
-            || ffi::SSL_CTX_check_private_key(ctx) != 1
+        if ffi::SSL_CTX_use_PrivateKey(ctx, key.0) != 1 || ffi::SSL_CTX_check_private_key(ctx) != 1
         {
             return Err(DtlsError::InvalidConfig);
         }
@@ -1630,9 +1699,8 @@ fn configure_root(ctx: *mut ffi::SSL_CTX, root_pem: &[u8]) -> Result<(), DtlsErr
     let mut count = 0usize;
     loop {
         unsafe { ffi::ERR_clear_error() };
-        let certificate = unsafe {
-            ffi::PEM_read_bio_X509(bio.0, ptr::null_mut(), None, ptr::null_mut())
-        };
+        let certificate =
+            unsafe { ffi::PEM_read_bio_X509(bio.0, ptr::null_mut(), None, ptr::null_mut()) };
         if certificate.is_null() {
             unsafe { ffi::ERR_clear_error() };
             break;
@@ -1690,9 +1758,8 @@ fn add_name(name: *mut ffi::X509_NAME, field: &CStr, value: &str) -> Result<(), 
 }
 
 fn add_ext(cert: *mut ffi::X509, nid: c_int, value: &CStr) -> Result<(), DtlsError> {
-    let extension = unsafe {
-        ffi::X509V3_EXT_conf_nid(ptr::null_mut(), ptr::null_mut(), nid, value.as_ptr())
-    };
+    let extension =
+        unsafe { ffi::X509V3_EXT_conf_nid(ptr::null_mut(), ptr::null_mut(), nid, value.as_ptr()) };
     if extension.is_null() {
         return Err(DtlsError::Transport);
     }
@@ -1714,7 +1781,8 @@ fn bio_bytes(bio: *mut ffi::BIO) -> Result<Vec<u8>, DtlsError> {
             return Ok(output);
         }
         let size = pending.min(buffer.len());
-        let read = unsafe { ffi::BIO_read(bio, buffer.as_mut_ptr().cast::<c_void>(), size as c_int) };
+        let read =
+            unsafe { ffi::BIO_read(bio, buffer.as_mut_ptr().cast::<c_void>(), size as c_int) };
         if read <= 0 {
             return Err(DtlsError::Transport);
         }

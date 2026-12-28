@@ -138,7 +138,7 @@ const EventTally = struct {
 
     fn callback(ptr: ?*anyopaque, event: d.Event) void {
         const self: *EventTally = @ptrCast(@alignCast(ptr.?));
-        self.counts[@intFromEnum(event.kind)] += 1;
+        self.counts[@backingInt(event.kind)] += 1;
     }
 
     fn callbackValue(self: *EventTally) d.EventCallback {
@@ -146,7 +146,7 @@ const EventTally = struct {
     }
 
     fn count(self: *const EventTally, kind: d.EventKind) usize {
-        return self.counts[@intFromEnum(kind)];
+        return self.counts[@backingInt(kind)];
     }
 };
 
@@ -1655,7 +1655,8 @@ test "production multicast backend sends declared queries, receives datagrams on
         const query = if (kind == .builtin_mdns) try d.mdns.buildQuery(allocator, &services) else try d.ssdp.buildSearch(allocator, targets[0], 1);
         defer allocator.free(query);
         var capture = Capture{
-            .kind = kind, .query = query,
+            .kind = kind,
+            .query = query,
             .reply = if (kind == .builtin_mdns) mdns_reply else "HTTP/1.1 200 OK\r\nST: urn:hue:device:1\r\nUSN: uuid:bridge\r\n\r\n",
         };
         const sink = d.BackendEventSink{ .ptr = &capture, .emit_fn = Capture.emit };

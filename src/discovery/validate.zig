@@ -513,15 +513,20 @@ test "destination validation blocks unsafe targets" {
     try std.testing.expectError(error.LoopbackBlocked, validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "127.0.0.1", .port = 443 }, policy));
     try std.testing.expectError(error.MetadataEndpointBlocked, validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "169.254.169.254", .port = 443 }, policy));
     const scoped = Policy{
-        .allowed_interfaces = &interfaces, .allowed_ports = &ports, .allowed_protocols = &protocols,
+        .allowed_interfaces = &interfaces,
+        .allowed_ports = &ports,
+        .allowed_protocols = &protocols,
         .allow_ipv6_link_local_peer = true,
     };
     for ([_][]const u8{
-        "169.254.170.2", "100.100.100.200", "::ffff:a9fe:aa02", "::ffff:6464:64c8",
-        "fe80::a9fe:aa02%eth0", "fd00:ec2::254", "fd00:ec2::23",
+        "169.254.170.2",        "100.100.100.200", "::ffff:a9fe:aa02", "::ffff:6464:64c8",
+        "fe80::a9fe:aa02%eth0", "fd00:ec2::254",   "fd00:ec2::23",
     }) |address| {
         try std.testing.expectError(error.MetadataEndpointBlocked, validateDestination(.{
-            .protocol = .https, .interface = "eth0", .address = address, .port = 443,
+            .protocol = .https,
+            .interface = "eth0",
+            .address = address,
+            .port = 443,
         }, scoped));
     }
     try validateDestination(.{ .protocol = .https, .interface = "eth0", .address = "fe80::1%eth0", .port = 443 }, scoped);

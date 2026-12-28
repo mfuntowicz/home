@@ -463,8 +463,7 @@ pub const HubClient = struct {
             self.base_url, bucket, upload_id,
         });
         defer self.allocator.free(finish_url);
-        const finish_body = try std.fmt.allocPrint(self.allocator,
-            "{{\"size\":{d},\"sha256\":\"{s}\"}}", .{ body.length, &digest_hex });
+        const finish_body = try std.fmt.allocPrint(self.allocator, "{{\"size\":{d},\"sha256\":\"{s}\"}}", .{ body.length, &digest_hex });
         defer self.allocator.free(finish_body);
         var finish_bytes = http.BytesBody{ .data = finish_body };
         var finish_req = http.Request{
@@ -548,8 +547,7 @@ pub const HubClient = struct {
             self.base_url, req.bucket,
         });
         defer self.allocator.free(url);
-        const body = try std.fmt.allocPrint(self.allocator,
-            "{{\"path\":\"{s}\",\"staging_id\":\"{s}\",\"size\":{d},\"sha256\":\"{s}\"}}", .{
+        const body = try std.fmt.allocPrint(self.allocator, "{{\"path\":\"{s}\",\"staging_id\":\"{s}\",\"size\":{d},\"sha256\":\"{s}\"}}", .{
             req.path, req.staging_id, req.size, &req.sha256_hex,
         });
         defer self.allocator.free(body);

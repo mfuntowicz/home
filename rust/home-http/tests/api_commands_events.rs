@@ -1,5 +1,5 @@
-mod support;
 mod http_support;
+mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,25 +8,36 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use home_http::{api, auth, ipc_client};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use http_support::{
-    default_board_handler, default_snapshot_envelope, enroll_owner, read_response, revision,
-    snapshot_envelope, snapshot_with_climate, TestEnv, BrowserSession, SseReader, TEST_ORIGIN,
+    BrowserSession, SseReader, TEST_ORIGIN, TestEnv, default_board_handler,
+    default_snapshot_envelope, enroll_owner, read_response, revision, snapshot_envelope,
+    snapshot_with_climate,
 };
 use ipc_client::{
     Descriptor, Device, Envelope, EnvelopeBody, EnvelopeKind, ErrorBody, Observation, ResultBody,
     TypedValue,
 };
 use support::{
-    fixture_json, read_fixture, validate_with_schema, wait_for_connections, wait_until,
-    FrameHandler, SoftAuthenticator,
+    FrameHandler, SoftAuthenticator, fixture_json, read_fixture, validate_with_schema,
+    wait_for_connections, wait_until,
 };
 
 fn assert_error_shape(body: &Value, code: &str) {
     assert_eq!(body["code"], code, "unexpected error body {body}");
-    assert!(body["request_id"].as_str().map(|id| !id.is_empty()).unwrap_or(false));
-    assert!(body["message"].as_str().map(|message| !message.is_empty()).unwrap_or(false));
+    assert!(
+        body["request_id"]
+            .as_str()
+            .map(|id| !id.is_empty())
+            .unwrap_or(false)
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .map(|message| !message.is_empty())
+            .unwrap_or(false)
+    );
     assert!(body["retryable"].is_boolean());
     validate_with_schema("api-error.schema.json", body)
         .unwrap_or_else(|err| panic!("error body schema: {err}"));
@@ -52,15 +63,15 @@ async fn wait_command_status(
     let uri = format!("/v1/commands/{command_id}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let (status, _, body) = env
-            .send_json(Method::GET, &uri, Some(session), None)
-            .await;
+        let (status, _, body) = env.send_json(Method::GET, &uri, Some(session), None).await;
         if status == StatusCode::OK && body["status"] == expected {
             validate_with_schema("api-responses.schema.json", &body).unwrap();
             return;
         }
         if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for command {command_id} status {expected}, last: {status} {body}");
+            panic!(
+                "timed out waiting for command {command_id} status {expected}, last: {status} {body}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -90,16 +101,22 @@ async fn snapshot_route_and_live_events_follow_requested_multipart_refreshes() {
     let mut previous = None;
     for (revision, value) in [("34", 60), ("35", 72)] {
         let (request_id, peer) = tokio::time::timeout(Duration::from_secs(3), pulls.recv())
-            .await.expect("snapshot request").unwrap();
+            .await
+            .expect("snapshot request")
+            .unwrap();
         assert_ne!(previous.as_ref(), Some(&request_id));
         previous = Some(request_id.clone());
         let mut first = default_snapshot_envelope("board-epoch", revision);
         first.request_id = request_id;
         let mut last = first.clone();
-        let EnvelopeBody::Snapshot(head) = &mut first.body else { unreachable!() };
+        let EnvelopeBody::Snapshot(head) = &mut first.body else {
+            unreachable!()
+        };
         head.final_ = false;
         head.observations.clear();
-        let EnvelopeBody::Snapshot(tail) = &mut last.body else { unreachable!() };
+        let EnvelopeBody::Snapshot(tail) = &mut last.body else {
+            unreachable!()
+        };
         tail.part = 2;
         tail.areas.clear();
         tail.devices.clear();
@@ -115,11 +132,16 @@ async fn snapshot_route_and_live_events_follow_requested_multipart_refreshes() {
             let availability = stream.next_frame(Duration::from_secs(2)).await.unwrap();
             assert_eq!(availability.event.as_deref(), Some("availability"));
         }
-        let (status, _, snapshot) = env.send_json(Method::GET, "/v1/snapshot", Some(&session), None).await;
+        let (status, _, snapshot) = env
+            .send_json(Method::GET, "/v1/snapshot", Some(&session), None)
+            .await;
         assert_eq!(status, StatusCode::OK, "{snapshot}");
         assert_eq!(snapshot["epoch"], "board-epoch");
         assert_eq!(snapshot["revision"], revision);
-        assert_eq!(snapshot["devices"][0]["id"], snapshot["observations"][0]["device_id"]);
+        assert_eq!(
+            snapshot["devices"][0]["id"],
+            snapshot["observations"][0]["device_id"]
+        );
         assert_eq!(snapshot["observations"][0]["value"], value);
     }
     assert_eq!(env.board.connections.load(Ordering::SeqCst), 1);
@@ -129,7 +151,9 @@ async fn snapshot_route_and_live_events_follow_requested_multipart_refreshes() {
 async fn large_inventory_refresh_preserves_delta_and_removed_device_order() {
     let inventory = |rev: &str, ids: Vec<i64>| {
         let mut frame = default_snapshot_envelope("boot-6dd9", rev);
-        let EnvelopeBody::Snapshot(body) = &mut frame.body else { unreachable!() };
+        let EnvelopeBody::Snapshot(body) = &mut frame.body else {
+            unreachable!()
+        };
         let device = body.devices.pop().unwrap();
         let descriptor = body.descriptors.pop().unwrap();
         let observation = body.observations.pop().unwrap();
@@ -140,12 +164,21 @@ async fn large_inventory_refresh_preserves_delta_and_removed_device_order() {
             if rev == "35" && matches!(id, 19 | 20) {
                 available = !available;
             }
-            body.devices.push(Device { id: device_id.clone(), available, ..device.clone() });
+            body.devices.push(Device {
+                id: device_id.clone(),
+                available,
+                ..device.clone()
+            });
             body.descriptors.push(Descriptor {
-                target: target.clone(), device_id: device_id.clone(), ..descriptor.clone()
+                target: target.clone(),
+                device_id: device_id.clone(),
+                ..descriptor.clone()
             });
             let mut item = Observation {
-                device_id, target, revision: revision("34"), ..observation.clone()
+                device_id,
+                target,
+                revision: revision("34"),
+                ..observation.clone()
             };
             if rev == "35" {
                 match id {
@@ -159,20 +192,31 @@ async fn large_inventory_refresh_preserves_delta_and_removed_device_order() {
         frame
     };
     let mut env = TestEnv::new("api-inventory", default_board_handler()).await;
-    let peer = env.connect_and_snapshot(Some(inventory("34", (0..128).collect()))).await;
+    let peer = env
+        .connect_and_snapshot(Some(inventory("34", (0..128).collect())))
+        .await;
     let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
     let mut stream = SseReader::new(open_events(&env, &session, None).await.into_body());
-    let next = inventory("35", (0..=128).rev().filter(|&id| id != 2 && id != 7).collect());
+    let next = inventory(
+        "35",
+        (0..=128).rev().filter(|&id| id != 2 && id != 7).collect(),
+    );
     peer.send(&next);
 
     let delta = stream.next_frame(Duration::from_secs(2)).await.unwrap();
     assert_eq!(delta.event.as_deref(), Some("delta"));
     assert_eq!(delta.data["revision"], "35");
-    let EnvelopeBody::Snapshot(body) = next.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(body) = next.body else {
+        unreachable!()
+    };
     let mut expected = Vec::new();
     for id in [128, 94, 11] {
         let target = format!("lamp-{id}/brightness");
-        let observation = body.observations.iter().find(|item| item.target == target).unwrap();
+        let observation = body
+            .observations
+            .iter()
+            .find(|item| item.target == target)
+            .unwrap();
         let mut change = serde_json::to_value(observation).unwrap();
         change["type"] = "observation".into();
         expected.push(change);
@@ -194,7 +238,9 @@ async fn large_inventory_refresh_preserves_delta_and_removed_device_order() {
 #[tokio::test]
 async fn color_temperature_requires_bounded_mired_integers_before_dispatch() {
     let mut snapshot = default_snapshot_envelope("boot-6dd9", "34");
-    let EnvelopeBody::Snapshot(body) = &mut snapshot.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(body) = &mut snapshot.body else {
+        unreachable!()
+    };
     let descriptor = &mut body.descriptors[0];
     descriptor.kind = "color_temperature".into();
     descriptor.target = "lamp/color_temperature".into();
@@ -204,13 +250,19 @@ async fn color_temperature_requires_bounded_mired_integers_before_dispatch() {
     body.observations[0].target = descriptor.target.clone();
     body.observations[0].value = TypedValue::Int(250);
     let unknown = Descriptor {
-        target: "lamp/unknown".into(), unit: "unknown".into(), ..descriptor.clone()
+        target: "lamp/unknown".into(),
+        unit: "unknown".into(),
+        ..descriptor.clone()
     };
     body.descriptors.push(unknown);
     let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let handler: FrameHandler = Arc::new(move |request, peer| {
         if let EnvelopeBody::Command(command) = request.body {
-            peer.send(&result_envelope(&request.request_id, &command.command_id, "confirmed"));
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                "confirmed",
+            ));
             tx.send(command).unwrap();
         }
     });
@@ -224,12 +276,16 @@ async fn color_temperature_requires_bounded_mired_integers_before_dispatch() {
         ("unknown", "lamp/unknown", json!(250)),
     ] {
         let request = command_json(id, target, value);
-        let (status, _, error) = env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await;
+        let (status, _, error) = env
+            .send_json(Method::POST, "/v1/commands", Some(&session), Some(request))
+            .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {error}");
         assert_error_shape(&error, "invalid_value");
     }
     let request = command_json("valid", "lamp/color_temperature", json!(420));
-    let (status, _, _) = env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await;
+    let (status, _, _) = env
+        .send_json(Method::POST, "/v1/commands", Some(&session), Some(request))
+        .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let command = commands.try_recv().unwrap();
     assert_eq!(command.target, "lamp/color_temperature");
@@ -264,7 +320,12 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
         max: Some(3_600),
         step: Some(1),
         precision: Some(0),
-        ..base(&format!("{WASHER}/main/{unit}"), "brightness", unit, "read_write")
+        ..base(
+            &format!("{WASHER}/main/{unit}"),
+            "brightness",
+            unit,
+            "read_write",
+        )
     };
     let snapshot = snapshot_envelope(
         "boot-6dd9",
@@ -279,10 +340,12 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
         vec![
             Descriptor {
                 enum_values: Some(
-                    ["off", "ready", "delayed", "running", "paused", "finished", "error"]
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
+                    [
+                        "off", "ready", "delayed", "running", "paused", "finished", "error",
+                    ]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
                 ),
                 ..base(STATE, "machine_state", "symbol", "read")
             },
@@ -315,7 +378,11 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
     let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let handler: FrameHandler = Arc::new(move |request, peer| {
         if let EnvelopeBody::Command(command) = request.body {
-            peer.send(&result_envelope(&request.request_id, &command.command_id, "confirmed"));
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                "confirmed",
+            ));
             tx.send(command).unwrap();
         }
     });
@@ -414,7 +481,10 @@ async fn capability_extension_validates_seconds_actions_options_and_read_only_de
         assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
         assert_error_shape(&body, "forbidden");
     }
-    assert!(commands.try_recv().is_err(), "invalid or read-only commands must not dispatch");
+    assert!(
+        commands.try_recv().is_err(),
+        "invalid or read-only commands must not dispatch"
+    );
 }
 
 #[tokio::test]
@@ -431,12 +501,24 @@ async fn network_descriptor_kinds_and_units_are_read_only() {
     env.connect_and_snapshot(Some(snapshot)).await;
     let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
 
-    let (status, _, response) = env.send_json(Method::GET, "/v1/snapshot", Some(&session), None).await;
+    let (status, _, response) = env
+        .send_json(Method::GET, "/v1/snapshot", Some(&session), None)
+        .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     validate_with_schema("api-responses.schema.json", &response).expect("browser snapshot");
     let wire: Value = serde_json::from_slice(&bytes).unwrap();
-    for field in ["epoch", "revision", "areas", "devices", "descriptors", "observations"] {
-        assert_eq!(response[field], wire["body"][field], "changed {field} in HTTP projection");
+    for field in [
+        "epoch",
+        "revision",
+        "areas",
+        "devices",
+        "descriptors",
+        "observations",
+    ] {
+        assert_eq!(
+            response[field], wire["body"][field],
+            "changed {field} in HTTP projection"
+        );
     }
 
     let committed = env.ipc.snapshot().expect("UniFi snapshot committed");
@@ -449,11 +531,18 @@ async fn network_descriptor_kinds_and_units_are_read_only() {
         ("recording_state", "symbol"),
         ("event", "boolean"),
     ] {
-        let descriptor = committed.descriptors.iter().find(|d| d.kind == kind).expect(kind);
+        let descriptor = committed
+            .descriptors
+            .iter()
+            .find(|d| d.kind == kind)
+            .expect(kind);
         assert_eq!(descriptor.unit, unit, "{kind}");
         assert_eq!(descriptor.access, "read", "{kind}");
-        let observation = committed.observations.iter()
-            .find(|o| o.target == descriptor.target).expect(kind);
+        let observation = committed
+            .observations
+            .iter()
+            .find(|o| o.target == descriptor.target)
+            .expect(kind);
         assert_eq!(observation.device_id, descriptor.device_id, "{kind}");
         let value = serde_json::to_value(&observation.value).unwrap();
         let id = format!("{kind}-read-only");
@@ -468,17 +557,28 @@ async fn network_descriptor_kinds_and_units_are_read_only() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
         assert_error_shape(&body, "forbidden");
     }
-    assert!(commands.try_recv().is_err(), "read-only network commands must not dispatch");
+    assert!(
+        commands.try_recv().is_err(),
+        "read-only network commands must not dispatch"
+    );
 }
 
 #[tokio::test]
 async fn forged_unifi_access_and_units_cannot_enable_local_commands() {
-    let mut snapshot = ipc_client::parse_frame(&read_fixture("ipc/valid/snapshot-unifi.json")).unwrap();
-    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else { unreachable!() };
+    let mut snapshot =
+        ipc_client::parse_frame(&read_fixture("ipc/valid/snapshot-unifi.json")).unwrap();
+    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else {
+        unreachable!()
+    };
     for descriptor in &mut data.descriptors {
         // The event's null value would be a valid action. A forged generic
         // numeric unit must not turn a link speed into a writable setting.
-        descriptor.access = if descriptor.kind == "event" { "action" } else { "read_write" }.into();
+        descriptor.access = if descriptor.kind == "event" {
+            "action"
+        } else {
+            "read_write"
+        }
+        .into();
         if descriptor.kind == "link_speed" {
             descriptor.unit = "percent".into();
         }
@@ -486,7 +586,11 @@ async fn forged_unifi_access_and_units_cannot_enable_local_commands() {
     let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let handler: FrameHandler = Arc::new(move |request, peer| {
         if let EnvelopeBody::Command(command) = request.body {
-            peer.send(&result_envelope(&request.request_id, &command.command_id, "confirmed"));
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                "confirmed",
+            ));
             tx.send(command).unwrap();
         }
     });
@@ -495,15 +599,23 @@ async fn forged_unifi_access_and_units_cannot_enable_local_commands() {
     let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
     let committed = env.ipc.snapshot().expect("forged snapshot committed");
     for descriptor in &committed.descriptors {
-        let observation = committed.observations.iter()
-            .find(|o| o.target == descriptor.target).expect(&descriptor.kind);
+        let observation = committed
+            .observations
+            .iter()
+            .find(|o| o.target == descriptor.target)
+            .expect(&descriptor.kind);
         let value = serde_json::to_value(&observation.value).unwrap();
         let request = command_json(&descriptor.kind, &descriptor.target, value);
-        let (status, _, body) = env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await;
+        let (status, _, body) = env
+            .send_json(Method::POST, "/v1/commands", Some(&session), Some(request))
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{}: {body}", descriptor.kind);
         assert_error_shape(&body, "forbidden");
     }
-    assert!(commands.try_recv().is_err(), "forged UniFi commands must not dispatch");
+    assert!(
+        commands.try_recv().is_err(),
+        "forged UniFi commands must not dispatch"
+    );
 }
 
 #[tokio::test]
@@ -513,7 +625,11 @@ async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
     let handler: FrameHandler = Arc::new(move |request, peer| {
         if let EnvelopeBody::Command(command) = request.body {
             counter.fetch_add(1, Ordering::SeqCst);
-            peer.send(&result_envelope(&request.request_id, &command.command_id, "accepted"));
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                "accepted",
+            ));
         }
     });
     let mut env = TestEnv::new("api-retry-policy", handler).await;
@@ -522,7 +638,8 @@ async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
     let target = "hue-bridge-1/bulb-3/main/brightness";
     let post = async |id: &str, value: i64| {
         let request = command_json(id, target, json!(value));
-        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await
+        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request))
+            .await
     };
     let (status, _, original) = post("saved", 70).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -532,12 +649,17 @@ async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
         ("36", "read", StatusCode::FORBIDDEN),
     ] {
         let mut update = default_snapshot_envelope("boot-6dd9", rev);
-        let EnvelopeBody::Snapshot(data) = &mut update.body else { unreachable!() };
+        let EnvelopeBody::Snapshot(data) = &mut update.body else {
+            unreachable!()
+        };
         data.descriptors[0].max = Some(60);
         data.descriptors[0].access = access.into();
         let before = env.state.event_count();
         peer.send(&update);
-        wait_until("updated descriptor projected", || env.state.event_count() > before).await;
+        wait_until("updated descriptor projected", || {
+            env.state.event_count() > before
+        })
+        .await;
         let (status, _, retry) = post("saved", 70).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(retry, original);
@@ -553,7 +675,11 @@ async fn command_id_resolution_precedes_new_bounds_and_access_checks() {
 async fn unsolicited_completion_updates_only_known_commands_and_releases_both_reservations() {
     let handler: FrameHandler = Arc::new(|request, peer| {
         if let EnvelopeBody::Command(command) = request.body {
-            peer.send(&result_envelope(&request.request_id, &command.command_id, "submitted"));
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                "submitted",
+            ));
         }
     });
     let mut env = TestEnv::new("api-command-push", handler).await;
@@ -563,7 +689,8 @@ async fn unsolicited_completion_updates_only_known_commands_and_releases_both_re
     let id = "018fd7e6-40b5-75a0-972d-44c2f78ccd78";
     let post = async |id| {
         let request = command_json(id, "hue-bridge-1/bulb-3/main/brightness", json!(70));
-        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request)).await
+        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(request))
+            .await
     };
     let (status, _, response) = post(id).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -571,7 +698,9 @@ async fn unsolicited_completion_updates_only_known_commands_and_releases_both_re
     let event = stream.next_frame(Duration::from_secs(2)).await.unwrap();
     assert_eq!(event.data["status"], "submitted");
     let mut pending = default_snapshot_envelope("boot-6dd9", "35");
-    let EnvelopeBody::Snapshot(data) = &mut pending.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(data) = &mut pending.body else {
+        unreachable!()
+    };
     // homed encodes the internal 16-byte command ID as compact hex in snapshots.
     data.observations[0].pending_command_id = Some(id.replace('-', ""));
     peer.send(&pending);
@@ -581,7 +710,11 @@ async fn unsolicited_completion_updates_only_known_commands_and_releases_both_re
     assert_eq!(post("next").await.0, StatusCode::TOO_MANY_REQUESTS);
     peer.send(&result_envelope("other", "unrecognized", "confirmed"));
     peer.send(&result_envelope("late-ack", id, "accepted"));
-    peer.send(&result_envelope("completion", &id.replace('-', ""), "confirmed"));
+    peer.send(&result_envelope(
+        "completion",
+        &id.replace('-', ""),
+        "confirmed",
+    ));
     let event = stream.next_frame(Duration::from_secs(2)).await.unwrap();
     assert_eq!(event.event.as_deref(), Some("command_result"));
     assert_eq!(event.data["command_id"], id);
@@ -605,22 +738,37 @@ async fn polled_outcomes_survive_reconnect_dedupe_and_release_the_target() {
     let handler: FrameHandler = Arc::new(move |request, peer| match &request.body {
         EnvelopeBody::Command(command) => {
             writes.fetch_add(1, Ordering::Relaxed);
-            let status = if command.command_id == id { "accepted" } else { "confirmed" };
-            peer.send(&result_envelope(&request.request_id, &command.command_id, status));
+            let status = if command.command_id == id {
+                "accepted"
+            } else {
+                "confirmed"
+            };
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                status,
+            ));
         }
         EnvelopeBody::Commands(_) => {
-            assert_eq!(serde_json::to_value(&request.body).unwrap(), json!({
-                "action":"status", "command_id":canonical,
-            }));
+            assert_eq!(
+                serde_json::to_value(&request.body).unwrap(),
+                json!({
+                    "action":"status", "command_id":canonical,
+                })
+            );
             let status = match polls.fetch_add(1, Ordering::Relaxed) {
                 0 => return peer.close(),
                 1 => "accepted",
                 2 | 3 => "submitted",
                 _ => "confirmed",
             };
-            http_support::reply_body(&peer, &request, json!({
-                "action":"status", "command_id":canonical, "status":status,
-            }));
+            http_support::reply_body(
+                &peer,
+                &request,
+                json!({
+                    "action":"status", "command_id":canonical, "status":status,
+                }),
+            );
         }
         _ => {}
     });
@@ -630,9 +778,13 @@ async fn polled_outcomes_survive_reconnect_dedupe_and_release_the_target() {
     let mut stream = SseReader::new(open_events(&env, &session, None).await.into_body());
     let post = async |id| {
         let body = command_json(id, "lamp", json!(true));
-        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(body)).await
+        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(body))
+            .await
     };
-    assert_eq!(post(id).await.2, json!({"command_id":id, "status":"accepted"}));
+    assert_eq!(
+        post(id).await.2,
+        json!({"command_id":id, "status":"accepted"})
+    );
     for expected in ["accepted", "submitted", "confirmed"] {
         let frame = stream.next_frame(Duration::from_secs(3)).await.unwrap();
         assert_eq!(frame.event.as_deref(), Some("command_result"));
@@ -655,17 +807,26 @@ async fn polled_failures_and_unknown_are_terminal_and_survive_retries() {
     let handler: FrameHandler = Arc::new(move |request, peer| match &request.body {
         EnvelopeBody::Command(command) => {
             dispatched.fetch_add(1, Ordering::Relaxed);
-            peer.send(&result_envelope(&request.request_id, &command.command_id, "submitted"));
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                "submitted",
+            ));
         }
         EnvelopeBody::Commands(ipc_client::CommandsBody::StatusRequest { command_id }) => {
-            let status = if command_id == &ipc_client::board_command_id("first").simple().to_string() {
-                "failed"
-            } else {
-                "unknown"
-            };
-            http_support::reply_body(&peer, &request, json!({
-                "action":"status", "command_id":command_id, "status":status,
-            }));
+            let status =
+                if command_id == &ipc_client::board_command_id("first").simple().to_string() {
+                    "failed"
+                } else {
+                    "unknown"
+                };
+            http_support::reply_body(
+                &peer,
+                &request,
+                json!({
+                    "action":"status", "command_id":command_id, "status":status,
+                }),
+            );
         }
         _ => {}
     });
@@ -675,7 +836,8 @@ async fn polled_failures_and_unknown_are_terminal_and_survive_retries() {
     let mut stream = SseReader::new(open_events(&env, &session, None).await.into_body());
     let post = async |id| {
         let body = command_json(id, "lamp", json!(true));
-        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(body)).await
+        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(body))
+            .await
     };
     for (id, result, retry) in [
         ("first", "failed", StatusCode::SERVICE_UNAVAILABLE),
@@ -689,9 +851,14 @@ async fn polled_failures_and_unknown_are_terminal_and_survive_retries() {
             assert_eq!(frame.data["status"], expected);
         }
         let canonical = ipc_client::board_command_id(id).simple().to_string();
-        let (_, _, outcome) = env.send_json(
-            Method::GET, &format!("/v1/commands/{canonical}"), Some(&session), None,
-        ).await;
+        let (_, _, outcome) = env
+            .send_json(
+                Method::GET,
+                &format!("/v1/commands/{canonical}"),
+                Some(&session),
+                None,
+            )
+            .await;
         assert_eq!(outcome, json!({"command_id":id, "status":result}));
         assert_eq!(post(id).await.0, retry);
         env.clock.advance(300);
@@ -709,12 +876,25 @@ async fn missing_status_expires_once_without_a_browser_read_or_a_second_write() 
     let handler: FrameHandler = Arc::new(move |request, peer| match &request.body {
         EnvelopeBody::Command(command) => {
             dispatched.fetch_add(1, Ordering::Relaxed);
-            let status = if command.command_id == "opaque-id" { "submitted" } else { "confirmed" };
-            peer.send(&result_envelope(&request.request_id, &command.command_id, status));
+            let status = if command.command_id == "opaque-id" {
+                "submitted"
+            } else {
+                "confirmed"
+            };
+            peer.send(&result_envelope(
+                &request.request_id,
+                &command.command_id,
+                status,
+            ));
         }
         EnvelopeBody::Commands(_) => {
             let body = serde_json::to_value(&request.body).unwrap();
-            assert_eq!(body["command_id"], ipc_client::board_command_id("opaque-id").simple().to_string());
+            assert_eq!(
+                body["command_id"],
+                ipc_client::board_command_id("opaque-id")
+                    .simple()
+                    .to_string()
+            );
             seen.fetch_add(1, Ordering::Relaxed);
             // Leave this lookup outstanding across the command deadline.
         }
@@ -722,23 +902,42 @@ async fn missing_status_expires_once_without_a_browser_read_or_a_second_write() 
     });
     let mut env = TestEnv::with_setup("api-command-expiry", handler, |_, _, ipc| {
         ipc.request_timeout = Duration::from_secs(5);
-    }).await;
+    })
+    .await;
     let peer = env.connect_and_snapshot(None).await;
     let session = enroll_owner(&env, &SoftAuthenticator::new("home.test", TEST_ORIGIN)).await;
     let mut stream = SseReader::new(open_events(&env, &session, None).await.into_body());
     let post = async |id| {
         let body = command_json(id, "hue-bridge-1/bulb-3/main/brightness", json!(55));
-        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(body)).await
+        env.send_json(Method::POST, "/v1/commands", Some(&session), Some(body))
+            .await
     };
     assert_eq!(post("opaque-id").await.0, StatusCode::ACCEPTED);
-    assert_eq!(stream.next_frame(Duration::from_secs(2)).await.unwrap().data["status"], "submitted");
+    assert_eq!(
+        stream
+            .next_frame(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .data["status"],
+        "submitted"
+    );
     wait_until("first status lookup", || polls.load(Ordering::Relaxed) > 0).await;
     env.clock.advance(29_000);
     let mut pending = default_snapshot_envelope("boot-6dd9", "35");
-    let EnvelopeBody::Snapshot(data) = &mut pending.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(data) = &mut pending.body else {
+        unreachable!()
+    };
     data.observations[0].pending_command_id = Some("opaque-id".into());
     peer.send(&pending);
-    assert_eq!(stream.next_frame(Duration::from_secs(2)).await.unwrap().event.as_deref(), Some("delta"));
+    assert_eq!(
+        stream
+            .next_frame(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .event
+            .as_deref(),
+        Some("delta")
+    );
     env.clock.advance(1_000);
     let expired = stream.next_frame(Duration::from_secs(2)).await.unwrap();
     assert_eq!(expired.event.as_deref(), Some("command_result"));
@@ -748,7 +947,14 @@ async fn missing_status_expires_once_without_a_browser_read_or_a_second_write() 
     assert_eq!(post("opaque-id").await.2["status"], "unknown");
     assert_eq!(writes.load(Ordering::Relaxed), 1);
     assert_eq!(post("after-expiry").await.0, StatusCode::ACCEPTED);
-    assert_eq!(stream.next_frame(Duration::from_secs(2)).await.unwrap().data["command_id"], "after-expiry");
+    assert_eq!(
+        stream
+            .next_frame(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .data["command_id"],
+        "after-expiry"
+    );
 }
 
 #[tokio::test]
@@ -848,7 +1054,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["status"], "accepted");
-    assert_eq!(count_for(&fixture_id), 1, "identical retry must not redispatch");
+    assert_eq!(
+        count_for(&fixture_id),
+        1,
+        "identical retry must not redispatch"
+    );
 
     let mut reused = fixture_request.clone();
     reused["target"] = json!("hue-bridge-1/bulb-3/main/brightness");
@@ -897,7 +1107,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-invalid", "err-target-invalid", json!("heat"))),
+            Some(command_json(
+                "cmd-invalid",
+                "err-target-invalid",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -910,18 +1124,30 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-invalid", "err-target-invalid", json!("heat"))),
+            Some(command_json(
+                "cmd-invalid",
+                "err-target-invalid",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_error_shape(&body, "invalid_value");
-    assert_eq!(count_for("cmd-invalid"), 1, "stored error must be returned on retry");
+    assert_eq!(
+        count_for("cmd-invalid"),
+        1,
+        "stored error must be returned on retry"
+    );
     let (status, _, body) = env
         .send_json(
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-invalid", "err-target-other", json!("heat"))),
+            Some(command_json(
+                "cmd-invalid",
+                "err-target-other",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -932,7 +1158,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-conflict", "err-target-conflict", json!("heat"))),
+            Some(command_json(
+                "cmd-conflict",
+                "err-target-conflict",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -943,7 +1173,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-failed", "err-target-failed", json!("heat"))),
+            Some(command_json(
+                "cmd-failed",
+                "err-target-failed",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -955,7 +1189,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-rejected", "err-target-rejected", json!("heat"))),
+            Some(command_json(
+                "cmd-rejected",
+                "err-target-rejected",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -966,7 +1204,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             Method::POST,
             "/v1/commands",
             Some(&session),
-            Some(command_json("cmd-expired", "err-target-expired", json!("heat"))),
+            Some(command_json(
+                "cmd-expired",
+                "err-target-expired",
+                json!("heat"),
+            )),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1035,7 +1277,11 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
             )),
         )
         .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "uncertainty must not bypass target throttling");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "uncertainty must not bypass target throttling"
+    );
     assert_error_shape(&body, "rate_limited");
     assert!(headers.get("retry-after").is_some());
     assert_eq!(count_for("cmd-uncertain-2"), 0);
@@ -1103,26 +1349,41 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
     // A reconnect snapshot can still show the operation in progress. A later
     // snapshot without it releases the target even if no result ever arrived.
     let mut snapshot = default_snapshot_envelope("boot-6dd9", "35");
-    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else {
+        unreachable!()
+    };
     data.descriptors[0].target = "disconnect-target".into();
     data.observations[0].target = "disconnect-target".into();
     data.observations[0].pending_command_id = Some("cmd-disconnect".into());
     let before = env.state.event_count();
     reconnected_peer.send(&snapshot);
-    wait_until("pending reconnect snapshot", || env.state.event_count() > before).await;
+    wait_until("pending reconnect snapshot", || {
+        env.state.event_count() > before
+    })
+    .await;
     env.clock.advance(300);
     let next = command_json("cmd-after-disconnect", "disconnect-target", json!(70));
     let (status, _, _) = env
-        .send_json(Method::POST, "/v1/commands", Some(&session), Some(next.clone()))
+        .send_json(
+            Method::POST,
+            "/v1/commands",
+            Some(&session),
+            Some(next.clone()),
+        )
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(count_for("cmd-after-disconnect"), 0);
 
-    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(data) = &mut snapshot.body else {
+        unreachable!()
+    };
     data.observations[0].pending_command_id = None;
     let before = env.state.event_count();
     reconnected_peer.send(&snapshot);
-    wait_until("reconciled reconnect snapshot", || env.state.event_count() > before).await;
+    wait_until("reconciled reconnect snapshot", || {
+        env.state.event_count() > before
+    })
+    .await;
     let (status, _, body) = env
         .send_json(Method::POST, "/v1/commands", Some(&session), Some(next))
         .await;
@@ -1136,7 +1397,12 @@ async fn command_lifecycle_retry_conflict_uncertain_and_error_mapping() {
     env.clock.advance(300);
     let next = command_json("cmd-after-expiry", "disconnect-target", json!(80));
     let (status, _, _) = env
-        .send_json(Method::POST, "/v1/commands", Some(&session), Some(next.clone()))
+        .send_json(
+            Method::POST,
+            "/v1/commands",
+            Some(&session),
+            Some(next.clone()),
+        )
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(count_for("cmd-after-expiry"), 0);
@@ -1185,13 +1451,19 @@ async fn uncertain_and_terminal_unknown_commands_release_without_replay() {
     let received = Arc::new(Mutex::new(Vec::new()));
     let calls = received.clone();
     let handler: FrameHandler = Arc::new(move |envelope, peer| {
-        let EnvelopeBody::Command(command) = envelope.body else { return };
+        let EnvelopeBody::Command(command) = envelope.body else {
+            return;
+        };
         calls.lock().unwrap().push(command.command_id.clone());
         match command.command_id.as_str() {
             "timeout" => (),
             "mismatch" => peer.send(&result_envelope(&envelope.request_id, "wrong", "confirmed")),
             "unknown" => peer.send(&result_envelope(&envelope.request_id, "unknown", "unknown")),
-            _ => peer.send(&result_envelope(&envelope.request_id, &command.command_id, "submitted")),
+            _ => peer.send(&result_envelope(
+                &envelope.request_id,
+                &command.command_id,
+                "submitted",
+            )),
         }
     });
     let mut env = TestEnv::with_setup("api-uncertain", handler, |_, _, ipc| {
@@ -1210,7 +1482,12 @@ async fn uncertain_and_terminal_unknown_commands_release_without_replay() {
         let request = command_json(id, "same-target", json!(true));
         for _ in 0..2 {
             let (status, _, body) = env
-                .send_json(Method::POST, "/v1/commands", Some(&session), Some(request.clone()))
+                .send_json(
+                    Method::POST,
+                    "/v1/commands",
+                    Some(&session),
+                    Some(request.clone()),
+                )
                 .await;
             assert_eq!(status, StatusCode::ACCEPTED, "{id}: {body}");
             assert_eq!(body["status"], expected);
@@ -1231,11 +1508,17 @@ async fn uncertain_and_terminal_unknown_commands_release_without_replay() {
 async fn dropping_a_command_request_does_not_pin_its_target_or_reissue_its_id() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handler: FrameHandler = Arc::new(move |envelope, peer| {
-        let EnvelopeBody::Command(command) = envelope.body else { return };
+        let EnvelopeBody::Command(command) = envelope.body else {
+            return;
+        };
         if command.command_id == "aborted" {
             tx.send(()).unwrap();
         } else {
-            peer.send(&result_envelope(&envelope.request_id, &command.command_id, "accepted"));
+            peer.send(&result_envelope(
+                &envelope.request_id,
+                &command.command_id,
+                "accepted",
+            ));
         }
     });
     let mut env = TestEnv::new("api-cancel", handler).await;
@@ -1279,7 +1562,9 @@ async fn command_rate_limits_pending_targets_and_hvac() {
         }
     });
     let mut env = TestEnv::new("api-rate", handler).await;
-    let peer = env.connect_and_snapshot(Some(snapshot_with_climate("boot-6dd9", "34"))).await;
+    let peer = env
+        .connect_and_snapshot(Some(snapshot_with_climate("boot-6dd9", "34")))
+        .await;
     let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
     let session = enroll_owner(&env, &authenticator).await;
 
@@ -1302,7 +1587,11 @@ async fn command_rate_limits_pending_targets_and_hvac() {
             Some(command_json("gen-2", brightness, json!(41))),
         )
         .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "one pending operation per target");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "one pending operation per target"
+    );
     assert_error_shape(&body, "rate_limited");
 
     peer.send(&result_envelope("req-confirm-gen-1", "gen-1", "confirmed"));
@@ -1329,7 +1618,11 @@ async fn command_rate_limits_pending_targets_and_hvac() {
             Some(command_json("gen-4", brightness, json!(43))),
         )
         .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "minimum target interval");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "minimum target interval"
+    );
     env.clock.advance(200);
     let (status, _, body) = env
         .send_json(
@@ -1353,7 +1646,11 @@ async fn command_rate_limits_pending_targets_and_hvac() {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    peer.send(&result_envelope("req-confirm-hvac-1", "hvac-1", "confirmed"));
+    peer.send(&result_envelope(
+        "req-confirm-hvac-1",
+        "hvac-1",
+        "confirmed",
+    ));
     wait_command_status(&env, &session, "hvac-1", "confirmed").await;
 
     env.clock.advance(1_000);
@@ -1379,7 +1676,11 @@ async fn command_rate_limits_pending_targets_and_hvac() {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    peer.send(&result_envelope("req-confirm-hvac-3", "hvac-3", "confirmed"));
+    peer.send(&result_envelope(
+        "req-confirm-hvac-3",
+        "hvac-3",
+        "confirmed",
+    ));
     wait_command_status(&env, &session, "hvac-3", "confirmed").await;
 
     for index in 4..=5 {
@@ -1411,7 +1712,11 @@ async fn command_rate_limits_pending_targets_and_hvac() {
             Some(command_json("hvac-6", climate, json!("heat"))),
         )
         .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "HVAC window limit of four per minute");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "HVAC window limit of four per minute"
+    );
     assert_error_shape(&body, "rate_limited");
 
     // Invalid symbol values for the climate descriptor are rejected locally.
@@ -1508,7 +1813,11 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
 
     // Drop the stream, produce an asynchronous confirmation, then resume by Last-Event-ID.
     drop(reader);
-    peer.send(&result_envelope("req-confirm-evt-cmd-1", "evt-cmd-1", "confirmed"));
+    peer.send(&result_envelope(
+        "req-confirm-evt-cmd-1",
+        "evt-cmd-1",
+        "confirmed",
+    ));
     wait_command_status(&env, &session, "evt-cmd-1", "confirmed").await;
 
     let response = open_events(&env, &session, Some(&first_id)).await;
@@ -1607,9 +1916,12 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
                         && change["device_id"] == "hue-bridge-1/bulb-3"
                         && change["value"] == 75
                 }));
-                assert!(changes
-                    .iter()
-                    .any(|change| change["type"] == "availability" && change["available"] == false));
+                assert!(
+                    changes
+                        .iter()
+                        .any(|change| change["type"] == "availability"
+                            && change["available"] == false)
+                );
             }
             Some("availability") => {
                 assert_eq!(frame.data["device_id"], "hue-bridge-1/bulb-3");
@@ -1636,9 +1948,10 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
             && change["device_id"] == "hue-bridge-1/bulb-3"
             && change["value"] == 75
     }));
-    assert!(changes
-        .iter()
-        .any(|change| change["type"] == "availability" && change["device_id"] == "hue-bridge-1/bulb-3"));
+    assert!(
+        changes.iter().any(|change| change["type"] == "availability"
+            && change["device_id"] == "hue-bridge-1/bulb-3")
+    );
     check_id(&frame, 4);
     validate_with_schema("api-responses.schema.json", &frame.data).unwrap();
 
@@ -1646,7 +1959,11 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
     // streams must observe the same contiguous next event, including on resume.
     let response = open_events(&env, &session, frame.id.as_deref()).await;
     let mut from_checkpoint = SseReader::new(response.into_body());
-    peer.send(&result_envelope("req-confirm-evt-cmd-2", "evt-cmd-2", "confirmed"));
+    peer.send(&result_envelope(
+        "req-confirm-evt-cmd-2",
+        "evt-cmd-2",
+        "confirmed",
+    ));
     for stream in [&mut resumed, &mut fallback, &mut from_checkpoint] {
         let event = stream.next_frame(Duration::from_secs(2)).await.unwrap();
         check_id(&event, 5);
@@ -1659,11 +1976,16 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
     // retained history through the newest event without consuming another ID.
     // Each reachability change produces one delta and one availability event.
     for _ in 0..128 {
-        let EnvelopeBody::Snapshot(data) = &mut latest_snapshot.body else { unreachable!() };
+        let EnvelopeBody::Snapshot(data) = &mut latest_snapshot.body else {
+            unreachable!()
+        };
         data.devices[0].available = !data.devices[0].available;
         peer.send(&latest_snapshot);
     }
-    wait_until("SSE ring overflow", || env.state.event_count() >= first_number + 261).await;
+    wait_until("SSE ring overflow", || {
+        env.state.event_count() >= first_number + 261
+    })
+    .await;
     let response = open_events(&env, &session, Some(&first_id)).await;
     let mut stale = SseReader::new(response.into_body());
     let checkpoint = stale.next_frame(Duration::from_secs(2)).await.unwrap();
@@ -1671,12 +1993,14 @@ async fn sse_streams_command_results_availability_deltas_and_resume() {
     assert_eq!(checkpoint.data["type"], "delta");
     assert_eq!(checkpoint.data["changes"], frame.data["changes"]);
     env.clock.advance(300);
-    let (status, _, _) = env.send_json(
-        Method::POST,
-        "/v1/commands",
-        Some(&session),
-        Some(command_json("latest", brightness, json!(52))),
-    ).await;
+    let (status, _, _) = env
+        .send_json(
+            Method::POST,
+            "/v1/commands",
+            Some(&session),
+            Some(command_json("latest", brightness, json!(52))),
+        )
+        .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let next = stale.next_frame(Duration::from_secs(2)).await.unwrap();
     check_id(&next, 262);

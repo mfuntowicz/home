@@ -27,7 +27,10 @@ pub enum LocalError {
     InvalidListen(String),
     NonLoopback(SocketAddr),
     InvalidConfig(String),
-    ReadFile { path: PathBuf, source: std::io::Error },
+    ReadFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 impl fmt::Display for LocalError {
@@ -37,13 +40,17 @@ impl fmt::Display for LocalError {
             Self::Io(err) => write!(f, "local server I/O error: {err}"),
             Self::Auth(err) => write!(f, "local authentication setup failed: {err}"),
             Self::MissingEnv(name) => write!(f, "missing environment variable {name}"),
-            Self::NonUtf8Env(name) => write!(f, "environment variable {name} contains invalid UTF-8"),
+            Self::NonUtf8Env(name) => {
+                write!(f, "environment variable {name} contains invalid UTF-8")
+            }
             Self::EmptyEnv(name) => write!(f, "environment variable {name} is empty"),
             Self::InvalidListen(value) => write!(
                 f,
                 "HOME_HTTP_LOCAL_ADDR must be an IP socket address, got '{value}'"
             ),
-            Self::NonLoopback(addr) => write!(f, "local mode must bind a loopback address, got {addr}"),
+            Self::NonLoopback(addr) => {
+                write!(f, "local mode must bind a loopback address, got {addr}")
+            }
             Self::InvalidConfig(reason) => write!(f, "invalid local configuration: {reason}"),
             Self::ReadFile { path, source } => write!(f, "failed to read {path:?}: {source}"),
         }
@@ -106,7 +113,9 @@ struct LocalConfig {
 
 fn env_value(name: &'static str, default: Option<&str>) -> Result<String, LocalError> {
     let Some(raw) = std::env::var_os(name) else {
-        return default.map(str::to_string).ok_or(LocalError::MissingEnv(name));
+        return default
+            .map(str::to_string)
+            .ok_or(LocalError::MissingEnv(name));
     };
     let value = raw.to_str().ok_or(LocalError::NonUtf8Env(name))?;
     if value.is_empty() {
@@ -259,9 +268,7 @@ pub async fn run() -> Result<(), LocalError> {
         auth.set_enrollment_code(code);
     } else {
         let code = auth.issue_enrollment_code()?;
-        eprintln!(
-            "home-http owner enrollment code (single-use, short-lived): {code}"
-        );
+        eprintln!("home-http owner enrollment code (single-use, short-lived): {code}");
     }
     let ipc = IpcClient::start(IpcConfig::new(config.local_socket.clone()));
     let ipc_shutdown = ipc.clone();
@@ -317,5 +324,4 @@ mod tests {
             vec!["home.local:8443".to_string(), "localhost:8443".to_string()]
         );
     }
-
 }

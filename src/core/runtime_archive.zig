@@ -446,7 +446,8 @@ const StorageOutbox = struct {
 
     fn putReceipt(ptr: *anyopaque, destination: []const u8, job_id: []const u8, receipt_json: []const u8) anyerror!void {
         const self: *StorageOutbox = @ptrCast(@alignCast(ptr));
-        const payload = try std.fmt.allocPrint(self.allocator,
+        const payload = try std.fmt.allocPrint(
+            self.allocator,
             "{{\"job_id\":\"{s}\",\"destination\":\"{s}\",\"receipt\":{s}}}",
             .{ job_id, destination, receipt_json },
         );
@@ -552,7 +553,7 @@ fn freeJob(allocator: std.mem.Allocator, job: *archive.OutboxJob) void {
     allocator.free(job.id);
     allocator.free(job.stream);
     allocator.free(job.day_utc);
-allocator.free(job.sha256_hex);
+    allocator.free(job.sha256_hex);
     allocator.free(job.spool_path);
     if (job.receipt_json) |r| allocator.free(r);
     job.* = undefined;
@@ -1264,7 +1265,7 @@ pub const ArchiveRuntime = struct {
         const repo = self.options.dataset_repo orelse return;
         var registry = archive.DatasetRegistry.init();
         registry.export_config = self.exportGate();
-        registry.configs[@intFromEnum(self.options.dataset_stream)] = .{
+        registry.configs[@backingInt(self.options.dataset_stream)] = .{
             .stream = self.options.dataset_stream,
             .enabled = true,
             .dataset_repo = repo,
@@ -1461,8 +1462,8 @@ pub const ArchiveRuntime = struct {
             if (std.mem.eql(u8, outcome.error_name orelse "", @errorName(error.Retryable))) return error.Retryable;
             const permanent = outcome.error_name != null and
                 (std.mem.eql(u8, outcome.error_name.?, "DigestConflict") or
-                std.mem.eql(u8, outcome.error_name.?, "QuotaExceeded") or
-                std.mem.eql(u8, outcome.error_name.?, "SourceDigestMismatch"));
+                    std.mem.eql(u8, outcome.error_name.?, "QuotaExceeded") or
+                    std.mem.eql(u8, outcome.error_name.?, "SourceDigestMismatch"));
             if (permanent) {
                 for (group.seals.items) |*seal| {
                     var job = (try loadJob(self.storage, self.allocator, seal.id)) orelse continue;

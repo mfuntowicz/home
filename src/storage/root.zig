@@ -541,7 +541,7 @@ pub const Storage = struct {
             try self.openReader(&readers[0]);
             return self;
         }
-        self.failure_mode.store(@intFromEnum(config.injected_failure), .release);
+        self.failure_mode.store(@backingInt(config.injected_failure), .release);
 
         var db = try sqlite.Db.open(
             path_z,
@@ -622,7 +622,6 @@ pub const Storage = struct {
             thread.join();
             self.writer_thread = null;
         }
-
     }
 
     /// Closes the storage and releases all memory owned by the handle.
@@ -655,7 +654,7 @@ pub const Storage = struct {
     }
 
     pub fn setInjectedFailure(self: *Storage, mode: FailureInjection) void {
-        self.failure_mode.store(@intFromEnum(mode), .release);
+        self.failure_mode.store(@backingInt(mode), .release);
     }
 
     pub fn submit(self: *Storage, req: *Request) Error!void {
@@ -1034,7 +1033,6 @@ pub const Storage = struct {
         allocator.free(samples);
     }
 };
-
 
 pub const LoadedArea = struct {
     id: PublicId,
@@ -2106,7 +2104,6 @@ fn recoverArchiveOrphans(db: *sqlite.Db, spool_dir: []const u8, allocator: std.m
     try db.exec("COMMIT;");
     committed = true;
 }
-
 
 fn bindId(stmt: *sqlite.Stmt, idx: c_int, id: PublicId) Error!void {
     try stmt.bindBlob(idx, &id.bytes);
@@ -3229,7 +3226,6 @@ fn writerFinalize(storage: *Storage) void {
     state.done_cond.broadcast(io_);
     state.mutex.unlock(io_);
 }
-
 
 fn makeId(seed: u8) PublicId {
     var bytes: [16]u8 = undefined;
@@ -5034,7 +5030,10 @@ test "late prior and future observations keep dependent history correct after re
         _ = try storage.observe(.{ .capability_id = cap, .observed_utc_ms = 20, .value = .{ .boolean = true } });
         _ = try storage.buildHistorySummaries(.{ .now_ms = hour + 80 });
         var open = try storage.queryHistory(allocator, .{
-            .capability_id = cap, .start_utc_ms = hour, .end_utc_ms = hour + 80, .resolution = .hourly,
+            .capability_id = cap,
+            .start_utc_ms = hour,
+            .end_utc_ms = hour + 80,
+            .resolution = .hourly,
         });
         defer open.deinit(allocator);
         try std.testing.expectEqual(@as(?u64, 50), open.rows[0].duration_true_ms);
@@ -5044,7 +5043,10 @@ test "late prior and future observations keep dependent history correct after re
     defer storage.deinit();
     _ = try storage.buildHistorySummaries(.{ .now_ms = hour + 100 });
     var closed = try storage.queryHistory(allocator, .{
-        .capability_id = restored_id, .start_utc_ms = hour, .end_utc_ms = hour + 100, .resolution = .hourly,
+        .capability_id = restored_id,
+        .start_utc_ms = hour,
+        .end_utc_ms = hour + 100,
+        .resolution = .hourly,
     });
     defer closed.deinit(allocator);
     try std.testing.expectEqual(@as(?u64, 60), closed.rows[0].duration_true_ms);

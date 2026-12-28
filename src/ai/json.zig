@@ -246,7 +246,6 @@ fn writeRaw(writer: *std.Io.Writer, bytes: []const u8) Error!void {
     writer.writeAll(bytes) catch return error.OutOfMemory;
 }
 
-
 pub fn writeValue(writer: *std.Io.Writer, value: Value, mode: QuoteMode) Error!void {
     try writeValueDepth(writer, value, mode, 0);
 }

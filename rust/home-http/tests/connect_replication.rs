@@ -3,8 +3,8 @@ use home_http::{ipc_client, replication};
 mod support;
 
 use replication::{
-    encode_frame, parse_frame, parse_frame_for_direction, Direction, ReplicationBody,
-    ReplicationFrame, ReplicationKind, MAX_COMMAND_FRAME_BYTES, MAX_FRAME_BYTES,
+    Direction, MAX_COMMAND_FRAME_BYTES, MAX_FRAME_BYTES, ReplicationBody, ReplicationFrame,
+    ReplicationKind, encode_frame, parse_frame, parse_frame_for_direction,
 };
 use serde_json::Value;
 use support::{fixture_names, read_fixture, validate_with_schema};
@@ -64,7 +64,9 @@ fn duplicate_keys_and_unknown_fields_are_rejected() {
         r#""last_epoch":"e","last_revision":null"#,
         r#""last_epoch":null,"last_revision":"1""#,
     ] {
-        let invalid = format!(r#"{{"v":1,"kind":"resync","request_id":"r","body":{{"reason":"gap",{fields}}}}}"#);
+        let invalid = format!(
+            r#"{{"v":1,"kind":"resync","request_id":"r","body":{{"reason":"gap",{fields}}}}}"#
+        );
         assert!(parse_frame(invalid.as_bytes()).is_err());
     }
 }
@@ -85,7 +87,10 @@ fn snapshot_and_delta_require_owning_device_ids() {
             .find(|item| item.get("target").is_some())
             .expect("projected capability");
         assert!(item.as_object_mut().unwrap().remove("device_id").is_some());
-        assert!(parse_frame(&serde_json::to_vec(&frame).unwrap()).is_err(), "{field}");
+        assert!(
+            parse_frame(&serde_json::to_vec(&frame).unwrap()).is_err(),
+            "{field}"
+        );
     }
 }
 
@@ -104,17 +109,35 @@ fn direction_rules_follow_schema_contract() {
     assert!(ack.validate_direction(Direction::BoardToSpace).is_err());
 
     let heartbeat = parse_frame(&read_fixture("replication/valid/heartbeat.json")).unwrap();
-    assert!(heartbeat.validate_direction(Direction::BoardToSpace).is_ok());
-    assert!(heartbeat.validate_direction(Direction::SpaceToBoard).is_ok());
+    assert!(
+        heartbeat
+            .validate_direction(Direction::BoardToSpace)
+            .is_ok()
+    );
+    assert!(
+        heartbeat
+            .validate_direction(Direction::SpaceToBoard)
+            .is_ok()
+    );
 
     let assertion = parse_frame(&read_fixture("replication/valid/authorize.json")).unwrap();
-    assert!(assertion.validate_direction(Direction::SpaceToBoard).is_ok());
-    assert!(assertion.validate_direction(Direction::BoardToSpace).is_err());
-    assert!(parse_frame_for_direction(
-        &read_fixture("replication/valid/authorize.json"),
-        Direction::BoardToSpace
-    )
-    .is_err());
+    assert!(
+        assertion
+            .validate_direction(Direction::SpaceToBoard)
+            .is_ok()
+    );
+    assert!(
+        assertion
+            .validate_direction(Direction::BoardToSpace)
+            .is_err()
+    );
+    assert!(
+        parse_frame_for_direction(
+            &read_fixture("replication/valid/authorize.json"),
+            Direction::BoardToSpace
+        )
+        .is_err()
+    );
 
     let grant = br#"{"v":1,"kind":"authorize","request_id":"r","body":{"phase":"grant","grant_id":"00000000000000000000000000000001","principal_id":"p","policy_version":"v1","scope":["t"],"expires_utc_ms":10,"freshness_token":"00000000000000000000000000000002","freshness_expires_utc_ms":20}}"#;
     let grant = parse_frame(grant).expect("grant");
@@ -168,7 +191,9 @@ fn board_grants_round_trip_the_complete_remote_target_budget() {
             grant_id: "a".repeat(32),
             principal_id: "local-owner".into(),
             policy_version: "1".into(),
-            scope: (0..256).map(|id| format!("bridge-{id:03}/living-room/main/brightness")).collect(),
+            scope: (0..256)
+                .map(|id| format!("bridge-{id:03}/living-room/main/brightness"))
+                .collect(),
             expires_utc_ms: 900_000,
             freshness_token: "b".repeat(32),
             freshness_expires_utc_ms: 10_000,
@@ -176,9 +201,15 @@ fn board_grants_round_trip_the_complete_remote_target_budget() {
     );
     let bytes = encode_frame(&grant).unwrap();
     assert!(bytes.len() > MAX_COMMAND_FRAME_BYTES && bytes.len() <= MAX_FRAME_BYTES);
-    assert_eq!(parse_frame_for_direction(&bytes, Direction::BoardToSpace).unwrap(), grant);
-    let ReplicationBody::Authorize(replication::AuthorizeBody::Grant { scope, .. }) = &mut grant.body
-    else { unreachable!() };
+    assert_eq!(
+        parse_frame_for_direction(&bytes, Direction::BoardToSpace).unwrap(),
+        grant
+    );
+    let ReplicationBody::Authorize(replication::AuthorizeBody::Grant { scope, .. }) =
+        &mut grant.body
+    else {
+        unreachable!()
+    };
     scope.push("extra/main/power".into());
     assert!(encode_frame(&grant).is_err());
     assert!(parse_frame(&serde_json::to_vec(&grant).unwrap()).is_err());
@@ -200,13 +231,18 @@ fn size_caps_separate_command_from_snapshot_budget() {
     assert!(oversized_body.len() > MAX_COMMAND_FRAME_BYTES);
     assert!(oversized_body.len() < MAX_FRAME_BYTES);
     let err = parse_frame(oversized_body.as_bytes()).expect_err("oversized command");
-    assert!(matches!(err, replication::ReplicationError::CommandTooLarge(_)));
+    assert!(matches!(
+        err,
+        replication::ReplicationError::CommandTooLarge(_)
+    ));
 
     let malformed = parse_frame(oversized_command.as_bytes());
     assert!(malformed.is_err());
 
     let mut huge = Vec::with_capacity(MAX_FRAME_BYTES + 16);
-    huge.extend_from_slice(br#"{"v":1,"kind":"heartbeat","request_id":"r","body":{"sent_utc_ms":0,"epoch":""#);
+    huge.extend_from_slice(
+        br#"{"v":1,"kind":"heartbeat","request_id":"r","body":{"sent_utc_ms":0,"epoch":""#,
+    );
     huge.extend(std::iter::repeat_n(b'a', MAX_FRAME_BYTES));
     huge.extend_from_slice(br#""revision":"1"}}"#);
     assert!(matches!(
@@ -229,7 +265,8 @@ fn size_caps_separate_command_from_snapshot_budget() {
 
 #[test]
 fn epoch_must_be_nonempty_and_values_are_typed() {
-    let empty_epoch = br#"{"v":1,"kind":"ack","request_id":"r","body":{"epoch":"","revision":"1"}}"#;
+    let empty_epoch =
+        br#"{"v":1,"kind":"ack","request_id":"r","body":{"epoch":"","revision":"1"}}"#;
     assert!(parse_frame(empty_epoch).is_err());
     let bool_target = br#"{"v":1,"kind":"command","request_id":"r","body":{"grant_id":"00000000000000000000000000000001","freshness_token":"00000000000000000000000000000002","command_id":"c","target":"t","value":true,"expected_epoch":"e","expected_revision":"1"}}"#;
     let frame = parse_frame(bool_target).expect("bool value");
@@ -239,7 +276,8 @@ fn epoch_must_be_nonempty_and_values_are_typed() {
         }
         _ => panic!("wrong body"),
     }
-    let invalid_result = br#"{"v":1,"kind":"result","request_id":"r","body":{"command_id":"c","status":"bogus"}}"#;
+    let invalid_result =
+        br#"{"v":1,"kind":"result","request_id":"r","body":{"command_id":"c","status":"bogus"}}"#;
     assert!(parse_frame(invalid_result).is_err());
 }
 

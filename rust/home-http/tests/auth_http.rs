@@ -1,5 +1,5 @@
-mod support;
 mod http_support;
+mod support;
 
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -11,15 +11,25 @@ use serde_json::json;
 use std::sync::Arc;
 
 use http_support::{
-    default_board_handler, enroll_owner, extract_session_cookie, login_owner, TestEnv,
-    BrowserSession, TEST_HOST, TEST_MACHINE_TOKEN, TEST_ORIGIN,
+    BrowserSession, TEST_HOST, TEST_MACHINE_TOKEN, TEST_ORIGIN, TestEnv, default_board_handler,
+    enroll_owner, extract_session_cookie, login_owner,
 };
-use support::{validate_with_schema, SoftAuthenticator};
+use support::{SoftAuthenticator, validate_with_schema};
 
 fn assert_error_shape(body: &serde_json::Value, code: &str) {
     assert_eq!(body["code"], code, "unexpected error body {body}");
-    assert!(body["request_id"].as_str().map(|id| !id.is_empty()).unwrap_or(false));
-    assert!(body["message"].as_str().map(|message| !message.is_empty()).unwrap_or(false));
+    assert!(
+        body["request_id"]
+            .as_str()
+            .map(|id| !id.is_empty())
+            .unwrap_or(false)
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .map(|message| !message.is_empty())
+            .unwrap_or(false)
+    );
     assert!(body["retryable"].is_boolean());
     validate_with_schema("api-error.schema.json", body)
         .unwrap_or_else(|err| panic!("error body schema: {err}"));
@@ -29,22 +39,20 @@ fn assert_error_shape(body: &serde_json::Value, code: &str) {
 async fn enrollment_code_is_single_use_expiring_and_rate_limited() {
     let env = TestEnv::new("auth-code", default_board_handler()).await;
 
-    let (status, headers, body) = env
-        .send_json(Method::GET, "/v1/session", None, None)
-        .await;
+    let (status, headers, body) = env.send_json(Method::GET, "/v1/session", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_error_shape(&body, "unauthenticated");
     assert_eq!(
-        headers
-            .get("cache-control")
-            .and_then(|v| v.to_str().ok()),
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
-    assert!(headers
-        .get("content-security-policy")
-        .and_then(|v| v.to_str().ok())
-        .map(|value| value.contains("default-src 'self'"))
-        .unwrap_or(false));
+    assert!(
+        headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .map(|value| value.contains("default-src 'self'"))
+            .unwrap_or(false)
+    );
 
     let (status, _, body) = env
         .send_json(Method::GET, "/v1/auth/session", None, None)
@@ -276,11 +284,13 @@ async fn passkey_enroll_login_logout_and_session_cookies() {
         json!(["local_ui", "owner_setup", "rules", "history"])
     );
     validate_with_schema("api-responses.schema.json", &body).unwrap();
-    assert!(headers
-        .get("cache-control")
-        .and_then(|v| v.to_str().ok())
-        .map(|value| value == "no-store")
-        .unwrap_or(false));
+    assert!(
+        headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .map(|value| value == "no-store")
+            .unwrap_or(false)
+    );
 
     let (status, _, body) = env
         .send_json(Method::GET, "/v1/auth/session", Some(&session), None)
@@ -374,7 +384,11 @@ async fn passkey_enroll_login_logout_and_session_cookies() {
     let (status, _, _) = env
         .send_json(Method::GET, "/v1/session", Some(&session), None)
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "logged out session must fail");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "logged out session must fail"
+    );
     let (status, _, _) = env
         .send_json(Method::GET, "/v1/session", Some(&second_session), None)
         .await;
@@ -484,7 +498,11 @@ async fn recovery_replaces_passkey_and_revokes_sessions() {
             Some(json!({ "login_id": login_id, "credential": credential })),
         )
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "old passkey must fail: {body}");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "old passkey must fail: {body}"
+    );
 
     let mut new_authenticator = authenticator_b;
     let session = login_owner(&env, &mut new_authenticator).await;
@@ -514,7 +532,11 @@ async fn machine_routes_are_independent_of_browser_sessions() {
         .body(Body::empty())
         .unwrap();
     let response = env.send(request).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "cookies must not authenticate machine routes");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "cookies must not authenticate machine routes"
+    );
 
     let request = env
         .builder(Method::GET, "/v1/machine/ping")
@@ -531,8 +553,13 @@ async fn machine_routes_are_independent_of_browser_sessions() {
         .unwrap();
     let response = env.send(request).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), json!({"status": "ok"}));
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"status": "ok"})
+    );
 
     let request = env
         .builder(Method::GET, "/v1/machine/ping")
@@ -541,7 +568,11 @@ async fn machine_routes_are_independent_of_browser_sessions() {
         .body(Body::empty())
         .unwrap();
     let response = env.send(request).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN, "machine routes reject browser origins");
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "machine routes reject browser origins"
+    );
 
     let request = env
         .builder(Method::GET, "/v1/session")
@@ -549,7 +580,11 @@ async fn machine_routes_are_independent_of_browser_sessions() {
         .body(Body::empty())
         .unwrap();
     let response = env.send(request).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "machine bearer is not a browser session");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "machine bearer is not a browser session"
+    );
 
     let request = env
         .builder(Method::GET, "/v1/session")
@@ -582,18 +617,17 @@ async fn passkey_state_file_persists_with_private_permissions() {
     let metadata = std::fs::metadata(&state_file).expect("state file");
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 
-    let env2 = TestEnv::with_setup(
-        "auth-persist-2",
-        default_board_handler(),
-        {
-            let state_file = state_file.clone();
-            move |_api, auth_config, _ipc| {
-                auth_config.state_file = Some(state_file);
-            }
-        },
-    )
+    let env2 = TestEnv::with_setup("auth-persist-2", default_board_handler(), {
+        let state_file = state_file.clone();
+        move |_api, auth_config, _ipc| {
+            auth_config.state_file = Some(state_file);
+        }
+    })
     .await;
-    assert!(env2.auth.is_enrolled(), "persisted passkey must load after restart");
+    assert!(
+        env2.auth.is_enrolled(),
+        "persisted passkey must load after restart"
+    );
     let session = login_owner(&env2, &mut authenticator).await;
     let (status, _, _) = env2
         .send_json(Method::GET, "/v1/session", Some(&session), None)

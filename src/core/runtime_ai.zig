@@ -46,12 +46,10 @@ pub fn loopbackEndpointText(host_port: []const u8) Error![]const u8 {
     // Reject anything that already looks like a URL or a non-loopback host.
     if (std.mem.find(u8, host_port, "://") != null) return error.InvalidConfig;
     if (std.mem.findAny(u8, host_port, "/?#@\\ \t\r\n") != null) return error.InvalidConfig;
-    const loopback = host_port.len != 0 and (
-        std.mem.startsWith(u8, host_port, "127.") or
+    const loopback = host_port.len != 0 and (std.mem.startsWith(u8, host_port, "127.") or
         std.mem.eql(u8, host_port, "[::1]") or
         std.mem.startsWith(u8, host_port, "[::1]:") or
-        std.mem.eql(u8, host_port, "::1")
-    );
+        std.mem.eql(u8, host_port, "::1"));
     if (!loopback) return error.InvalidConfig;
     // Normalise a bare ::1 to bracketed form.
     if (std.mem.eql(u8, host_port, "::1")) {
@@ -284,7 +282,6 @@ const DecisionReader = struct {
     fn port(self: *DecisionReader) ai.DecisionReadPort {
         return .{ .ctx = self, .read_fn = read, .release_fn = release };
     }
-
 };
 
 fn dupeOwned(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -502,7 +499,8 @@ fn buildInference(
 // Deterministic fake content for the explicit simulation flag.
 
 fn fakeExplainContent(allocator: std.mem.Allocator, event_id: u64, cause_id: u64) Error![]u8 {
-    return std.fmt.allocPrint(allocator,
+    return std.fmt.allocPrint(
+        allocator,
         "{{\"summary\":\"Motion triggered the hallway rule.\",\"claims\":[{{\"claim\":\"trigger\",\"event_id\":{d},\"cause_id\":{d}}}]}}",
         .{ event_id, cause_id },
     ) catch return error.OutOfMemory;
@@ -513,13 +511,17 @@ fn fakeActionContent(arena: std.mem.Allocator, catalog: DeviceCatalog, draft: bo
     if (draft) {
         const motion = try catalog.first(.motion);
         return std.json.Stringify.valueAlloc(arena, .{
-            .v = 1, .id = "ai-draft",
+            .v = 1,
+            .id = "ai-draft",
             .when = .{ .cap = motion.capability_id, .becomes = true },
             .then = .{.{ .cap = power.capability_id, .set = true }},
         }, .{});
     }
     return std.json.Stringify.valueAlloc(arena, .{ .proposals = .{.{
-        .device_id = power.device_id, .capability_id = power.capability_id, .action = "set", .value = true,
+        .device_id = power.device_id,
+        .capability_id = power.capability_id,
+        .action = "set",
+        .value = true,
     }} }, .{});
 }
 

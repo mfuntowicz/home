@@ -1,7 +1,7 @@
 mod support;
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use home_http::ipc_client;
@@ -10,7 +10,7 @@ use ipc_client::{
     RemoteBody, RemoteChallengeResponse, RemoteGrant, RemoteStatus, RemoteStatusTarget,
     RemoteTargetPolicy, RemoteVerifyResult, TypedValue,
 };
-use support::{wait_for_connections, wait_until, FrameHandler, MockBoard, MockPeer};
+use support::{FrameHandler, MockBoard, MockPeer, wait_for_connections, wait_until};
 
 fn client_config(path: std::path::PathBuf, timeout_ms: u64) -> IpcConfig {
     let mut config = IpcConfig::new(path);
@@ -104,11 +104,7 @@ fn remote_response_envelopes_are_strictly_parsed() {
         true,
         "grant response",
     );
-    assert_frame(
-        &remote_envelope(r#"{"ok":true}"#),
-        true,
-        "ok response",
-    );
+    assert_frame(&remote_envelope(r#"{"ok":true}"#), true, "ok response");
 }
 
 #[test]
@@ -197,8 +193,8 @@ async fn next_peer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<MockPeer>) -> M
 
 #[tokio::test]
 async fn typed_remote_calls_round_trip_over_mock_board() {
-    let handler: FrameHandler = Arc::new(|envelope: Envelope, peer: MockPeer| {
-        match &envelope.body {
+    let handler: FrameHandler =
+        Arc::new(|envelope: Envelope, peer: MockPeer| match &envelope.body {
             EnvelopeBody::Remote(RemoteBody::StatusRequest) => peer.send(&Envelope::new(
                 EnvelopeKind::Remote,
                 envelope.request_id.clone(),
@@ -215,40 +211,44 @@ async fn typed_remote_calls_round_trip_over_mock_board() {
                     grants: vec![],
                 })),
             )),
-            EnvelopeBody::Remote(RemoteBody::SetTargetsRequest { .. }) => peer.send(&Envelope::new(
-                EnvelopeKind::Remote,
-                envelope.request_id.clone(),
-                EnvelopeBody::Remote(RemoteBody::Ok(true)),
-            )),
+            EnvelopeBody::Remote(RemoteBody::SetTargetsRequest { .. }) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Remote,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Remote(RemoteBody::Ok(true)),
+                ))
+            }
             EnvelopeBody::Remote(RemoteBody::ChallengeRequest { .. }) => peer.send(&Envelope::new(
                 EnvelopeKind::Remote,
                 envelope.request_id.clone(),
                 EnvelopeBody::Remote(RemoteBody::Challenge(RemoteChallengeResponse {
                     challenge_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                    challenge_b64:
-                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+                    challenge_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
                     origin: "https://space.test".to_string(),
                     rp_id: "space.test".to_string(),
                     expires_utc_ms: 1_760_000_060_000,
                 })),
             )),
-            EnvelopeBody::Remote(RemoteBody::VerifyResultRequest { .. }) => peer.send(&Envelope::new(
-                EnvelopeKind::Remote,
-                envelope.request_id.clone(),
-                EnvelopeBody::Remote(RemoteBody::Grant(RemoteGrant {
-                    grant_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
-                    expires_mono_ms: 1_760_000_900_000,
-                })),
-            )),
+            EnvelopeBody::Remote(RemoteBody::VerifyResultRequest { .. }) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Remote,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Remote(RemoteBody::Grant(RemoteGrant {
+                        grant_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                        expires_mono_ms: 1_760_000_900_000,
+                    })),
+                ))
+            }
             EnvelopeBody::Remote(RemoteBody::RevokeRequest { .. })
-            | EnvelopeBody::Remote(RemoteBody::KillSwitchRequest { .. }) => peer.send(&Envelope::new(
-                EnvelopeKind::Remote,
-                envelope.request_id.clone(),
-                EnvelopeBody::Remote(RemoteBody::Ok(true)),
-            )),
+            | EnvelopeBody::Remote(RemoteBody::KillSwitchRequest { .. }) => {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Remote,
+                    envelope.request_id.clone(),
+                    EnvelopeBody::Remote(RemoteBody::Ok(true)),
+                ))
+            }
             _ => {}
-        }
-    });
+        });
     let (board, mut peers) = MockBoard::start("ipc-remote-typed", handler);
     let client = IpcClient::start(client_config(board.path.clone(), 500));
     let _peer = next_peer(&mut peers).await;
@@ -304,7 +304,10 @@ async fn typed_remote_calls_round_trip_over_mock_board() {
 #[tokio::test]
 async fn remote_board_errors_map_to_ipc_errors() {
     let handler: FrameHandler = Arc::new(|envelope: Envelope, peer: MockPeer| {
-        if matches!(&envelope.body, EnvelopeBody::Remote(RemoteBody::StatusRequest)) {
+        if matches!(
+            &envelope.body,
+            EnvelopeBody::Remote(RemoteBody::StatusRequest)
+        ) {
             peer.send(&Envelope::new(
                 EnvelopeKind::Error,
                 envelope.request_id.clone(),
@@ -328,7 +331,10 @@ async fn remote_board_errors_map_to_ipc_errors() {
 #[tokio::test]
 async fn malformed_remote_status_closes_the_connection() {
     let handler: FrameHandler = Arc::new(|envelope: Envelope, peer: MockPeer| {
-        if matches!(&envelope.body, EnvelopeBody::Remote(RemoteBody::StatusRequest)) {
+        if matches!(
+            &envelope.body,
+            EnvelopeBody::Remote(RemoteBody::StatusRequest)
+        ) {
             peer.send_payload(
                 br#"{"v":1,"kind":"remote","request_id":"bad","body":{"enabled":false,"kill_switch":false,"policy_version":"1","connector_connected":false,"targets":[],"grants":[]}}"#,
             );
@@ -338,9 +344,15 @@ async fn malformed_remote_status_closes_the_connection() {
     let client = IpcClient::start(client_config(board.path.clone(), 300));
     let _peer = next_peer(&mut peers).await;
     wait_until("remote IPC connected", || client.is_connected()).await;
-    let err = client.remote_status().await.expect_err("malformed response");
+    let err = client
+        .remote_status()
+        .await
+        .expect_err("malformed response");
     assert!(
-        matches!(err, IpcCallError::NotConnected | IpcCallError::SentUncertain),
+        matches!(
+            err,
+            IpcCallError::NotConnected | IpcCallError::SentUncertain
+        ),
         "{err:?}"
     );
     client.shutdown();

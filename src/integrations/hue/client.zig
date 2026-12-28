@@ -644,7 +644,7 @@ pub const Client = struct {
             error.InvalidResponse => {
                 self.logger.warn("malformed Hue event frame ignored", .{});
                 return;
-            }
+            },
         }) orelse return;
 
         const frame_hash = hashTagged(0x1, 'f', event.data);

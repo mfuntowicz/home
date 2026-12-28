@@ -56,8 +56,18 @@ pub const inventory = [_]Row{
 
 pub fn projection(id: u32, w: u32, x: u32, y: u32, row: Row, n: u32, last_n: u32) p.Op {
     return .{
-        .id = id, .code = 1, .weight = w, .input = x, .output = y, .depends_on = none,
-        .m = row.m, .k = row.k, .n = n, .last_m = row.last_m, .last_k = row.last_k, .last_n = last_n,
+        .id = id,
+        .code = 1,
+        .weight = w,
+        .input = x,
+        .output = y,
+        .depends_on = none,
+        .m = row.m,
+        .k = row.k,
+        .n = n,
+        .last_m = row.last_m,
+        .last_k = row.last_k,
+        .last_n = last_n,
     };
 }
 
@@ -65,11 +75,23 @@ pub fn projection(id: u32, w: u32, x: u32, y: u32, row: Row, n: u32, last_n: u32
 // aliases are slot IDs. Packed physical strides advance an M32 slab / K32 tile.
 pub fn weight(slot: u32, row: Row, offset: u64, first: u32, last: u32) p.TensorView {
     return .{
-        .name_id = 0x201 + slot, .slot = slot, .mapping = 0, .role = 1,
-        .generation = 7, .offset = offset, .extent = row.w_bytes, .dtype = 2, .rank = 2,
-        .shape = .{ row.m, row.k }, .strides = .{ row.slab, 1024 },
-        .scale_group = 2048, .scale_offset = row.scales,
-        .first_op = first, .last_op = last, .alias_slot = none, .rights = 1,
+        .name_id = 0x201 + slot,
+        .slot = slot,
+        .mapping = 0,
+        .role = 1,
+        .generation = 7,
+        .offset = offset,
+        .extent = row.w_bytes,
+        .dtype = 2,
+        .rank = 2,
+        .shape = .{ row.m, row.k },
+        .strides = .{ row.slab, 1024 },
+        .scale_group = 2048,
+        .scale_offset = row.scales,
+        .first_op = first,
+        .last_op = last,
+        .alias_slot = none,
+        .rights = 1,
     };
 }
 
@@ -77,14 +99,38 @@ pub fn weight(slot: u32, row: Row, offset: u64, first: u32, last: u32) p.TensorV
 // no mapping, and only the compiler may replace the unplaced offset sentinel.
 pub fn activation(slot: u32, role: u32, n: u32, width: u32, offset: u64, first: u32, last: u32) p.TensorView {
     return .{
-        .name_id = 0x201 + slot, .slot = slot, .role = role,
-        .mapping = switch (role) { 2 => 1, 3 => none, 4 => 2, else => unreachable },
-        .generation = switch (role) { 2 => 11, 3 => 0, 4 => 13, else => unreachable },
+        .name_id = 0x201 + slot,
+        .slot = slot,
+        .role = role,
+        .mapping = switch (role) {
+            2 => 1,
+            3 => none,
+            4 => 2,
+            else => unreachable,
+        },
+        .generation = switch (role) {
+            2 => 11,
+            3 => 0,
+            4 => 13,
+            else => unreachable,
+        },
         .offset = if (role == 3) std.math.maxInt(u64) else offset,
-        .extent = @as(u64, n) * width * 4, .dtype = 1, .rank = 2,
-        .shape = .{ n, width }, .strides = .{ width * 4, 4 }, .scale_group = 0, .scale_offset = 0,
-        .first_op = first, .last_op = last, .alias_slot = none,
-        .rights = switch (role) { 2 => 1, 3 => 3, 4 => 2, else => unreachable },
+        .extent = @as(u64, n) * width * 4,
+        .dtype = 1,
+        .rank = 2,
+        .shape = .{ n, width },
+        .strides = .{ width * 4, 4 },
+        .scale_group = 0,
+        .scale_offset = 0,
+        .first_op = first,
+        .last_op = last,
+        .alias_slot = none,
+        .rights = switch (role) {
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            else => unreachable,
+        },
     };
 }
 
@@ -113,22 +159,51 @@ pub const views = [_]p.TensorView{
     activation(4, 4, 129, 512, 264_320, 1, 1),
 };
 pub const header: p.Plan = .{
-    .version = 1, .byte_order = 0x01020304, .byte_len = 656, .packing_revision = 1,
-    .plan_id = 0x4142434445464748, .model_sha256 = model,
+    .version = 1,
+    .byte_order = 0x01020304,
+    .byte_len = 656,
+    .packing_revision = 1,
+    .plan_id = 0x4142434445464748,
+    .model_sha256 = model,
     .digest = golden.hex("a43bbd96c9c4046ef1d370eb14fc2c79c8198b9df0ac49132e5d8de490bc14c2"),
-    .required_caps = 3, .max_tokens = 129, .op_count = 2, .ops_offset = 120,
-    .tensor_count = 5, .tensors_offset = 216, .scratch_bytes = 0, .alias_count = 0,
+    .required_caps = 3,
+    .max_tokens = 129,
+    .op_count = 2,
+    .ops_offset = 120,
+    .tensor_count = 5,
+    .tensors_offset = 216,
+    .scratch_bytes = 0,
+    .alias_count = 0,
 };
 pub const request: p.Request = .{
-    .plan_id = header.plan_id, .session_id = session.session_id, .epoch = session.epoch,
-    .sequence_id = 0x5152535455565758, .sequence_no = 24, .generation = 17,
-    .request_id = 0x6162636465666768, .start_position = 384, .valid_tokens = 129,
-    .cancel_token = 0x7172737475767778, .deadline_ns = 0x102030405,
+    .plan_id = header.plan_id,
+    .session_id = session.session_id,
+    .epoch = session.epoch,
+    .sequence_id = 0x5152535455565758,
+    .sequence_no = 24,
+    .generation = 17,
+    .request_id = 0x6162636465666768,
+    .start_position = 384,
+    .valid_tokens = 129,
+    .cancel_token = 0x7172737475767778,
+    .deadline_ns = 0x102030405,
 };
 pub const completion: p.Completion = .{
-    .plan_id = header.plan_id, .session_id = session.session_id, .epoch = session.epoch,
-    .sequence_id = request.sequence_id, .sequence_no = 24, .generation = 17,
-    .request_id = request.request_id, .status = 0, .failed_op = none, .routes = 1,
-    .end_position = 513, .mapping = 2, .finite = 1, .output_offset = 128,
-    .output_bytes = 528_384, .elapsed_ticks = 0x10203040506, .macs = 270_532_608,
+    .plan_id = header.plan_id,
+    .session_id = session.session_id,
+    .epoch = session.epoch,
+    .sequence_id = request.sequence_id,
+    .sequence_no = 24,
+    .generation = 17,
+    .request_id = request.request_id,
+    .status = 0,
+    .failed_op = none,
+    .routes = 1,
+    .end_position = 513,
+    .mapping = 2,
+    .finite = 1,
+    .output_offset = 128,
+    .output_bytes = 528_384,
+    .elapsed_ticks = 0x10203040506,
+    .macs = 270_532_608,
 };

@@ -266,7 +266,7 @@ pub fn parseMessage(input: []const u8) h.DriverError!Message {
     if ((first >> 6) != 1) return error.InvalidResponse;
     const token_len: usize = first & 0x0f;
     if (token_len > 8) return error.InvalidResponse;
-    const msg_type: CoapType = @enumFromInt(@as(u2, @intCast((first >> 4) & 0x03)));
+    const msg_type: CoapType = @fromBackingInt(@intCast(@as(u2, @intCast((first >> 4) & 0x03))));
     const code = input[1];
     const mid: u16 = (@as(u16, input[2]) << 8) | @as(u16, input[3]);
 
@@ -441,9 +441,9 @@ pub fn encodeRequest(allocator: std.mem.Allocator, request: Request) h.DriverErr
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    const first: u8 = 0x40 | (@as(u8, @intFromEnum(request.msg_type)) << 4) | @as(u8, @intCast(request.token.len));
+    const first: u8 = 0x40 | (@as(u8, @backingInt(request.msg_type)) << 4) | @as(u8, @intCast(request.token.len));
     try out.append(allocator, first);
-    try out.append(allocator, @intFromEnum(request.method));
+    try out.append(allocator, @backingInt(request.method));
     try out.append(allocator, @intCast(request.mid >> 8));
     try out.append(allocator, @intCast(request.mid & 0xff));
     try out.appendSlice(allocator, request.token);
@@ -486,7 +486,7 @@ pub fn encodeResponse(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    const first: u8 = 0x40 | (@as(u8, @intFromEnum(msg_type)) << 4) | @as(u8, @intCast(token.len));
+    const first: u8 = 0x40 | (@as(u8, @backingInt(msg_type)) << 4) | @as(u8, @intCast(token.len));
     try out.append(allocator, first);
     try out.append(allocator, code);
     try out.append(allocator, @intCast(mid >> 8));
@@ -1672,7 +1672,7 @@ test "CoAP request options, tokens, MIDs and empty ACKs round trip" {
     try std.testing.expectEqual(@as(?u16, 60), try acceptOf(&message));
     try std.testing.expect((try contentFormatOf(&message)) == null);
 
-    const body = [_]u8{ 0xa0 };
+    const body = [_]u8{0xa0};
     const post = try encodeRequest(std.testing.allocator, .{
         .method = .post,
         .path = path_power0,
@@ -1821,4 +1821,3 @@ test "SmartThings collection mapping handles units, sentinels and supported opti
     try std.testing.expect(unknown.data.state == null);
     try std.testing.expect(unknown.data.remaining_seconds == null);
 }
-

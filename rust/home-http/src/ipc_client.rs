@@ -185,7 +185,7 @@ pub fn parse_strict_json(bytes: &[u8]) -> Result<StrictJson, FrameError> {
     })
 }
 
-fn check_nesting(bytes: &[u8], ) -> Result<(), FrameError> {
+fn check_nesting(bytes: &[u8]) -> Result<(), FrameError> {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -230,10 +230,7 @@ fn parse_object(value: StrictJson) -> Result<HashMap<String, StrictJson>, FrameE
     }
 }
 
-fn ensure_allowed(
-    map: &HashMap<String, StrictJson>,
-    allowed: &[&str],
-) -> Result<(), FrameError> {
+fn ensure_allowed(map: &HashMap<String, StrictJson>, allowed: &[&str]) -> Result<(), FrameError> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(invalid("unknown_field"));
@@ -549,7 +546,9 @@ impl Serialize for RemoteBody {
                 "action": "kill_switch",
                 "engage": engage,
             }),
-            Self::Status(status) => serde_json::to_value(status).map_err(serde::ser::Error::custom)?,
+            Self::Status(status) => {
+                serde_json::to_value(status).map_err(serde::ser::Error::custom)?
+            }
             Self::Challenge(challenge) => {
                 serde_json::to_value(challenge).map_err(serde::ser::Error::custom)?
             }
@@ -768,7 +767,9 @@ pub struct CommandBody {
 /// Match homed's decodeCommandId: snapshots identify the same command by
 /// compact hex even when the browser supplied a dashed UUID or an opaque ID.
 pub fn board_command_id(text: &str) -> Uuid {
-    if matches!(text.len(), 32 | 36) && let Ok(id) = Uuid::parse_str(text) {
+    if matches!(text.len(), 32 | 36)
+        && let Ok(id) = Uuid::parse_str(text)
+    {
         return id;
     }
     let digest = Sha256::new()
@@ -825,29 +826,12 @@ pub enum Trigger {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Condition {
-    Window {
-        window: TimeWindow,
-    },
-    Equals {
-        cap: String,
-        equals: TypedValue,
-    },
-    LessThan {
-        cap: String,
-        lt: TypedValue,
-    },
-    LessOrEqual {
-        cap: String,
-        lte: TypedValue,
-    },
-    GreaterThan {
-        cap: String,
-        gt: TypedValue,
-    },
-    GreaterOrEqual {
-        cap: String,
-        gte: TypedValue,
-    },
+    Window { window: TimeWindow },
+    Equals { cap: String, equals: TypedValue },
+    LessThan { cap: String, lt: TypedValue },
+    LessOrEqual { cap: String, lte: TypedValue },
+    GreaterThan { cap: String, gt: TypedValue },
+    GreaterOrEqual { cap: String, gte: TypedValue },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -872,16 +856,9 @@ pub struct TimeWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum RuleAction {
-    Set {
-        cap: String,
-        set: TypedValue,
-    },
-    Scene {
-        scene: String,
-    },
-    Timer {
-        timer: RuleTimer,
-    },
+    Set { cap: String, set: TypedValue },
+    Scene { scene: String },
+    Timer { timer: RuleTimer },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -928,7 +905,9 @@ pub struct ErrorBody {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CommandsBody {
     #[serde(rename = "status")]
-    StatusRequest { command_id: String },
+    StatusRequest {
+        command_id: String,
+    },
     Status(ResultBody),
 }
 
@@ -950,12 +929,21 @@ pub enum RulesBody {
     #[serde(rename = "list")]
     ListRequest,
     List(RulesPage),
-    Put { expected_revision: Revision, rule: Box<Rule> },
+    Put {
+        expected_revision: Revision,
+        rule: Box<Rule>,
+    },
     #[serde(rename = "put")]
     PutResult(Box<RuleUpdate>),
-    Delete { rule_id: String, expected_revision: Revision },
+    Delete {
+        rule_id: String,
+        expected_revision: Revision,
+    },
     #[serde(rename = "delete")]
-    Deleted { rule_id: String, deleted: bool },
+    Deleted {
+        rule_id: String,
+        deleted: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -976,7 +964,10 @@ pub enum HistoryBody {
         cursor: Option<String>,
         limit: u32,
     },
-    Rows { rows: Vec<HistoryRow>, next_cursor: Option<String> },
+    Rows {
+        rows: Vec<HistoryRow>,
+        next_cursor: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1004,9 +995,16 @@ pub struct InstancePatch {
 pub enum InstancesBody {
     #[serde(rename = "list")]
     ListRequest,
-    List { instances: Vec<Instance> },
-    Patch { instance_id: String, patch: InstancePatch },
-    Patched { instance: Instance },
+    List {
+        instances: Vec<Instance>,
+    },
+    Patch {
+        instance_id: String,
+        patch: InstancePatch,
+    },
+    Patched {
+        instance: Instance,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1126,14 +1124,24 @@ pub enum DiscoveryBody {
         #[serde(flatten)]
         diagnostics: DiscoveryDiagnostics,
     },
-    SetIgnore { candidate_id: String, ignored: bool },
-    IgnoreResult { candidate_id: String, ignored: bool },
+    SetIgnore {
+        candidate_id: String,
+        ignored: bool,
+    },
+    IgnoreResult {
+        candidate_id: String,
+        ignored: bool,
+    },
     #[serde(rename = "ignored")]
     IgnoredRequest,
-    Ignored { candidates: Vec<Candidate> },
+    Ignored {
+        candidates: Vec<Candidate>,
+    },
     #[serde(rename = "pending_locators")]
     PendingLocatorsRequest,
-    PendingLocators { locators: Vec<PendingLocator> },
+    PendingLocators {
+        locators: Vec<PendingLocator>,
+    },
     ConfirmLocator(LocatorConfirmation),
     LocatorConfirmed,
 }
@@ -1148,7 +1156,9 @@ pub enum FieldValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SetupInput {
-    Confirmation { confirmed: bool },
+    Confirmation {
+        confirmed: bool,
+    },
     Fields {
         values: std::collections::BTreeMap<String, FieldValue>,
     },
@@ -1242,12 +1252,19 @@ fn parse_value_array(value: StrictJson) -> Result<Vec<StrictJson>, FrameError> {
     }
 }
 
-fn parse_string_array(value: StrictJson, min_items: usize, max_items: usize) -> Result<Vec<String>, FrameError> {
+fn parse_string_array(
+    value: StrictJson,
+    min_items: usize,
+    max_items: usize,
+) -> Result<Vec<String>, FrameError> {
     let items = parse_value_array(value)?;
     if items.len() < min_items || items.len() > max_items {
         return Err(invalid("array_size_out_of_range"));
     }
-    let out = items.into_iter().map(parse_non_empty_string).collect::<Result<Vec<_>, _>>()?;
+    let out = items
+        .into_iter()
+        .map(parse_non_empty_string)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seen = HashSet::with_capacity(out.len());
     if out.iter().any(|text| !seen.insert(text.as_str())) {
         return Err(invalid("duplicate_array_item"));
@@ -1390,7 +1407,9 @@ fn parse_observation(value: StrictJson) -> Result<Observation, FrameError> {
         target: take(&mut map, "target", parse_non_empty_string)?,
         device_id: take(&mut map, "device_id", parse_non_empty_string)?,
         value: take(&mut map, "value", parse_trigger_value)?,
-        quality: take(&mut map, "quality", |v| parse_enum_string(v, QUALITY_VALUES))?,
+        quality: take(&mut map, "quality", |v| {
+            parse_enum_string(v, QUALITY_VALUES)
+        })?,
         observed_utc_ms: take(&mut map, "observed_utc_ms", |v| {
             parse_int_range(v, 0, i64::MAX)
         })?,
@@ -1460,7 +1479,11 @@ fn parse_integration(value: StrictJson) -> Result<String, FrameError> {
     Ok(id)
 }
 
-fn parse_integrations(value: StrictJson, min: usize, max: usize) -> Result<Vec<String>, FrameError> {
+fn parse_integrations(
+    value: StrictJson,
+    min: usize,
+    max: usize,
+) -> Result<Vec<String>, FrameError> {
     let ids = parse_string_array(value, min, max)?;
     if !ids.iter().all(|id| valid_integration_id(id)) {
         return Err(invalid("invalid_integration"));
@@ -1535,7 +1558,10 @@ fn parse_setup_options(value: StrictJson) -> Result<Vec<SetupOption>, FrameError
         return Err(invalid("array_size_out_of_range"));
     }
     let mut seen = HashSet::with_capacity(options.len());
-    if options.iter().any(|option| !seen.insert(option.value.as_str())) {
+    if options
+        .iter()
+        .any(|option| !seen.insert(option.value.as_str()))
+    {
         return Err(invalid("duplicate_array_item"));
     }
     Ok(options)
@@ -1547,10 +1573,7 @@ fn parse_setup_field(value: StrictJson) -> Result<SetupField, FrameError> {
     let field = SetupField {
         name: take(&mut map, "name", parse_non_empty_string)?,
         kind: take(&mut map, "kind", |v| {
-            parse_enum_string(
-                v,
-                &["text", "secret", "pin", "boolean", "enum", "host"],
-            )
+            parse_enum_string(v, &["text", "secret", "pin", "boolean", "enum", "host"])
         })?,
         required: take_opt(&mut map, "required", parse_bool)?,
         label: take_opt(&mut map, "label", parse_non_empty_string)?,
@@ -1674,9 +1697,7 @@ fn parse_snapshot_body(value: StrictJson) -> Result<SnapshotBody, FrameError> {
         revision: take(&mut map, "revision", parse_revision_string)?,
         areas: take(&mut map, "areas", |v| parse_vec(v, parse_area))?,
         devices: take(&mut map, "devices", |v| parse_vec(v, parse_device))?,
-        descriptors: take(&mut map, "descriptors", |v| {
-            parse_vec(v, parse_descriptor)
-        })?,
+        descriptors: take(&mut map, "descriptors", |v| parse_vec(v, parse_descriptor))?,
         observations: take(&mut map, "observations", |v| {
             parse_vec(v, parse_observation)
         })?,
@@ -1737,7 +1758,9 @@ fn parse_commands_body(value: StrictJson) -> Result<CommandsBody, FrameError> {
     let mut map = parse_object(value)?;
     take(&mut map, "action", |v| parse_enum_string(v, &["status"]))?;
     let command_id = take(&mut map, "command_id", parse_hex32)?;
-    let status = take_opt(&mut map, "status", |v| parse_enum_string(v, COMMAND_STATUSES))?;
+    let status = take_opt(&mut map, "status", |v| {
+        parse_enum_string(v, COMMAND_STATUSES)
+    })?;
     finish_map(map)?;
     Ok(match status {
         Some(status) => CommandsBody::Status(ResultBody { command_id, status }),
@@ -1748,7 +1771,9 @@ fn parse_commands_body(value: StrictJson) -> Result<CommandsBody, FrameError> {
 pub(crate) fn valid_rule_id(id: &str) -> bool {
     id.len() <= MAX_RULE_ID_LEN
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
 fn parse_rule_id(value: StrictJson) -> Result<String, FrameError> {
@@ -1818,7 +1843,11 @@ fn parse_rule_trigger(value: StrictJson, allow_schedule: bool) -> Result<Trigger
     let for_s = take_opt(&mut map, "for_s", parse_rule_seconds)?;
     let trigger = if let Some(becomes) = take_opt(&mut map, "becomes", parse_rule_payload)? {
         match for_s {
-            Some(for_s) => Trigger::BecomesFor { cap, becomes, for_s },
+            Some(for_s) => Trigger::BecomesFor {
+                cap,
+                becomes,
+                for_s,
+            },
             None => Trigger::Becomes { cap, becomes },
         }
     } else {
@@ -1856,11 +1885,20 @@ fn parse_rule_condition(value: StrictJson) -> Result<Condition, FrameError> {
     let (op, value) = map.into_iter().next().expect("one comparison");
     let threshold = parse_rule_payload(value)?;
     Ok(match op.as_str() {
-        "equals" => Condition::Equals { cap, equals: threshold },
+        "equals" => Condition::Equals {
+            cap,
+            equals: threshold,
+        },
         "lt" => Condition::LessThan { cap, lt: threshold },
-        "lte" => Condition::LessOrEqual { cap, lte: threshold },
+        "lte" => Condition::LessOrEqual {
+            cap,
+            lte: threshold,
+        },
         "gt" => Condition::GreaterThan { cap, gt: threshold },
-        "gte" => Condition::GreaterOrEqual { cap, gte: threshold },
+        "gte" => Condition::GreaterOrEqual {
+            cap,
+            gte: threshold,
+        },
         _ => return Err(invalid("invalid_comparison")),
     })
 }
@@ -1870,27 +1908,32 @@ fn parse_rule_actions(value: StrictJson, allow_timer: bool) -> Result<Vec<RuleAc
     if !(1..=MAX_RULE_ACTIONS).contains(&items.len()) {
         return Err(invalid("invalid_rule_action_count"));
     }
-    items.into_iter().map(|value| {
-        let mut map = parse_object(value)?;
-        let action = if let Some(scene) = take_opt(&mut map, "scene", parse_rule_id)? {
-            RuleAction::Scene { scene }
-        } else if allow_timer && let Some(mut fields) = take_opt(&mut map, "timer", parse_object)? {
-            let timer = RuleTimer {
-                name: take(&mut fields, "name", parse_rule_id)?,
-                after_s: take(&mut fields, "after_s", parse_rule_seconds)?,
-                then: take(&mut fields, "then", |v| parse_rule_actions(v, false))?,
+    items
+        .into_iter()
+        .map(|value| {
+            let mut map = parse_object(value)?;
+            let action = if let Some(scene) = take_opt(&mut map, "scene", parse_rule_id)? {
+                RuleAction::Scene { scene }
+            } else if allow_timer
+                && let Some(mut fields) = take_opt(&mut map, "timer", parse_object)?
+            {
+                let timer = RuleTimer {
+                    name: take(&mut fields, "name", parse_rule_id)?,
+                    after_s: take(&mut fields, "after_s", parse_rule_seconds)?,
+                    then: take(&mut fields, "then", |v| parse_rule_actions(v, false))?,
+                };
+                finish_map(fields)?;
+                RuleAction::Timer { timer }
+            } else {
+                RuleAction::Set {
+                    cap: take(&mut map, "cap", parse_rule_id)?,
+                    set: take(&mut map, "set", parse_rule_payload)?,
+                }
             };
-            finish_map(fields)?;
-            RuleAction::Timer { timer }
-        } else {
-            RuleAction::Set {
-                cap: take(&mut map, "cap", parse_rule_id)?,
-                set: take(&mut map, "set", parse_rule_payload)?,
-            }
-        };
-        finish_map(map)?;
-        Ok(action)
-    }).collect()
+            finish_map(map)?;
+            Ok(action)
+        })
+        .collect()
 }
 
 pub(crate) fn parse_rule_value(value: StrictJson) -> Result<Rule, FrameError> {
@@ -1922,13 +1965,18 @@ pub(crate) fn parse_rule_value(value: StrictJson) -> Result<Rule, FrameError> {
 }
 
 fn parse_revisions(value: StrictJson) -> Result<BTreeMap<String, Revision>, FrameError> {
-    let StrictJson::Object(entries) = value else { return Err(invalid("expected_object")) };
-    entries.into_iter().map(|(id, revision)| {
-        if !valid_rule_id(&id) {
-            return Err(invalid("invalid_rule_id"));
-        }
-        Ok((id, parse_revision_string(revision)?))
-    }).collect()
+    let StrictJson::Object(entries) = value else {
+        return Err(invalid("expected_object"));
+    };
+    entries
+        .into_iter()
+        .map(|(id, revision)| {
+            if !valid_rule_id(&id) {
+                return Err(invalid("invalid_rule_id"));
+            }
+            Ok((id, parse_revision_string(revision)?))
+        })
+        .collect()
 }
 
 fn parse_rules_body(value: StrictJson) -> Result<RulesBody, FrameError> {
@@ -1957,7 +2005,10 @@ fn parse_rules_body(value: StrictJson) -> Result<RulesBody, FrameError> {
             if !take(&mut map, "deleted", parse_bool)? {
                 return Err(invalid("invalid_delete_ack"));
             }
-            RulesBody::Deleted { rule_id, deleted: true }
+            RulesBody::Deleted {
+                rule_id,
+                deleted: true,
+            }
         }
         _ => return Err(invalid("unknown_rules_action")),
     };
@@ -1976,7 +2027,9 @@ fn parse_history_row(value: StrictJson) -> Result<HistoryRow, FrameError> {
     let mut map = parse_object(value)?;
     let row = HistoryRow {
         value: take(&mut map, "value", TypedValue::parse)?,
-        quality: take(&mut map, "quality", |v| parse_enum_string(v, QUALITY_VALUES))?,
+        quality: take(&mut map, "quality", |v| {
+            parse_enum_string(v, QUALITY_VALUES)
+        })?,
         ts_utc_ms: take(&mut map, "ts_utc_ms", parse_u64)?,
     };
     finish_map(map)?;
@@ -1991,9 +2044,13 @@ fn parse_history_body(value: StrictJson) -> Result<HistoryBody, FrameError> {
             target: take(&mut map, "target", parse_hex32)?,
             start_utc_ms: take(&mut map, "start_utc_ms", parse_u64)?,
             end_utc_ms: take(&mut map, "end_utc_ms", parse_u64)?,
-            resolution: take(&mut map, "resolution", |v| parse_enum_string(v, HISTORY_RESOLUTIONS))?,
+            resolution: take(&mut map, "resolution", |v| {
+                parse_enum_string(v, HISTORY_RESOLUTIONS)
+            })?,
             cursor: take(&mut map, "cursor", parse_cursor)?,
-            limit: take(&mut map, "limit", |v| parse_int_range(v, 1, MAX_HISTORY_ROWS as i64))? as u32,
+            limit: take(&mut map, "limit", |v| {
+                parse_int_range(v, 1, MAX_HISTORY_ROWS as i64)
+            })? as u32,
         },
         "rows" => {
             let items = take(&mut map, "rows", parse_value_array)?;
@@ -2001,7 +2058,10 @@ fn parse_history_body(value: StrictJson) -> Result<HistoryBody, FrameError> {
                 return Err(invalid("too_many_history_rows"));
             }
             HistoryBody::Rows {
-                rows: items.into_iter().map(parse_history_row).collect::<Result<_, _>>()?,
+                rows: items
+                    .into_iter()
+                    .map(parse_history_row)
+                    .collect::<Result<_, _>>()?,
                 next_cursor: take(&mut map, "next_cursor", parse_cursor)?,
             }
         }
@@ -2110,19 +2170,50 @@ fn parse_pending_locator(value: StrictJson) -> Result<PendingLocator, FrameError
 }
 
 const BLE_COUNTERS: &[&str] = &[
-    "bus_connects", "bus_disconnects", "bluez_restarts", "adapter_start_denied",
-    "adapter_start_failures", "enrollments", "enroll_rejections", "pair_attempts",
-    "pair_failures", "connect_attempts", "connect_failures", "disconnects",
-    "gatt_reads", "gatt_read_failures", "gatt_subscribes", "gatt_unsubscribes",
-    "gatt_writes", "gatt_unauthorized_writes", "security_rejections",
-    "stale_notifications_dropped", "duplicate_reports", "freshness_events",
-    "malformed_reports", "reports_emitted", "reports_matched", "reports_unmatched",
-    "callback_drops", "callback_errors", "tracked_devices", "tracked_enrollments",
-    "pump_count", "stale_events",
+    "bus_connects",
+    "bus_disconnects",
+    "bluez_restarts",
+    "adapter_start_denied",
+    "adapter_start_failures",
+    "enrollments",
+    "enroll_rejections",
+    "pair_attempts",
+    "pair_failures",
+    "connect_attempts",
+    "connect_failures",
+    "disconnects",
+    "gatt_reads",
+    "gatt_read_failures",
+    "gatt_subscribes",
+    "gatt_unsubscribes",
+    "gatt_writes",
+    "gatt_unauthorized_writes",
+    "security_rejections",
+    "stale_notifications_dropped",
+    "duplicate_reports",
+    "freshness_events",
+    "malformed_reports",
+    "reports_emitted",
+    "reports_matched",
+    "reports_unmatched",
+    "callback_drops",
+    "callback_errors",
+    "tracked_devices",
+    "tracked_enrollments",
+    "pump_count",
+    "stale_events",
 ];
 const HISTORY_COUNTERS: &[&str] = &[
-    "raw_rows", "hourly_summaries", "daily_summaries", "semantic_events", "commands",
-    "dirty_buckets", "purge_runs", "summary_rebuilds", "last_build_utc_ms", "last_purge_utc_ms",
+    "raw_rows",
+    "hourly_summaries",
+    "daily_summaries",
+    "semantic_events",
+    "commands",
+    "dirty_buckets",
+    "purge_runs",
+    "summary_rebuilds",
+    "last_build_utc_ms",
+    "last_purge_utc_ms",
 ];
 
 fn parse_counters(
@@ -2133,23 +2224,46 @@ fn parse_counters(
         return Err(invalid("invalid_counter_set"));
     }
     ensure_allowed(&map, names)?;
-    map.into_iter().map(|(k, v)| Ok((k, parse_u64(v)?))).collect()
+    map.into_iter()
+        .map(|(k, v)| Ok((k, parse_u64(v)?)))
+        .collect()
 }
 
 fn parse_ble_reason(value: StrictJson) -> Result<String, FrameError> {
-    parse_enum_string(value, &[
-        "none", "no_adapter_selected", "adapter_absent", "adapter_blocked",
-        "adapter_powered_off", "unauthorized", "bluez_unavailable", "bus_disconnected",
-        "passive_scan_unsupported", "discovery_failed",
-    ])
+    parse_enum_string(
+        value,
+        &[
+            "none",
+            "no_adapter_selected",
+            "adapter_absent",
+            "adapter_blocked",
+            "adapter_powered_off",
+            "unauthorized",
+            "bluez_unavailable",
+            "bus_disconnected",
+            "passive_scan_unsupported",
+            "discovery_failed",
+        ],
+    )
 }
 
 fn parse_ble_adapter(value: StrictJson) -> Result<BleAdapter, FrameError> {
     let mut map = parse_object(value)?;
     let adapter_id = take(&mut map, "adapter_id", parse_non_empty_string)?;
-    let state = take(&mut map, "state", |v| parse_enum_string(v, &[
-        "absent", "blocked", "unauthorized", "powered_off", "disabled", "ready", "scanning",
-    ]))?;
+    let state = take(&mut map, "state", |v| {
+        parse_enum_string(
+            v,
+            &[
+                "absent",
+                "blocked",
+                "unauthorized",
+                "powered_off",
+                "disabled",
+                "ready",
+                "scanning",
+            ],
+        )
+    })?;
     let reason = take(&mut map, "reason", parse_ble_reason)?;
     let details = if map.is_empty() && state == "absent" && reason == "adapter_absent" {
         None
@@ -2163,7 +2277,12 @@ fn parse_ble_adapter(value: StrictJson) -> Result<BleAdapter, FrameError> {
         })
     };
     finish_map(map)?;
-    Ok(BleAdapter { adapter_id, state, reason, details })
+    Ok(BleAdapter {
+        adapter_id,
+        state,
+        reason,
+        details,
+    })
 }
 
 fn parse_ble_enrollment(value: StrictJson) -> Result<BleEnrollment, FrameError> {
@@ -2172,14 +2291,38 @@ fn parse_ble_enrollment(value: StrictJson) -> Result<BleEnrollment, FrameError> 
         integration: take(&mut map, "integration", parse_integration)?,
         external_device: take(&mut map, "external_device", parse_non_empty_string)?,
         endpoint: take(&mut map, "endpoint", parse_non_empty_string)?,
-        state: take(&mut map, "state", |v| parse_enum_string(v, &[
-            "disconnected", "connecting", "connected", "backoff", "stale", "failed",
-        ]))?,
-        reason: take(&mut map, "reason", |v| parse_enum_string(v, &[
-            "none", "owner_disconnect", "connect_failed", "service_lost", "bluez_restart",
-            "bus_disconnected", "adapter_disabled", "security_rejected", "revoked",
-            "rotation_required", "device_removed", "call_failed",
-        ]))?,
+        state: take(&mut map, "state", |v| {
+            parse_enum_string(
+                v,
+                &[
+                    "disconnected",
+                    "connecting",
+                    "connected",
+                    "backoff",
+                    "stale",
+                    "failed",
+                ],
+            )
+        })?,
+        reason: take(&mut map, "reason", |v| {
+            parse_enum_string(
+                v,
+                &[
+                    "none",
+                    "owner_disconnect",
+                    "connect_failed",
+                    "service_lost",
+                    "bluez_restart",
+                    "bus_disconnected",
+                    "adapter_disabled",
+                    "security_rejected",
+                    "revoked",
+                    "rotation_required",
+                    "device_removed",
+                    "call_failed",
+                ],
+            )
+        })?,
         subscriptions: take(&mut map, "subscriptions", parse_u64)?,
         verified: take(&mut map, "verified", parse_bool)?,
         rotation_pending: take(&mut map, "rotation_pending", parse_bool)?,
@@ -2197,32 +2340,63 @@ fn parse_ble_status(value: StrictJson) -> Result<BleStatus, FrameError> {
     let selected_adapters = take(&mut map, "selected_adapters", parse_u64)?;
     let reason = take(&mut map, "reason", parse_ble_reason)?;
     let adapters = take(&mut map, "adapters", |v| parse_vec(v, parse_ble_adapter))?;
-    let enrollments = take(&mut map, "enrollments", |v| parse_vec(v, parse_ble_enrollment))?;
+    let enrollments = take(&mut map, "enrollments", |v| {
+        parse_vec(v, parse_ble_enrollment)
+    })?;
     let stats = take(&mut map, "stats", parse_object)?;
     finish_map(map)?;
-    let stats = if stats.is_empty() && !enabled && !scanning && !active_scan_used
-        && selected_adapters == 0 && adapters.is_empty() && reason == "bluez_unavailable"
+    let stats = if stats.is_empty()
+        && !enabled
+        && !scanning
+        && !active_scan_used
+        && selected_adapters == 0
+        && adapters.is_empty()
+        && reason == "bluez_unavailable"
     {
         BTreeMap::new()
     } else {
         parse_counters(stats, BLE_COUNTERS)?
     };
-    Ok(BleStatus { enabled, scanning, active_scan_used, selected_adapters, reason, adapters, stats, enrollments })
+    Ok(BleStatus {
+        enabled,
+        scanning,
+        active_scan_used,
+        selected_adapters,
+        reason,
+        adapters,
+        stats,
+        enrollments,
+    })
 }
 
 fn parse_history_status(value: StrictJson) -> Result<HistoryStatus, FrameError> {
     let mut map = parse_object(value)?;
     let enabled = take(&mut map, "enabled", parse_bool)?;
     let error = if enabled {
-        take_opt(&mut map, "error", |v| parse_enum_string(v, &["unavailable"]))?
+        take_opt(&mut map, "error", |v| {
+            parse_enum_string(v, &["unavailable"])
+        })?
     } else {
         None
     };
-    let counters = parse_counters(map, if enabled && error.is_none() { HISTORY_COUNTERS } else { &[] })?;
-    Ok(HistoryStatus { enabled, error, counters })
+    let counters = parse_counters(
+        map,
+        if enabled && error.is_none() {
+            HISTORY_COUNTERS
+        } else {
+            &[]
+        },
+    )?;
+    Ok(HistoryStatus {
+        enabled,
+        error,
+        counters,
+    })
 }
 
-fn take_diagnostics(map: &mut HashMap<String, StrictJson>) -> Result<DiscoveryDiagnostics, FrameError> {
+fn take_diagnostics(
+    map: &mut HashMap<String, StrictJson>,
+) -> Result<DiscoveryDiagnostics, FrameError> {
     Ok(DiscoveryDiagnostics {
         ble: take_opt(map, "ble", parse_ble_status)?,
         history: take_opt(map, "history", parse_history_status)?,
@@ -2234,7 +2408,9 @@ fn parse_discovery_body(value: StrictJson) -> Result<DiscoveryBody, FrameError> 
     let action = take(&mut map, "action", parse_non_empty_string)?;
     let body = match action.as_str() {
         "scan" => DiscoveryBody::Scan {
-            integrations: take_opt(&mut map, "integrations", |v| parse_integrations(v, 1, usize::MAX))?,
+            integrations: take_opt(&mut map, "integrations", |v| {
+                parse_integrations(v, 1, usize::MAX)
+            })?,
         },
         "scan_started" => DiscoveryBody::ScanStarted {
             scan_id: take(&mut map, "scan_id", parse_non_empty_string)?,
@@ -2258,9 +2434,13 @@ fn parse_discovery_body(value: StrictJson) -> Result<DiscoveryBody, FrameError> 
         },
         "pending_locators" if map.is_empty() => DiscoveryBody::PendingLocatorsRequest,
         "pending_locators" => DiscoveryBody::PendingLocators {
-            locators: take(&mut map, "locators", |v| parse_vec(v, parse_pending_locator))?,
+            locators: take(&mut map, "locators", |v| {
+                parse_vec(v, parse_pending_locator)
+            })?,
         },
-        "confirm_locator" => DiscoveryBody::ConfirmLocator(LocatorConfirmation::take_from(&mut map)?),
+        "confirm_locator" => {
+            DiscoveryBody::ConfirmLocator(LocatorConfirmation::take_from(&mut map)?)
+        }
         "locator_confirmed" => DiscoveryBody::LocatorConfirmed,
         _ => return Err(invalid("unknown_discovery_action")),
     };
@@ -2330,8 +2510,7 @@ fn parse_remote_target_policy(value: StrictJson) -> Result<RemoteTargetPolicy, F
     let mut map = parse_object(value)?;
     ensure_allowed(&map, &["target", "allowed_values"])?;
     let target = take(&mut map, "target", parse_non_empty_string)?;
-    let allowed_values =
-        take(&mut map, "allowed_values", parse_remote_allowed_values)?;
+    let allowed_values = take(&mut map, "allowed_values", parse_remote_allowed_values)?;
     finish_map(map)?;
     Ok(RemoteTargetPolicy {
         target,
@@ -2344,8 +2523,7 @@ fn parse_remote_status_target(value: StrictJson) -> Result<RemoteStatusTarget, F
     ensure_allowed(&map, &["target", "kind", "allowed_values"])?;
     let target = take(&mut map, "target", parse_non_empty_string)?;
     let kind = take(&mut map, "kind", |v| parse_enum_string(v, DESCRIPTOR_KINDS))?;
-    let allowed_values =
-        take(&mut map, "allowed_values", parse_remote_allowed_values)?;
+    let allowed_values = take(&mut map, "allowed_values", parse_remote_allowed_values)?;
     finish_map(map)?;
     Ok(RemoteStatusTarget {
         target,
@@ -2405,7 +2583,9 @@ fn parse_remote_status_body(map: HashMap<String, StrictJson>) -> Result<RemoteBo
     Ok(RemoteBody::Status(status))
 }
 
-fn parse_remote_challenge_response(map: HashMap<String, StrictJson>) -> Result<RemoteBody, FrameError> {
+fn parse_remote_challenge_response(
+    map: HashMap<String, StrictJson>,
+) -> Result<RemoteBody, FrameError> {
     let mut map = map;
     ensure_allowed(
         &map,
@@ -2454,18 +2634,22 @@ fn parse_remote_ok_response(map: HashMap<String, StrictJson>) -> Result<RemoteBo
     Ok(RemoteBody::Ok(true))
 }
 
-
 fn parse_remote_fingerprint(value: StrictJson) -> Result<String, FrameError> {
     let text = parse_non_empty_string(value)?;
     let bytes = text.as_bytes();
-    if bytes.len() != 64 || !bytes.iter().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+    if bytes.len() != 64
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
         return Err(invalid("invalid_fingerprint"));
     }
     Ok(text)
 }
 
 fn lower_hex(text: &str) -> bool {
-    text.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    text.bytes()
+        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 pub(crate) fn valid_hex32(text: &str) -> bool {
@@ -2486,9 +2670,10 @@ fn parse_remote_challenge_b64(value: StrictJson) -> Result<String, FrameError> {
     if bytes.len() != 44 || bytes[43] != b'=' {
         return Err(invalid("invalid_challenge_b64"));
     }
-    if !bytes[..43].iter().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')
-    }) {
+    if !bytes[..43]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
         return Err(invalid("invalid_challenge_b64"));
     }
     Ok(text)
@@ -2523,10 +2708,7 @@ fn parse_remote_body(value: StrictJson) -> Result<RemoteBody, FrameError> {
                 if items.len() > 256 {
                     return Err(invalid("too_many_targets"));
                 }
-                items
-                    .into_iter()
-                    .map(parse_remote_target_policy)
-                    .collect()
+                items.into_iter().map(parse_remote_target_policy).collect()
             })?;
             finish_map(map)?;
             RemoteBody::SetTargetsRequest { enabled, targets }
@@ -2626,9 +2808,7 @@ pub fn parse_envelope(value: StrictJson) -> Result<Envelope, FrameError> {
     if let Some(text) = &traceparent {
         validate_traceparent(text)?;
     }
-    let body_value = map
-        .remove("body")
-        .ok_or_else(|| invalid("missing_field"))?;
+    let body_value = map.remove("body").ok_or_else(|| invalid("missing_field"))?;
     let body = match kind {
         EnvelopeKind::Snapshot => EnvelopeBody::Snapshot(parse_snapshot_body(body_value)?),
         EnvelopeKind::Command => EnvelopeBody::Command(parse_command_body(body_value)?),
@@ -2691,7 +2871,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, Fra
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(FrameError::IoClosed)
+            return Err(FrameError::IoClosed);
         }
         Err(err) => return Err(FrameError::Io(err.kind().to_string())),
     }
@@ -2867,7 +3047,10 @@ fn validate_poll_snapshot(snapshot: &Snapshot) -> Result<(), FrameError> {
     let mut devices = HashSet::with_capacity(snapshot.devices.len());
     for device in &snapshot.devices {
         if !devices.insert(device.id.as_str())
-            || device.area_id.as_ref().is_some_and(|id| !areas.contains(id.as_str()))
+            || device
+                .area_id
+                .as_ref()
+                .is_some_and(|id| !areas.contains(id.as_str()))
         {
             return Err(FrameError::SnapshotSequence);
         }
@@ -2875,7 +3058,9 @@ fn validate_poll_snapshot(snapshot: &Snapshot) -> Result<(), FrameError> {
     let mut owners = HashMap::with_capacity(snapshot.descriptors.len());
     for descriptor in &snapshot.descriptors {
         if !devices.contains(descriptor.device_id.as_str())
-            || owners.insert(descriptor.target.as_str(), descriptor.device_id.as_str()).is_some()
+            || owners
+                .insert(descriptor.target.as_str(), descriptor.device_id.as_str())
+                .is_some()
         {
             return Err(FrameError::SnapshotSequence);
         }
@@ -2885,7 +3070,8 @@ fn validate_poll_snapshot(snapshot: &Snapshot) -> Result<(), FrameError> {
     for row in &snapshot.observations {
         if !targets.insert(row.target.as_str())
             || !devices.contains(row.device_id.as_str())
-            || (!owners.is_empty() && owners.get(row.target.as_str()).copied() != Some(row.device_id.as_str()))
+            || (!owners.is_empty()
+                && owners.get(row.target.as_str()).copied() != Some(row.device_id.as_str()))
             || row.revision.as_u64() > revision
         {
             return Err(FrameError::SnapshotSequence);
@@ -2903,7 +3089,8 @@ fn merge_observations(current: &mut Arc<Snapshot>, delta: Snapshot) -> Result<()
     let mut changes = HashMap::with_capacity(delta.observations.len());
     let revision = delta.revision.as_u64();
     for (index, row) in delta.observations.iter().enumerate() {
-        if changes.insert(row.target.as_str(), index).is_some() || row.revision.as_u64() > revision {
+        if changes.insert(row.target.as_str(), index).is_some() || row.revision.as_u64() > revision
+        {
             return Err(FrameError::SnapshotSequence);
         }
     }
@@ -2919,8 +3106,11 @@ fn merge_observations(current: &mut Arc<Snapshot>, delta: Snapshot) -> Result<()
     }
     if !changes.is_empty() {
         // A capability may have a descriptor before its first report.
-        let total = current.areas.len() + current.devices.len() + current.descriptors.len()
-            + current.observations.len() + changes.len();
+        let total = current.areas.len()
+            + current.devices.len()
+            + current.descriptors.len()
+            + current.observations.len()
+            + changes.len();
         if total > MAX_SNAPSHOT_ITEMS {
             return Err(FrameError::SnapshotTooLarge);
         }
@@ -3027,7 +3217,9 @@ struct ConnectionHandle {
 
 impl ConnectionHandle {
     fn awaiting_snapshot(&self, request_id: &str) -> bool {
-        self.snapshot_request.as_ref().is_some_and(|(id, _)| id == request_id)
+        self.snapshot_request
+            .as_ref()
+            .is_some_and(|(id, _)| id == request_id)
     }
 
     fn enqueue_snapshot(&mut self, shared: &Shared) -> Result<(), FrameError> {
@@ -3040,7 +3232,11 @@ impl ConnectionHandle {
             "local".into()
         } else {
             let snapshot = shared.snapshot.lock().expect("snapshot lock");
-            snapshot.as_ref().expect("committed poll cursor").epoch.clone()
+            snapshot
+                .as_ref()
+                .expect("committed poll cursor")
+                .epoch
+                .clone()
         };
         let body = SnapshotBody {
             snapshot_id: format!("poll:{}", self.snapshot_cursor),
@@ -3053,7 +3249,11 @@ impl ConnectionHandle {
             descriptors: Vec::new(),
             observations: Vec::new(),
         };
-        let request = Envelope::new(EnvelopeKind::Snapshot, request_id, EnvelopeBody::Snapshot(body));
+        let request = Envelope::new(
+            EnvelopeKind::Snapshot,
+            request_id,
+            EnvelopeBody::Snapshot(body),
+        );
         let bytes = encode_frame(&request)?;
         self.snapshot_request = Some((request.request_id, Instant::now()));
         slot.send(Outbound { bytes });
@@ -3081,7 +3281,11 @@ impl Shared {
         format!("req-http-{sequence}")
     }
 
-    fn snapshot_reply(&self, request_id: &str, body: &SnapshotBody) -> Result<SnapshotReply, FrameError> {
+    fn snapshot_reply(
+        &self,
+        request_id: &str,
+        body: &SnapshotBody,
+    ) -> Result<SnapshotReply, FrameError> {
         let reply = SnapshotReply::parse(&body.snapshot_id)?;
         if matches!(reply, SnapshotReply::Legacy) {
             return Ok(reply);
@@ -3097,7 +3301,9 @@ impl Shared {
             conn.snapshot_cursor
         };
         if let SnapshotReply::Same(base) | SnapshotReply::Delta { base, .. } = reply {
-            if base != cursor || !body.areas.is_empty() || !body.devices.is_empty()
+            if base != cursor
+                || !body.areas.is_empty()
+                || !body.devices.is_empty()
                 || !body.descriptors.is_empty()
             {
                 return Err(FrameError::SnapshotSequence);
@@ -3108,7 +3314,9 @@ impl Shared {
                 return Err(FrameError::SnapshotSequence);
             }
             if matches!(reply, SnapshotReply::Same(_))
-                && (!body.final_ || !body.observations.is_empty() || body.revision != current.revision)
+                && (!body.final_
+                    || !body.observations.is_empty()
+                    || body.revision != current.revision)
             {
                 return Err(FrameError::SnapshotSequence);
             }
@@ -3126,13 +3334,21 @@ impl Shared {
             return false; // An error for an unrelated request.
         }
         conn.snapshot_cursor = match reply {
-            Some(SnapshotReply::Full(next) | SnapshotReply::Same(next) | SnapshotReply::Delta { next, .. }) => next,
+            Some(
+                SnapshotReply::Full(next)
+                | SnapshotReply::Same(next)
+                | SnapshotReply::Delta { next, .. },
+            ) => next,
             Some(SnapshotReply::Legacy) | None => 0,
         };
         matched
     }
 
-    fn commit_snapshot(&self, reply: SnapshotReply, snapshot: Snapshot) -> Result<Option<Arc<Snapshot>>, FrameError> {
+    fn commit_snapshot(
+        &self,
+        reply: SnapshotReply,
+        snapshot: Snapshot,
+    ) -> Result<Option<Arc<Snapshot>>, FrameError> {
         if matches!(reply, SnapshotReply::Full(_)) {
             validate_poll_snapshot(&snapshot)?;
         }
@@ -3197,7 +3413,8 @@ impl IpcClient {
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let snapshot = self.shared.snapshot.lock().expect("snapshot lock");
         if let Some(snapshot) = snapshot.as_ref() {
-            tx.try_send(BoardEvent::Snapshot(snapshot.clone())).expect("empty event queue");
+            tx.try_send(BoardEvent::Snapshot(snapshot.clone()))
+                .expect("empty event queue");
         }
         self.shared.events_tx.set(tx).expect("one local event pump");
         rx
@@ -3210,7 +3427,11 @@ impl IpcClient {
     /// Sends one request envelope and waits for the correlated response frame.
     pub async fn request(&self, body: EnvelopeBody) -> Result<Envelope, IpcCallError> {
         let kind = body.kind();
-        let out_tx = self.shared.conn.lock().expect("connection lock")
+        let out_tx = self
+            .shared
+            .conn
+            .lock()
+            .expect("connection lock")
             .as_ref()
             .map(|conn| conn.out_tx.clone())
             .ok_or(IpcCallError::NotConnected)?;
@@ -3276,16 +3497,25 @@ impl IpcClient {
     }
 
     pub async fn command_status(&self, id: Uuid) -> Result<ResultBody, IpcCallError> {
-        let query = CommandsBody::StatusRequest { command_id: id.simple().to_string() };
+        let query = CommandsBody::StatusRequest {
+            command_id: id.simple().to_string(),
+        };
         match self.request(EnvelopeBody::Commands(query)).await?.body {
             EnvelopeBody::Commands(CommandsBody::Status(result))
-                if board_command_id(&result.command_id) == id => Ok(result),
+                if board_command_id(&result.command_id) == id =>
+            {
+                Ok(result)
+            }
             _ => Err(IpcCallError::Protocol("unexpected_command_status")),
         }
     }
 
     pub async fn list_rules(&self) -> Result<RulesPage, IpcCallError> {
-        match self.request(EnvelopeBody::Rules(RulesBody::ListRequest)).await?.body {
+        match self
+            .request(EnvelopeBody::Rules(RulesBody::ListRequest))
+            .await?
+            .body
+        {
             EnvelopeBody::Rules(RulesBody::List(page)) => Ok(page),
             _ => Err(IpcCallError::Protocol("unexpected_rules_list")),
         }
@@ -3297,17 +3527,30 @@ impl IpcClient {
         rule: Rule,
         expected_revision: Revision,
     ) -> Result<Box<RuleUpdate>, IpcCallError> {
-        let put = RulesBody::Put { expected_revision, rule: Box::new(rule) };
+        let put = RulesBody::Put {
+            expected_revision,
+            rule: Box::new(rule),
+        };
         match self.request(EnvelopeBody::Rules(put)).await?.body {
             EnvelopeBody::Rules(RulesBody::PutResult(update)) if update.rule.id == id => Ok(update),
             _ => Err(IpcCallError::Protocol("unexpected_rule_update")),
         }
     }
 
-    pub async fn delete_rule(&self, id: &str, expected_revision: Revision) -> Result<(), IpcCallError> {
-        let delete = RulesBody::Delete { rule_id: id.to_owned(), expected_revision };
+    pub async fn delete_rule(
+        &self,
+        id: &str,
+        expected_revision: Revision,
+    ) -> Result<(), IpcCallError> {
+        let delete = RulesBody::Delete {
+            rule_id: id.to_owned(),
+            expected_revision,
+        };
         match self.request(EnvelopeBody::Rules(delete)).await?.body {
-            EnvelopeBody::Rules(RulesBody::Deleted { rule_id, deleted: true }) if rule_id == id => Ok(()),
+            EnvelopeBody::Rules(RulesBody::Deleted {
+                rule_id,
+                deleted: true,
+            }) if rule_id == id => Ok(()),
             _ => Err(IpcCallError::Protocol("unexpected_rule_delete")),
         }
     }
@@ -3329,28 +3572,46 @@ impl IpcClient {
             limit: MAX_HISTORY_ROWS as u32,
         };
         match self.request(EnvelopeBody::History(query)).await?.body {
-            EnvelopeBody::History(HistoryBody::Rows { rows, next_cursor }) => Ok((rows, next_cursor)),
+            EnvelopeBody::History(HistoryBody::Rows { rows, next_cursor }) => {
+                Ok((rows, next_cursor))
+            }
             _ => Err(IpcCallError::Protocol("unexpected_history_rows")),
         }
     }
 
     pub async fn list_instances(&self) -> Result<Vec<Instance>, IpcCallError> {
-        match self.request(EnvelopeBody::Instances(InstancesBody::ListRequest)).await?.body {
+        match self
+            .request(EnvelopeBody::Instances(InstancesBody::ListRequest))
+            .await?
+            .body
+        {
             EnvelopeBody::Instances(InstancesBody::List { instances }) => Ok(instances),
             _ => Err(IpcCallError::Protocol("unexpected_instance_list")),
         }
     }
 
-    pub async fn patch_instance(&self, id: &str, patch: InstancePatch) -> Result<Instance, IpcCallError> {
-        let patch = InstancesBody::Patch { instance_id: id.to_owned(), patch };
+    pub async fn patch_instance(
+        &self,
+        id: &str,
+        patch: InstancePatch,
+    ) -> Result<Instance, IpcCallError> {
+        let patch = InstancesBody::Patch {
+            instance_id: id.to_owned(),
+            patch,
+        };
         match self.request(EnvelopeBody::Instances(patch)).await?.body {
-            EnvelopeBody::Instances(InstancesBody::Patched { instance }) if instance.id == id => Ok(instance),
+            EnvelopeBody::Instances(InstancesBody::Patched { instance }) if instance.id == id => {
+                Ok(instance)
+            }
             _ => Err(IpcCallError::Protocol("unexpected_instance_patch")),
         }
     }
 
     pub async fn candidates(&self) -> Result<Vec<Candidate>, IpcCallError> {
-        let query = DiscoveryBody::Candidates { candidates: Vec::new(), diagnostics: Default::default() };
+        let query = DiscoveryBody::Candidates {
+            candidates: Vec::new(),
+            diagnostics: Default::default(),
+        };
         match self.request(EnvelopeBody::Discovery(query)).await?.body {
             EnvelopeBody::Discovery(DiscoveryBody::Candidates { candidates, .. }) => Ok(candidates),
             _ => Err(IpcCallError::Protocol("unexpected_candidates")),
@@ -3358,23 +3619,38 @@ impl IpcClient {
     }
 
     pub async fn ignored(&self) -> Result<Vec<Candidate>, IpcCallError> {
-        match self.request(EnvelopeBody::Discovery(DiscoveryBody::IgnoredRequest)).await?.body {
+        match self
+            .request(EnvelopeBody::Discovery(DiscoveryBody::IgnoredRequest))
+            .await?
+            .body
+        {
             EnvelopeBody::Discovery(DiscoveryBody::Ignored { candidates }) => Ok(candidates),
             _ => Err(IpcCallError::Protocol("unexpected_ignored_candidates")),
         }
     }
 
     pub async fn set_ignore(&self, id: &str, ignored: bool) -> Result<(), IpcCallError> {
-        let change = DiscoveryBody::SetIgnore { candidate_id: id.to_owned(), ignored };
+        let change = DiscoveryBody::SetIgnore {
+            candidate_id: id.to_owned(),
+            ignored,
+        };
         match self.request(EnvelopeBody::Discovery(change)).await?.body {
-            EnvelopeBody::Discovery(DiscoveryBody::IgnoreResult { candidate_id, ignored: flag })
-                if candidate_id == id && flag == ignored => Ok(()),
+            EnvelopeBody::Discovery(DiscoveryBody::IgnoreResult {
+                candidate_id,
+                ignored: flag,
+            }) if candidate_id == id && flag == ignored => Ok(()),
             _ => Err(IpcCallError::Protocol("unexpected_ignore_result")),
         }
     }
 
     pub async fn pending_locators(&self) -> Result<Vec<PendingLocator>, IpcCallError> {
-        match self.request(EnvelopeBody::Discovery(DiscoveryBody::PendingLocatorsRequest)).await?.body {
+        match self
+            .request(EnvelopeBody::Discovery(
+                DiscoveryBody::PendingLocatorsRequest,
+            ))
+            .await?
+            .body
+        {
             EnvelopeBody::Discovery(DiscoveryBody::PendingLocators { locators }) => Ok(locators),
             _ => Err(IpcCallError::Protocol("unexpected_pending_locators")),
         }
@@ -3471,7 +3747,9 @@ impl IpcClient {
 
     pub async fn remote_kill_switch(&self, engage: bool) -> Result<(), IpcCallError> {
         let envelope = self
-            .request(EnvelopeBody::Remote(RemoteBody::KillSwitchRequest { engage }))
+            .request(EnvelopeBody::Remote(RemoteBody::KillSwitchRequest {
+                engage,
+            }))
             .await?;
         match envelope.body {
             EnvelopeBody::Remote(RemoteBody::Ok(true)) => Ok(()),
@@ -3490,8 +3768,13 @@ async fn supervisor_loop(shared: &Shared) {
                 let connected_at = Instant::now();
                 let (read_half, write_half) = stream.into_split();
                 let (out_tx, mut out_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
-                let mut conn = ConnectionHandle { out_tx, snapshot_request: None, snapshot_cursor: 0 };
-                conn.enqueue_snapshot(shared).expect("bounded initial snapshot request");
+                let mut conn = ConnectionHandle {
+                    out_tx,
+                    snapshot_request: None,
+                    snapshot_cursor: 0,
+                };
+                conn.enqueue_snapshot(shared)
+                    .expect("bounded initial snapshot request");
                 *shared.conn.lock().expect("connection lock") = Some(conn);
 
                 // Drop all three futures together. No partial read, assembler
@@ -3606,9 +3889,17 @@ async fn handle_envelope(
             };
             shared.publish(BoardEvent::Result(body)).await;
         }
-        EnvelopeKind::Error if shared.finish_snapshot(&envelope.request_id, None) => assembler.clear(),
-        EnvelopeKind::Error | EnvelopeKind::Commands | EnvelopeKind::Rules | EnvelopeKind::History
-        | EnvelopeKind::Instances | EnvelopeKind::Discovery | EnvelopeKind::Setup | EnvelopeKind::Remote => {
+        EnvelopeKind::Error if shared.finish_snapshot(&envelope.request_id, None) => {
+            assembler.clear()
+        }
+        EnvelopeKind::Error
+        | EnvelopeKind::Commands
+        | EnvelopeKind::Rules
+        | EnvelopeKind::History
+        | EnvelopeKind::Instances
+        | EnvelopeKind::Discovery
+        | EnvelopeKind::Setup
+        | EnvelopeKind::Remote => {
             if let Some(entry) = take_pending(shared, &envelope) {
                 let _ = entry.tx.send(Ok(envelope));
             } else if let EnvelopeBody::Error(body) = &envelope.body {

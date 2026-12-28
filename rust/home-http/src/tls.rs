@@ -2,14 +2,14 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use rustls::crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
     SignatureScheme, SupportedCipherSuite,
 };
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use x509_cert::Certificate;
@@ -60,7 +60,9 @@ impl From<rustls::Error> for TlsError {
 
 fn provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
-    provider.cipher_suites.retain(|suite| matches!(suite, SupportedCipherSuite::Tls13(_)));
+    provider
+        .cipher_suites
+        .retain(|suite| matches!(suite, SupportedCipherSuite::Tls13(_)));
     Arc::new(provider)
 }
 
@@ -90,13 +92,12 @@ pub fn client_config_with_roots(roots: RootCertStore) -> Result<ClientConfig, Tl
 ///
 /// The configuration is TLS 1.3 only, disables 0-RTT and does not accept client certificates.
 pub fn server_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, TlsError> {
-    let cert_chain = rustls_pemfile::certs(&mut &cert_pem[..])
-        .collect::<Result<Vec<_>, _>>()?;
+    let cert_chain = rustls_pemfile::certs(&mut &cert_pem[..]).collect::<Result<Vec<_>, _>>()?;
     if cert_chain.is_empty() {
         return Err(TlsError::NoCertificates);
     }
-    let private_key = rustls_pemfile::private_key(&mut &key_pem[..])?
-        .ok_or(TlsError::NoPrivateKey)?;
+    let private_key =
+        rustls_pemfile::private_key(&mut &key_pem[..])?.ok_or(TlsError::NoPrivateKey)?;
 
     let mut config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -132,7 +133,8 @@ impl ServerCertVerifier for DeviceVerifier {
         _ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let cert = Certificate::from_der(leaf.as_ref()).map_err(|_| CertificateError::BadEncoding)?;
+        let cert =
+            Certificate::from_der(leaf.as_ref()).map_err(|_| CertificateError::BadEncoding)?;
         let tbs = cert.tbs_certificate();
         let validity = tbs.validity();
         if now.as_secs() < validity.not_before.to_unix_duration().as_secs() {
@@ -146,14 +148,17 @@ impl ServerCertVerifier for DeviceVerifier {
         if tbs.subject().iter().filter(|attr| attr.oid == CN).count() != 1 {
             return Err(CertificateError::NotValidForName.into());
         }
-        let cn = tbs.subject().common_name()
+        let cn = tbs
+            .subject()
+            .common_name()
             .map_err(|_| CertificateError::BadEncoding)?
             .ok_or(CertificateError::NotValidForName)?;
         let name = cn.value();
         if name != self.expected {
             return Err(CertificateError::NotValidForName.into());
         }
-        if let Some((_, san)) = tbs.get_extension::<SubjectAltName>()
+        if let Some((_, san)) = tbs
+            .get_extension::<SubjectAltName>()
             .map_err(|_| CertificateError::BadEncoding)?
         {
             let names = san.as_ref();
@@ -169,10 +174,14 @@ impl ServerCertVerifier for DeviceVerifier {
             roots.add(CertificateDer::from(leaf.as_ref()))?;
             rustls::client::verify_server_cert_signed_by_trust_anchor(
                 &rustls::server::ParsedCertificate::try_from(leaf)?,
-                &roots, &[], now, self.algorithms.all,
+                &roots,
+                &[],
+                now,
+                self.algorithms.all,
             )?;
         }
-        self.verified.set(name.into_owned())
+        self.verified
+            .set(name.into_owned())
             .map_err(|_| CertificateError::ApplicationVerificationFailure)?;
         Ok(ServerCertVerified::assertion())
     }
@@ -201,7 +210,10 @@ impl ServerCertVerifier for DeviceVerifier {
 }
 
 pub(crate) fn valid_certificate_pin(pin: &str) -> bool {
-    pin.len() == 64 && pin.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    pin.len() == 64
+        && pin
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn decode_certificate_pin(pin: &str) -> Option<[u8; 32]> {
@@ -248,7 +260,8 @@ impl ServerCertVerifier for PinnedDeviceVerifier {
         _ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let cert = Certificate::from_der(leaf.as_ref()).map_err(|_| CertificateError::BadEncoding)?;
+        let cert =
+            Certificate::from_der(leaf.as_ref()).map_err(|_| CertificateError::BadEncoding)?;
         let validity = cert.tbs_certificate().validity();
         if now.as_secs() < validity.not_before.to_unix_duration().as_secs() {
             return Err(CertificateError::NotValidYet.into());
@@ -261,7 +274,8 @@ impl ServerCertVerifier for PinnedDeviceVerifier {
         if !bool::from(digest.ct_eq(&self.expected_pin)) {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
-        self.verified.set(self.external_id.clone())
+        self.verified
+            .set(self.external_id.clone())
             .map_err(|_| CertificateError::ApplicationVerificationFailure)?;
         Ok(ServerCertVerified::assertion())
     }
@@ -308,7 +322,9 @@ pub(crate) async fn connect_device(
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
-    let stream = TlsConnector::from(Arc::new(config)).connect(name, tcp).await?;
+    let stream = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await?;
     let identity = verifier.verified.get().ok_or(TlsError::NoCertificates)?;
     Ok((stream, identity.clone()))
 }
@@ -322,10 +338,13 @@ pub(crate) async fn connect_device_pinned(
     certificate_sha256: String,
 ) -> Result<(TlsStream<TcpStream>, String), TlsError> {
     if external_id.strip_prefix("sha256:") != Some(certificate_sha256.as_str()) {
-        return Err(TlsError::Rustls(rustls::Error::General("invalid certificate pin binding".into())));
+        return Err(TlsError::Rustls(rustls::Error::General(
+            "invalid certificate pin binding".into(),
+        )));
     }
-    let expected_pin = decode_certificate_pin(&certificate_sha256)
-        .ok_or_else(|| TlsError::Rustls(rustls::Error::General("invalid certificate pin".into())))?;
+    let expected_pin = decode_certificate_pin(&certificate_sha256).ok_or_else(|| {
+        TlsError::Rustls(rustls::Error::General("invalid certificate pin".into()))
+    })?;
     let provider = aws_lc_rs::default_provider();
     let verifier = Arc::new(PinnedDeviceVerifier {
         expected_pin,
@@ -340,7 +359,9 @@ pub(crate) async fn connect_device_pinned(
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
-    let stream = TlsConnector::from(Arc::new(config)).connect(name, tcp).await?;
+    let stream = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await?;
     let identity = verifier.verified.get().ok_or(TlsError::NoCertificates)?;
     Ok((stream, identity.clone()))
 }
@@ -434,7 +455,9 @@ mod tests {
             .expect_err("self-signed certificate must be rejected without a trust anchor");
         let lower = error.to_ascii_lowercase();
         assert!(
-            lower.contains("certificate") || lower.contains("unknownissuer") || lower.contains("invalid peer"),
+            lower.contains("certificate")
+                || lower.contains("unknownissuer")
+                || lower.contains("invalid peer"),
             "unexpected error: {error}"
         );
     }
@@ -456,9 +479,10 @@ mod tests {
             .expect_err("mismatched hostname must be rejected");
         let lower = error.to_ascii_lowercase();
         assert!(
-            lower.contains("name") || lower.contains("certificate") || lower.contains("notvalidforname"),
+            lower.contains("name")
+                || lower.contains("certificate")
+                || lower.contains("notvalidforname"),
             "unexpected error: {error}"
         );
     }
-
 }

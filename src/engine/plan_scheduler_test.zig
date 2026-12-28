@@ -13,12 +13,18 @@ const s = @import("fixtures/h5_plan/schedules.zig");
 
 const now = 0x100000000;
 const initial: p.Cursor = .{
-    .sequence_id = 0x5152535455565758, .sequence_no = 23, .generation = 16,
-    .request_id = 0x6162636465666767, .position = 384,
+    .sequence_id = 0x5152535455565758,
+    .sequence_no = 23,
+    .generation = 16,
+    .request_id = 0x6162636465666767,
+    .position = 384,
 };
 const committed: p.Cursor = .{
-    .sequence_id = 0x5152535455565758, .sequence_no = 24, .generation = 17,
-    .request_id = 0x6162636465666768, .position = 513,
+    .sequence_id = 0x5152535455565758,
+    .sequence_no = 24,
+    .generation = 17,
+    .request_id = 0x6162636465666768,
+    .position = 513,
 };
 const elements = 129 * 512;
 const guard = 128 / @sizeOf(f32);

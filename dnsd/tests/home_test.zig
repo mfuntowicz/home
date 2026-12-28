@@ -166,7 +166,7 @@ fn expectHomeView(home: *vc.FixtureHomePeer, now: vc.Now) vc.HomeView {
 // ---------------------------------------------------------------------------
 // A02 spoken English/French cases
 
- test "A02 TV today counts stay host scoped in English and French" {
+test "A02 TV today counts stay host scoped in English and French" {
     var home = try makeHome();
     var boundary = activeBoundary(&home);
     var voiced = vc.FixtureVoicePeer.init();
@@ -742,7 +742,7 @@ test "A02 wildcard confirmation and operation replay preserve exact state" {
 // ---------------------------------------------------------------------------
 // Home identity, privacy, lease overlap and reporting
 
- test "home identity requires trusted context active lease and view scoped epoch" {
+test "home identity requires trusted context active lease and view scoped epoch" {
     var registry = try makeRegistry();
     const tv_ip = ip4(192, 168, 10, 50);
     _ = try registry.observeLease(.{
@@ -1062,7 +1062,7 @@ test "home capability snapshots aggregate counters status pause freshness and re
 // ---------------------------------------------------------------------------
 // Independent domain parser and voice fixture bounds
 
- test "voice domain canonicalization rejects ambiguity IDNA and public suffixes" {
+test "voice domain canonicalization rejects ambiguity IDNA and public suffixes" {
     var check = vc.canonicalizeDomain("Example.COM", false);
     try testing.expectEqual(vc.DomainIssue.none, check.issue);
     try testing.expectEqualStrings("example.com.", check.domain.slice());

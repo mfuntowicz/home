@@ -570,7 +570,6 @@ fn hexNibble(ch: u8) ?u8 {
     };
 }
 
-
 const CommandRow = struct {
     status: []const u8,
     created_utc_ms: i64,

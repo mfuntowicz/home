@@ -453,7 +453,7 @@ pub fn parseIdentity(arena: std.mem.Allocator, body: []const u8) ParseError![]co
     };
     const Identity = struct {
         _id: ?Text = null,
-        @"type": ?Text = null,
+        type: ?Text = null,
         model: ?Text = null,
     };
     const Envelope = struct {
@@ -477,7 +477,7 @@ pub fn parseIdentity(arena: std.mem.Allocator, body: []const u8) ParseError![]co
     if (envelope.data.len > max_devices) return error.InvalidResponse;
     var gateway_id: ?[]const u8 = null;
     for (envelope.data) |device| {
-        const device_type = if (device.@"type") |text| text.value else "";
+        const device_type = if (device.type) |text| text.value else "";
         const model = if (device.model) |text| text.value else "";
         if (classifyDevice(device_type, model, false) == .gateway) {
             try setGatewayId(&gateway_id, (device._id orelse return error.InvalidResponse).value);
@@ -906,8 +906,8 @@ test "documented lifecycle states do not invalidate the rest of the snapshot" {
     defer arena_state.deinit();
     const devices = try parseDevices(arena_state.allocator(), fx.devices_lifecycle_json);
     const statuses = [_][]const u8{
-        "offline", "online", "pending", "degraded", "upgrading", "pending",
-        "degraded", "pending", "pending", "degraded", "degraded", "degraded",
+        "offline",  "online",  "pending", "degraded", "upgrading", "pending",
+        "degraded", "pending", "pending", "degraded", "degraded",  "degraded",
     };
     for (devices.items, statuses, 0..) |device, expected, state| {
         try std.testing.expectEqual(@as(i64, @intCast(state)), device.state);
@@ -940,8 +940,7 @@ test "device parser rejects malformed duplicate missing and range-invalid data" 
     };
     for (invalid) |body| try expectParseFailure(parseDevices, arena, body);
 
-    const too_many_devices = try makeArrayBody(std.testing.allocator,
-        "{\"mac\":\"02:11:22:33:44:01\",\"model\":\"UDM-Pro\",\"state\":1,\"adopted\":true,\"upgrading\":false}", max_devices + 1);
+    const too_many_devices = try makeArrayBody(std.testing.allocator, "{\"mac\":\"02:11:22:33:44:01\",\"model\":\"UDM-Pro\",\"state\":1,\"adopted\":true,\"upgrading\":false}", max_devices + 1);
     defer std.testing.allocator.free(too_many_devices);
     try expectParseFailure(parseDevices, arena, too_many_devices);
     const too_many_ports = try makeManyPortsBody(std.testing.allocator, max_ports_per_device + 1);

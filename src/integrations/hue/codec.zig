@@ -987,7 +987,7 @@ pub fn parseSseBlock(arena: std.mem.Allocator, block: []const u8) ParseError!?Ss
 }
 
 /// Renders the absolute CLIP v2 light body for one supported write kind.
-pub fn encodeLightWrite(scratch: []u8, kind: h.Kind, value: h.Value) error{InvalidConfig, Unsupported}![]const u8 {
+pub fn encodeLightWrite(scratch: []u8, kind: h.Kind, value: h.Value) error{ InvalidConfig, Unsupported }![]const u8 {
     return switch (kind) {
         .power => blk: {
             const flag = switch (value) {
@@ -1058,7 +1058,6 @@ pub fn writeAuthFailure(body: []const u8, arena: std.mem.Allocator) bool {
 pub fn writeAccepted(body: []const u8, arena: std.mem.Allocator) bool {
     return body.len <= max_body_bytes and writeErrors(body, arena).len == 0;
 }
-
 
 test "TXT attributes and bridge identity parsing" {
     const fx = @import("fixtures.zig");

@@ -429,7 +429,7 @@ pub const CommandPipeline = struct {
             var marker: [1]u8 = .{0};
             hasher.update(&marker);
         }
-        const tag_byte: [1]u8 = .{@intFromEnum(owned.tag)};
+        const tag_byte: [1]u8 = .{@backingInt(owned.tag)};
         hasher.update(&tag_byte);
         switch (owned.tag) {
             .boolean => {

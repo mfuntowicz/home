@@ -11,18 +11,20 @@ use connect::{ConnectConfig, ConnectError, HeartbeatTracker, ReconnectBackoff};
 use futures_util::{SinkExt as _, StreamExt as _};
 use ipc_client::{Area, Descriptor, Device, Observation, Revision, TypedValue};
 use replication::{
-    encode_frame, parse_frame, Clock as _, FixedClock, ReplicationBody, ReplicationFrame,
-    MAX_FRAME_BYTES,
+    Clock as _, FixedClock, MAX_FRAME_BYTES, ReplicationBody, ReplicationFrame, encode_frame,
+    parse_frame,
 };
-use support::space_http::tls_root_store;
 use support::read_fixture;
+use support::space_http::tls_root_store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_rustls::server::TlsStream;
-use tokio_tungstenite::tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse};
-use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Request as WsRequest, Response as WsResponse,
+};
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
 const CERT_PEM: &[u8] = include_bytes!("fixtures/localhost.pem");
 const KEY_PEM: &[u8] = include_bytes!("fixtures/localhost-key.pem");
@@ -49,18 +51,24 @@ impl Drop for MockWssServer {
 }
 
 async fn mock_wss_server() -> MockWssServer {
-    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind mock wss");
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock wss");
     let port = tcp.local_addr().unwrap().port();
     let config = tls::server_config(CERT_PEM, KEY_PEM).expect("server tls");
     let acceptor = tokio_rustls::server::TlsAcceptor::from(Arc::new(config));
     let (tx, rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = tcp.accept().await else { break };
+            let Ok((stream, _)) = tcp.accept().await else {
+                break;
+            };
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(stream).await else { return };
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
                 let headers = Arc::new(Mutex::new(HeaderMap::new()));
                 let captured = headers.clone();
                 let ws_config = WebSocketConfig::default()
@@ -103,7 +111,9 @@ impl MockWssServer {
 async fn send_frame(ws: &mut ServerWs, frame: &ReplicationFrame) {
     let bytes = encode_frame(frame).expect("encode frame");
     let text = String::from_utf8(bytes).expect("utf8");
-    ws.send(Message::text(text)).await.expect("send server ws frame");
+    ws.send(Message::text(text))
+        .await
+        .expect("send server ws frame");
 }
 
 async fn recv_frame(ws: &mut ServerWs) -> ReplicationFrame {
@@ -114,7 +124,9 @@ async fn recv_frame(ws: &mut ServerWs) -> ReplicationFrame {
             .expect("client ws stream closed")
             .expect("client ws error");
         match message {
-            Message::Text(text) => return parse_frame(text.as_bytes()).expect("valid schema frame"),
+            Message::Text(text) => {
+                return parse_frame(text.as_bytes()).expect("valid schema frame");
+            }
             Message::Binary(bytes) => return parse_frame(&bytes).expect("valid schema frame"),
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(frame) => panic!("unexpected close: {frame:?}"),
@@ -275,7 +287,11 @@ async fn greeting(board: &mut UnixStream, ws: &mut ServerWs, epoch: &str, revisi
     }
 }
 
-fn make_config(port: u16, board_socket: PathBuf, trust_roots: Option<rustls::RootCertStore>) -> ConnectConfig {
+fn make_config(
+    port: u16,
+    board_socket: PathBuf,
+    trust_roots: Option<rustls::RootCertStore>,
+) -> ConnectConfig {
     ConnectConfig {
         endpoint: url::Url::parse(&format!("wss://localhost:{port}/v1/connect")).unwrap(),
         board_socket,
@@ -313,12 +329,12 @@ async fn connect_mode_wss_handshake_authenticates_with_headers_and_no_compressio
             .and_then(|value| value.to_str().ok()),
         Some(DEVICE_CREDENTIAL)
     );
-    let forwarded: Vec<_> = conn
-        .headers
-        .get_all("x-forwarded-user")
-        .iter()
-        .collect();
-    assert_eq!(forwarded.len(), 1, "expected exactly one x-forwarded-user header");
+    let forwarded: Vec<_> = conn.headers.get_all("x-forwarded-user").iter().collect();
+    assert_eq!(
+        forwarded.len(),
+        1,
+        "expected exactly one x-forwarded-user header"
+    );
     assert_eq!(
         forwarded[0].to_str().ok(),
         Some(expected_forwarded_user.as_str())
@@ -326,7 +342,9 @@ async fn connect_mode_wss_handshake_authenticates_with_headers_and_no_compressio
     assert!(conn.headers.get("origin").is_none());
     assert!(!conn.headers.contains_key("sec-websocket-extensions"));
     assert_eq!(
-        conn.headers.get("host").and_then(|value| value.to_str().ok()),
+        conn.headers
+            .get("host")
+            .and_then(|value| value.to_str().ok()),
         Some(format!("localhost:{}", server.port).as_str())
     );
     let mut conn = conn;
@@ -425,7 +443,13 @@ async fn connect_relays_resync_command_and_result_and_handles_sleep_restart_snap
     // Closing the server connection ends the session (simulating sleep/restart); the next
     // session reconnects and recovers a fresh snapshot with the next revision.
     drop(conn);
-    assert!(tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     let config = make_config(server.port, board.path.clone(), Some(tls_root_store()));
     let second_task = tokio::spawn(async move { connect::run_session(&config).await });
@@ -449,7 +473,13 @@ async fn connect_relays_resync_command_and_result_and_handles_sleep_restart_snap
 async fn relay_rejects_wrong_directions_and_invalid_lengths_before_forwarding() {
     let mut server = mock_wss_server().await;
     let board = RawBoard::new("connect-deny");
-    for case in ["forged-hello", "board-command", "zero", "oversize", "malformed"] {
+    for case in [
+        "forged-hello",
+        "board-command",
+        "zero",
+        "oversize",
+        "malformed",
+    ] {
         let config = make_config(server.port, board.path.clone(), Some(tls_root_store()));
         let task = tokio::spawn(async move { connect::run_session(&config).await });
         let mut conn = server.next_conn().await;
@@ -462,12 +492,21 @@ async fn relay_rejects_wrong_directions_and_invalid_lengths_before_forwarding() 
             "malformed" => peer.write_all(b"\0\0\0\x02{}").await.unwrap(),
             _ => unreachable!(),
         }
-        let outcome = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
-        assert!(matches!(outcome, Err(ConnectError::Protocol(_))), "{case}: {outcome:?}");
+        let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(ConnectError::Protocol(_))),
+            "{case}: {outcome:?}"
+        );
         if case == "forged-hello" {
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         } else {
-            assert!(!matches!(conn.ws.next().await, Some(Ok(Message::Text(_) | Message::Binary(_)))));
+            assert!(!matches!(
+                conn.ws.next().await,
+                Some(Ok(Message::Text(_) | Message::Binary(_)))
+            ));
         }
     }
 }
@@ -485,7 +524,10 @@ async fn partial_board_read_is_not_cancelled_by_space_traffic() {
     peer.write_u32(bytes.len() as u32).await.unwrap();
     peer.write_all(&bytes[..3]).await.unwrap();
     let heartbeat = fixture("heartbeat");
-    conn.ws.send(Message::binary(encode_frame(&heartbeat).unwrap())).await.unwrap();
+    conn.ws
+        .send(Message::binary(encode_frame(&heartbeat).unwrap()))
+        .await
+        .unwrap();
     assert_eq!(recv_board(&mut peer).await, heartbeat);
     peer.write_all(&bytes[3..]).await.unwrap();
     assert_eq!(recv_frame(&mut conn.ws).await, frame);
@@ -498,28 +540,51 @@ async fn connect_rejects_untrusted_roots_and_hostname_mismatch() {
     let board = RawBoard::new("connect-tls");
 
     // No trust anchors: TLS verification fails.
-    let config = make_config(server.port, board.path.clone(), Some(rustls::RootCertStore::empty()));
-    let error = connect::run_session(&config).await.expect_err("untrusted root");
+    let config = make_config(
+        server.port,
+        board.path.clone(),
+        Some(rustls::RootCertStore::empty()),
+    );
+    let error = connect::run_session(&config)
+        .await
+        .expect_err("untrusted root");
     assert!(
-        matches!(error, ConnectError::Tls(_) | ConnectError::Io(_) | ConnectError::WebSocket(_)),
+        matches!(
+            error,
+            ConnectError::Tls(_) | ConnectError::Io(_) | ConnectError::WebSocket(_)
+        ),
         "unexpected error: {error:?}"
     );
 
     // Trusted root but hostname mismatch: ServerName is 127.0.0.1, certificate is localhost.
     let mut bad_host = make_config(server.port, board.path.clone(), Some(tls_root_store()));
-    bad_host.endpoint = url::Url::parse(&format!("wss://127.0.0.1:{}/v1/connect", server.port)).unwrap();
-    let error = connect::run_session(&bad_host).await.expect_err("hostname mismatch");
+    bad_host.endpoint =
+        url::Url::parse(&format!("wss://127.0.0.1:{}/v1/connect", server.port)).unwrap();
+    let error = connect::run_session(&bad_host)
+        .await
+        .expect_err("hostname mismatch");
     assert!(
-        matches!(error, ConnectError::Tls(_) | ConnectError::Io(_) | ConnectError::WebSocket(_)),
+        matches!(
+            error,
+            ConnectError::Tls(_) | ConnectError::Io(_) | ConnectError::WebSocket(_)
+        ),
         "unexpected error: {error:?}"
     );
     // The mock server may have seen a failed TLS handshake but no valid WebSocket session.
-    assert!(server.next_conn_timeout(Duration::from_millis(100)).await.is_none());
+    assert!(
+        server
+            .next_conn_timeout(Duration::from_millis(100))
+            .await
+            .is_none()
+    );
 }
 
 impl MockWssServer {
     async fn next_conn_timeout(&mut self, timeout: Duration) -> Option<MockWssConn> {
-        tokio::time::timeout(timeout, self.conns_rx.recv()).await.ok().flatten()
+        tokio::time::timeout(timeout, self.conns_rx.recv())
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -543,11 +608,12 @@ async fn connect_config_sets_tls13_no_early_data_and_production_endpoint_rules()
     config.validate().expect("valid production config");
     let tls = config.tls_config().expect("tls config");
     assert!(!tls.enable_early_data);
-    assert!(tls
-        .crypto_provider()
-        .cipher_suites
-        .iter()
-        .all(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls13(_))));
+    assert!(
+        tls.crypto_provider()
+            .cipher_suites
+            .iter()
+            .all(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls13(_)))
+    );
 
     let mut bad_port = config.clone();
     bad_port.endpoint = url::Url::parse("wss://space.hf.space:8443/v1/connect").unwrap();
@@ -617,5 +683,8 @@ async fn connect_marks_connection_offline_after_silent_frame_budget() {
         .await
         .expect("session should time out")
         .expect("session task");
-    assert!(matches!(outcome, Err(ConnectError::Offline)), "unexpected outcome: {outcome:?}");
+    assert!(
+        matches!(outcome, Err(ConnectError::Offline)),
+        "unexpected outcome: {outcome:?}"
+    );
 }

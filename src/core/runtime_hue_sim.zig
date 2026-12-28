@@ -381,7 +381,7 @@ fn sensorSignature(sensor: HueSensor) u64 {
     var hasher = std.hash.Wyhash.init(0x52);
     hasher.update(sensor.id);
     hasher.update(sensor.device_id);
-    hasher.update(&[_]u8{@intFromEnum(sensor.kind)});
+    hasher.update(&[_]u8{@backingInt(sensor.kind)});
     if (sensor.motion) |value| {
         hasher.update(&[_]u8{1});
         hashBool(&hasher, value);

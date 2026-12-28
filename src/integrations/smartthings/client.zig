@@ -557,12 +557,10 @@ test "enumerate and refresh use collection fallback, Block2 and strict field map
 
     // Unknown state/time and the 65278 sentinel are skipped, while kWh converts.
     try harness.dtls.putScript(codec.path_device, .{ .code = 132 });
-    const unknown_operational = try fx.jsonPayload(std.testing.allocator,
-        "{\"x.com.samsung.da.state\":\"Mystery\",\"x.com.samsung.da.remainingTime\":\"unknown\"}");
+    const unknown_operational = try fx.jsonPayload(std.testing.allocator, "{\"x.com.samsung.da.state\":\"Mystery\",\"x.com.samsung.da.remainingTime\":\"unknown\"}");
     defer std.testing.allocator.free(unknown_operational);
     try harness.dtls.putScript(codec.path_operational, .{ .payload = unknown_operational });
-    const sentinel_energy = try fx.jsonPayload(std.testing.allocator,
-        "{\"x.com.samsung.da.instantaneousPower\":\"65278\",\"x.com.samsung.da.instantaneousPowerUnit\":\"W\",\"x.com.samsung.da.cumulativePower\":\"1.5\",\"x.com.samsung.da.cumulativeUnit\":\"kWh\"}");
+    const sentinel_energy = try fx.jsonPayload(std.testing.allocator, "{\"x.com.samsung.da.instantaneousPower\":\"65278\",\"x.com.samsung.da.instantaneousPowerUnit\":\"W\",\"x.com.samsung.da.cumulativePower\":\"1.5\",\"x.com.samsung.da.cumulativeUnit\":\"kWh\"}");
     defer std.testing.allocator.free(sentinel_energy);
     try harness.dtls.putScript(codec.path_energy, .{ .payload = sentinel_energy });
     var unknown_sink = fx.RecordingSink.init(std.testing.allocator);

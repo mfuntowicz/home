@@ -14,8 +14,8 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
 use crate::ipc_client::{
-    self, Area, Descriptor, Device, FrameError, Observation, Revision, StrictJson, TypedValue,
-    COMMAND_STATUSES,
+    self, Area, COMMAND_STATUSES, Descriptor, Device, FrameError, Observation, Revision,
+    StrictJson, TypedValue,
 };
 
 pub const MAX_FRAME_BYTES: usize = 262_144;
@@ -104,7 +104,9 @@ impl fmt::Display for ReplicationError {
                 write!(f, "replication command frame of {len} bytes exceeds 8 KiB")
             }
             Self::DuplicateKey => f.write_str("replication frame contains duplicate JSON keys"),
-            Self::NonIntegerNumber => f.write_str("replication frame contains a non-integer number"),
+            Self::NonIntegerNumber => {
+                f.write_str("replication frame contains a non-integer number")
+            }
             Self::TooDeep => f.write_str("replication frame JSON nesting exceeds the depth budget"),
             Self::InvalidUtf8 => f.write_str("replication frame is not valid UTF-8"),
             Self::MalformedJson => f.write_str("replication frame is not valid JSON"),
@@ -434,9 +436,9 @@ impl ReplicationFrame {
             | ReplicationBody::SnapshotEnd(_)
             | ReplicationBody::Delta(_)
             | ReplicationBody::Result(_) => direction == Direction::BoardToSpace,
-            ReplicationBody::Ack(_)
-            | ReplicationBody::Resync(_)
-            | ReplicationBody::Command(_) => direction == Direction::SpaceToBoard,
+            ReplicationBody::Ack(_) | ReplicationBody::Resync(_) | ReplicationBody::Command(_) => {
+                direction == Direction::SpaceToBoard
+            }
             ReplicationBody::Heartbeat(_) => true,
             ReplicationBody::Authorize(authorize) => match authorize {
                 AuthorizeBody::Assertion { .. } => direction == Direction::SpaceToBoard,
@@ -470,7 +472,9 @@ pub fn check_wire_budget(bytes: &[u8]) -> Result<(), ReplicationError> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(ReplicationError::TooLarge(bytes.len()));
     }
-    if bytes.len() > MAX_COMMAND_FRAME_BYTES && peek_top_level_kind(bytes).as_deref() == Some("command") {
+    if bytes.len() > MAX_COMMAND_FRAME_BYTES
+        && peek_top_level_kind(bytes).as_deref() == Some("command")
+    {
         return Err(ReplicationError::CommandTooLarge(bytes.len()));
     }
     Ok(())
@@ -781,7 +785,10 @@ fn validate_descriptor(descriptor: &Descriptor) -> Result<(), ReplicationError> 
     if descriptor.step.is_some_and(|step| step < 1) {
         return Err(invalid("invalid_step"));
     }
-    if descriptor.precision.is_some_and(|precision| !(0..=9).contains(&precision)) {
+    if descriptor
+        .precision
+        .is_some_and(|precision| !(0..=9).contains(&precision))
+    {
         return Err(invalid("invalid_precision"));
     }
     if let Some(values) = &descriptor.enum_values {
@@ -1100,7 +1107,10 @@ fn parse_frame_value(value: StrictJson) -> Result<ReplicationFrame, ReplicationE
     Ok(ReplicationFrame { request_id, body })
 }
 
-fn parse_body(kind: ReplicationKind, value: StrictJson) -> Result<ReplicationBody, ReplicationError> {
+fn parse_body(
+    kind: ReplicationKind,
+    value: StrictJson,
+) -> Result<ReplicationBody, ReplicationError> {
     let mut map = parse_object(value)?;
     let body = match kind {
         ReplicationKind::Hello => {
@@ -1157,10 +1167,7 @@ fn parse_body(kind: ReplicationKind, value: StrictJson) -> Result<ReplicationBod
             })
         }
         ReplicationKind::SnapshotEnd => {
-            ensure_allowed(
-                &map,
-                &["snapshot_id", "epoch", "revision", "parts"],
-            )?;
+            ensure_allowed(&map, &["snapshot_id", "epoch", "revision", "parts"])?;
             ReplicationBody::SnapshotEnd(SnapshotEndBody {
                 snapshot_id: take(&mut map, "snapshot_id", parse_id)?,
                 epoch: take(&mut map, "epoch", parse_epoch)?,

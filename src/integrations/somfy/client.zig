@@ -1035,7 +1035,6 @@ test "init verifies gateway identity, model, developer mode and endpoint policy"
     wrong_scope_config.secret = .{ .scope = "other", .key = setup.credential_key };
     try std.testing.expectError(error.Unauthorized, Client.open(&harness.context, wrong_scope_config));
 
-
     const invalid_token_config = TestHelper.baseConfig(fx.gateway_endpoint, fx.settings_json);
     var invalid_token_harness: fx.Harness = .{};
     invalid_token_harness.init(std.testing.allocator);

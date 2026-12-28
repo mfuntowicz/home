@@ -1449,8 +1449,21 @@ fn Encoder(comptime WriterType: type) type {
                 .unknown => |raw| {
                     switch (record.rtype) {
                         type_opt => return error.MisplacedOpt,
-                        type_a, type_ns, type_md, type_mf, type_cname, type_mb, type_mg, type_mr,
-                        type_ptr, type_minfo, type_mx, type_txt, type_aaaa, type_srv, type_https,
+                        type_a,
+                        type_ns,
+                        type_md,
+                        type_mf,
+                        type_cname,
+                        type_mb,
+                        type_mg,
+                        type_mr,
+                        type_ptr,
+                        type_minfo,
+                        type_mx,
+                        type_txt,
+                        type_aaaa,
+                        type_srv,
+                        type_https,
                         => return error.RecordTypeMismatch,
                         else => {},
                     }

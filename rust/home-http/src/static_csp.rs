@@ -10,12 +10,17 @@ pub(super) fn load(directory: &Path) -> String {
     let mut head = String::new();
     let read = File::open(directory.join("index.html"))
         .and_then(|file| file.take(64 * 1024).read_to_string(&mut head));
-    read.ok().and_then(|_| policy(&head)).unwrap_or_else(|| STRICT.to_owned())
+    read.ok()
+        .and_then(|_| policy(&head))
+        .unwrap_or_else(|| STRICT.to_owned())
 }
 
 pub(super) fn is_html(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|value| {
-        value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        value
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
     })
 }
 
@@ -52,14 +57,21 @@ fn meta_content(tag: &str) -> Option<&str> {
 }
 
 fn sha256_source(source: &str) -> bool {
-    source.strip_prefix("'sha256-").and_then(|s| s.strip_suffix("='"))
-        .is_some_and(|digest| digest.len() == 43 && digest.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')
-        }))
+    source
+        .strip_prefix("'sha256-")
+        .and_then(|s| s.strip_suffix("='"))
+        .is_some_and(|digest| {
+            digest.len() == 43
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+        })
 }
 
 fn policy(html: &str) -> Option<String> {
-    let meta = html.split('<').skip(1)
+    let meta = html
+        .split('<')
+        .skip(1)
         .filter_map(|part| part.split_once('>').map(|(tag, _)| tag))
         .take_while(|tag| !tag.eq_ignore_ascii_case("/head") && !tag.starts_with("script"))
         .find_map(meta_content)?;
@@ -75,7 +87,9 @@ fn policy(html: &str) -> Option<String> {
             _ => continue,
         };
         for source in tokens {
-            if sha256_source(source) || (source == "'unsafe-inline'" && target.starts_with("style-src")) {
+            if sha256_source(source)
+                || (source == "'unsafe-inline'" && target.starts_with("style-src"))
+            {
                 target.push(' ');
                 target.push_str(source);
             }
@@ -84,7 +98,11 @@ fn policy(html: &str) -> Option<String> {
     if scripts == "script-src 'self'" {
         return None;
     }
-    Some(STRICT.replace("script-src 'self'", &scripts).replace("style-src 'self'", &styles))
+    Some(
+        STRICT
+            .replace("script-src 'self'", &scripts)
+            .replace("style-src 'self'", &styles),
+    )
 }
 
 #[cfg(test)]
@@ -96,10 +114,19 @@ mod tests {
     #[test]
     fn generated_hashes_extend_only_their_own_directives() {
         let other = "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='";
-        let html = format!(r#"<head><meta charset="utf-8"><meta content="script-src 'unsafe-inline' {HASH} {other} 'unsafe-eval' https://example.test; style-src 'self' 'unsafe-inline'; frame-ancestors *" http-equiv="Content-Security-Policy" /></head>"#);
+        let html = format!(
+            r#"<head><meta charset="utf-8"><meta content="script-src 'unsafe-inline' {HASH} {other} 'unsafe-eval' https://example.test; style-src 'self' 'unsafe-inline'; frame-ancestors *" http-equiv="Content-Security-Policy" /></head>"#
+        );
         let actual = policy(&html).unwrap();
-        assert_eq!(actual, STRICT.replace("script-src 'self'", &format!("script-src 'self' {HASH} {other}"))
-            .replace("style-src 'self'", "style-src 'self' 'unsafe-inline'"));
+        assert_eq!(
+            actual,
+            STRICT
+                .replace(
+                    "script-src 'self'",
+                    &format!("script-src 'self' {HASH} {other}")
+                )
+                .replace("style-src 'self'", "style-src 'self' 'unsafe-inline'")
+        );
     }
 
     #[test]
@@ -111,7 +138,9 @@ mod tests {
         ] {
             assert_eq!(policy(html), None);
         }
-        let html = format!(r#"</head><meta http-equiv="content-security-policy" content="script-src {HASH}">"#);
+        let html = format!(
+            r#"</head><meta http-equiv="content-security-policy" content="script-src {HASH}">"#
+        );
         assert_eq!(policy(&html), None);
         assert!(is_html(Some("text/html; charset=utf-8")));
         assert!(!is_html(Some("application/json")));

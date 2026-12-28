@@ -1,24 +1,27 @@
 use home_http::{api, auth, ipc_client, oidc, replication, space};
 
-mod support;
 mod http_support;
+mod support;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
 use auth::OWNER_PRINCIPAL;
-use http_support::{enroll_owner, BrowserSession, TestEnv, TEST_ORIGIN};
+use http_support::{BrowserSession, TEST_ORIGIN, TestEnv, enroll_owner};
 use ipc_client::{
     Descriptor, Device, Envelope, EnvelopeBody, EnvelopeKind, ErrorBody, Observation, RemoteBody,
     RemoteStatusGrant, RemoteStatusTarget, RemoteTargetPolicy, TypedValue,
 };
 use oidc::{AllowedIdentity, HttpsClient, OidcConfig, OidcProvider};
-use space::{build_router as build_space_router, StaticHfVerifier, SpaceConfig, SpaceState};
-use support::{enroll_soft_passkey, standard_b64_decode, standard_b64_encode, webauthn_for, FrameHandler, MockPeer, SoftAuthenticator};
+use space::{SpaceConfig, SpaceState, StaticHfVerifier, build_router as build_space_router};
+use support::{
+    FrameHandler, MockPeer, SoftAuthenticator, enroll_soft_passkey, standard_b64_decode,
+    standard_b64_encode, webauthn_for,
+};
 
 const REMOTE_RP_ID: &str = "space.test";
 const REMOTE_ORIGIN: &str = "https://space.test";
@@ -183,7 +186,10 @@ fn remote_handler(mock: RemoteMock) -> FrameHandler {
                 ));
             }
             EnvelopeBody::Remote(RemoteBody::ChallengeRequest {
-                origin, rp_id, scope, ..
+                origin,
+                rp_id,
+                scope,
+                ..
             }) => {
                 if !inner.enabled || inner.kill_switch {
                     peer.send(&Envelope::new(
@@ -239,7 +245,10 @@ fn remote_handler(mock: RemoteMock) -> FrameHandler {
                     .challenge
                     .as_ref()
                     .map(|(id, _, _scope)| {
-                        *verified && *user_verification && !fingerprint.is_empty() && id == challenge_id
+                        *verified
+                            && *user_verification
+                            && !fingerprint.is_empty()
+                            && id == challenge_id
                     })
                     .unwrap_or(false);
                 if !granted {
@@ -305,14 +314,10 @@ fn remote_handler(mock: RemoteMock) -> FrameHandler {
 
 async fn remote_test_env(name: &str) -> (TestEnv, RemoteMock, SoftAuthenticator) {
     let mock = RemoteMock::new();
-    let env = TestEnv::with_setup(
-        name,
-        remote_handler(mock.clone()),
-        |_, auth_config, _| {
-            auth_config.remote_rp_id = Some(REMOTE_RP_ID.to_string());
-            auth_config.remote_origin = Some(REMOTE_ORIGIN.to_string());
-        },
-    )
+    let env = TestEnv::with_setup(name, remote_handler(mock.clone()), |_, auth_config, _| {
+        auth_config.remote_rp_id = Some(REMOTE_RP_ID.to_string());
+        auth_config.remote_origin = Some(REMOTE_ORIGIN.to_string());
+    })
     .await;
     let authenticator = SoftAuthenticator::new(REMOTE_RP_ID, REMOTE_ORIGIN);
     let webauthn = webauthn_for(REMOTE_RP_ID, REMOTE_ORIGIN);
@@ -438,7 +443,11 @@ fn remote_policy_snapshot() -> Envelope {
                 max: None,
                 step: None,
                 precision: None,
-                enum_values: Some(vec!["off".to_string(), "heat".to_string(), "cool".to_string()]),
+                enum_values: Some(vec![
+                    "off".to_string(),
+                    "heat".to_string(),
+                    "cool".to_string(),
+                ]),
             },
             Descriptor {
                 target: "climate-1/main/target_temperature".to_string(),
@@ -481,9 +490,7 @@ fn remote_policy_snapshot() -> Envelope {
 #[tokio::test]
 async fn remote_status_requires_session_and_reports_disabled_default() {
     let (mut env, _mock, _) = remote_test_env("remote-status-default").await;
-    let (status, _, _) = env
-        .send_json(Method::GET, "/v1/remote", None, None)
-        .await;
+    let (status, _, _) = env.send_json(Method::GET, "/v1/remote", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
@@ -556,7 +563,8 @@ async fn policy_allowlist_validates_targets_and_values() {
     let mut env = env;
     let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
     let session = enroll_owner(&env, &authenticator).await;
-    env.connect_and_snapshot(Some(remote_policy_snapshot())).await;
+    env.connect_and_snapshot(Some(remote_policy_snapshot()))
+        .await;
     let calls_before = mock.call_count(|call| matches!(call, RemoteCall::SetTargets { .. }));
 
     let (status, _, body) = env
@@ -711,7 +719,9 @@ async fn capability_extension_targets_are_denied_remote_control() {
     let authenticator = SoftAuthenticator::new("home.test", TEST_ORIGIN);
     let session = enroll_owner(&env, &authenticator).await;
     let mut snapshot = remote_policy_snapshot();
-    let EnvelopeBody::Snapshot(body) = &mut snapshot.body else { unreachable!() };
+    let EnvelopeBody::Snapshot(body) = &mut snapshot.body else {
+        unreachable!()
+    };
     body.devices.push(Device {
         id: WASHER.to_string(),
         instance_id: "samsung-1".to_string(),
@@ -734,19 +744,31 @@ async fn capability_extension_targets_are_denied_remote_control() {
     body.descriptors.extend([
         Descriptor {
             enum_values: Some(
-                ["off", "ready", "delayed", "running", "paused", "finished", "error"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
+                [
+                    "off", "ready", "delayed", "running", "paused", "finished", "error",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             ),
-            ..base("washer-1/main/machine_state", "machine_state", "symbol", "read")
+            ..base(
+                "washer-1/main/machine_state",
+                "machine_state",
+                "symbol",
+                "read",
+            )
         },
         Descriptor {
             min: Some(0),
             max: Some(31_536_000),
             step: Some(1),
             precision: Some(0),
-            ..base("washer-1/main/remaining_time", "remaining_time", "seconds", "read")
+            ..base(
+                "washer-1/main/remaining_time",
+                "remaining_time",
+                "seconds",
+                "read",
+            )
         },
         Descriptor {
             enum_values: Some(
@@ -755,7 +777,12 @@ async fn capability_extension_targets_are_denied_remote_control() {
                     .map(str::to_string)
                     .collect(),
             ),
-            ..base("washer-1/main/machine_action", "machine_action", "symbol", "action")
+            ..base(
+                "washer-1/main/machine_action",
+                "machine_action",
+                "symbol",
+                "action",
+            )
         },
         base(
             "washer-1/main/wrinkle_prevention",
@@ -763,7 +790,12 @@ async fn capability_extension_targets_are_denied_remote_control() {
             "boolean",
             "read_write",
         ),
-        base("washer-1/main/sanitize", "sanitize", "boolean", "read_write"),
+        base(
+            "washer-1/main/sanitize",
+            "sanitize",
+            "boolean",
+            "read_write",
+        ),
         base(
             "washer-1/main/machine_remote_control",
             "machine_remote_control",
@@ -777,7 +809,10 @@ async fn capability_extension_targets_are_denied_remote_control() {
     for (target, allowed_values) in [
         ("washer-1/main/machine_state", json!(["running"])),
         ("washer-1/main/remaining_time", json!([0, 31_536_000])),
-        ("washer-1/main/machine_action", json!(["start", "pause", "stop"])),
+        (
+            "washer-1/main/machine_action",
+            json!(["start", "pause", "stop"]),
+        ),
         ("washer-1/main/wrinkle_prevention", json!([true, false])),
         ("washer-1/main/sanitize", json!([true])),
         ("washer-1/main/machine_remote_control", json!([true])),
@@ -830,9 +865,11 @@ async fn enroll_finish_success_returns_board_grant() {
 
     let expected_fingerprint = env.auth.remote_credential_info().unwrap().fingerprint;
     assert_eq!(expected_fingerprint.len(), 64);
-    assert!(expected_fingerprint
-        .bytes()
-        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    assert!(
+        expected_fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
 
     let credential_id = remote_credential_id(&env);
     let verify = mock
@@ -1039,11 +1076,21 @@ async fn reused_and_expired_challenges_are_rejected() {
         "response": assertion_for_challenge(&mut remote_auth, &challenge_b64)
     });
     let (status, _, body) = env
-        .send_json(Method::POST, "/v1/remote/enroll/finish", Some(&session), Some(finish_body.clone()))
+        .send_json(
+            Method::POST,
+            "/v1/remote/enroll/finish",
+            Some(&session),
+            Some(finish_body.clone()),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, _, body) = env
-        .send_json(Method::POST, "/v1/remote/enroll/finish", Some(&session), Some(finish_body.clone()))
+        .send_json(
+            Method::POST,
+            "/v1/remote/enroll/finish",
+            Some(&session),
+            Some(finish_body.clone()),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(
@@ -1108,7 +1155,9 @@ async fn revoke_and_kill_switch_propagate_to_board() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "ok": true }));
     assert_eq!(
-        mock.call_count(|call| matches!(call, RemoteCall::Revoke { grant_id } if grant_id == GRANT_ID)),
+        mock.call_count(
+            |call| matches!(call, RemoteCall::Revoke { grant_id } if grant_id == GRANT_ID)
+        ),
         1
     );
 
@@ -1180,7 +1229,9 @@ async fn remote_admin_routes_are_hidden_in_the_space_router() {
 
     let mut config = SpaceConfig::new(static_dir.clone());
     config.allowed_hosts.push("space.test:8443".to_string());
-    config.allowed_origins.push("https://space.test:8443".to_string());
+    config
+        .allowed_origins
+        .push("https://space.test:8443".to_string());
     config.device_credential = "test-device-credential".to_string();
     let oidc_config = OidcConfig::new(
         oidc_server.issuer.clone(),
@@ -1190,7 +1241,11 @@ async fn remote_admin_routes_are_hidden_in_the_space_router() {
         oidc_server.token_endpoint.clone(),
         oidc_server.jwks_uri.clone(),
     )
-    .allow(AllowedIdentity::new(&oidc_server.issuer, "subject-1", "owner-1"));
+    .allow(AllowedIdentity::new(
+        &oidc_server.issuer,
+        "subject-1",
+        "owner-1",
+    ));
     let http = Arc::new(
         HttpsClient::with_roots(support::space_http::tls_root_store()).expect("https client"),
     );

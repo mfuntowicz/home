@@ -275,7 +275,6 @@ fn handleFault(state: *SomfyState, allocator: std.mem.Allocator, operation: []co
     return .{ .outcome = outcome, .changed = true };
 }
 
-
 fn parsedCommand(arena_allocator: std.mem.Allocator, body: []const u8) !struct { name: []const u8, closure: ?i64 } {
     const parsed = try parseJson(arena_allocator, body);
     const root = try object(parsed);

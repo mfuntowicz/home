@@ -230,16 +230,18 @@ fn completeForm(flow: *h.Flow, fields: ValidatedFields) h.DriverError!h.Step {
     };
     const external_id = try flow.allocator.dupe(u8, gateway_id);
     const endpoint = flow.allocator.dupe(u8, fields.host) catch return error.OutOfMemory;
-    return .{ .completion = .{
-        .token = flow.nextToken(),
-        .external_id = external_id,
-        .endpoint = endpoint,
-        .port = fields.port,
-        .settings_json = settings,
-        .secret_key = secret_key,
-        // The host copies the submitted secret before the flow scratch resets.
-        .secret_value = fields.api_key,
-    } };
+    return .{
+        .completion = .{
+            .token = flow.nextToken(),
+            .external_id = external_id,
+            .endpoint = endpoint,
+            .port = fields.port,
+            .settings_json = settings,
+            .secret_key = secret_key,
+            // The host copies the submitted secret before the flow scratch resets.
+            .secret_value = fields.api_key,
+        },
+    };
 }
 
 pub fn setup(flow: *h.Flow, input: h.Input) h.DriverError!h.Step {

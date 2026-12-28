@@ -11,7 +11,7 @@ use ipc_client::{
     BoardEvent, CommandBody, DiscoveryBody, Envelope, EnvelopeBody, EnvelopeKind, IpcCallError,
     IpcClient, IpcConfig, Observation, ResultBody, Revision, SnapshotBody, TypedValue,
 };
-use support::{wait_for_connections, wait_until, FrameHandler, MockBoard, MockPeer};
+use support::{FrameHandler, MockBoard, MockPeer, wait_for_connections, wait_until};
 
 fn test_config(path: PathBuf, timeout_ms: u64) -> IpcConfig {
     let mut config = IpcConfig::new(path);
@@ -95,23 +95,24 @@ type PollRequests = tokio::sync::mpsc::UnboundedReceiver<(Envelope, MockPeer)>;
 
 fn polling_board(name: &str) -> (MockBoard, PollRequests) {
     let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
-    let handler: FrameHandler = Arc::new(move |request, peer| {
-        match request.body {
-            EnvelopeBody::Snapshot(_) => tx.send((request, peer)).unwrap(),
-            EnvelopeBody::Command(command) => {
-                for (id, status) in [("other", "confirmed"), (command.command_id.as_str(), "submitted")] {
-                    peer.send(&Envelope::new(
-                        EnvelopeKind::Result,
-                        request.request_id.clone(),
-                        EnvelopeBody::Result(ResultBody {
-                            command_id: id.into(),
-                            status: status.into(),
-                        }),
-                    ));
-                }
+    let handler: FrameHandler = Arc::new(move |request, peer| match request.body {
+        EnvelopeBody::Snapshot(_) => tx.send((request, peer)).unwrap(),
+        EnvelopeBody::Command(command) => {
+            for (id, status) in [
+                ("other", "confirmed"),
+                (command.command_id.as_str(), "submitted"),
+            ] {
+                peer.send(&Envelope::new(
+                    EnvelopeKind::Result,
+                    request.request_id.clone(),
+                    EnvelopeBody::Result(ResultBody {
+                        command_id: id.into(),
+                        status: status.into(),
+                    }),
+                ));
             }
-            _ => panic!("unexpected request"),
         }
+        _ => panic!("unexpected request"),
     });
     let (board, _) = MockBoard::start(name, handler);
     (board, requests)
@@ -147,19 +148,45 @@ async fn snapshot_poll_does_not_overlap_parts_and_restarts_on_reconnect() {
     let (board, mut requests) = polling_board("ipc-pull");
     let client = IpcClient::start(test_config(board.path.clone(), 5_000));
     let (first_id, first) = next_poll(&mut requests, "poll:0", "local").await;
-    first.send(&snapshot_envelope(&first_id, "partial", 1, false, ("boot-1", "1"), Some(9), None));
-    let reply = client.request(EnvelopeBody::Command(command_body("during-poll"))).await.unwrap();
+    first.send(&snapshot_envelope(
+        &first_id,
+        "partial",
+        1,
+        false,
+        ("boot-1", "1"),
+        Some(9),
+        None,
+    ));
+    let reply = client
+        .request(EnvelopeBody::Command(command_body("during-poll")))
+        .await
+        .unwrap();
     assert!(matches!(reply.body, EnvelopeBody::Result(result) if result.status == "submitted"));
     assert_ne!(reply.request_id, first_id);
     // Let a refresh tick pass while the final part is outstanding.
-    assert!(tokio::time::timeout(Duration::from_millis(1_200), requests.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1_200), requests.recv())
+            .await
+            .is_err()
+    );
     assert!(client.snapshot().is_none());
     first.close();
     let (second_id, second) = next_poll(&mut requests, "poll:0", "local").await;
     assert_ne!(first.connection, second.connection);
     assert_ne!(first_id, second_id);
-    second.send(&snapshot_envelope(&second_id, "full", 1, true, ("boot-2", "2"), Some(10), Some(true)));
-    wait_until("snapshot after interrupted pull", || client.snapshot().is_some()).await;
+    second.send(&snapshot_envelope(
+        &second_id,
+        "full",
+        1,
+        true,
+        ("boot-2", "2"),
+        Some(10),
+        Some(true),
+    ));
+    wait_until("snapshot after interrupted pull", || {
+        client.snapshot().is_some()
+    })
+    .await;
     let snapshot = client.snapshot().unwrap();
     assert_eq!(snapshot.epoch, "boot-2");
     assert_eq!(snapshot.observations[0].value, TypedValue::Int(10));
@@ -172,8 +199,8 @@ async fn conditional_polls_skip_unchanged_state_and_commit_deltas_atomically() {
     let client = IpcClient::start(test_config(board.path.clone(), 5_000));
     let mut events = client.subscribe();
     let (id, peer) = next_poll(&mut requests, "poll:0", "local").await;
-    let mut full = ipc_client::parse_frame(&support::read_fixture("ipc/valid/snapshot-unifi.json"))
-        .unwrap();
+    let mut full =
+        ipc_client::parse_frame(&support::read_fixture("ipc/valid/snapshot-unifi.json")).unwrap();
     full.request_id = id;
     let EnvelopeBody::Snapshot(body) = &mut full.body else {
         panic!("expected full snapshot fixture");
@@ -196,7 +223,13 @@ async fn conditional_polls_skip_unchanged_state_and_commit_deltas_atomically() {
     let epoch = expected.epoch.as_str();
     let (same_id, peer) = next_poll(&mut requests, "poll:41", epoch).await;
     peer.send(&snapshot_envelope(
-        &same_id, "same:41", 1, true, (epoch, expected.revision.as_str()), None, None,
+        &same_id,
+        "same:41",
+        1,
+        true,
+        (epoch, expected.revision.as_str()),
+        None,
+        None,
     ));
 
     let (delta_id, peer) = next_poll(&mut requests, "poll:41", epoch).await;
@@ -207,7 +240,13 @@ async fn conditional_polls_skip_unchanged_state_and_commit_deltas_atomically() {
     // Update link speed and client count in reverse order, omitting all other targets.
     for (part, index, value, rev) in [(1, 4, 1000, "35"), (2, 2, 43, "36")] {
         let mut delta = snapshot_envelope(
-            &delta_id, "delta:41:57", part, part == 2, (epoch, "36"), None, None,
+            &delta_id,
+            "delta:41:57",
+            part,
+            part == 2,
+            (epoch, "36"),
+            None,
+            None,
         );
         let EnvelopeBody::Snapshot(changes) = &mut delta.body else {
             unreachable!();
@@ -228,7 +267,10 @@ async fn conditional_polls_skip_unchanged_state_and_commit_deltas_atomically() {
                     status: "confirmed".into(),
                 }),
             ));
-            assert!(matches!(next_event(&mut events).await, BoardEvent::Result(_)));
+            assert!(matches!(
+                next_event(&mut events).await,
+                BoardEvent::Result(_)
+            ));
             assert!(Arc::ptr_eq(&base, &client.snapshot().unwrap()));
         }
     }
@@ -244,7 +286,10 @@ async fn conditional_polls_skip_unchanged_state_and_commit_deltas_atomically() {
     assert_eq!(merged.descriptors, expected.descriptors);
     assert_eq!(merged.observations.len(), expected.observations.len());
     for observation in &expected.observations {
-        assert!(merged.observations.contains(observation), "missing {observation:?}");
+        assert!(
+            merged.observations.contains(observation),
+            "missing {observation:?}"
+        );
     }
     let (_, current) = next_poll(&mut requests, "poll:57", epoch).await;
     assert!(events.is_empty(), "a delta must publish exactly once");
@@ -253,7 +298,13 @@ async fn conditional_polls_skip_unchanged_state_and_commit_deltas_atomically() {
     assert_ne!(current.connection, reconnected.connection);
     assert!(Arc::ptr_eq(&merged, &client.snapshot().unwrap()));
     reconnected.send(&snapshot_envelope(
-        &legacy_id, "snap-legacy", 1, true, ("boot-2", "1"), Some(17), Some(false),
+        &legacy_id,
+        "snap-legacy",
+        1,
+        true,
+        ("boot-2", "1"),
+        Some(17),
+        Some(false),
     ));
     let BoardEvent::Snapshot(legacy) = next_event(&mut events).await else {
         panic!("missing legacy full snapshot");
@@ -271,7 +322,13 @@ async fn reject_poll_reply(send: impl FnOnce(&MockPeer, &str, &str)) {
     let mut events = client.subscribe();
     let (previous, peer) = next_poll(&mut requests, "poll:0", "local").await;
     peer.send(&snapshot_envelope(
-        &previous, "full:41", 1, true, ("boot-1", "7"), Some(10), Some(true),
+        &previous,
+        "full:41",
+        1,
+        true,
+        ("boot-1", "7"),
+        Some(10),
+        Some(true),
     ));
     let BoardEvent::Snapshot(base) = next_event(&mut events).await else {
         panic!("missing base snapshot");
@@ -291,12 +348,24 @@ async fn delta_requires_the_committed_cursor_and_epoch() {
     tokio::join!(
         reject_poll_reply(|peer, id, _| {
             peer.send(&snapshot_envelope(
-                id, "delta:40:42", 1, true, ("boot-1", "8"), Some(99), None,
+                id,
+                "delta:40:42",
+                1,
+                true,
+                ("boot-1", "8"),
+                Some(99),
+                None,
             ));
         }),
         reject_poll_reply(|peer, id, _| {
             peer.send(&snapshot_envelope(
-                id, "delta:41:42", 1, true, ("boot-2", "8"), Some(99), None,
+                id,
+                "delta:41:42",
+                1,
+                true,
+                ("boot-2", "8"),
+                Some(99),
+                None,
             ));
         }),
     );
@@ -307,20 +376,44 @@ async fn reserved_snapshot_replies_require_the_active_request_id() {
     tokio::join!(
         reject_poll_reply(|peer, _, stale| {
             peer.send(&snapshot_envelope(
-                stale, "full:42", 1, true, ("boot-1", "8"), Some(99), Some(false),
+                stale,
+                "full:42",
+                1,
+                true,
+                ("boot-1", "8"),
+                Some(99),
+                Some(false),
             ));
         }),
         reject_poll_reply(|peer, _, stale| {
             peer.send(&snapshot_envelope(
-                stale, "same:41", 1, true, ("boot-1", "7"), None, None,
+                stale,
+                "same:41",
+                1,
+                true,
+                ("boot-1", "7"),
+                None,
+                None,
             ));
         }),
         reject_poll_reply(|peer, id, stale| {
             peer.send(&snapshot_envelope(
-                id, "delta:41:42", 1, false, ("boot-1", "8"), Some(99), None,
+                id,
+                "delta:41:42",
+                1,
+                false,
+                ("boot-1", "8"),
+                Some(99),
+                None,
             ));
             peer.send(&snapshot_envelope(
-                stale, "delta:41:42", 2, true, ("boot-1", "8"), None, None,
+                stale,
+                "delta:41:42",
+                2,
+                true,
+                ("boot-1", "8"),
+                None,
+                None,
             ));
         }),
     );
@@ -334,7 +427,13 @@ async fn malformed_full_cursors_are_not_legacy_snapshots() {
     for invalid in ["full:0", "full:-1", "full:4x"] {
         let (id, peer) = next_poll(&mut requests, "poll:0", "local").await;
         peer.send(&snapshot_envelope(
-            &id, invalid, 1, true, ("boot-1", "7"), Some(10), Some(true),
+            &id,
+            invalid,
+            1,
+            true,
+            ("boot-1", "7"),
+            Some(10),
+            Some(true),
         ));
         peer.close();
     }
@@ -483,9 +582,7 @@ async fn malformed_and_oversized_frames_close_and_reconnect() {
         let second_client = IpcClient::start(test_config(second_board.path.clone(), 500));
         let peer = next_peer(&mut second_peers).await;
         wait_until("second client connected", || second_client.is_connected()).await;
-        peer.send_payload(
-            br#"{"v":1,"kind":"telemetry","request_id":"req-t","body":{}}"#,
-        );
+        peer.send_payload(br#"{"v":1,"kind":"telemetry","request_id":"req-t","body":{}}"#);
         wait_for_connections(&second_board, 2).await;
         wait_until("second client reconnected", || second_client.is_connected()).await;
         second_client.shutdown();
@@ -609,9 +706,9 @@ async fn admin_replies_must_match_the_action_and_requested_identity() {
             EnvelopeKind::Discovery => "discovery-ignore-result",
             other => panic!("unexpected request: {other:?}"),
         };
-        let mut frame = ipc_client::parse_frame(
-            &support::read_fixture(&format!("ipc/valid/{reply}.json")),
-        ).unwrap();
+        let mut frame =
+            ipc_client::parse_frame(&support::read_fixture(&format!("ipc/valid/{reply}.json")))
+                .unwrap();
         frame.request_id = request.request_id;
         peer.send(&frame);
     });
@@ -619,10 +716,22 @@ async fn admin_replies_must_match_the_action_and_requested_identity() {
     let client = IpcClient::start(test_config(board.path.clone(), 500));
     let _peer = next_peer(&mut peers).await;
     wait_until("connected", || client.is_connected()).await;
-    assert!(matches!(client.command_status(uuid::Uuid::nil()).await, Err(IpcCallError::Protocol(_))));
-    assert!(matches!(client.list_instances().await, Err(IpcCallError::Protocol(_))));
-    assert!(matches!(client.delete_rule("other", revision("1")).await, Err(IpcCallError::Protocol(_))));
-    assert!(matches!(client.set_ignore("cand-hue-1", false).await, Err(IpcCallError::Protocol(_))));
+    assert!(matches!(
+        client.command_status(uuid::Uuid::nil()).await,
+        Err(IpcCallError::Protocol(_))
+    ));
+    assert!(matches!(
+        client.list_instances().await,
+        Err(IpcCallError::Protocol(_))
+    ));
+    assert!(matches!(
+        client.delete_rule("other", revision("1")).await,
+        Err(IpcCallError::Protocol(_))
+    ));
+    assert!(matches!(
+        client.set_ignore("cand-hue-1", false).await,
+        Err(IpcCallError::Protocol(_))
+    ));
     client.shutdown();
 }
 

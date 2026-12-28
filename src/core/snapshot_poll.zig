@@ -75,7 +75,7 @@ pub const Tracker = struct {
             hash.update("C");
             hash.update(&cap.id.bytes);
             hash.update(&cap.device_id.bytes);
-            hash.update(&.{ @intFromEnum(cap.kind), @intFromEnum(desc.unit), @intFromEnum(access), desc.precision });
+            hash.update(&.{ @backingInt(cap.kind), @backingInt(desc.unit), @backingInt(access), desc.precision });
             addOptional(&hash, desc.min);
             addOptional(&hash, desc.max);
             addOptional(&hash, desc.step);
@@ -136,7 +136,7 @@ fn observation(state: *const h.CapabilityState) ?Observation {
     const reported = state.reported orelse return null;
     var hash = Hash.init(.{});
     addValue(&hash, reported);
-    hash.update(&.{@intFromEnum(state.quality)});
+    hash.update(&.{@backingInt(state.quality)});
     hash.update(std.mem.asBytes(&state.observed_utc_ms));
     addOptional(&hash, state.desired);
     addOptional(&hash, state.pending_command_id);
@@ -144,7 +144,7 @@ fn observation(state: *const h.CapabilityState) ?Observation {
 }
 
 fn addValue(hash: *Hash, value: h.Value) void {
-    hash.update(&.{@intFromEnum(std.meta.activeTag(value))});
+    hash.update(&.{@backingInt(std.meta.activeTag(value))});
     switch (value) {
         .boolean => |b| hash.update(&.{@intFromBool(b)}),
         .integer => |n| hash.update(std.mem.asBytes(&n)),

@@ -1240,8 +1240,12 @@ fn queryLastSamples(
         const summary_ts = if (have_summary) try colU64(&retained.?, 0) else std.math.maxInt(u64);
         const sample = try decodeSampleRow(if (raw_ts <= summary_ts) &raw else &retained.?, allocator);
         rows.append(allocator, .{
-            .capability_id = query.capability_id, .observed_utc_ms = sample.observed_utc_ms,
-            .value = sample.value, .quality = sample.quality, .source = sample.source, .unit = unit,
+            .capability_id = query.capability_id,
+            .observed_utc_ms = sample.observed_utc_ms,
+            .value = sample.value,
+            .quality = sample.quality,
+            .source = sample.source,
+            .unit = unit,
         }) catch {
             freeValue(allocator, sample.value);
             return error.OutOfMemory;

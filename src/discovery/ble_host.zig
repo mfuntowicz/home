@@ -796,7 +796,7 @@ const OwnedReportPayload = struct {
     address: [17]u8,
     address_type: h.BleAddressType,
     name: ?[]u8 = null,
-    uuids: [] [16]u8 = &.{},
+    uuids: [][16]u8 = &.{},
     manufacturer: []OwnedManufacturer = &.{},
     service_data: []OwnedServiceData = &.{},
     rssi: ?i8 = null,
@@ -3979,8 +3979,7 @@ pub const Host = struct {
         if (characteristic) |record| {
             // BlueZ enforces the negotiated ATT encryption/authentication
             // level on the actual method. Never substitute Trusted for pairing.
-            if (!device.paired and (if (for_write) record.flags.encrypt_write else
-                record.flags.encrypt_read or record.flags.encrypt_notify)) return false;
+            if (!device.paired and (if (for_write) record.flags.encrypt_write else record.flags.encrypt_read or record.flags.encrypt_notify)) return false;
         }
         return true;
     }
@@ -4087,7 +4086,8 @@ pub const Host = struct {
             var exists = false;
             for (read_refs[0..read_count]) |ref| {
                 if (std.mem.eql(u8, &ref.service_uuid, &subscription.service_uuid) and
-                    std.mem.eql(u8, &ref.characteristic_uuid, &subscription.characteristic_uuid)) {
+                    std.mem.eql(u8, &ref.characteristic_uuid, &subscription.characteristic_uuid))
+                {
                     exists = true;
                     break;
                 }

@@ -95,7 +95,7 @@ test "deterministic fake explains a recorded decision" {
     const alloc = testing.allocator;
     var fake = ai.FakeAdapter{
         .content =
-            \\{"summary":"Motion triggered the rule.","claims":[{"claim":"trigger","event_id":11,"cause_id":3}]}
+        \\{"summary":"Motion triggered the rule.","claims":[{"claim":"trigger","event_id":11,"cause_id":3}]}
         ,
     };
     defer fake.deinit(alloc);

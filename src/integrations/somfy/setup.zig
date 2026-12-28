@@ -183,8 +183,12 @@ test "Somfy skips an invalid first probe without presenting the developer token"
     const root = @import("root.zig");
     var flow = fx.FakeFlow{};
     flow.init("somfy", .{ .advertisement = .{
-        .transport = .mdns, .service_type = fx.service_type, .instance_name = "TaHoma Switch",
-        .addresses = &.{ fx.endpoint_moved, fx.gateway_endpoint }, .port = fx.port, .attributes = fx.discovery_txt,
+        .transport = .mdns,
+        .service_type = fx.service_type,
+        .instance_name = "TaHoma Switch",
+        .addresses = &.{ fx.endpoint_moved, fx.gateway_endpoint },
+        .port = fx.port,
+        .attributes = fx.discovery_txt,
     } });
     var probe = GatewayProbe{};
     flow.flow.transport = .{ .ptr = &probe, .send_fn = GatewayProbe.send };

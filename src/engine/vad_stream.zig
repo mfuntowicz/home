@@ -45,9 +45,9 @@ test "Silero stream floors the exit threshold and renewed speech cancels a pendi
 
 test "Silero stream rejects invalid settings and observations without consuming samples" {
     for ([_]Config{
-        .{ .threshold = 0 }, .{ .threshold = 1.01 }, .{ .threshold = std.math.nan(f32) },
-        .{ .neg_threshold = -0.1 }, .{ .neg_threshold = 0.51 }, .{ .neg_threshold = std.math.inf(f32) },
-        .{ .threshold = 0.005 }, .{ .min_silence_samples = 0 }, .{ .min_silence_samples = 60 * sample_rate + 1 },
+        .{ .threshold = 0 },        .{ .threshold = 1.01 },        .{ .threshold = std.math.nan(f32) },
+        .{ .neg_threshold = -0.1 }, .{ .neg_threshold = 0.51 },    .{ .neg_threshold = std.math.inf(f32) },
+        .{ .threshold = 0.005 },    .{ .min_silence_samples = 0 }, .{ .min_silence_samples = 60 * sample_rate + 1 },
     }) |config| try testing.expectError(error.InvalidParameter, Tracker.init(config));
 
     var tracker = try Tracker.init(.{ .threshold = 1, .neg_threshold = 0 });

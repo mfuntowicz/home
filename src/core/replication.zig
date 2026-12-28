@@ -804,7 +804,7 @@ fn peekCommandOversize(allocator: std.mem.Allocator, input: []const u8) error{Ov
     }
 }
 
-fn parseFrameUnchecked(allocator: std.mem.Allocator, input: []const u8) (JsonError || ValidateError || error{InvalidUtf8, OversizedCommand, TooLarge})!Frame {
+fn parseFrameUnchecked(allocator: std.mem.Allocator, input: []const u8) (JsonError || ValidateError || error{ InvalidUtf8, OversizedCommand, TooLarge })!Frame {
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
     if (input.len > max_frame_bytes) return error.TooLarge;
     try peekCommandOversize(allocator, input);
@@ -828,7 +828,7 @@ fn decodeFrameDirectionUnchecked(
     allocator: std.mem.Allocator,
     input: []const u8,
     direction: Direction,
-) (JsonError || ValidateError || error{InvalidUtf8, OversizedCommand, UnsupportedDirection, TooLarge})!Frame {
+) (JsonError || ValidateError || error{ InvalidUtf8, OversizedCommand, UnsupportedDirection, TooLarge })!Frame {
     const frame = try parseFrameUnchecked(allocator, input);
     try validateDirection(frame, direction);
     return frame;
@@ -1252,7 +1252,6 @@ pub fn encodeFrame(allocator: std.mem.Allocator, frame: Frame) FrameError![]u8 {
     return bytes;
 }
 
-
 pub const Channel = enum {
     lighting,
     climate,
@@ -1277,9 +1276,9 @@ const channel_count = @typeInfo(Channel).@"enum".field_names.len;
 
 fn defaultAllowedChannels() [channel_count]bool {
     var allowed = std.mem.zeroes([channel_count]bool);
-    allowed[@intFromEnum(Channel.lighting)] = true;
-    allowed[@intFromEnum(Channel.climate)] = true;
-    allowed[@intFromEnum(Channel.sensors)] = true;
+    allowed[@backingInt(Channel.lighting)] = true;
+    allowed[@backingInt(Channel.climate)] = true;
+    allowed[@backingInt(Channel.sensors)] = true;
     return allowed;
 }
 
@@ -1308,7 +1307,7 @@ pub const ProjectionPolicy = struct {
 
     pub fn allows(self: *const ProjectionPolicy, channel: Channel) bool {
         if (isHardDeniedChannel(channel)) return false;
-        return self.allowed[@intFromEnum(channel)];
+        return self.allowed[@backingInt(channel)];
     }
 
     pub fn setChannel(self: *ProjectionPolicy, channel: Channel, enabled: bool) ProjectionError!void {
@@ -1316,7 +1315,7 @@ pub const ProjectionPolicy = struct {
             if (enabled) return error.ForbiddenChannel;
             return;
         }
-        const index = @intFromEnum(channel);
+        const index = @backingInt(channel);
         if (self.allowed[index] == enabled) return;
         self.allowed[index] = enabled;
         self.generation +%= 1;
@@ -1521,7 +1520,6 @@ test "unlabelled network and camera descriptors cannot expose observations throu
         try std.testing.expect(std.mem.find(u8, wire, "aa:bb:cc:dd:ee:ff") == null);
     }
 }
-
 
 pub const default_heartbeat_ms: u64 = 15_000;
 pub const default_offline_ms: u64 = 45_000;
@@ -2229,7 +2227,6 @@ const Connection = struct {
     last_valid_frame_mono_ms: u64 = 0,
 };
 
-
 pub const BoardReplication = struct {
     allocator: std.mem.Allocator,
     policy: *policy.Policy,
@@ -2550,7 +2547,8 @@ pub const BoardReplication = struct {
 
     fn appendOutbox(self: *BoardReplication, kind: FrameKind, bytes: []u8) BoardError!void {
         if (self.outbox.items.len >= self.config.max_outbox_frames or
-            self.outbox_bytes + bytes.len > self.config.max_outbox_bytes) {
+            self.outbox_bytes + bytes.len > self.config.max_outbox_bytes)
+        {
             self.allocator.free(bytes);
             self.stats.queue_full += 1;
             return error.QueueFull;
@@ -3203,7 +3201,8 @@ pub const BoardReplication = struct {
         while (index < self.pending_assertions.items.len) {
             const pending = self.pending_assertions.items[index];
             if (std.mem.eql(u8, &pending.wire_challenge_id, &wire_challenge_id) and
-                std.mem.eql(u8, &pending.connection_id, &connection_id)) {
+                std.mem.eql(u8, &pending.connection_id, &connection_id))
+            {
                 self.allocator.free(pending.principal_wire_id);
                 self.allocator.free(pending.credential_wire_id);
                 self.allocator.free(pending.origin);
@@ -3416,12 +3415,12 @@ pub const BoardReplication = struct {
 
     pub fn classifyRemoteOperation(target: []const u8, kind: home.Kind) ?DenialReason {
         const forbidden_tokens = [_][]const u8{
-            "admin",            "safety_override",         "safety-override",
-            "lock",             "alarm",                   "pairing",
-            "shell",            "firmware",                "raw_packet",
-            "raw-packet",       "raw_packets",             "raw-packets",
-            "secret_export",    "secret-export",           "model_install",
-            "model-install",    "credential",              "credentials",
+            "admin",         "safety_override", "safety-override",
+            "lock",          "alarm",           "pairing",
+            "shell",         "firmware",        "raw_packet",
+            "raw-packet",    "raw_packets",     "raw-packets",
+            "secret_export", "secret-export",   "model_install",
+            "model-install", "credential",      "credentials",
         };
         for (forbidden_tokens) |token| {
             if (containsAsciiIgnoreCase(target, token)) return .forbidden_operation;
@@ -3588,7 +3587,8 @@ pub const BoardReplication = struct {
         var pending_index: ?usize = null;
         for (self.pending_assertions.items, 0..) |pending, index| {
             if (std.mem.eql(u8, &pending.wire_challenge_id, challenge_wire_id) and
-                std.mem.eql(u8, &pending.connection_id, &connection_id)) {
+                std.mem.eql(u8, &pending.connection_id, &connection_id))
+            {
                 pending_index = index;
                 break;
             }
@@ -3597,7 +3597,8 @@ pub const BoardReplication = struct {
         var challenge_index: ?usize = null;
         for (self.challenges.items, 0..) |challenge, index| {
             if (std.mem.eql(u8, &challenge.wire_id, challenge_wire_id) and
-                std.mem.eql(u8, &challenge.connection_id, &connection_id)) {
+                std.mem.eql(u8, &challenge.connection_id, &connection_id))
+            {
                 challenge_index = index;
                 break;
             }
@@ -3616,7 +3617,8 @@ pub const BoardReplication = struct {
             return self.denyAuthorization(.policy_changed, connection.principal_wire_id);
         }
         if (!std.mem.eql(u8, challenge.principal_wire_id, pending.principal_wire_id) or
-            !std.mem.eql(u8, challenge.credential_wire_id, pending.credential_wire_id)) {
+            !std.mem.eql(u8, challenge.credential_wire_id, pending.credential_wire_id))
+        {
             self.removeChallengeAt(challenge_idx);
             return self.denyAuthorization(.challenge_mismatch, connection.principal_wire_id);
         }
@@ -3977,7 +3979,8 @@ pub const BoardReplication = struct {
             return self.denyCommand(.grant_expired, body.command_id, body.target);
         }
         if (connection.current_freshness_token == null or
-            !std.mem.eql(u8, &connection.current_freshness_token.?, &token_id)) {
+            !std.mem.eql(u8, &connection.current_freshness_token.?, &token_id))
+        {
             return self.denyCommand(.freshness_stale, body.command_id, body.target);
         }
         if (self.clock.mono_ms >= connection.freshness_expires_mono_ms) {
@@ -4253,6 +4256,4 @@ pub const BoardReplication = struct {
         self.clearPendingAssertions();
         self.last_policy_version = self.policy.version;
     }
-
 };
-

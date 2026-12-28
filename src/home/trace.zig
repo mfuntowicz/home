@@ -363,8 +363,8 @@ pub const Config = struct {
 };
 
 pub const bucket_bounds_us = [_]u64{
-    100,       250,       500,       1_000,      2_500,      5_000,
-    10_000,    25_000,    50_000,    100_000,    250_000,    500_000,
+    100,       250,       500,        1_000,      2_500,   5_000,
+    10_000,    25_000,    50_000,     100_000,    250_000, 500_000,
     1_000_000, 5_000_000, 30_000_000, 60_000_000,
 };
 pub const bucket_count = bucket_bounds_us.len + 1;
@@ -441,7 +441,7 @@ const Inner = struct {
     spans_finished: u64 = 0,
 
     fn addCounter(self: *Inner, metric: Metric, delta: i64) void {
-        const index = @intFromEnum(metric);
+        const index = @backingInt(metric);
         const next = @addWithOverflow(self.counters[index], delta);
         self.counters[index] = if (next[1] != 0)
             (if (delta > 0) std.math.maxInt(i64) else std.math.minInt(i64))
@@ -481,7 +481,7 @@ pub const Span = struct {
             0;
         inner.spans_finished +|= 1;
         inner.addCounter(.spans_finished, 1);
-        inner.histograms[@intFromEnum(self.operation)].record(duration_us);
+        inner.histograms[@backingInt(self.operation)].record(duration_us);
 
         const resolved_error: ?ErrorCode = if (outcome == .ok) null else (error_code orelse defaultErrorFor(outcome));
 
@@ -666,12 +666,12 @@ pub const Trace = struct {
 
     pub fn counter(self: *const Trace, metric: Metric) i64 {
         const inner = self.inner orelse return 0;
-        return inner.counters[@intFromEnum(metric)];
+        return inner.counters[@backingInt(metric)];
     }
 
     pub fn histogram(self: *const Trace, operation: Operation) Histogram {
         const inner = self.inner orelse return .{};
-        return inner.histograms[@intFromEnum(operation)];
+        return inner.histograms[@backingInt(operation)];
     }
 
     pub fn discardedCount(self: *const Trace) u64 {
@@ -1024,8 +1024,8 @@ test "allowlisted export keys only and no free-form strings" {
     const json = writer.buffered();
 
     const allowed = [_][]const u8{
-        "schema_version", "ts_utc_ms", "trace_id", "span_id", "parent_span_id",
-        "service",       "operation", "duration_us", "outcome", "error_code",
+        "schema_version", "ts_utc_ms", "trace_id",    "span_id", "parent_span_id",
+        "service",        "operation", "duration_us", "outcome", "error_code",
     };
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -1046,8 +1046,8 @@ test "allowlisted export keys only and no free-form strings" {
 
     // Every exported string is either an allowlisted enum name or a trace/span id.
     const enum_names = [_][]const u8{
-        "core", "ipc", "discovery", "ble", "storage", "rules", "replication", "archive", "inference", "driver",
-        "ipc_request", "denied", "forbidden", "ok", "cancelled", "timeout", "failed",
+        "core",        "ipc",    "discovery", "ble", "storage",   "rules",   "replication", "archive", "inference", "driver",
+        "ipc_request", "denied", "forbidden", "ok",  "cancelled", "timeout", "failed",
     };
     for (obj.values()) |value| {
         switch (value) {

@@ -299,7 +299,6 @@ test "heat without an approved setpoint is rejected before any write" {
     try std.testing.expect(harness.logger.contains("valid approved setpoint"));
 }
 
-
 test "fan mode absolute write preserves unrelated fields" {
     var harness: fx.Harness = .{};
     harness.init(std.testing.allocator);

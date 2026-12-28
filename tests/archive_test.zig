@@ -312,7 +312,7 @@ const FakeHub = struct {
 
     fn handle(self: *FakeHub, req: *const archive.Request, response_body: *archive.ByteSink) !archive.Response {
         self.clearHeaders();
-        self.method_counts[@intFromEnum(req.method)] += 1;
+        self.method_counts[@backingInt(req.method)] += 1;
 
         var token: []const u8 = "";
         for (req.headers) |h| {
@@ -1620,7 +1620,7 @@ test "ten-year local purge issues zero remote deletes; owner delete is explicit 
 
     // Zero remote deletes were issued by anything automatic.
     try testing.expectEqual(@as(u32, 0), fake.delete_count);
-    try testing.expectEqual(@as(u32, 0), fake.method_counts[@intFromEnum(archive.Method.DELETE)]);
+    try testing.expectEqual(@as(u32, 0), fake.method_counts[@backingInt(archive.Method.DELETE)]);
     // Remote object still present.
     try testing.expect(fake.objectPath(fake.bucket, report.items[0].object_path.?) != null);
 
@@ -1727,7 +1727,7 @@ test "private dataset projection is local-only, eligibility-checked and count-va
 
     var registry = archive.DatasetRegistry.init();
     registry.export_config = .{ .remote_export_enabled = true, .historical_channels = &.{.semantic_event} };
-    registry.configs[@intFromEnum(schema.Stream.semantic_events)] = .{
+    registry.configs[@backingInt(schema.Stream.semantic_events)] = .{
         .stream = .semantic_events,
         .enabled = true,
         .dataset_repo = "owner/home-semantic",
@@ -1738,7 +1738,7 @@ test "private dataset projection is local-only, eligibility-checked and count-va
 
     // No arbitrary Bucket SQL or server-side copy sources.
     var bad_registry = archive.DatasetRegistry.init();
-    bad_registry.configs[@intFromEnum(schema.Stream.semantic_events)] = .{
+    bad_registry.configs[@backingInt(schema.Stream.semantic_events)] = .{
         .stream = .semantic_events,
         .enabled = true,
         .dataset_repo = "owner/home-semantic",
@@ -1746,7 +1746,7 @@ test "private dataset projection is local-only, eligibility-checked and count-va
         .source = .bucket_sql,
     };
     try testing.expectError(error.InvalidProjectionSource, bad_registry.validate());
-    bad_registry.configs[@intFromEnum(schema.Stream.semantic_events)].source = .bucket_to_dataset_copy;
+    bad_registry.configs[@backingInt(schema.Stream.semantic_events)].source = .bucket_to_dataset_copy;
     try testing.expectError(error.InvalidProjectionSource, bad_registry.validate());
 
     var elig = FakeElig{ .allow = false };
@@ -1818,7 +1818,7 @@ test "projection rechecks historical channels, rejects extra and nested fields, 
     var next = (try fixture.spool.seal(.semantic_events, test_day)).?;
     defer next.deinit();
     var registry = archive.DatasetRegistry.init();
-    registry.configs[@intFromEnum(schema.Stream.semantic_events)] = .{
+    registry.configs[@backingInt(schema.Stream.semantic_events)] = .{
         .stream = .semantic_events,
         .enabled = true,
         .dataset_repo = "owner/events",
@@ -1876,7 +1876,7 @@ test "projection can exceed its memory budget and rewrites rows in the canonical
     }
     var registry = archive.DatasetRegistry.init();
     registry.export_config = .{ .remote_export_enabled = true, .historical_channels = &.{.semantic_event} };
-    registry.configs[@intFromEnum(schema.Stream.semantic_events)] = .{
+    registry.configs[@backingInt(schema.Stream.semantic_events)] = .{
         .stream = .semantic_events,
         .enabled = true,
         .dataset_repo = "owner/events",
@@ -2069,8 +2069,7 @@ test "operations denial does not delay the main archive" {
     var fake = FakeHub.init();
     defer fake.deinit();
     var tokens = FakeTokens{};
-    var report = try publishOne(&fake, &tokens, &mc, &main_outbox, &main_job,
-        &.{.{ .name = "cold", .bucket = "bkt" }}, 4, .checksum_or_readback);
+    var report = try publishOne(&fake, &tokens, &mc, &main_outbox, &main_job, &.{.{ .name = "cold", .bucket = "bkt" }}, 4, .checksum_or_readback);
     defer report.deinit();
     try testing.expect(report.items[0].ok);
     try testing.expectEqual(@as(usize, 1), main_outbox.receipts.items.len);

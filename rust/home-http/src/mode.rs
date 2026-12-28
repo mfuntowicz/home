@@ -131,8 +131,12 @@ impl axum::serve::Listener for TlsListener {
                 incoming = axum::serve::Listener::accept(&mut self.tcp) => incoming,
             };
             // Never wait on a resource released by a connection we must drain.
-            let Ok(handshake) = self.handshakes.clone().try_acquire_owned() else { continue };
-            let Ok(connection) = self.connections.clone().try_acquire_owned() else { continue };
+            let Ok(handshake) = self.handshakes.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Ok(connection) = self.connections.clone().try_acquire_owned() else {
+                continue;
+            };
             let acceptor = self.acceptor.clone();
             let ready_tx = self.ready_tx.clone();
             tokio::spawn(async move {
@@ -142,7 +146,9 @@ impl axum::serve::Listener for TlsListener {
                     tracing::debug!("TLS handshake failed or timed out");
                     return;
                 };
-                let Ok(slot) = ready_tx.try_reserve() else { return };
+                let Ok(slot) = ready_tx.try_reserve() else {
+                    return;
+                };
                 let io = TlsConnection {
                     stream,
                     read_deadline: Box::pin(tokio::time::sleep(FIRST_HEADER_TIMEOUT)),
@@ -182,7 +188,9 @@ impl TlsConnection {
         // axum::serve exposes no HTTP/1 header timer. Only server progress
         // extends this deadline: keep SSE and WSS alive, not trickled headers.
         if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            self.read_deadline.as_mut().reset(Instant::now() + HTTP_IDLE_TIMEOUT);
+            self.read_deadline
+                .as_mut()
+                .reset(Instant::now() + HTTP_IDLE_TIMEOUT);
         }
         result
     }
@@ -237,7 +245,10 @@ mod tests {
     #[test]
     fn environment_mode_is_used_when_cli_arg_is_absent() {
         assert_eq!(resolve(None, Some(OsStr::new("space"))), Ok(Mode::Space));
-        assert_eq!(resolve(None, Some(OsStr::new("transport"))), Ok(Mode::Transport));
+        assert_eq!(
+            resolve(None, Some(OsStr::new("transport"))),
+            Ok(Mode::Transport)
+        );
     }
 
     #[test]
@@ -290,16 +301,22 @@ mod tls_tests {
         listener: &mut TlsListener,
         connector: &TlsConnector,
     ) -> (TlsConnection, tokio_rustls::client::TlsStream<TcpStream>) {
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let client = connector.connect("localhost".try_into().unwrap(), tcp);
         let ((server, _), client) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(listener.accept(), client)
-        }).await.expect("listener stopped making progress");
+        })
+        .await
+        .expect("listener stopped making progress");
         (server, client.unwrap())
     }
 
     async fn assert_excess_closed(listener: &mut TlsListener) {
-        let mut tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         tokio::select! {
             _ = listener.accept() => panic!("excess connection was admitted"),
             result = tokio::time::timeout(Duration::from_secs(2), tcp.read_u8()) => {
@@ -317,9 +334,14 @@ mod tls_tests {
 
         // A completed handshake cannot wait for the consumer of a full queue.
         let full = listener.ready_tx.clone().try_reserve_owned().unwrap();
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let client = async {
-            let mut stream = connector.connect("localhost".try_into().unwrap(), tcp).await.unwrap();
+            let mut stream = connector
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
             assert!(stream.read_u8().await.is_err());
         };
         tokio::select! {
@@ -351,7 +373,10 @@ mod tls_tests {
                 server.write_all(b"R").await.unwrap();
             }
             let deadline = server.read_deadline.deadline();
-            assert!((before + HTTP_IDLE_TIMEOUT..=Instant::now() + HTTP_IDLE_TIMEOUT).contains(&deadline));
+            assert!(
+                (before + HTTP_IDLE_TIMEOUT..=Instant::now() + HTTP_IDLE_TIMEOUT)
+                    .contains(&deadline)
+            );
             tokio::time::timeout(Duration::from_secs(1), async {
                 server.flush().await.unwrap();
                 assert_eq!(client.read_u8().await.unwrap(), b'R');
@@ -359,7 +384,9 @@ mod tls_tests {
                 client.write_all(b"G").await.unwrap();
                 client.flush().await.unwrap();
                 assert_eq!(server.read_u8().await.unwrap(), b'G');
-            }).await.expect("TLS connection did not survive the previous deadline");
+            })
+            .await
+            .expect("TLS connection did not survive the previous deadline");
         }
     }
 
@@ -370,9 +397,14 @@ mod tls_tests {
         assert_excess_closed(&mut listener).await;
         client.write_all(b"G").await.unwrap();
         assert_eq!(server.read_u8().await.unwrap(), b'G');
-        server.read_deadline.as_mut().reset(tokio::time::Instant::now());
+        server
+            .read_deadline
+            .as_mut()
+            .reset(tokio::time::Instant::now());
         let error = tokio::time::timeout(Duration::from_secs(1), server.read_u8())
-            .await.expect("partial header held the connection open").unwrap_err();
+            .await
+            .expect("partial header held the connection open")
+            .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         drop(server);
         let (mut server, mut next) = connect(&mut listener, &connector).await;

@@ -525,4 +525,3 @@ pub const Spool = struct {
         try self.config.outbox.eachJob(Ctx, ctx, Check.run);
     }
 };
-

@@ -16,7 +16,9 @@ use axum::http::header::HeaderName;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::{TcpStream, UnixListener, UnixSocket, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -116,7 +118,12 @@ pub async fn run() -> io::Result<()> {
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|uid| *uid != u32::MAX)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid or missing HOME_HTTP_TRANSPORT_PEER_UID"))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid or missing HOME_HTTP_TRANSPORT_PEER_UID",
+            )
+        })?;
     let path = std::env::var_os("HOME_HTTP_TRANSPORT_SOCKET")
         .map_or_else(|| PathBuf::from(DEFAULT_SOCKET), PathBuf::from);
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -134,7 +141,10 @@ pub async fn run() -> io::Result<()> {
 
 pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
     if !path.is_absolute() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "transport socket must be an absolute path"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "transport socket must be an absolute path",
+        ));
     }
     // Never unlink an existing listener or an unrelated file. systemd owns
     // the private runtime directory and removes it between service starts.
@@ -199,7 +209,8 @@ impl Service {
             let mut bytes = vec![0; size];
             stream.read_exact(&mut bytes).await?;
             Ok::<_, io::Error>(bytes)
-        }).await??;
+        })
+        .await??;
         let payload = if is_dtls_v2(&bytes) {
             self.dtls.handle(&bytes).await
         } else {
@@ -216,7 +227,8 @@ impl Service {
         timeout(IPC_TIMEOUT, async {
             stream.write_u32(payload.len() as u32).await?;
             stream.write_all(&payload).await
-        }).await?
+        })
+        .await?
     }
 
     async fn dispatch(&self, req: Request) -> Response {
@@ -229,14 +241,26 @@ impl Service {
         let mut reply = HttpReply::default();
         match timeout(deadline, self.exchange(req, &mut reply)).await {
             Ok(Err(err)) => return Response::failed(request_id, err),
-            Err(_) if !events || reply.status != 200 => return Response::failed(request_id, Failure::Timeout),
+            Err(_) if !events || reply.status != 200 => {
+                return Response::failed(request_id, Failure::Timeout);
+            }
             _ => {}
         }
         if events && reply.status == 200 {
             // A new connection cannot supply the remainder of an incomplete
             // event. Return only complete blocks, even when a chunk was split.
-            let end = reply.body.windows(2).rposition(|w| w == b"\n\n").map_or(0, |i| i + 2)
-                .max(reply.body.windows(4).rposition(|w| w == b"\r\n\r\n").map_or(0, |i| i + 4));
+            let end = reply
+                .body
+                .windows(2)
+                .rposition(|w| w == b"\n\n")
+                .map_or(0, |i| i + 2)
+                .max(
+                    reply
+                        .body
+                        .windows(4)
+                        .rposition(|w| w == b"\r\n\r\n")
+                        .map_or(0, |i| i + 4),
+                );
             reply.body.truncate(end);
         }
         let Ok(body) = String::from_utf8(reply.body) else {
@@ -270,39 +294,60 @@ impl Service {
         let name = target.name.to_owned();
         let stream = if let Some(pin) = req.tls_certificate_sha256.take() {
             let id = req.tls_external_id.take().ok_or(Unauthorized)?;
-            let (stream, verified) = tls::connect_device_pinned(tcp, name, id, pin).await.map_err(|err| match err {
-                tls::TlsError::Io(err) => handshake_failure(err),
-                _ => Unauthorized,
-            })?;
+            let (stream, verified) = tls::connect_device_pinned(tcp, name, id, pin)
+                .await
+                .map_err(|err| match err {
+                    tls::TlsError::Io(err) => handshake_failure(err),
+                    _ => Unauthorized,
+                })?;
             reply.verified_peer_id = Some(verified);
             stream
         } else if let Some(id) = req.tls_external_id.take() {
-            let (stream, verified) = tls::connect_device(tcp, name, id).await.map_err(|err| match err {
-                tls::TlsError::Io(err) => handshake_failure(err),
-                _ => Unauthorized,
-            })?;
+            let (stream, verified) =
+                tls::connect_device(tcp, name, id)
+                    .await
+                    .map_err(|err| match err {
+                        tls::TlsError::Io(err) => handshake_failure(err),
+                        _ => Unauthorized,
+                    })?;
             reply.verified_peer_id = Some(verified);
             stream
         } else {
-            self.public_tls.connect(name, tcp).await.map_err(handshake_failure)?
+            self.public_tls
+                .connect(name, tcp)
+                .await
+                .map_err(handshake_failure)?
         };
         exchange_http(stream, &req, &head, reply).await
     }
 
-    async fn dial(&self, target: &Target<'_>, port: u16, route: Route) -> Result<TcpStream, Failure> {
+    async fn dial(
+        &self,
+        target: &Target<'_>,
+        port: u16,
+        route: Route,
+    ) -> Result<TcpStream, Failure> {
         let resolved;
         let addresses = if let Some(addr) = &target.address {
             std::slice::from_ref(addr)
         } else {
             // getaddrinfo cannot be cancelled. Its permit stays with the
             // blocking operation even when the caller's deadline expires.
-            let permit = self.lookups.clone().try_acquire_owned().map_err(|_| Transport)?;
+            let permit = self
+                .lookups
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Transport)?;
             let host = target.host.to_owned();
             resolved = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                (host.as_str(), port).to_socket_addrs()
+                (host.as_str(), port)
+                    .to_socket_addrs()
                     .map(|iter| iter.take(MAX_ADDRESSES + 1).collect::<Vec<_>>())
-            }).await.map_err(|_| Transport)?.map_err(|_| Transport)?;
+            })
+            .await
+            .map_err(|_| Transport)?
+            .map_err(|_| Transport)?;
             resolved.as_slice()
         };
         if addresses.is_empty() {
@@ -312,7 +357,10 @@ impl Service {
             return Err(InvalidConfig);
         }
         #[cfg(test)]
-        let addresses = self.simulator.as_ref().map_or(addresses, std::slice::from_ref);
+        let addresses = self
+            .simulator
+            .as_ref()
+            .map_or(addresses, std::slice::from_ref);
         // Pass only the checked numeric results; never resolve a name twice.
         let tcp = TcpStream::connect(addresses).await.map_err(|_| Transport)?;
         if !addresses.contains(&tcp.peer_addr().map_err(|_| Transport)?) {
@@ -349,7 +397,9 @@ impl<'a> Target<'a> {
     fn parse(endpoint: &'a str, port: u16) -> Result<Self, Failure> {
         let bracketed = endpoint.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
         let raw = bracketed.unwrap_or(endpoint);
-        let (host, scope) = raw.split_once('%').map_or((raw, None), |(host, scope)| (host, Some(scope)));
+        let (host, scope) = raw
+            .split_once('%')
+            .map_or((raw, None), |(host, scope)| (host, Some(scope)));
         let name = ServerName::try_from(host).map_err(|_| InvalidConfig)?;
         let address = match host.parse::<IpAddr>() {
             Ok(IpAddr::V6(v6)) => {
@@ -364,7 +414,11 @@ impl<'a> Target<'a> {
             Ok(ip) => Some(SocketAddr::new(ip, port)),
             Err(_) => None,
         };
-        Ok(Self { host, name, address })
+        Ok(Self {
+            host,
+            name,
+            address,
+        })
     }
 }
 
@@ -373,7 +427,9 @@ fn scope_index(zone: &str) -> Result<u32, Failure> {
     // interface-name component may be inserted into the sysfs path.
     if !(1..=15).contains(&zone.len())
         || matches!(zone, "." | "..")
-        || !zone.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || !zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
         return Err(InvalidConfig);
     }
@@ -444,18 +500,31 @@ impl Request {
             !self.tls
                 || !matches!(self.port, 443 | 8443)
                 || !tls::valid_certificate_pin(pin)
-                || self.tls_external_id.as_deref().and_then(|id| id.strip_prefix("sha256:")) != Some(pin)
+                || self
+                    .tls_external_id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("sha256:"))
+                    != Some(pin)
         });
         if self.version != 1
-            || !matches!(self.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
+            || !matches!(
+                self.method.as_str(),
+                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+            )
             || !matches!((self.tls, self.port), (false, 80) | (true, 443 | 8443))
-            || !self.path.starts_with('/') || self.path.starts_with("//")
-            || !self.path.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
+            || !self.path.starts_with('/')
+            || self.path.starts_with("//")
+            || !self
+                .path
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
             || self.headers.len() > MAX_REQUEST_HEADERS
             || self.tls_external_id.as_deref().is_some_and(|id| {
-                !self.tls || !(1..=128).contains(&id.len()) || !id.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
-                })
+                !self.tls
+                    || !(1..=128).contains(&id.len())
+                    || !id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    })
             })
             || bad_pin
         {
@@ -479,10 +548,21 @@ impl Request {
                 return Err(InvalidConfig);
             }
             match name.as_str() {
-                "host" | "connection" | "content-length" | "transfer-encoding" | "te"
-                | "trailer" | "upgrade" | "expect" | "proxy-authorization" | "proxy-connection"
-                | "keep-alive" | "accept-encoding" => return Err(InvalidConfig),
-                "authorization" | "cookie" | "hue-application-key" if !self.tls => return Err(InvalidConfig),
+                "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "expect"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "keep-alive"
+                | "accept-encoding" => return Err(InvalidConfig),
+                "authorization" | "cookie" | "hue-application-key" if !self.tls => {
+                    return Err(InvalidConfig);
+                }
                 "accept" => accept = true,
                 "content-type" => content_type = true,
                 _ => {}
@@ -515,8 +595,14 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
     head: &str,
     reply: &mut HttpReply,
 ) -> Result<(), Failure> {
-    stream.write_all(head.as_bytes()).await.map_err(|_| Transport)?;
-    stream.write_all(req.body.as_bytes()).await.map_err(|_| Transport)?;
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|_| Transport)?;
+    stream
+        .write_all(req.body.as_bytes())
+        .await
+        .map_err(|_| Transport)?;
     stream.flush().await.map_err(|_| Transport)?;
     let mut reader = BufReader::new(stream);
     let (status, framing) = read_head(&mut reader).await?;
@@ -537,8 +623,11 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     bytes: &mut Vec<u8>,
     limit: usize,
 ) -> Result<bool, Failure> {
-    let n = reader.take((limit - bytes.len()) as u64).read_until(b'\n', bytes)
-        .await.map_err(|_| InvalidResponse)?;
+    let n = reader
+        .take((limit - bytes.len()) as u64)
+        .read_until(b'\n', bytes)
+        .await
+        .map_err(|_| InvalidResponse)?;
     if n < 2 || !bytes.ends_with(b"\r\n") {
         return Err(InvalidResponse);
     }
@@ -553,7 +642,9 @@ async fn read_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<(u16, Fram
         while !read_line(reader, &mut bytes, MAX_HEADER_BYTES).await? {}
         let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
         let mut parsed = httparse::Response::new(&mut headers);
-        if parsed.parse(&bytes).map_err(|_| InvalidResponse)? != httparse::Status::Complete(bytes.len()) {
+        if parsed.parse(&bytes).map_err(|_| InvalidResponse)?
+            != httparse::Status::Complete(bytes.len())
+        {
             return Err(InvalidResponse);
         }
         let status = parsed.code.ok_or(InvalidResponse)?;
@@ -566,18 +657,26 @@ async fn read_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<(u16, Fram
         let mut framing = Framing::Close;
         for header in parsed.headers.iter() {
             if header.name.eq_ignore_ascii_case("content-length") {
-                if !matches!(framing, Framing::Close) || !header.value.iter().all(u8::is_ascii_digit) {
+                if !matches!(framing, Framing::Close)
+                    || !header.value.iter().all(u8::is_ascii_digit)
+                {
                     return Err(InvalidResponse);
                 }
-                let length = std::str::from_utf8(header.value).map_err(|_| InvalidResponse)?
-                    .parse::<usize>().map_err(|_| InvalidResponse)?;
+                let length = std::str::from_utf8(header.value)
+                    .map_err(|_| InvalidResponse)?
+                    .parse::<usize>()
+                    .map_err(|_| InvalidResponse)?;
                 framing = Framing::Length(length);
             } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
-                if !matches!(framing, Framing::Close) || !header.value.eq_ignore_ascii_case(b"chunked") {
+                if !matches!(framing, Framing::Close)
+                    || !header.value.eq_ignore_ascii_case(b"chunked")
+                {
                     return Err(InvalidResponse);
                 }
                 framing = Framing::Chunked;
-            } else if header.name.eq_ignore_ascii_case("content-encoding") && !header.value.eq_ignore_ascii_case(b"identity") {
+            } else if header.name.eq_ignore_ascii_case("content-encoding")
+                && !header.value.eq_ignore_ascii_case(b"identity")
+            {
                 return Err(InvalidResponse);
             }
         }
@@ -598,7 +697,11 @@ async fn read_data<R: AsyncBufRead + Unpin>(
     while remaining != 0 {
         let data = reader.fill_buf().await.map_err(|_| InvalidResponse)?;
         if data.is_empty() {
-            return if length.is_none() { Ok(()) } else { Err(InvalidResponse) };
+            return if length.is_none() {
+                Ok(())
+            } else {
+                Err(InvalidResponse)
+            };
         }
         let n = remaining.min(data.len());
         if n > MAX_BODY - body.len() {
@@ -611,13 +714,18 @@ async fn read_data<R: AsyncBufRead + Unpin>(
     Ok(())
 }
 
-async fn read_chunks<R: AsyncBufRead + Unpin>(reader: &mut R, body: &mut Vec<u8>) -> Result<(), Failure> {
+async fn read_chunks<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    body: &mut Vec<u8>,
+) -> Result<(), Failure> {
     let mut line = Vec::new();
     let mut delimiter = [0; 2];
     loop {
         line.clear();
         read_line(reader, &mut line, 1024).await?;
-        let httparse::Status::Complete((used, size)) = httparse::parse_chunk_size(&line).map_err(|_| InvalidResponse)? else {
+        let httparse::Status::Complete((used, size)) =
+            httparse::parse_chunk_size(&line).map_err(|_| InvalidResponse)?
+        else {
             return Err(InvalidResponse);
         };
         if used != line.len() || !line[0].is_ascii_hexdigit() {
@@ -634,7 +742,10 @@ async fn read_chunks<R: AsyncBufRead + Unpin>(reader: &mut R, body: &mut Vec<u8>
         }
         let size = usize::try_from(size).map_err(|_| InvalidResponse)?;
         read_data(reader, body, Some(size)).await?;
-        reader.read_exact(&mut delimiter).await.map_err(|_| InvalidResponse)?;
+        reader
+            .read_exact(&mut delimiter)
+            .await
+            .map_err(|_| InvalidResponse)?;
         if delimiter != *b"\r\n" {
             return Err(InvalidResponse);
         }

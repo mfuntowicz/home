@@ -333,8 +333,9 @@ fn validPunycodeLabel(label: []const u8) bool {
 
 fn knownSingleLabelSuffix(label: []const u8) bool {
     const suffixes = [_][]const u8{
-        "com", "net", "org", "edu", "gov", "mil", "int", "io", "co", "uk",
-        "fr", "de", "ca", "au", "jp", "cn", "br", "in", "arpa", "local", "home",
+        "com",  "net", "org", "edu", "gov", "mil", "int", "io", "co",   "uk",
+        "fr",   "de",  "ca",  "au",  "jp",  "cn",  "br",  "in", "arpa", "local",
+        "home",
     };
     for (suffixes) |suffix| {
         if (std.mem.eql(u8, label, suffix)) return true;
@@ -344,13 +345,12 @@ fn knownSingleLabelSuffix(label: []const u8) bool {
 
 fn knownMultiLabelSuffix(body: []const u8) bool {
     const suffixes = [_][]const u8{
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "sch.uk",
-        "ltd.uk", "plc.uk", "com.au", "net.au", "org.au", "edu.au", "gov.au",
-        "asn.au", "co.nz", "net.nz", "org.nz", "govt.nz", "co.jp", "ne.jp",
-        "or.jp", "ac.jp", "go.jp", "com.br", "net.br", "org.br", "gov.br",
-        "com.cn", "net.cn", "org.cn", "gov.cn", "co.in", "net.in", "org.in",
-        "com.fr", "gouv.fr", "asso.fr", "nom.fr", "home.arpa", "in-addr.arpa",
-        "ip6.arpa",
+        "co.uk",  "org.uk",  "ac.uk",   "gov.uk", "me.uk",     "net.uk",       "sch.uk",
+        "ltd.uk", "plc.uk",  "com.au",  "net.au", "org.au",    "edu.au",       "gov.au",
+        "asn.au", "co.nz",   "net.nz",  "org.nz", "govt.nz",   "co.jp",        "ne.jp",
+        "or.jp",  "ac.jp",   "go.jp",   "com.br", "net.br",    "org.br",       "gov.br",
+        "com.cn", "net.cn",  "org.cn",  "gov.cn", "co.in",     "net.in",       "org.in",
+        "com.fr", "gouv.fr", "asso.fr", "nom.fr", "home.arpa", "in-addr.arpa", "ip6.arpa",
     };
     for (suffixes) |suffix| {
         if (std.mem.eql(u8, body, suffix)) return true;
@@ -1280,7 +1280,7 @@ fn hashText(h: *u64, text: []const u8) void {
 }
 
 fn hashScope(h: *u64, scope: types.Scope) void {
-    hashByte(h, @intFromEnum(scope.kind));
+    hashByte(h, @backingInt(scope.kind));
     hashU64(h, @as(u64, scope.id));
 }
 
