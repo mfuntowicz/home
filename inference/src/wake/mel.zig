@@ -63,8 +63,34 @@ test "mel extraction matches a full scalar filter sweep bitwise across frames, g
     }
     const real = kernels[0..bins];
     const imag = kernels[bins..];
-    var pcm: [window + 2 * hop]f32 = undefined;
+    for ([_][][window]f32{ real, imag }) |part| {
+        @memset(part[0][0..48], 0);
+        @memset(&part[1], 0);
+        for (part[2..122]) |*kernel| {
+            @memset(kernel[0..48], 0);
+            @memset(kernel[464..], 0);
+        }
+        @memset(part[bins - 1][464..], 0);
+    }
+    // Only one component reaches into each partial 16-tap block. Reverse
+    // their roles for the bins padded on just one side.
+    real[2][35] = 1;
+    imag[121][475] = -1;
+    imag[0][37] = 1;
+    real[bins - 1][474] = -1;
+
+    var pcm: [samples_per_block + overlap]f32 = undefined;
     for (&pcm) |*sample| sample.* = @floatFromInt(random.int(i16));
+    // Always use full windows so trimming cannot change the dot reduction order.
+    var powers: [frameCount(pcm.len)][bins]f32 = undefined;
+    for (&powers, 0..) |*frame_powers, t| {
+        const frame = pcm[t * hop ..][0..window];
+        for (frame_powers, real, imag) |*power, *r, *i| {
+            const re = onnx.dot(frame, r);
+            const im = onnx.dot(frame, i);
+            power.* = re * re + im * im;
+        }
+    }
 
     var filters: [bins]Row = undefined;
     const minimum: f32 = 1e-10;
@@ -77,8 +103,8 @@ test "mel extraction matches a full scalar filter sweep bitwise across frames, g
     Fixture.add(&source, "onnx::Clip_40", &.{}, std.mem.asBytes(&inf));
     Fixture.add(&source, "onnx::Clip_41", &.{}, std.mem.asBytes(&inf));
 
-    const Support = enum { sparse, first, last, empty };
-    for ([_]Support{ .sparse, .first, .last, .empty }) |support| {
+    const Support = enum { sparse, first, last, full_window, silent, empty };
+    for ([_]Support{ .sparse, .first, .last, .full_window, .silent, .empty }) |support| {
         @memset(&filters, @splat(0));
         switch (support) {
             .sparse => {
@@ -92,23 +118,24 @@ test "mel extraction matches a full scalar filter sweep bitwise across frames, g
             },
             .first => filters[0][31] = 0.01,
             .last => filters[bins - 1][0] = 0.01,
+            .full_window => filters[122][0] = 0.01,
+            .silent => filters[1][0] = 0.01,
             .empty => {},
         }
         const model = try Model.init(&source);
-        var expected: [frameCount(pcm.len)]Row = @splat(@splat(0));
-        for (&expected, 0..) |*row, t| {
-            const frame = pcm[t * hop ..][0..window];
-            for (real, imag, &filters) |*r, *i, *filter| {
-                const re = onnx.dot(frame, r);
-                const im = onnx.dot(frame, i);
-                const power = re * re + im * im;
-                for (row, filter) |*value, weight| value.* += power * weight;
+        for ([_]usize{ window + 2 * hop, pcm.len }) |len| {
+            const count = frameCount(len);
+            var expected: [powers.len]Row = @splat(@splat(0));
+            for (expected[0..count], powers[0..count]) |*row, *frame_powers| {
+                for (frame_powers, &filters) |power, *filter| {
+                    for (row, filter) |*value, weight| value.* += power * weight;
+                }
             }
+            normalize(expected[0..count], minimum, inf, inf);
+            var actual: [powers.len]Row = undefined;
+            model.extract(pcm[0..len], actual[0..count]);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0..count]), std.mem.sliceAsBytes(actual[0..count]));
         }
-        normalize(&expected, minimum, inf, inf);
-        var actual: [expected.len]Row = undefined;
-        model.extract(&pcm, &actual);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected), std.mem.sliceAsBytes(&actual));
     }
 }
 
@@ -155,9 +182,25 @@ pub const Model = struct {
     max_db: f32,
     first_bin: u16,
     end_bin: u16,
+    first_tap: u16 = 0,
+    end_tap: u16 = window,
+
+    // Keep each tap in the same one of onnx.dot's 16 accumulation lanes.
+    const tap_group = 16;
 
     fn unusedBin(self: *const Model, k: usize) bool {
         for (self.filters[k * 32 ..][0..32]) |weight| if (weight != 0) return false;
+        return true;
+    }
+
+    fn unusedTapGroup(self: *const Model, tap: usize) bool {
+        for (self.first_bin..self.end_bin) |k| {
+            if (self.unusedBin(k)) continue;
+            const offset = k * window + tap;
+            for (self.real[offset..][0..tap_group], self.imag[offset..][0..tap_group]) |re, im| {
+                if (re != 0 or im != 0) return false;
+            }
+        }
         return true;
     }
 
@@ -175,6 +218,8 @@ pub const Model = struct {
         // Trim only the ends so interior bins retain their original accumulation order.
         while (model.first_bin < bins and model.unusedBin(model.first_bin)) model.first_bin += 1;
         while (model.end_bin > model.first_bin and model.unusedBin(model.end_bin - 1)) model.end_bin -= 1;
+        while (model.first_tap < window and model.unusedTapGroup(model.first_tap)) model.first_tap += tap_group;
+        while (model.end_tap > model.first_tap and model.unusedTapGroup(model.end_tap - tap_group)) model.end_tap -= tap_group;
         return model;
     }
 
@@ -182,11 +227,11 @@ pub const Model = struct {
         std.debug.assert(rows.len == frameCount(pcm.len));
         const V = @Vector(4, f32);
         for (rows, 0..) |*row, t| {
-            const frame = pcm[t * hop ..][0..window];
+            const frame = pcm[t * hop ..][self.first_tap..self.end_tap];
             var energy: [8]V = @splat(@splat(0));
             for (self.first_bin..self.end_bin) |k| {
-                const re = onnx.dot(frame, self.real[k * window ..][0..window]);
-                const im = onnx.dot(frame, self.imag[k * window ..][0..window]);
+                const offset = k * window + self.first_tap;
+                const re, const im = onnx.dotPair(frame, self.real[offset..][0..frame.len], self.imag[offset..][0..frame.len]);
                 const power: V = @splat(re * re + im * im);
                 const filters = self.filters[k * 32 ..][0..32];
                 inline for (0..8) |i| energy[i] += power * @as(V, filters[i * 4 ..][0..4].*);

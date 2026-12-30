@@ -233,18 +233,30 @@ pub const Model = struct {
     }
 };
 
+pub fn dot(x: []const f32, weights: Floats) f32 {
+    return dotGroup(1, x, .{weights})[0];
+}
+
+pub fn dotPair(x: []const f32, real: Floats, imag: Floats) [2]f32 {
+    return dotGroup(2, x, .{ real, imag });
+}
+
 // All STFT and classifier reductions (including either side of the history
 // ring) span whole groups of 16. The protobuf weights need not be aligned.
-pub fn dot(x: []const f32, weights: Floats) f32 {
-    std.debug.assert(x.len == weights.len and x.len % 16 == 0);
+fn dotGroup(comptime n: usize, x: []const f32, weights: [n]Floats) [n]f32 {
+    std.debug.assert(x.len % 16 == 0);
+    inline for (weights) |w| std.debug.assert(w.len == x.len);
     const V = @Vector(4, f32);
-    var sums: [4]V = @splat(@splat(0));
+    var sums: [n][4]V = @splat(@splat(@splat(0)));
     var i: usize = 0;
     while (i < x.len) : (i += 16) {
         inline for (0..4) |j| {
             const offset = i + 4 * j;
-            sums[j] += @as(V, x[offset..][0..4].*) * @as(V, weights[offset..][0..4].*);
+            const samples: V = x[offset..][0..4].*;
+            inline for (weights, 0..) |w, k| sums[k][j] += samples * @as(V, w[offset..][0..4].*);
         }
     }
-    return @reduce(.Add, (sums[0] + sums[1]) + (sums[2] + sums[3]));
+    var result: [n]f32 = undefined;
+    inline for (sums, 0..) |s, k| result[k] = @reduce(.Add, (s[0] + s[1]) + (s[2] + s[3]));
+    return result;
 }

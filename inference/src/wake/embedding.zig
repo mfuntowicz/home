@@ -233,22 +233,40 @@ pub const Model = struct {
         const pad = layer.kw / 2;
         for (0..layer.output / lanes) |group| {
             const kernel = self.weights[layer.weights + group * size ..][0..size];
-            for (0..layer.width) |bin| {
-                var sum: V = @splat(0);
-                for (rows[0..layer.kh], 0..) |row, t| {
-                    for (0..layer.kw) |tap| {
-                        if (bin + tap < pad or bin + tap >= layer.width + pad) continue;
-                        const inputs = row[(bin + tap - pad) * layer.input ..][0..layer.input];
-                        const stripe = kernel[(t * layer.kw + tap) * layer.input ..][0..layer.input];
-                        for (inputs, stripe) |v, w| sum += @as(V, @splat(v)) * w;
-                    }
+            var bin: usize = 0;
+            while (bin < layer.width) {
+                // Only pair bins whose entire frequency kernels are in bounds.
+                if (bin >= pad and bin + 1 + pad < layer.width) {
+                    self.convolveBins(2, layer, rows, kernel, group, bin, y);
+                    bin += 2;
+                } else {
+                    self.convolveBins(1, layer, rows, kernel, group, bin, y);
+                    bin += 1;
                 }
-                if (!layer.linear) {
-                    sum += self.bias[layer.bias + group];
-                    sum = @max(@as(V, @splat(self.floor)), @max(sum, sum * @as(V, @splat(0.2))));
-                }
-                y[bin * layer.output + group * lanes ..][0..lanes].* = sum;
             }
+        }
+    }
+
+    inline fn convolveBins(self: *const Model, comptime bins: usize, layer: Layer, rows: [3][]const f32, kernel: []const V, group: usize, bin: usize, y: []f32) void {
+        const pad = layer.kw / 2;
+        var sums: [bins]V = @splat(@splat(0));
+        for (rows[0..layer.kh], 0..) |row, t| {
+            for (0..layer.kw) |tap| {
+                if (bins == 1 and (bin + tap < pad or bin + tap >= layer.width + pad)) continue;
+                const inputs = row[(bin + tap - pad) * layer.input ..][0 .. bins * layer.input];
+                const stripe = kernel[(t * layer.kw + tap) * layer.input ..][0..layer.input];
+                for (stripe, 0..) |w, c| {
+                    inline for (0..bins) |i| sums[i] += @as(V, @splat(inputs[i * layer.input + c])) * w;
+                }
+            }
+        }
+        inline for (0..bins) |i| {
+            var sum = sums[i];
+            if (!layer.linear) {
+                sum += self.bias[layer.bias + group];
+                sum = @max(@as(V, @splat(self.floor)), @max(sum, sum * @as(V, @splat(0.2))));
+            }
+            y[(bin + i) * layer.output + group * lanes ..][0..lanes].* = sum;
         }
     }
 
