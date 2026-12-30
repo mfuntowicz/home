@@ -12,5 +12,6 @@ mod static_csp;
 pub mod tls;
 mod transport;
 mod transport_dtls;
+pub mod weather;
 
 pub use transport::run as run_transport;

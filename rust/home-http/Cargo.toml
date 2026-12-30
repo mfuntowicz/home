@@ -38,6 +38,8 @@ warnings = "deny"
 #   Alternative: hand-rolled base64 (avoided; maintained parser only).
 # - sha2: SHA-256 key fingerprint for the separate remote WebAuthn credential.
 #   Alternative: none; already in the RustCrypto dependency graph.
+# - chrono: calendar and civil date arithmetic for Europe/Paris forecasts.
+#   Already locked for tests; avoid hand-rolled calendar arithmetic.
 # - httparse: HTTP/1 response and chunk framing on a single vetted destination;
 #   Hyper's client feature would add an otherwise unused dependency.
 # - x509-cert: strict DER parsing of LAN device identities, instead of an
@@ -53,6 +55,7 @@ warnings = "deny"
 aws-lc-sys = { version = "0.48.0", features = ["ssl"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 httparse = "1.10.1"
@@ -82,4 +85,5 @@ x509-cert = { version = "0.3.2", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 jsonschema = { version = "0.67", default-features = false }
 p256 = "0.14"
+tokio = { version = "1.55.0", default-features = false, features = ["test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
