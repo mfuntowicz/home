@@ -2371,11 +2371,11 @@ async fn get_command(
 }
 
 #[derive(Serialize)]
-struct HistoryResponse {
-    capability: String,
-    resolution: String,
-    cursor: Option<String>,
-    rows: Vec<HistoryRow>,
+pub(crate) struct HistoryResponse<Row = HistoryRow> {
+    pub(crate) capability: String,
+    pub(crate) resolution: String,
+    pub(crate) cursor: Option<String>,
+    pub(crate) rows: Vec<Row>,
 }
 
 async fn get_history(
