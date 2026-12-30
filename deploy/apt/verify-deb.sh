@@ -25,7 +25,7 @@ trap cleanup EXIT
 helpers=()
 case $product in
     homed) programs=(homed home-http omni-infer)
-           units=(homed.service home-http-{local,transport,connect}.service) ;;
+           units=(homed.service homed-assistant.service home-http-{local,transport,connect}.service) ;;
     dnsd)  programs=(dnsd) helpers=(detect-little-cores.sh) units=(dnsd.service) ;;
     *) exit 1 ;;
 esac

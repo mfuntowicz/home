@@ -2,6 +2,7 @@
 set -eu
 [ "$1" = configure ] || exit 0
 case "$DPKG_MAINTSCRIPT_PACKAGE" in
+    # homed-assistant follows homed via PartOf; never restart it separately.
     homed) units='home-http-transport.service homed.service home-http-local.service home-http-connect.service' ;;
     dnsd) units='dnsd.service' ;;
     *) exit 1 ;;

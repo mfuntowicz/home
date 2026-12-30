@@ -1,0 +1,56 @@
+[Unit]
+Description=Home offline LFM3-Omni assistant (Hexagon NPU)
+Documentation=file:/opt/home/docs/systemd.md
+After=homed.service
+BindsTo=homed.service
+PartOf=homed.service
+# An unprovisioned board skips inference rather than entering a restart loop.
+ConditionFileIsExecutable=/opt/home/bin/omni-infer
+ConditionFileNotEmpty=/opt/home/models/lfm3-omni/backbone/LFM3-Omni-2B-Q4_0.gguf
+ConditionFileNotEmpty=/opt/home/models/lfm3-omni/base/tokenizer.json
+ConditionFileNotEmpty=/opt/home/lib/libhome_omni_skel.so
+# Pace retries with RestartSec, without latching off after a burst of crashes.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=homed-assistant
+Group=homed-assistant
+SupplementaryGroups=fastrpc
+RuntimeDirectory=homed-assistant
+RuntimeDirectoryMode=0750
+UMask=0007
+Environment=HOME_LFM3_BACKBONE=/opt/home/models/lfm3-omni/backbone/LFM3-Omni-2B-Q4_0.gguf
+Environment=HOME_LFM3_TOKENIZER=/opt/home/models/lfm3-omni/base/tokenizer.json
+Environment=DSP_LIBRARY_PATH=/opt/home/lib
+ExecStart=/opt/home/bin/omni-infer --serve --hexagon-int8
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+WatchdogSec=180
+TimeoutStopSec=15
+LimitCORE=0
+
+# VENTUNO Q FastRPC opens the -secure node read-only even for an unsigned
+# cDSP process. rpcmem also opens the system heap read-only, then uses ioctls.
+DevicePolicy=closed
+DeviceAllow=/dev/fastrpc-cdsp-secure r
+DeviceAllow=/dev/dma_heap/system r
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/home -/var/lib/home -/run/homed -/run/home-http-transport
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes

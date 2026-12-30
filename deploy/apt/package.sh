@@ -19,7 +19,7 @@ depends='systemd (>= 247), init-system-helpers, libc6, ca-certificates'
 case $product in
     homed)
         programs=(homed home-http omni-infer)
-        units=(homed.service home-http-{local,transport,connect}.service)
+        units=(homed.service homed-assistant.service home-http-{local,transport,connect}.service)
         description='Home controller, HTTP services and local inference worker'
         ;;
     dnsd)

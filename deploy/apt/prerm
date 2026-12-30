@@ -3,7 +3,7 @@ set -eu
 [ "$1" = remove ] && [ -z "${DPKG_ROOT:-}" ] || exit 0
 systemd-notify --booted || exit 0
 case "$DPKG_MAINTSCRIPT_PACKAGE" in
-    homed) set -- home-http-connect.service home-http-local.service homed.service home-http-transport.service ;;
+    homed) set -- home-http-connect.service home-http-local.service homed-assistant.service homed.service home-http-transport.service ;;
     dnsd) set -- dnsd.service ;;
     *) exit 1 ;;
 esac

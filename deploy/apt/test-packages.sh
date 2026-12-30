@@ -95,6 +95,9 @@ case "$tool:${1:-}" in
         echo validate >> "$TRACE"
         exit "$VALIDATION_STATUS";;
     systemctl:is-active) [[ $# == 2 && " $ACTIVE " == *" $2 "* ]] || exit 3;;
+    deb-systemd-invoke:stop)
+        shift
+        for unit; do echo "stop $unit" >> "$TRACE"; done;;
     deb-systemd-invoke:restart)
         shift
         for unit; do echo "restart $unit" >> "$TRACE"; done
@@ -143,9 +146,32 @@ check_postinst() {
                 [[ $(sed -n '2p' "$trace") == validate ]] || fail "DNS restart missing config preflight"
                 first_restart=3
             fi
-            for unit; do echo "restart $unit"; done | sort > "$tmp/expected"
+            for unit; do
+                # The static assistant follows the controller's restart transaction.
+                [[ $unit != homed-assistant.service ]] || continue
+                echo "restart $unit"
+            done | sort > "$tmp/expected"
             tail -n +"$first_restart" "$trace" | sort | diff -u "$tmp/expected" - || fail "$product $scenario restarted the wrong services";;
     esac
+}
+
+check_prerm() {
+    local product=$1 root=$tmp/$1/data trace=$tmp/actions action dpkg_root unit
+    shift
+    for action in upgrade remove; do
+        for dpkg_root in "$root" ''; do
+            : > "$trace"
+            env -i PATH="$tmp/doubles" DPKG_ROOT="$dpkg_root" DPKG_MAINTSCRIPT_PACKAGE="$product" \
+                SANDBOX="$root" TRACE="$trace" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-bus" \
+                "$tmp/$product/control/prerm" "$action"
+            if [[ $action == remove && -z $dpkg_root ]]; then
+                for unit; do echo "stop $unit"; done | sort > "$tmp/expected"
+                sort "$trace" | diff -u "$tmp/expected" - || fail "$product removal stopped the wrong services"
+            else
+                [[ ! -s $trace ]] || fail "$product prerm touched services during upgrade or offline removal"
+            fi
+        done
+    done
 }
 
 # Use archive metadata, not the uid of the unprivileged user doing extraction.
@@ -158,7 +184,7 @@ check_package() {
     local -a programs units
     if [[ $product == homed ]]; then
         programs=(homed home-http omni-infer)
-        units=(homed.service home-http-{local,transport,connect}.service)
+        units=(homed.service homed-assistant.service home-http-{local,transport,connect}.service)
     else
         programs=(dnsd detect-little-cores.sh)
         units=(dnsd.service)
@@ -203,7 +229,10 @@ check_package() {
     check_postinst "$product" upgrade "${units[@]}"
     check_postinst "$product" inactive
     check_postinst "$product" failed "$product.service"
+    check_prerm "$product" "${units[@]}"
     if [[ $product == homed ]]; then
+        grep -q '^u homed-assistant ' "$root/usr/lib/sysusers.d/homed.conf" || fail "missing assistant identity"
+        check_postinst homed isolated homed-assistant.service
         check_postinst homed mixed homed.service home-http-local.service
     else
         check_postinst dnsd invalid dnsd.service

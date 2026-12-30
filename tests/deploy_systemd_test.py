@@ -212,12 +212,80 @@ def test_homed_starts_dnsd_without_tied_lifetime() -> None:
     require("dnsd.service" in value(homed, "Unit", "Wants").split(), "homed starts dnsd if inactive")
 
 
+def test_assistant_lifetime() -> None:
+    homed = load_unit("homed.service")
+    name = "homed-assistant.service"
+    require(name in tokens(homed, "Unit", "Wants"), "starting homed must pull in the assistant")
+    for key in ("After", "Requires", "Requisite", "BindsTo", "PartOf"):
+        require(name not in tokens(homed, "Unit", key), f"homed must not {key} the assistant")
+
+    unit = load_unit(name)
+    require("Install" not in unit, "the assistant must not have an independent boot target")
+    for key in ("After", "BindsTo", "PartOf"):
+        require("homed.service" in tokens(unit, "Unit", key), f"assistant needs {key}=homed.service")
+    require(value(unit, "Service", "Type") == "notify", "wait for assistant readiness")
+    require(value(unit, "Service", "NotifyAccess") == "main", "accept notifications only from the worker")
+    for key in ("TimeoutStartSec", "WatchdogSec"):
+        require(value(unit, "Service", key) == "180", f"bound assistant {key}")
+    require(0 < int(value(unit, "Service", "TimeoutStopSec")) <= 15, "bound controller shutdown")
+    require(value(unit, "Service", "Restart") == "on-failure", "restart crashed or stalled workers")
+    require(1 <= int(value(unit, "Service", "RestartSec")) <= 30, "pace assistant retries")
+    require(value(unit, "Unit", "StartLimitIntervalSec") == "0", "keep recovering after repeated crashes")
+
+
+def test_assistant_runtime() -> None:
+    unit = load_unit("homed-assistant.service")
+    model = "/opt/home/models/lfm3-omni/backbone/LFM3-Omni-2B-Q4_0.gguf"
+    tokenizer = "/opt/home/models/lfm3-omni/base/tokenizer.json"
+    dsp = "/opt/home/lib"
+    require(value(unit, "Service", "ExecStart") == "/opt/home/bin/omni-infer --serve --hexagon-int8",
+            "serve on the NPU, not a CPU fallback or a one-shot tool")
+    require({model, tokenizer, f"{dsp}/libhome_omni_skel.so"} <= set(values(unit, "Unit", "ConditionFileNotEmpty")),
+            "skip startup without the provisioned model, tokenizer or DSP image")
+    require(set(values(unit, "Service", "Environment")) == {
+        f"HOME_LFM3_BACKBONE={model}", f"HOME_LFM3_TOKENIZER={tokenizer}", f"DSP_LIBRARY_PATH={dsp}",
+    }, "assistant must use the provisioned files without controller credentials")
+    for key in ("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "PassEnvironment"):
+        require(not values(unit, "Service", key), f"assistant must not import {key}")
+    for key, expected in {
+        "User": "homed-assistant",
+        "Group": "homed-assistant",
+        "RuntimeDirectory": "homed-assistant",
+        "RuntimeDirectoryMode": "0750",
+        "UMask": "0007",
+        "LimitCORE": "0",
+        "NoNewPrivileges": "yes",
+        "CapabilityBoundingSet": "",
+        "AmbientCapabilities": "",
+        "ProtectSystem": "strict",
+        "ProtectHome": "yes",
+        "RestrictAddressFamilies": "AF_UNIX",
+        "PrivateNetwork": "yes",
+        "DevicePolicy": "closed",
+        "SupplementaryGroups": "fastrpc",
+    }.items():
+        require(value(unit, "Service", key) == expected, f"assistant isolation {key}={expected}")
+    require(values(unit, "Service", "PrivateDevices") in ([], ["no"]), "FastRPC needs the host device nodes")
+    # Successful VENTUNO Q trace (qcom-fastrpc1 1.0.15): openat(..., O_RDONLY |
+    # O_NONBLOCK) for domain 3, then O_RDONLY | O_CLOEXEC for rpcmem.
+    # The unsigned PD still uses the -secure node; its sibling is not equivalent.
+    required = {"/dev/fastrpc-cdsp-secure r", "/dev/dma_heap/system r"}
+    allowed = set(values(unit, "Service", "DeviceAllow"))
+    require(required == allowed,
+            f"FastRPC needs exactly these read-only device grants: {sorted(required)}; got {sorted(allowed)}")
+
+
 def test_sysusers_identity() -> None:
     text = (UNIT_DIR / "home-users.conf").read_text(encoding="utf-8")
     user_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("u ")]
     require(any(line.split()[1] == "dnsd" for line in user_lines), "sysusers must define dnsd user")
     require("m dnsd home-ipc" not in text, "dnsd must not join the home IPC socket group")
     require("m dnsd home-http-transport" not in text, "dnsd must not join the transport group")
+    require(any(line.split()[1] == "homed-assistant" and line.endswith("/usr/sbin/nologin")
+                for line in user_lines), "sysusers must define the unprivileged assistant account")
+    memberships = [line.split()[1:] for line in text.splitlines() if line.strip().startswith("m ")]
+    require([pair for pair in memberships if "homed-assistant" in pair] == [["homed", "homed-assistant"]],
+            "only homed may join the assistant group; the assistant must not join controller groups")
 
 
 def load_json(path: Path) -> dict:
@@ -387,6 +455,8 @@ def run(arguments: list[str]) -> int:
         ("dnsd unit", test_dnsd_unit),
         ("little-core pinning script", test_little_core_script),
         ("homed/dnsd lifetime", test_homed_starts_dnsd_without_tied_lifetime),
+        ("homed/assistant lifetime", test_assistant_lifetime),
+        ("assistant NPU and isolation", test_assistant_runtime),
         ("sysusers identity", test_sysusers_identity),
         ("config examples", lambda: test_config_examples(ARGS.dnsd)),
         ("deployment docs", test_docs),
