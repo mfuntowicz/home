@@ -758,7 +758,8 @@ inline fn dotLane(comptime lane: usize, acc: Int4, x: Bytes16, w: Bytes16) Int4 
 // Match GGML's AArch64 vcvtnq_s32_f32, including negative halfway cases.
 // The inputs are finite and bounded by the activation block's peak.
 inline fn nearestEven(x: Float4) Int4 {
-    if (has_dotprod) {
+    // FCVTNS is baseline Armv8-A NEON, independent of SDOT.
+    if (neon and @import("builtin").zig_backend != .stage2_c) {
         return asm ("fcvtns %[out].4s, %[x].4s"
             : [out] "=w" (-> Int4),
             : [x] "w" (x),

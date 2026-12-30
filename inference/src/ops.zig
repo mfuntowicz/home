@@ -1078,13 +1078,22 @@ pub const KVCache = struct {
                 const rows = keys[i * stride ..];
                 // Start the next tile's row streams only inside this physical
                 // span. The cache may contain later, uninitialized slots.
-                if (slots == 8 and span_len - i >= 2 * slots) {
+                const next_tile = slots == 8 and span_len - i >= 2 * slots;
+                const stagger = lanes == 3 and dim == 64 and @import("builtin").cpu.arch == .aarch64;
+                if (!stagger and next_tile) {
                     inline for (0..slots) |r| @prefetch(&rows[(slots + r) * stride], .{ .locality = 1 });
                 }
                 const upper = if (slots == 8) rows[4 * stride ..] else {};
                 var sums: [lanes]V = @splat(@as(V, @splat(0)));
                 var j: usize = 0;
                 while (j < dim) : (j += 4) {
+                    // For 64-wide keys, spread the next eight rows' four
+                    // cache lines over 16 iterations instead of one burst.
+                    if (stagger and next_tile) {
+                        const ahead = (slots + ((j / 4) % 8)) * stride + (j / 32) * 32;
+                        @prefetch(&rows[ahead], .{ .locality = 1 });
+                        @prefetch(&rows[ahead + 16], .{ .locality = 1 });
+                    }
                     const lo = columns4(rows[j..], stride);
                     const hi = if (slots == 8) columns4(upper[j..], stride) else {};
                     var qs: [lanes]F4 = undefined;
@@ -1399,12 +1408,16 @@ test "decode groups preserve wrapped slot and softmax tails and reject nonfinite
 }
 
 test "grouped GQA preserves wrapped score tails and partial value blocks with limited scratch" {
-    const dim = 28; // 16 + 8 + 4 columns
+    try checkGroupedAttention(28, 4); // 16 + 8 + 4 columns
+    try checkGroupedAttention(64, 3); // Nano: three queries per KV head
+}
+
+fn checkGroupedAttention(comptime dim: usize, comptime heads: usize) !void {
     const slots = 31;
-    const stride = 4 * dim;
+    const stride = heads * dim;
     var keys: [slots * stride]f32 = undefined;
     var values: [keys.len]f32 = undefined;
-    var cache = try KVCache.init(4, dim, &keys, &values);
+    var cache = try KVCache.init(heads, dim, &keys, &values);
     var key: [stride]f32 = undefined;
     var value: [stride]f32 = undefined;
     // The full window spans 18 and 13 slots, both with scalar score tails.
@@ -1415,14 +1428,14 @@ test "grouped GQA preserves wrapped score tails and partial value blocks with li
         }
         _ = try cache.append(&key, &value);
     }
-    var query: [16 * dim]f32 = undefined;
+    var query: [heads * stride]f32 = undefined;
     for (&query, 0..) |*q, i| q.* = @as(f32, @floatFromInt(i % 23)) / 13 - 1;
-    var scores: [4 * slots]f32 = undefined;
+    var scores: [heads * slots]f32 = undefined;
     var expected: [query.len]f32 = undefined;
     var actual: [query.len]f32 = undefined;
     const position = cache.next_position - 1;
     try cache.attention(&query, position, 0.125, slots, scores[0..slots], &expected);
-    for (2..5) |lanes| {
+    for (2..heads + 1) |lanes| {
         try cache.attention(&query, position, 0.125, slots, scores[0 .. lanes * slots], &actual);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
     }
