@@ -147,8 +147,8 @@ check_postinst() {
                 first_restart=3
             fi
             for unit; do
-                # The static assistant follows the controller's restart transaction.
-                [[ $unit != homed-assistant.service ]] || continue
+                # The assistant follows homed; the opt-in socket stays under operator control.
+                [[ $unit != homed-assistant.service && $unit != homed-janitor.socket ]] || continue
                 echo "restart $unit"
             done | sort > "$tmp/expected"
             tail -n +"$first_restart" "$trace" | sort | diff -u "$tmp/expected" - || fail "$product $scenario restarted the wrong services";;
@@ -184,7 +184,7 @@ check_package() {
     local -a programs units
     if [[ $product == homed ]]; then
         programs=(homed home-http omni-infer)
-        units=(homed.service homed-assistant.service home-http-{local,transport,connect}.service)
+        units=(homed.service homed-assistant.service homed-janitor.socket home-http-{local,transport,connect}.service)
     else
         programs=(dnsd detect-little-cores.sh)
         units=(dnsd.service)
@@ -233,6 +233,7 @@ check_package() {
     if [[ $product == homed ]]; then
         grep -q '^u homed-assistant ' "$root/usr/lib/sysusers.d/homed.conf" || fail "missing assistant identity"
         check_postinst homed isolated homed-assistant.service
+        check_postinst homed isolated homed-janitor.socket
         check_postinst homed mixed homed.service home-http-local.service
     else
         check_postinst dnsd invalid dnsd.service

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -265,6 +266,9 @@ def test_assistant_runtime() -> None:
         "SupplementaryGroups": "fastrpc",
     }.items():
         require(value(unit, "Service", key) == expected, f"assistant isolation {key}={expected}")
+    hidden = {path.removeprefix("-") for path in tokens(unit, "Service", "InaccessiblePaths")}
+    require({"/etc/home", "/var/lib/home", "/run/homed", "/run/home-http-transport"} <= hidden,
+            "the inference worker must not see controller credentials, state or privileged sockets")
     require(values(unit, "Service", "PrivateDevices") in ([], ["no"]), "FastRPC needs the host device nodes")
     # Successful VENTUNO Q trace (qcom-fastrpc1 1.0.15): openat(..., O_RDONLY |
     # O_NONBLOCK) for domain 3, then O_RDONLY | O_CLOEXEC for rpcmem.
@@ -275,6 +279,39 @@ def test_assistant_runtime() -> None:
             f"FastRPC needs exactly these read-only device grants: {sorted(required)}; got {sorted(allowed)}")
 
 
+def test_janitor_socket() -> None:
+    name = "homed-janitor.socket"
+    unit = load_unit(name)
+    require({key for key in unit.get("Socket", {}) if key.startswith("Listen")} == {"ListenStream"},
+            "Janitor must have only a Unix stream listener")
+    for key, expected in {
+        "ListenStream": "/run/home-janitor.sock",
+        "FileDescriptorName": "janitor",
+        "Service": "homed-assistant.service",
+        "SocketUser": "root",
+        "SocketGroup": "home-http-connect",
+        "SocketMode": "0660",
+    }.items():
+        require(value(unit, "Socket", key) == expected, f"Janitor needs {key}={expected}")
+    require(values(unit, "Socket", "Accept") in ([], ["no"]),
+            "the resident worker must inherit the listener, not individual connections")
+
+    for path in UNIT_DIR.glob("*.service"):
+        service = parse_unit(path)
+        for key in ("Wants", "Requires", "Requisite", "BindsTo", "Upholds"):
+            require(name not in tokens(service, "Unit", key), f"{path.name} must not {key} {name}")
+        require(name not in tokens(service, "Service", "Sockets"), f"{path.name} must not pull in {name}")
+        require(name not in tokens(service, "Install", "Also"), f"{path.name} must not enable {name}")
+
+    connector = load_unit("home-http-connect.service")
+    for key in ("User", "Group"):
+        require(value(connector, "Service", key) == "home-http-connect", f"connector {key} must stay isolated")
+    require(tokens(connector, "Service", "SupplementaryGroups") <= {"home-ipc"},
+            "the connector must not gain access to the trusted CLI or accelerator devices")
+    for line in values(connector, "Service", "Environment"):
+        require("HOME_HTTP_JANITOR=1" not in shlex.split(line), "Janitor must require explicit opt-in")
+
+
 def test_sysusers_identity() -> None:
     text = (UNIT_DIR / "home-users.conf").read_text(encoding="utf-8")
     user_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("u ")]
@@ -283,7 +320,11 @@ def test_sysusers_identity() -> None:
     require("m dnsd home-http-transport" not in text, "dnsd must not join the transport group")
     require(any(line.split()[1] == "homed-assistant" and line.endswith("/usr/sbin/nologin")
                 for line in user_lines), "sysusers must define the unprivileged assistant account")
-    memberships = [line.split()[1:] for line in text.splitlines() if line.strip().startswith("m ")]
+    memberships = [fields[1:] for line in text.splitlines() if (fields := line.split()) and fields[0] == "m"]
+    require(any(line.split()[1] == "home-http-connect" for line in user_lines),
+            "sysusers must provision the connector's private socket group")
+    require(all(pair == ["home-http-connect", "home-ipc"] for pair in memberships if "home-http-connect" in pair),
+            "do not share the connector group or grant the connector additional group access")
     require([pair for pair in memberships if "homed-assistant" in pair] == [["homed", "homed-assistant"]],
             "only homed may join the assistant group; the assistant must not join controller groups")
 
@@ -457,6 +498,7 @@ def run(arguments: list[str]) -> int:
         ("homed/dnsd lifetime", test_homed_starts_dnsd_without_tied_lifetime),
         ("homed/assistant lifetime", test_assistant_lifetime),
         ("assistant NPU and isolation", test_assistant_runtime),
+        ("optional private Janitor socket", test_janitor_socket),
         ("sysusers identity", test_sysusers_identity),
         ("config examples", lambda: test_config_examples(ARGS.dnsd)),
         ("deployment docs", test_docs),

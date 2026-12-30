@@ -1,0 +1,18 @@
+[Unit]
+Description=Home Janitor inference socket for the Space connector
+Documentation=file:/opt/home/docs/systemd.md
+
+[Socket]
+ListenStream=/run/home-janitor.sock
+FileDescriptorName=janitor
+Service=homed-assistant.service
+Accept=no
+SocketUser=root
+SocketGroup=home-http-connect
+SocketMode=0660
+Backlog=1
+FlushPending=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
