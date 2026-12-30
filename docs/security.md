@@ -128,12 +128,15 @@ metadata destinations are rejected, and Space/connector modes remain TLS 1.3
 only. SmartThings DTLS additionally requires a locally verified OCF server chain
 and passes only the enrolled `di` identity into the driver.
 
+UniFi Network hardware checks verified owner-led enrollment and one confirmed
+gateway status reading on a single UDM Pro. Broader Network compatibility and
+UniFi Protect hardware remain unverified.
+
 Additional known gaps: real HF Bucket/Xet deployment, real private Space
 OIDC/header forwarding, physical Hue button pairing/actuation, physical BLE
 battery GATT, Somfy/Daikin hardware, full SmartThings driver hardware writes,
-UniFi Network and Protect hardware (synthetic fixtures only; no live API-key,
-firmware or event validation), NPU/GenieX inference, and systemd unit
-installation/hardening on the board. AArch64 builds/tests, io_uring selection,
+NPU/GenieX inference, and systemd unit installation/hardening on the board.
+AArch64 builds/tests, io_uring selection,
 measurement/restore runs, real Hue discovery/TLS identity transport and real
 BlueZ discovery were verified on the board. See
 [hardware-matrix.md](hardware-matrix.md).

@@ -17,10 +17,13 @@ Internet.
 > writes), and AWS-LC-only DTLS 1.2 self-signed-certificate handshakes with the
 > real Samsung dryer and washer plus authenticated `/oic/d` and `/oic/sec/acl`
 > reads (no writes), including the repo's AArch64 `home-http transport` v2
-> service. Physical Hue button pairing/actuation, a physical BLE battery
-> peripheral, Somfy/Daikin hardware, Shelly authentication/HTTPS/Pro3EM/role
-> mapping, full SmartThings driver hardware actuation, UniFi Network and
-> Protect hardware, NPU/GenieX and real HF Bucket export remain unverified. See
+> service. UniFi Network checks on the VENTUNO Q verified owner-led enrollment
+> and one confirmed gateway status reading on a single UDM Pro. Broader UniFi
+> Network compatibility and UniFi Protect hardware remain unverified, as do
+> physical Hue button pairing/actuation, a physical BLE battery peripheral,
+> Somfy/Daikin hardware, Shelly authentication/HTTPS/Pro3EM/role mapping,
+> full SmartThings driver hardware actuation, NPU/GenieX and real HF Bucket
+> export. See
 > [docs/hardware-matrix.md](docs/hardware-matrix.md) for the board evidence and
 > exact unverified items.
 
@@ -51,10 +54,12 @@ without devices or network.
 Host performance and soak numbers are recorded separately in
 `docs/measurements.md`.
 
-**UniFi is read-only and tested with synthetic data only.** Use
-[local manual setup](docs/configuration.md#unifi-network-and-protect) with a
-separate API key per application and a pinned HTTPS certificate. The dashboard
-shows network health, client counts, ports, camera state and polled events;
+**UniFi is read-only.** On the local dashboard, **Scan LAN** can suggest
+the default gateway for UniFi Network; this does not verify its identity.
+Use [local pairing or manual setup](docs/configuration.md#unifi-network-and-protect)
+with a separate API key per application and a pinned HTTPS certificate.
+The dashboard can show network health, client counts, ports, camera state
+and polled events;
 Protect does not fetch video or camera images. The remote UI gets neither
 inventory nor updates by default. Network (`network_identifiers`) and Protect
 (`occupancy`) require separate projection opt-ins. Neither permits control.
@@ -96,8 +101,13 @@ For [local LFM3-Omni chat](docs/configuration.md#local-lfm3-chat), keep
 `homed` and `omni-infer` together and provision the pinned backbone and
 tokenizer. Run `./zig-out/bin/homed agent --cpu` for CPU-only chat. Without
 a flag, `homed agent` selects [Hexagon V75](docs/hexagon.md) `--hexagon-int8`
-with no CPU fallback. Use `--hexagon` for FP16 prefill. Neither a running
-daemon nor a model server is needed.
+with no CPU fallback. Use `--hexagon` for FP16 prefill. Standalone chat needs
+no daemon. On a [provisioned VENTUNO Q](docs/systemd.md#resident-lfm3-omni-assistant),
+run `sudo -u homed /opt/home/bin/homed agent --connect` for read-only home
+questions. Add `--privileged` to review device changes and manage automations.
+The CLI supplies the session's allowed functions to LFM3 in every language.
+Use `/capabilities` for the exact list without inference. The model itself
+has no controller or database access.
 
 ### Standalone speech
 
@@ -205,9 +215,9 @@ Dependency-graph review after dependency changes: `cargo tree -e features` and
 - **Production target:** Arduino VENTUNO Q, Ubuntu on AArch64. Board
   validation covered AArch64 builds/tests, the io_uring probe,
   measurement/restore runs, real Hue/BlueZ discovery, Hue re-discovery and a
-  read-only Shelly Pro EM 50 driver boot; physical pairing/actuation,
-  Somfy/Daikin and UniFi hardware, NPU/GenieX, systemd hardening and real HF
-  Bucket export remain unverified. See
+  read-only Shelly Pro EM 50 driver boot. Physical pairing/actuation,
+  Somfy/Daikin hardware, NPU/GenieX, systemd hardening and real HF Bucket
+  export remain unverified. For UniFi coverage and other board results, see
   [docs/hardware-matrix.md](docs/hardware-matrix.md).
 
 ## Documentation
