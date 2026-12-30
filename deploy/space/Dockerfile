@@ -24,17 +24,17 @@ RUN bun --bun vite build
 FROM rust:1.100.0-bookworm AS rust
 ENV CARGO_TERM_COLOR=never
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake clang \
+    && apt-get install -y --no-install-recommends cmake clang g++ libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY rust/home-http/Cargo.toml ./rust/home-http/
+COPY rust/home-http/Cargo.toml rust/home-http/build.rs ./rust/home-http/
 COPY rust/home-http/src ./rust/home-http/src
 RUN cargo build --release --locked -p home-http
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system home \
     && useradd --system --gid home --home-dir /nonexistent --shell /usr/sbin/nologin home
