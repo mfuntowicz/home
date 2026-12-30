@@ -547,10 +547,12 @@ test "enumerate and refresh use collection fallback, Block2 and strict field map
     const collection = try fx.collectionPayload(std.testing.allocator, fx.air_dresser_capture_json);
     defer std.testing.allocator.free(collection);
     try harness.dtls.putScript(codec.path_device, .{ .payload = collection, .block_size = 128 });
+    const leaf_reads = harness.dtls.countMethodPath(.get, codec.path_operational);
     var sink = fx.RecordingSink.init(std.testing.allocator);
     defer sink.deinit();
     var sink_handle = sink.asSink();
     try client.refresh(&sink_handle);
+    try std.testing.expectEqual(leaf_reads, harness.dtls.countMethodPath(.get, codec.path_operational));
     try std.testing.expectEqual(@as(i64, 63600), sink.find(.energy).?.value.integer);
     try std.testing.expectEqual(@as(i64, 2340), sink.find(.remaining_time).?.value.integer);
     try std.testing.expect(sink.find(.power_draw) == null);
@@ -728,7 +730,7 @@ test "CoAP handles empty ACK, separate CON responses and bounded Block2" {
 
     const payload = "0123456789abcdefghijklmnopqrstuvwxyz";
     try fake.putScript(codec.path_oic_d, .{ .payload = payload, .separate = true, .block_size = 16 });
-    var coap: codec.CoapClient = .{};
+    var coap: codec.CoapClient = .{ .next_mid = std.math.maxInt(u16), .next_token = std.math.maxInt(u32) };
     var response = try coap.request(transport, session, std.testing.allocator, .{
         .method = .get,
         .path = codec.path_oic_d,
@@ -737,8 +739,38 @@ test "CoAP handles empty ACK, separate CON responses and bounded Block2" {
     try std.testing.expectEqualStrings(payload, response.payload);
     try std.testing.expect(fake.countMethodPath(.get, codec.path_oic_d) > 1);
     var empty_acks: usize = 0;
+    var last_mid: ?u16 = null;
     for (fake.requests.items) |request| {
-        if (request.is_empty_ack) empty_acks += 1;
+        if (request.is_empty_ack) {
+            empty_acks += 1;
+            continue;
+        }
+        try std.testing.expect(request.mid != 0 and request.mid != last_mid);
+        last_mid = request.mid;
     }
     try std.testing.expect(empty_acks > 0);
+
+    // A new GET must be distinct, and a response without a block number
+    // cannot complete a transfer that has already advertised more blocks.
+    const next = fake.requests.items.len;
+    try fake.putScript(codec.path_device, .{ .payload = payload, .block_size = 16, .omit_final_block2 = true });
+    try std.testing.expectError(error.InvalidResponse, coap.request(transport, session, std.testing.allocator, .{
+        .method = .get,
+        .path = codec.path_device,
+    }, 3_000));
+    const first = fake.requests.items[0];
+    const second = fake.requests.items[next];
+    try std.testing.expect(!std.mem.eql(u8, first.token[0..first.token_len], second.token[0..second.token_len]));
+
+    const bytes: [codec.max_block_blocks * 16 + 1]u8 = @splat('x');
+    const bounded: codec.Request = .{ .path = codec.path_device };
+    try fake.putScript(codec.path_device, .{ .payload = bytes[0 .. bytes.len - 1], .block_size = 16 });
+    var full = try coap.request(transport, session, std.testing.allocator, bounded, 3_000);
+    defer full.deinit();
+    try std.testing.expectEqualSlices(u8, bytes[0 .. bytes.len - 1], full.payload);
+
+    try fake.putScript(codec.path_device, .{ .payload = &bytes, .block_size = 16 });
+    const before = fake.requestCount();
+    try std.testing.expectError(error.InvalidResponse, coap.request(transport, session, std.testing.allocator, bounded, 3_000));
+    try std.testing.expectEqual(codec.max_block_blocks, fake.requestCount() - before);
 }

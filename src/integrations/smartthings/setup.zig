@@ -452,7 +452,16 @@ test "setup closes partial sessions and rejects malformed identities without rep
     try std.testing.expectEqual(@as(usize, 0), fake.close_count);
     fake.open_error = null;
 
-    for ([_][]const u8{ &fx.malformed_cbor, &fx.duplicate_di_cbor }) |bad_identity| {
+    const invalid_identities = [_][]const u8{
+        &fx.malformed_cbor,
+        &fx.duplicate_di_cbor,
+        "\xbf\x62di\x61a", // Unterminated after a valid identity.
+        "\xbf\x62di\x61a\x62di\x61b\xff",
+        "\xbf\x62di\x01\xff",
+        "\xbf\x62di\x61 \xff",
+        "\xbf\x63rep\xbf\x62di\x61a\xff\xff", // No top-level identity.
+    };
+    for (invalid_identities) |bad_identity| {
         try fake.putScript(codec.path_oic_d, .{ .payload = bad_identity });
         var flow: fx.FakeSetupFlow = .{};
         flow.init(std.testing.allocator, integration_id, fx.manualCandidate(), fake.asTransport());
@@ -461,8 +470,9 @@ test "setup closes partial sessions and rejects malformed identities without rep
         const failed = try flow.dispatchSetup(root, .{ .fields = .{ .token = start.form.token, .values = &values } });
         try std.testing.expect(failed == .failure and failed.failure.recoverable);
     }
-    try std.testing.expectEqual(@as(usize, 2), fake.close_count);
-    try std.testing.expectEqual(@as(usize, 2), fake.countMethodPath(.get, codec.path_oic_d));
+    try std.testing.expectEqual(invalid_identities.len, fake.close_count);
+    try std.testing.expectEqual(invalid_identities.len, fake.countMethodPath(.get, codec.path_oic_d));
+    try std.testing.expectEqual(@as(usize, 0), fake.postCount());
 }
 
 test "combined PEM credentials split and validate without retaining secret buffers" {

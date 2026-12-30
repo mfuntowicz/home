@@ -583,20 +583,6 @@ pub const CoapClient = struct {
         self.seq_seen = false;
     }
 
-    fn allocateIdentity(self: *CoapClient, token: *[8]u8) h.DriverError!struct { mid: u16, token: []const u8 } {
-        const mid = self.next_mid;
-        self.next_mid +%= 1;
-        if (self.next_mid == 0) self.next_mid = 1;
-        const value = self.next_token;
-        self.next_token +%= 1;
-        if (self.next_token == 0) self.next_token = 1;
-        token[0] = @intCast(value >> 24);
-        token[1] = @intCast((value >> 16) & 0xff);
-        token[2] = @intCast((value >> 8) & 0xff);
-        token[3] = @intCast(value & 0xff);
-        return .{ .mid = mid, .token = token[0..4] };
-    }
-
     fn closeReasonError(reason: h.DtlsCloseReason) h.DriverError {
         return switch (reason) {
             .timeout => error.Timeout,
@@ -704,121 +690,71 @@ pub const CoapClient = struct {
         if (timeout_ms == 0) return error.Timeout;
         if (request_spec.method != .get and request_spec.block2 != null) return error.InvalidConfig;
 
+        // Samsung correlates the entire Block2 transfer by token, but each
+        // confirmable GET needs its own message ID for acknowledgement.
+        var token: [4]u8 = undefined;
+        std.mem.writeInt(u32, &token, self.next_token, .big);
+        self.next_token +%= 1;
+        if (self.next_token == 0) self.next_token = 1;
         var current = request_spec;
-        current.token = &.{};
-        current.mid = 0;
+        current.token = &token;
         var accumulated: std.ArrayList(u8) = .empty;
         defer accumulated.deinit(allocator);
 
         var first_code: ?u8 = null;
         var expected_num: u32 = 0;
         var expected_szx: ?u3 = null;
-        var block_count: usize = 0;
 
-        while (true) {
-            var token_buffer: [8]u8 = undefined;
-            const identity = try self.allocateIdentity(&token_buffer);
-            current.token = identity.token;
-            current.mid = identity.mid;
+        while (expected_num < max_block_blocks) {
+            current.mid = self.next_mid;
+            self.next_mid +%= 1;
+            if (self.next_mid == 0) self.next_mid = 1;
 
             const encoded = try encodeRequest(allocator, current);
             defer allocator.free(encoded);
             dtls.send(session_id, encoded, timeout_ms) catch |err| return err;
 
-            var received = try self.awaitResponse(
+            const received = try self.awaitResponse(
                 dtls,
                 session_id,
                 allocator,
-                identity.mid,
-                identity.token,
+                current.mid,
+                current.token,
                 timeout_ms,
             );
-            var payload_owned = true;
-            defer if (payload_owned and received.payload.len != 0) allocator.free(received.payload);
-
-            if (!isSuccessCode(received.code)) {
-                if (block_count != 0) {
-                    allocator.free(received.payload);
-                    payload_owned = false;
-                    return error.InvalidResponse;
-                }
-                const code_copy = received.code;
-                const payload = received.payload;
-                received.payload = &.{};
-                payload_owned = false;
-                return .{ .code = code_copy, .payload = payload, .allocator = allocator };
+            if (received.block2 == null or !isSuccessCode(received.code)) {
+                errdefer allocator.free(received.payload);
+                // Never splice an unnumbered reply into a partial transfer.
+                if (expected_num != 0 or received.payload.len > max_block_payload_bytes) return error.InvalidResponse;
+                return .{ .code = received.code, .payload = received.payload, .allocator = allocator };
             }
-
+            defer allocator.free(received.payload);
             if (first_code == null) first_code = received.code;
 
-            if (received.block2) |block| {
-                if (request_spec.method != .get) return error.InvalidResponse;
-                if (block.num != expected_num) return error.InvalidResponse;
-                const block_size = block.blockSize();
-                if (block_size > 1024) return error.InvalidResponse;
-                if (block_size < 16) return error.InvalidResponse;
-                if (received.payload.len > block_size) return error.InvalidResponse;
-                if (block.more and received.payload.len != block_size) return error.InvalidResponse;
-                if (expected_szx) |szx| {
-                    if (szx != block.szx) return error.InvalidResponse;
-                } else {
-                    expected_szx = block.szx;
-                }
-                block_count += 1;
-                if (block_count > max_block_blocks) return error.InvalidResponse;
-                if (accumulated.items.len + received.payload.len > max_block_payload_bytes) {
-                    return error.InvalidResponse;
-                }
-                if (received.payload.len != 0) {
-                    try accumulated.appendSlice(allocator, received.payload);
-                    allocator.free(received.payload);
-                    received.payload = &.{};
-                    payload_owned = false;
-                }
-                if (!block.more) {
-                    const payload = try accumulated.toOwnedSlice(allocator);
-                    return .{
-                        .code = first_code.?,
-                        .payload = payload,
-                        .allocator = allocator,
-                    };
-                }
-                expected_num += 1;
-                if (expected_num > 0xfffff) return error.InvalidResponse;
-                current.block2 = .{
-                    .num = expected_num,
-                    .more = false,
-                    .szx = block.szx,
-                };
-                continue;
+            const block = received.block2.?;
+            if (request_spec.method != .get or block.num != expected_num) return error.InvalidResponse;
+            const block_size = block.blockSize();
+            if (block_size > 1024 or block_size < 16) return error.InvalidResponse;
+            if (received.payload.len > block_size) return error.InvalidResponse;
+            if (block.more and received.payload.len != block_size) return error.InvalidResponse;
+            if (expected_szx) |szx| {
+                if (block.szx != szx) return error.InvalidResponse;
+            } else {
+                expected_szx = block.szx;
             }
-
-            if (accumulated.items.len + received.payload.len > max_block_payload_bytes) {
-                return error.InvalidResponse;
-            }
-            if (block_count == 0) {
-                const payload = received.payload;
-                received.payload = &.{};
-                payload_owned = false;
+            if (accumulated.items.len + received.payload.len > max_block_payload_bytes) return error.InvalidResponse;
+            try accumulated.appendSlice(allocator, received.payload);
+            if (!block.more) {
                 return .{
                     .code = first_code.?,
-                    .payload = payload,
+                    .payload = try accumulated.toOwnedSlice(allocator),
                     .allocator = allocator,
                 };
             }
-            if (received.payload.len != 0) {
-                try accumulated.appendSlice(allocator, received.payload);
-                allocator.free(received.payload);
-                received.payload = &.{};
-                payload_owned = false;
-            }
-            const payload = try accumulated.toOwnedSlice(allocator);
-            return .{
-                .code = first_code.?,
-                .payload = payload,
-                .allocator = allocator,
-            };
+            expected_num += 1;
+            current.block2 = .{ .num = expected_num, .szx = block.szx };
         }
+        return error.InvalidResponse;
     }
 };
 
@@ -931,6 +867,36 @@ const CborDecoder = struct {
         };
     }
 
+    fn decodeCollection(self: *CborDecoder, comptime Item: type, additional: u8, depth: usize) h.DriverError![]const Item {
+        const indefinite = additional == 31;
+        const length = if (indefinite) 0 else try self.readArgument(additional);
+        if (length > self.limits.max_collection_items) return error.InvalidResponse;
+        var entries = try std.ArrayList(Item).initCapacity(self.allocator, @intCast(length));
+        errdefer entries.deinit(self.allocator);
+
+        while (indefinite or entries.items.len < length) {
+            if (indefinite) {
+                // Only a complete array item or map pair may precede a break.
+                if (self.index == self.input.len) return error.InvalidResponse;
+                if (self.input[self.index] == 0xff) {
+                    self.index += 1;
+                    break;
+                }
+                if (entries.items.len == self.limits.max_collection_items) return error.InvalidResponse;
+            }
+
+            const first = try self.decodeValue(depth + 1);
+            if (Item == CborPair) {
+                if (!scalarKey(first) or duplicateScalarKey(entries.items, first)) return error.InvalidResponse;
+                const value = try self.decodeValue(depth + 1);
+                try entries.append(self.allocator, .{ .key = first, .value = value });
+            } else {
+                try entries.append(self.allocator, first);
+            }
+        }
+        return try entries.toOwnedSlice(self.allocator);
+    }
+
     fn decodeValue(self: *CborDecoder, depth: usize) h.DriverError!Value {
         if (depth > self.limits.max_depth) return error.InvalidResponse;
         self.items += 1;
@@ -961,32 +927,8 @@ const CborDecoder = struct {
                 self.index += length;
                 return .{ .text = text };
             },
-            4 => {
-                const length_u64 = try self.readArgument(additional);
-                if (length_u64 > self.limits.max_collection_items) return error.InvalidResponse;
-                const length: usize = @intCast(length_u64);
-                const values = try self.allocator.alloc(Value, length);
-                var item_index: usize = 0;
-                while (item_index < length) : (item_index += 1) {
-                    values[item_index] = try self.decodeValue(depth + 1);
-                }
-                return .{ .array = values };
-            },
-            5 => {
-                const length_u64 = try self.readArgument(additional);
-                if (length_u64 > self.limits.max_collection_items) return error.InvalidResponse;
-                const length: usize = @intCast(length_u64);
-                const pairs = try self.allocator.alloc(CborPair, length);
-                var pair_index: usize = 0;
-                while (pair_index < length) : (pair_index += 1) {
-                    const key = try self.decodeValue(depth + 1);
-                    if (!scalarKey(key)) return error.InvalidResponse;
-                    if (duplicateScalarKey(pairs[0..pair_index], key)) return error.InvalidResponse;
-                    const value = try self.decodeValue(depth + 1);
-                    pairs[pair_index] = .{ .key = key, .value = value };
-                }
-                return .{ .map = pairs };
-            },
+            4 => .{ .array = try self.decodeCollection(Value, additional, depth) },
+            5 => .{ .map = try self.decodeCollection(CborPair, additional, depth) },
             7 => {
                 return switch (additional) {
                     20 => .{ .boolean = false },
@@ -1733,6 +1675,63 @@ test "CBOR round trips supported values and rejects duplicate or malformed input
     try std.testing.expectError(error.InvalidResponse, cborDecode(arena_state.allocator(), &byte_string));
     const floating = [_]u8{ 0xf9, 0x00, 0x00 };
     try std.testing.expectError(error.InvalidResponse, cborDecode(arena_state.allocator(), &floating));
+}
+
+test "indefinite OCF collections and leaf maps expose the same operational state" {
+    const rep = "\xbf\x76" ++ key_state ++ "\x63Run\x78\x1e" ++ key_remaining ++ "\x6800:37:00\xff";
+    const collection = "\x9f\xbf\x64href\x77" ++ path_operational ++ "\x63rep" ++ rep ++ "\xff\xff";
+    const snapshot = try parseCollectionPayload(std.testing.allocator, collection);
+    try std.testing.expectEqual(MachineState.running, snapshot.data.state.?);
+    try std.testing.expectEqual(@as(i64, 2220), snapshot.data.remaining_seconds.?);
+
+    var leaf: Snapshot = .{};
+    try applyLeafPayload(std.testing.allocator, path_operational, rep, &leaf);
+    try std.testing.expectEqualDeep(snapshot, leaf);
+}
+
+test "CBOR breaks only terminate complete indefinite collections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "\xff", // No enclosing container.
+        "\x81\xff", // Definite array.
+        "\xa1\x61k\xff", // Definite map.
+        "\x9f\x01", // Missing break.
+        "\xbf\x61k\xff", // Missing map value.
+        "\xbf\x61k\x9f\x01\xff", // Inner break cannot close both containers.
+        "\x9f\xbf\xff\xff\xff", // Trailing break.
+        "\xbf\x61k\x01\x61k\x02\xff", // Duplicate key.
+        "\xbf\x80\x01\xff", // Non-scalar key.
+        "\xbf\x61k\x61\xff\xff", // Invalid UTF-8 within a text string.
+        "\x7f\x61a\xff", // Chunked text is not a borrowed string.
+    }) |wire| {
+        try std.testing.expectError(error.InvalidResponse, cborDecode(arena.allocator(), wire));
+    }
+}
+
+test "indefinite CBOR enforces collection, depth and total item limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const limits: CborLimits = .{ .max_collection_items = 2, .max_depth = 2, .max_items = 7 };
+    const pair_map = "\xbf\x01\x02\x03\x04\xff";
+    var decoder: CborDecoder = .{
+        .allocator = arena.allocator(),
+        .input = "\x9f" ++ pair_map ++ "\x02\xff",
+        .limits = limits,
+    };
+    const value = try decoder.decodeValue(0);
+    try std.testing.expectEqual(@as(i64, 4), value.array[0].map[1].value.integer);
+    try std.testing.expectEqual(decoder.input.len, decoder.index);
+
+    for ([_][]const u8{
+        "\x9f\x01\x02\x03\xff",
+        "\xbf\x01\x02\x03\x04\x05\x06\xff",
+        "\x9f\x9f\x9f\x01\xff\xff\xff",
+        "\x9f" ++ pair_map ++ "\x9f\x01\xff\xff",
+    }) |wire| {
+        var over: CborDecoder = .{ .allocator = arena.allocator(), .input = wire, .limits = limits };
+        try std.testing.expectError(error.InvalidResponse, over.decodeValue(0));
+    }
 }
 
 test "SmartThings collection mapping handles units, sentinels and supported options" {

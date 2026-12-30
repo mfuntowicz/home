@@ -150,3 +150,69 @@ test "SmartThings lifecycle uses DTLS identity, resource inventory and guarded w
     try std.testing.expectEqual(@as(usize, 2), harness.dtls.close_count);
     try std.testing.expectError(error.Cancelled, driver.refresh(&sink_handle));
 }
+
+test "washer indefinite identity verifies setup, read-only inventory and reopen mismatch close" {
+    const fx = @import("fixtures.zig");
+    var harness: fx.Harness = .{};
+    harness.init(std.testing.allocator);
+    defer harness.deinit();
+    try fx.scriptCapture(&harness.dtls, std.testing.allocator, fx.washer_di, fx.washer_capture_json);
+    try harness.dtls.putScript(codec.path_oic_d, .{ .payload = fx.washer_identity_cbor });
+
+    var flow: fx.FakeSetupFlow = .{};
+    flow.init(std.testing.allocator, codec.integration_id, fx.manualCandidate(), harness.dtls.asTransport());
+    defer flow.deinit();
+    const start = try flow.dispatchSetup(@This(), .start);
+    try std.testing.expect(start == .form);
+    const values = [_]h.FieldValue{
+        .{ .id = setup_mod.field_host, .value = .{ .host = fx.host } },
+        .{ .id = setup_mod.field_port, .value = .{ .text = "49154" } },
+    };
+    const completed = try flow.dispatchSetup(@This(), .{ .fields = .{
+        .token = start.form.token,
+        .values = &values,
+    } });
+    try std.testing.expect(completed == .completion);
+    const completion = completed.completion;
+    try std.testing.expectEqualStrings(fx.washer_di, completion.external_id.?);
+    try std.testing.expectEqualStrings(fx.host, completion.endpoint.?);
+
+    try harness.putSecret(codec.integration_id, completion.secret_key.?, completion.secret_value.?);
+    const config: h.InstanceConfig = .{
+        .integration_id = codec.integration_id,
+        .config_version = 1,
+        .external_id = completion.external_id.?,
+        .endpoint = completion.endpoint.?,
+        .port = completion.port,
+        .secret = .{ .scope = codec.integration_id, .key = completion.secret_key.? },
+        .settings = completion.settings_json.?,
+    };
+    var driver = try Driver.init(&harness.context, config);
+    defer driver.deinit();
+
+    var inventory = fx.RecordingInventory.init(std.testing.allocator);
+    defer inventory.deinit();
+    var inventory_handle = inventory.asInventory();
+    try driver.enumerate(&inventory_handle);
+    try std.testing.expectEqual(@as(usize, 1), inventory.devices.items.len);
+    try std.testing.expectEqualStrings(fx.washer_di, inventory.devices.items[0].external_id);
+    try std.testing.expect(inventory.hasCapability(.machine_state));
+    try std.testing.expect(inventory.hasCapability(.remaining_time));
+
+    var sink = fx.RecordingSink.init(std.testing.allocator);
+    defer sink.deinit();
+    var sink_handle = sink.asSink();
+    try driver.refresh(&sink_handle);
+    try std.testing.expectEqualStrings("ready", sink.find(.machine_state).?.value.symbol);
+    try std.testing.expectEqual(@as(i64, 9780), sink.find(.remaining_time).?.value.integer);
+    try std.testing.expectEqual(@as(usize, 0), harness.dtls.postCount());
+
+    driver.deinit();
+    const closes_before_mismatch = harness.dtls.close_count;
+    const other_identity = try fx.oicdPayload(std.testing.allocator, fx.other_di);
+    defer std.testing.allocator.free(other_identity);
+    try harness.dtls.putScript(codec.path_oic_d, .{ .payload = other_identity });
+    try std.testing.expectError(error.InvalidResponse, Driver.init(&harness.context, config));
+    try std.testing.expectEqual(closes_before_mismatch + 1, harness.dtls.close_count);
+    try std.testing.expectEqual(@as(usize, 0), harness.dtls.postCount());
+}

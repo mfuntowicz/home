@@ -58,6 +58,18 @@ pub const washer_capture_json =
     \\]}
 ;
 
+/// The washer wraps `/oic/d` in an indefinite map but uses definite arrays
+/// and text. Only the container shape is from hardware; all data is synthetic.
+pub const washer_identity_cbor: []const u8 = "\xbf" ++
+    "\x62di\x75" ++ washer_di ++
+    "\x61n\x70Synthetic washer" ++
+    "\x62rt\x82\x6coic.r.device\x77x.com.samsung.da.device" ++
+    "\x62if\x82\x6foic.if.baseline\x69oic.if.ll" ++
+    "\x78\x19x.com.samsung.da.modelNum\x74SMT_WM_TP1_SYNTHETIC" ++
+    "\x78\x1cx.com.samsung.da.description\x6aSMT_Washer" ++
+    "\x78\x1ax.com.samsung.da.serialNum\x70SYNTHETIC_SERIAL" ++
+    "\xff";
+
 pub const malformed_cbor = [_]u8{ 0xa1, 0x62, 'd', 'i', 0x61 };
 pub const duplicate_di_cbor = [_]u8{
     0xa2, 0x62, 'd', 'i',  0x61, 'a',
@@ -206,6 +218,7 @@ pub const Script = struct {
     separate: bool = false,
     non_confirmable: bool = false,
     block_size: ?usize = null,
+    omit_final_block2: bool = false,
 };
 
 const ScriptEntry = struct {
@@ -256,6 +269,7 @@ pub const FakeDtlsTransport = struct {
     close_count: usize = 0,
     next_session: u64 = 1,
     active_session: ?u64 = null,
+    block2_first: ?usize = null,
     next_seq: u64 = 1,
     next_response_mid: u16 = 0x8000,
     next_poll_error: ?h.DriverError = null,
@@ -449,6 +463,7 @@ pub const FakeDtlsTransport = struct {
             .mtu = options.mtu,
         };
         self.clearEvents();
+        self.block2_first = null;
         self.next_poll_error = null;
         self.next_close_reason = null;
         self.active_session = self.next_session;
@@ -484,6 +499,14 @@ pub const FakeDtlsTransport = struct {
             while (remaining > 16) : (remaining >>= 1) szx += 1;
             if (remaining != 16) return error.InvalidConfig;
             const requested_num: u32 = if (record.block2) |block| block.num else 0;
+            // The appliance ignores follow-up GETs outside the original transfer.
+            if (requested_num == 0) {
+                self.block2_first = record_index;
+            } else {
+                const first = self.requests.items[self.block2_first orelse return];
+                if (!std.mem.eql(u8, first.path, record.path) or
+                    !std.mem.eql(u8, first.token[0..first.token_len], record.token[0..record.token_len])) return;
+            }
             const start_u64 = @as(u64, requested_num) * @as(u64, size);
             const start: usize = if (start_u64 > script.payload.len) script.payload.len else @intCast(start_u64);
             const end = @min(start + size, script.payload.len);
@@ -493,6 +516,10 @@ pub const FakeDtlsTransport = struct {
                 .more = end < script.payload.len,
                 .szx = szx,
             };
+            if (!response_block.?.more) {
+                self.block2_first = null;
+                if (script.omit_final_block2) response_block = null;
+            }
         }
         const response_format = if (response_payload.len != 0 or response_block != null)
             script.content_format
