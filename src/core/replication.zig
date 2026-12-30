@@ -1601,6 +1601,7 @@ pub const BoardError = error{
     SnapshotTooLarge,
     RemoteDisabled,
     ForbiddenChannel,
+    ProjectionUnavailable,
 };
 
 pub const DenialReason = enum {
@@ -1688,6 +1689,36 @@ pub const AuditSink = struct {
 
     pub fn record(self: *const AuditSink, event: AuditEvent) void {
         if (self.record_fn) |recorder| recorder(self.ptr, event);
+    }
+};
+
+const projection_prefix = "home-projection-v1-";
+const ProjectionId = [projection_prefix.len + 32]u8;
+
+pub const ProjectionStore = struct {
+    ptr: *anyopaque,
+    resolve_fn: *const fn (*anyopaque, [32]u8, bool) error{ProjectionUnavailable}![16]u8,
+
+    fn resolve(self: ProjectionStore, config: *const Config, filter: *const ProjectionFilter, rotate: bool) BoardError!ProjectionId {
+        // Length-prefix the two configured strings. Channel names are fixed
+        // enum tags in declaration order, independent of policy generation.
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("home.projection.v1\x00");
+        for ([_][]const u8{ config.expected_origin, config.expected_rp_id }) |field| {
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, field.len, .little);
+            hash.update(&length);
+            hash.update(field);
+        }
+        for (std.enums.values(Channel)) |channel| {
+            if (!filter.allowsChannel(channel)) continue;
+            hash.update(@tagName(channel));
+            hash.update("\x00");
+        }
+        var fingerprint: [32]u8 = undefined;
+        hash.final(&fingerprint);
+        const id = try self.resolve_fn(self.ptr, fingerprint, rotate);
+        return projection_prefix.* ++ std.fmt.bytesToHex(id, .lower);
     }
 };
 
@@ -2233,6 +2264,8 @@ pub const BoardReplication = struct {
     config: Config,
     entropy: Entropy,
     audit: AuditSink,
+    projection_store: ?ProjectionStore,
+    projection_id: ?ProjectionId = null,
     journal: CommandJournal,
     executor: Executor,
     clock: home.Clock = .{},
@@ -2278,6 +2311,7 @@ pub const BoardReplication = struct {
         options: struct {
             entropy: Entropy = .{},
             audit: AuditSink = .{},
+            projection_store: ?ProjectionStore = null,
             journal: CommandJournal = .{},
             executor: Executor = .{},
         },
@@ -2288,6 +2322,7 @@ pub const BoardReplication = struct {
             .config = config,
             .entropy = options.entropy,
             .audit = options.audit,
+            .projection_store = options.projection_store,
             .journal = options.journal,
             .executor = options.executor,
             .last_policy_version = policy_instance.version,
@@ -2356,7 +2391,7 @@ pub const BoardReplication = struct {
         return self.stats;
     }
 
-    pub fn projectionFilter(self: *BoardReplication) *ProjectionFilter {
+    pub fn projectionFilter(self: *const BoardReplication) *const ProjectionFilter {
         return &self.filter;
     }
 
@@ -2625,11 +2660,21 @@ pub const BoardReplication = struct {
         try self.appendOutbox(kind, bytes);
     }
 
+    fn projectionInstance(self: *BoardReplication) BoardError![]const u8 {
+        const store = self.projection_store orelse return self.config.instance_id;
+        if (self.projection_id == null) {
+            // A failed emergency rotation must succeed before a restart can
+            // advertise this scope, even when its filter stayed unchanged.
+            self.projection_id = try store.resolve(&self.config, &self.filter, self.kill_switch_active);
+        }
+        return &self.projection_id.?;
+    }
+
     fn queueHello(self: *BoardReplication) BoardError!void {
         try self.queueFrame(.{
             .request_id = "",
             .body = .{ .hello = .{
-                .instance_id = self.config.instance_id,
+                .instance_id = try self.projectionInstance(),
                 .epoch = self.epoch(),
                 .revision = self.revision,
             } },
@@ -2928,6 +2973,7 @@ pub const BoardReplication = struct {
 
     pub fn startStream(self: *BoardReplication, raw: RawSnapshot) BoardError!void {
         if (self.stream_started) return error.StreamAlreadyStarted;
+        _ = try self.projectionInstance();
         try self.installSnapshot(raw);
         self.revision = 0;
         self.stream_started = true;
@@ -2949,20 +2995,31 @@ pub const BoardReplication = struct {
         if (self.connected) try self.beginFullResync();
     }
 
-    pub fn setChannel(self: *BoardReplication, channel: Channel, enabled: bool) BoardError!void {
-        const generation_before = self.filter.policy.generation;
-        try self.filter.setChannel(channel, enabled);
-        if (self.filter.policy.generation == generation_before) return;
-
-        try self.invalidateAllAuthority(.policy_changed);
+    fn resetStreamEpoch(self: *BoardReplication) void {
         self.rotateEpoch();
         self.revision = 0;
         self.acked_revision = 0;
         self.writes_stopped = false;
         self.resync_target_revision = null;
         self.clearRing();
-        self.stats.scope_changes += 1;
+        self.replacement_pending = false;
         self.clearOutbox(false);
+    }
+
+    pub fn setChannel(self: *BoardReplication, channel: Channel, enabled: bool) BoardError!void {
+        var next = self.filter;
+        try next.setChannel(channel, enabled);
+        if (next.policy.generation == self.filter.policy.generation) return;
+
+        // Commit the new scope before it can affect a snapshot or delta.
+        // This must happen even if no connector sees the intermediate policy.
+        if (self.projection_store) |store| {
+            self.projection_id = try store.resolve(&self.config, &next, true);
+        }
+        self.filter = next;
+        self.invalidateAllAuthority(.policy_changed);
+        self.resetStreamEpoch();
+        self.stats.scope_changes += 1;
         if (self.connected) {
             try self.queueReplacement();
         } else {
@@ -3116,7 +3173,7 @@ pub const BoardReplication = struct {
         }
     }
 
-    fn invalidateAllAuthority(self: *BoardReplication, audit_reason: DenialReason) BoardError!void {
+    fn invalidateAllAuthority(self: *BoardReplication, audit_reason: DenialReason) void {
         if (self.connected) {
             for (self.grants.items) |grant| {
                 var wire: [32]u8 = undefined;
@@ -4198,7 +4255,8 @@ pub const BoardReplication = struct {
         self.connected = false;
         self.connector_stopped = true;
         self.kill_switch_active = true;
-        self.clearOutbox(false);
+        self.resetStreamEpoch();
+        self.projection_id = null;
         self.stats.kills += 1;
         self.recordAudit(.{
             .kind = .kill_switch,
@@ -4208,9 +4266,11 @@ pub const BoardReplication = struct {
             .mono_ms = self.clock.mono_ms,
             .utc_ms = self.clock.utc_ms,
         });
+        _ = try self.projectionInstance();
     }
 
     pub fn restartConnector(self: *BoardReplication) BoardError!void {
+        if (self.kill_switch_active) _ = try self.projectionInstance();
         self.connector_stopped = false;
         self.kill_switch_active = false;
         self.next_reconnect_mono_ms = self.clock.mono_ms;

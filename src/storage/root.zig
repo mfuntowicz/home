@@ -339,11 +339,17 @@ pub const CommandIntentResult = struct {
     audit_event_id: ?i64 = null,
 };
 
+const ProjectionResult = struct {
+    id: [16]u8,
+    changed: bool,
+};
+
 pub const WriteResult = union(enum) {
     ok,
     event: i64,
     observation: ObservationResult,
     command_intent: CommandIntentResult,
+    projection_id: ProjectionResult,
     archive_record: i64,
     export_cursor: u64,
     checkpoint: CheckpointResult,
@@ -372,6 +378,7 @@ pub const Op = union(enum) {
     remove_timer: []const u8,
     remove_override: []const u8,
     put_grant_config: GrantConfigRecord,
+    projection_id: struct { policy: [32]u8, rotate: bool },
     put_ignored: IgnoredRecord,
     put_archive_job: ArchiveJobRecord,
     append_archive_record: ArchiveRecord,
@@ -793,6 +800,12 @@ pub const Storage = struct {
 
     pub fn putGrantConfig(self: *Storage, record: GrantConfigRecord) Error!void {
         _ = try self.runOp(.{ .put_grant_config = record });
+    }
+
+    /// Only the current filtered projection can retain its identity across boots.
+    pub fn projectionId(self: *Storage, policy: [32]u8, rotate: bool) Error![16]u8 {
+        const res = try self.runOp(.{ .projection_id = .{ .policy = policy, .rotate = rotate } });
+        return res.projection_id.id;
     }
 
     pub fn putIgnored(self: *Storage, record: IgnoredRecord) Error!void {
@@ -2693,6 +2706,27 @@ fn execPutGrantConfig(db: *sqlite.Db, r: GrantConfigRecord) Error!void {
     _ = try stmt.step();
 }
 
+fn execProjectionId(db: *sqlite.Db, policy: [32]u8, rotate: bool) Error!ProjectionResult {
+    if (!rotate) {
+        var current = try db.prepare("SELECT projection_id FROM projection_identity WHERE id = 1 AND policy = ?;");
+        defer current.finalize();
+        try current.bindBlob(1, &policy);
+        if (try current.step()) return .{ .id = try current.columnPublicId(0), .changed = false };
+    }
+
+    var upsert = try db.prepare(
+        \\INSERT INTO projection_identity (id, policy, projection_id) VALUES (1, ?, randomblob(16))
+        \\ON CONFLICT(id) DO UPDATE SET policy = excluded.policy, projection_id = excluded.projection_id
+        \\RETURNING projection_id;
+    );
+    defer upsert.finalize();
+    try upsert.bindBlob(1, &policy);
+    if (!try upsert.step()) return error.SqliteError;
+    const id = try upsert.columnPublicId(0);
+    if (try upsert.step()) return error.SqliteError;
+    return .{ .id = id, .changed = true };
+}
+
 fn execPutIgnored(db: *sqlite.Db, r: IgnoredRecord) Error!void {
     try requireNonEmpty(r.integration);
     try requireNonEmpty(r.external_identity);
@@ -2826,6 +2860,7 @@ fn executeOp(storage: *Storage, req: *Request, summaries: *history.SummaryCache)
         .remove_timer => |id| req.result = .{ .removed = try execRemoveTimer(db, id) },
         .remove_override => |id| req.result = .{ .removed = try execRemoveOverride(db, id) },
         .put_grant_config => |r| try execPutGrantConfig(db, r),
+        .projection_id => |q| req.result = .{ .projection_id = try execProjectionId(db, q.policy, q.rotate) },
         .put_ignored => |r| try execPutIgnored(db, r),
         .put_archive_job => |r| try execPutArchiveJob(db, r),
         .append_archive_record => |r| req.result = .{ .archive_record = try execAppendArchiveRecord(db, r) },
@@ -3020,12 +3055,13 @@ fn executeImmediate(storage: *Storage, req: *Request, summaries: *history.Summar
     storage.writer_db.execCached("COMMIT;") catch |err| {
         if (req.op == .history_build) summaries.clear();
         storage.writer_db.exec("ROLLBACK;") catch {};
+        req.result = .ok;
         req.failure = err;
         if (err == error.DurabilityFailure) noteDurabilityFailures(storage, 1);
         completeReq(storage, req);
         return;
     };
-    recordCommit(storage);
+    if (req.result != .projection_id or req.result.projection_id.changed) recordCommit(storage);
     completeReq(storage, req);
 }
 
@@ -3427,8 +3463,8 @@ test "open sets WAL foreign_keys synchronous FULL and exposes stats" {
         var ver_buf: [32]u8 = undefined;
         const ver = try tx.queryScalarText("SELECT sqlite_version();", &ver_buf);
         try std.testing.expectEqualStrings("3.55.0", ver);
-        try std.testing.expectEqual(@as(i64, 20), try tx.queryScalarInt(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('areas','instances','devices','capabilities','latest','samples','events','commands','rules','timers','overrides','grants_config','ignored','archive_jobs','archive_records','archive_cursors','schema_migrations','history_summaries','history_dirty','history_counters');",
+        try std.testing.expectEqual(@as(i64, 21), try tx.queryScalarInt(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('areas','instances','devices','capabilities','latest','samples','events','commands','rules','timers','overrides','grants_config','ignored','archive_jobs','archive_records','archive_cursors','schema_migrations','history_summaries','history_dirty','history_counters','projection_identity');",
         ));
         try std.testing.expectEqual(@as(i64, migrations.builtin_migrations.len), try tx.queryScalarInt(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
@@ -3503,6 +3539,63 @@ test "open sets WAL foreign_keys synchronous FULL and exposes stats" {
     try std.testing.expectEqual(config.max_readers, st.reader_max);
     try std.testing.expectEqual(@as(usize, 0), st.reader_active);
     try std.testing.expect(st.integrity_ok);
+}
+
+test "projection identity survives restart but never returns to an old policy identity" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPathZ(testing.allocator, &tmp, "projection.db");
+    defer testing.allocator.free(path);
+    const policy: [32]u8 = @splat(1);
+    const original = blk: {
+        const storage = try Storage.open(testing.allocator, testConfig(path));
+        defer storage.deinit();
+        break :blk try storage.projectionId(policy, false);
+    };
+
+    const storage = try Storage.open(testing.allocator, testConfig(path));
+    defer storage.deinit();
+    const before = storage.stats().last_commit_seq;
+    try testing.expectEqual(original, try storage.projectionId(policy, false));
+    try testing.expectEqual(before, storage.stats().last_commit_seq);
+
+    const changed = try storage.projectionId(@splat(2), false);
+    try testing.expect(!std.mem.eql(u8, &original, &changed));
+    const restored = try storage.projectionId(policy, false);
+    try testing.expect(!std.mem.eql(u8, &original, &restored));
+    try testing.expect(!std.mem.eql(u8, &changed, &restored));
+    const rotated = try storage.projectionId(policy, true);
+    try testing.expect(!std.mem.eql(u8, &restored, &rotated));
+    try testing.expectEqual(rotated, try storage.projectionId(policy, false));
+}
+
+test "projection rotation cannot publish an identity on failed commit" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPathZ(testing.allocator, &tmp, "projection-rollback.db");
+    defer testing.allocator.free(path);
+    const storage = try Storage.open(testing.allocator, testConfig(path));
+    defer storage.deinit();
+    const policy: [32]u8 = @splat(1);
+    const original = try storage.projectionId(policy, false);
+
+    // Let RETURNING produce a new ID, then fail only when SQLite checks COMMIT.
+    _ = try storage.applyMigrations(&.{.{
+        .version = migrations.builtin_migrations[migrations.builtin_migrations.len - 1].version + 1,
+        .name = "reject_projection_commit",
+        .sql =
+        \\CREATE TABLE invalid_reference (
+        \\  id INTEGER REFERENCES projection_identity(id) DEFERRABLE INITIALLY DEFERRED
+        \\);
+        \\CREATE TRIGGER reject_rotation AFTER UPDATE ON projection_identity BEGIN
+        \\  INSERT INTO invalid_reference VALUES (2);
+        \\END;
+        ,
+    }}, 1_000);
+    try testing.expectError(error.ForeignKeyConstraint, storage.projectionId(@splat(2), false));
+    try testing.expectEqual(original, try storage.projectionId(policy, false));
 }
 
 test "storage open upgrades an existing version 1 database" {

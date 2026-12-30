@@ -1667,8 +1667,7 @@ test "disconnected inventory and hidden deltas are reprojected only when their c
         } }},
     });
     @memset(&name, 'X');
-    // The filter may also be configured directly before a connection.
-    try board.projectionFilter().setChannel(.lighting, false);
+    try board.setChannel(.lighting, false);
     _ = try board.connect("owner");
     _ = try popFrame(&board, testing.allocator, alloc);
     const hidden = (try popFrame(&board, testing.allocator, alloc)).body.snapshot_part;

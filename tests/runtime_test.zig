@@ -3,6 +3,7 @@ const h = @import("home");
 const core = @import("core");
 const ipc = @import("ipc");
 const st = @import("storage");
+const replication = @import("replication");
 const release_registry = @import("registry");
 const fixture_registry = @import("fixture_registry");
 const empty_registry = @import("empty_registry");
@@ -2507,6 +2508,188 @@ test "runtime initializes remote replication with filtered projection and disabl
     try std.testing.expect(!filter.allowsChannel(.sql));
 
     try std.testing.expectError(error.InvalidConfig, board.issueChallenge("owner", "cred", &.{"t"}));
+}
+
+fn historyGreeting(home: *TestHome, board: *replication.BoardReplication) !replication.HelloBody {
+    _ = try board.connect("history-fixture");
+    const bytes = board.takeOutbound() orelse return error.NoOutboundFrame;
+    defer std.testing.allocator.free(bytes);
+    const alloc = home.arena.allocator();
+    const frame = try replication.decodeOutboundFrame(alloc, try alloc.dupe(u8, bytes));
+    return frame.body.hello;
+}
+
+test "dashboard history identity survives an ordinary boot but not export changes or a different home" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const first = blk: {
+        const rt = try home.start();
+        defer rt.deinit();
+        break :blk try historyGreeting(&home, rt.replication.?);
+    };
+    const reapproved = blk: {
+        const rt = try home.start();
+        defer rt.deinit();
+        const board = rt.replication.?;
+        const restarted = try historyGreeting(&home, board);
+        try std.testing.expect(!std.mem.eql(u8, first.epoch, restarted.epoch));
+        try std.testing.expectEqualStrings(first.instance_id, restarted.instance_id);
+        try board.setChannel(.sensors, true);
+        const unchanged = try historyGreeting(&home, board);
+        try std.testing.expectEqualStrings(first.instance_id, unchanged.instance_id);
+        try board.setChannel(.sensors, false);
+        const restricted = try historyGreeting(&home, board);
+        try std.testing.expect(!std.mem.eql(u8, first.instance_id, restricted.instance_id));
+        try board.setChannel(.sensors, true);
+        const restored = try historyGreeting(&home, board);
+        try std.testing.expect(!std.mem.eql(u8, restricted.instance_id, restored.instance_id));
+        try std.testing.expect(!std.mem.eql(u8, first.instance_id, restored.instance_id));
+        break :blk restored;
+    };
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        const next = try historyGreeting(&home, rt.replication.?);
+        try std.testing.expectEqualStrings(reapproved.instance_id, next.instance_id);
+        const prefix = "home-projection-v1-";
+        try std.testing.expect(std.mem.startsWith(u8, next.instance_id, prefix));
+        try std.testing.expect(runtime.decodePublicId(next.instance_id[prefix.len..]) != null);
+    }
+    var other = TestHome.init();
+    defer other.deinit();
+    try other.prepare();
+    const rt = try other.start();
+    defer rt.deinit();
+    const different = try historyGreeting(&other, rt.replication.?);
+    try std.testing.expect(!std.mem.eql(u8, first.instance_id, different.instance_id));
+}
+
+fn historyBoot(home: *TestHome) !replication.HelloBody {
+    const rt = try home.start();
+    defer rt.deinit();
+    return historyGreeting(home, rt.replication.?);
+}
+
+fn enableHistoryRemotePower(home: *TestHome, rt: *runtime.Runtime, id: h.PublicId) !ipc.Body {
+    const target = std.fmt.bytesToHex(id.bytes, .lower);
+    return home.admin(rt, .remote, .{
+        .action = "set_targets",
+        .enabled = true,
+        .targets = .{.{ .target = target[0..], .allowed_values = .{true} }},
+    });
+}
+
+test "dashboard history keeps the live filter, epoch and identity when a channel change cannot commit" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rt = try home.start();
+    defer rt.deinit();
+    const board = rt.replication.?;
+    const first = try historyGreeting(&home, board);
+    const filter = board.projectionFilter().*;
+
+    rt.storage.?.setInjectedFailure(.disk_full);
+    defer rt.storage.?.setInjectedFailure(.none);
+    try std.testing.expectError(error.ProjectionUnavailable, board.setChannel(.sensors, false));
+    try std.testing.expectEqualDeep(filter, board.projectionFilter().*);
+    try std.testing.expectEqualStrings(first.epoch, board.epoch());
+    try std.testing.expect(board.isConnected());
+    const unchanged = try historyGreeting(&home, board);
+    try std.testing.expectEqualStrings(first.instance_id, unchanged.instance_id);
+}
+
+test "dashboard history kill blocks remote writes until a failed rotation is retried before release" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    const rotated = blk: {
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        const board = rt.replication.?;
+        const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+        try std.testing.expect((try enableHistoryRemotePower(&home, rt, power.id)).remote == .ok);
+        try std.testing.expect(rt.engine.policy.remote_enabled);
+        const first = try historyGreeting(&home, board);
+
+        rt.storage.?.setInjectedFailure(.disk_full);
+        defer rt.storage.?.setInjectedFailure(.none);
+        try std.testing.expectError(error.ProjectionUnavailable, board.remoteKillSwitch());
+        try std.testing.expect(!board.isConnected() and board.connector_stopped);
+        try std.testing.expectError(error.ConnectorStopped, board.connect("history-fixture"));
+        try std.testing.expectError(error.ProjectionUnavailable, board.restartConnector());
+        const release = .{ .action = "kill_switch", .engage = false };
+        try std.testing.expect((try home.admin(rt, .remote, release)) == .@"error");
+        try std.testing.expect(rt.engine.policy.remote_kill_switch and !rt.engine.policy.remote_enabled);
+        try std.testing.expectError(error.ConnectorStopped, board.connect("history-fixture"));
+        const denied = try enableHistoryRemotePower(&home, rt, power.id);
+        try std.testing.expectEqualStrings("forbidden", denied.@"error".code);
+
+        rt.storage.?.setInjectedFailure(.none);
+        try std.testing.expect((try home.admin(rt, .remote, release)).remote == .ok);
+        try std.testing.expect(!rt.engine.policy.remote_kill_switch and !rt.engine.policy.remote_enabled);
+        // Release must commit the new identity, not defer the retry to connect.
+        rt.storage.?.setInjectedFailure(.disk_full);
+        const next = try historyGreeting(&home, board);
+        try std.testing.expect(!std.mem.eql(u8, first.instance_id, next.instance_id));
+        break :blk next;
+    };
+    const restarted = try historyBoot(&home);
+    try std.testing.expectEqualStrings(rotated.instance_id, restarted.instance_id);
+}
+
+test "dashboard history rotates independently for a changed remote origin or RP binding on boot" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.remote_origin = "https://dashboard.home.test";
+    home.options.remote_rp_id = "home.test";
+    const first = try historyBoot(&home);
+    home.options.remote_origin = "https://view.home.test";
+    const origin = try historyBoot(&home);
+    try std.testing.expect(!std.mem.eql(u8, first.instance_id, origin.instance_id));
+    home.options.remote_rp_id = "view.home.test";
+    const rp = try historyBoot(&home);
+    try std.testing.expect(!std.mem.eql(u8, origin.instance_id, rp.instance_id));
+    const unchanged = try historyBoot(&home);
+    try std.testing.expectEqualStrings(rp.instance_id, unchanged.instance_id);
+}
+
+test "dashboard history disables remote but preserves local commands when boot cannot persist a new policy" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.remote_origin = "https://dashboard.home.test";
+    home.options.remote_rp_id = "home.test";
+    const first = try historyBoot(&home);
+    const path = try home.arena.allocator().dupeSentinel(u8, home.options.db_path, 0);
+    var db = try st.sqlite.Db.open(path, st.sqlite.SQLITE_OPEN_READWRITE, 100);
+    defer db.close();
+    try db.exec(
+        \\CREATE TRIGGER reject_policy BEFORE UPDATE ON projection_identity
+        \\WHEN OLD.policy <> NEW.policy BEGIN
+        \\  SELECT RAISE(ABORT, 'projection storage unavailable');
+        \\END;
+    );
+    home.options.remote_origin = "https://view.home.test";
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try std.testing.expect(rt.replication == null);
+        try rt.startServer();
+        const power = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+        const denied = try enableHistoryRemotePower(&home, rt, power.id);
+        try std.testing.expectEqualStrings("unavailable", denied.@"error".code);
+        try std.testing.expect(!rt.engine.policy.remote_enabled);
+        const local = try stage4Command(rt, "local-without-projection", power, .{ .boolean = true });
+        try std.testing.expectEqual(core.CommandStatus.confirmed, local.status);
+        try std.testing.expect(try simLampOn(std.testing.allocator, home.options.simulator_state_path.?));
+    }
+    try db.exec("DROP TRIGGER reject_policy;");
+    const recovered = try historyBoot(&home);
+    try std.testing.expect(!std.mem.eql(u8, first.instance_id, recovered.instance_id));
 }
 
 test "stage 6 runtime seals archive and exports opt-in dataset projection" {

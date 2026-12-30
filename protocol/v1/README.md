@@ -278,6 +278,20 @@ All replication fixtures validate against `protocol/v1/schemas/replication-frame
 | `result` | board → Space. Command outcome relayed to the Space. | `command_id`, `status` | `protocol/v1/replication/valid/result.json` |
 | `heartbeat` | both directions. Liveness with sender time, epoch, and revision. | `sent_utc_ms`, `epoch`, `revision` | `protocol/v1/replication/valid/heartbeat.json` |
 
+`hello.instance_id` is opaque. A board that persists the current export
+policy uses `home-projection-v1-` followed by 32 lowercase hexadecimal digits.
+The ID survives ordinary restarts, not a change of export scope. A legacy ID
+cannot establish continuity across epochs. `epoch` is still random on each
+boot and scope change. Only read-only history may be rebound after a new
+complete snapshot; the ID is never a cursor or control grant.
+
+For optional chart publication the connector offers `X-Home-History-Audience: 1`
+alongside the history and series headers on the authenticated WSS upgrade.
+The Space responds with one opaque, unpadded base64url SHA-256 tag for its
+viewer policy and configured series. It is an equality check, not a credential.
+Without matching opt-ins and a valid tag, live replication continues without
+history publication. The tag is not included in browser responses or chart rows.
+
 `protocol/v1/replication/valid/snapshot_part.json` illustrates a projection with
 both UniFi channels opted in. Network (`network_identifiers`) and Protect
 (`occupancy`) are independently excluded by default, including availability.

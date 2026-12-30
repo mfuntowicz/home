@@ -42,6 +42,17 @@ pub const builtin_migrations = [_]Migration{
         \\UPDATE history_counters SET purge_anchor_utc_ms = last_purge_utc_ms WHERE purge_runs > 0;
         ,
     },
+    .{
+        .version = 5,
+        .name = "projection_identity",
+        .sql =
+        \\CREATE TABLE projection_identity (
+        \\  id INTEGER PRIMARY KEY CHECK(id = 1),
+        \\  policy BLOB NOT NULL CHECK(length(policy) = 32),
+        \\  projection_id BLOB NOT NULL CHECK(length(projection_id) = 16)
+        \\) STRICT;
+        ,
+    },
 };
 
 pub const Report = struct {

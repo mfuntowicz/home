@@ -2391,7 +2391,10 @@ pub const Runtime = struct {
         try self.reconcileInFlightCommands();
         self.flushObservations();
         try self.initRules(&snapshot);
-        try self.initReplication();
+        self.initReplication(.{ .ptr = self, .resolve_fn = replicationProjectionId }) catch |err| switch (err) {
+            error.ProjectionUnavailable => self.logger.warn("remote replication disabled: projection identity unavailable", .{}),
+            else => return err,
+        };
         self.next_history_summary_ms = if (options.history_summary_interval_ms != 0)
             self.clock_view.mono_ms +| options.history_summary_interval_ms
         else
@@ -5880,10 +5883,15 @@ pub const Runtime = struct {
         self.logger.info("remote audit kind={s} reason={s} outcome={s}", .{ @tagName(event.kind), @tagName(event.reason), event.outcome });
     }
 
-    fn initReplication(self: *Runtime) !void {
+    fn replicationProjectionId(ptr: *anyopaque, fingerprint: [32]u8, rotate: bool) error{ProjectionUnavailable}![16]u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        const storage = self.storage orelse return error.ProjectionUnavailable;
+        return storage.projectionId(fingerprint, rotate) catch return error.ProjectionUnavailable;
+    }
+
+    fn initReplication(self: *Runtime, projection_store: ?replication.ProjectionStore) !void {
         const board = self.allocator.create(replication.BoardReplication) catch return error.OutOfMemory;
         const config = replication.Config{
-            .instance_id = "home-board-1",
             .expected_origin = self.options.remote_origin orelse "",
             .expected_rp_id = self.options.remote_rp_id orelse "",
         };
@@ -5893,6 +5901,7 @@ pub const Runtime = struct {
             config,
             .{
                 .audit = self.replicationAudit(),
+                .projection_store = projection_store,
                 .journal = self.replicationJournal(),
                 .executor = self.replicationExecutor(),
             },
@@ -6631,16 +6640,18 @@ pub const Runtime = struct {
 
     fn remoteKillSwitch(self: *Runtime, call: *ipc.Call, board: *replication.BoardReplication, engage: bool) ipc.HandlerError!void {
         if (engage) {
-            board.remoteKillSwitch() catch return error.Internal;
+            const stopped = board.remoteKillSwitch();
+            self.clearReplicationChallenges();
             if (self.replication_conn_index) |idx| {
                 if (self.server) |server| server.closeConnection(idx);
             }
+            stopped catch return error.Internal;
         } else {
+            board.restartConnector() catch return error.Internal;
             self.engine.policy.releaseRemoteKillSwitch();
             board.setRemoteEnabled(false) catch return error.Internal;
-            board.restartConnector() catch return error.Internal;
+            self.clearReplicationChallenges();
         }
-        self.clearReplicationChallenges();
         self.drainReplicationOutbox();
         try call.sendRemoteOk();
     }
@@ -8998,7 +9009,7 @@ test "UniFi snapshots, live changes and availability require separate opt-ins wi
     }
     try rt.reserveTracking(rows.len, state.devices.items.len);
     try rt.pump();
-    try rt.initReplication();
+    try rt.initReplication(null);
     const board = rt.replication.?;
     _ = try board.connect("owner");
     try testing.expectEqual(@as(usize, 1), board.state.devices.items.len);
