@@ -306,7 +306,76 @@ fn make_config(
         reconnect_min_ms: 50,
         reconnect_max_ms: 200,
         clock: Arc::new(FixedClock::new(1_760_000_000_000)),
+        weather: None,
+        history_dir: None,
+        shelly_grid_channel: None,
+        dns_counters: None,
     }
+}
+
+#[tokio::test]
+async fn history_requires_private_paths_and_bilateral_negotiation() {
+    let mut server = mock_wss_server().await;
+    let board = RawBoard::new("history-legacy");
+    let mut config = make_config(server.port, board.path.clone(), Some(tls_root_store()));
+    config.dns_counters = Some("relative".into());
+    assert!(config.validate().is_err());
+    config.dns_counters = Some(board.path.with_extension("counters.json"));
+    config.history_dir = Some("relative".into());
+    assert!(config.validate().is_err());
+    // Missing local inputs may not interrupt live filtered replication.
+    config.history_dir = Some(board.path.with_extension("missing"));
+    let task = tokio::spawn(async move { connect::run_session(&config).await });
+    let mut conn = server.next_conn().await;
+    assert_eq!(conn.headers["x-home-history"], "1");
+    assert_eq!(conn.headers["x-home-dns-history"], "1");
+    assert!(!conn.headers.contains_key("x-home-shelly-grid-channel"));
+    let mut peer = board.accept().await;
+    greeting(&mut peer, &mut conn.ws, "boot-1", "1").await;
+    let heartbeat = fixture("heartbeat");
+    send_board(&mut peer, &heartbeat).await;
+    assert_eq!(recv_frame(&mut conn.ws).await, heartbeat);
+    // Neither the extension nor a binary lookalike is ever a board command.
+    conn.ws
+        .send(Message::binary(b"history:1\n{}".to_vec()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ConnectError::Protocol(_))
+    ));
+    assert!(peer.read_u32().await.is_err());
+}
+
+#[tokio::test]
+async fn history_keeps_sampling_until_the_next_secure_upgrade_finishes() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let board = RawBoard::new("history-upgrade");
+    let mut config = make_config(
+        server.local_addr().unwrap().port(),
+        board.path.clone(),
+        Some(tls_root_store()),
+    );
+    config.shelly_grid_channel = Some(home_http::space::ShellyGridChannel::Zero);
+    config.history_dir = Some(board.path.with_extension("missing"));
+    let task = tokio::spawn(connect::run_with_config(config));
+    let mut first = board.accept().await;
+    drop(server.accept().await.unwrap());
+    let mut passive = board.accept().await;
+    assert!(first.read_u32().await.is_err());
+    // The TCP peer is up, but a delayed TLS handshake isn't a new Space
+    // session. The passive board reader must still consume local frames.
+    let _handshake = tokio::time::timeout(Duration::from_secs(2), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    send_board(&mut passive, &fixture("heartbeat")).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), passive.read_u32())
+            .await
+            .is_err()
+    );
+    task.abort();
 }
 
 #[tokio::test]
@@ -341,6 +410,7 @@ async fn connect_mode_wss_handshake_authenticates_with_headers_and_no_compressio
     );
     assert!(conn.headers.get("origin").is_none());
     assert!(!conn.headers.contains_key("sec-websocket-extensions"));
+    assert!(!conn.headers.contains_key("x-home-weather"));
     assert_eq!(
         conn.headers
             .get("host")
@@ -355,6 +425,27 @@ async fn connect_mode_wss_handshake_authenticates_with_headers_and_no_compressio
     let ack = fixture("ack");
     send_frame(&mut conn.ws, &ack).await;
     assert_eq!(recv_board(&mut peer).await, ack);
+    task.abort();
+}
+
+#[tokio::test]
+async fn weather_stays_local_if_the_space_does_not_negotiate_it() {
+    let mut server = mock_wss_server().await;
+    let board = RawBoard::new("weather-legacy");
+    let mut config = make_config(server.port, board.path.clone(), Some(tls_root_store()));
+    let (_tx, rx) = tokio::sync::watch::channel(home_http::weather::Weather {
+        city: "Lyon".into(),
+        updated_utc_ms: None,
+        days: vec![],
+    });
+    config.weather = Some(rx);
+    let task = tokio::spawn(async move { connect::run_session(&config).await });
+    let mut conn = server.next_conn().await;
+    assert_eq!(conn.headers["x-home-weather"], "1");
+    let mut peer = board.accept().await;
+    // This server does not acknowledge the extension: only v1 device frames
+    // may appear, including after hello and between snapshot parts.
+    greeting(&mut peer, &mut conn.ws, "boot-1", "1").await;
     task.abort();
 }
 
@@ -604,6 +695,10 @@ async fn connect_config_sets_tls13_no_early_data_and_production_endpoint_rules()
         reconnect_min_ms: 1_000,
         reconnect_max_ms: 60_000,
         clock: Arc::new(FixedClock::new(0)),
+        weather: None,
+        history_dir: None,
+        shelly_grid_channel: None,
+        dns_counters: None,
     };
     config.validate().expect("valid production config");
     let tls = config.tls_config().expect("tls config");

@@ -28,7 +28,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use futures_util::stream::{self, StreamExt as _};
@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_rustls::server::TlsAcceptor;
 use tower_http::services::ServeDir;
 
@@ -48,15 +48,17 @@ use crate::oidc::{
     AllowedIdentity, HttpsClient, OidcConfig, OidcError, OidcProvider, PendingLogin,
     VerifiedIdentity,
 };
+use crate::replica::history;
 use crate::replica::{Replica, ReplicaApply, ReplicaSnapshot};
 use crate::replication::{
     AuthorizeBody, Clock, CommandBody, DEVICE_CREDENTIAL_HEADER, DeltaChange, Direction,
     FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS, HeartbeatBody, MAX_FRAME_BYTES,
-    OFFLINE_AFTER_MS, ReplicationBody, ReplicationFrame, ResultBody, ResyncReason, encode_frame,
-    parse_frame_for_direction,
+    OFFLINE_AFTER_MS, ReplicationBody, ReplicationFrame, ResultBody, ResyncBody, ResyncReason,
+    encode_frame, parse_frame_for_direction,
 };
 use crate::static_csp;
 use crate::tls;
+use crate::weather::{HEADER, Weather};
 
 pub const SPACE_SESSION_COOKIE_NAME: &str = "__Host-home_space_session";
 const LOGIN_COOKIE_NAME: &str = "__Host-home_space_login";
@@ -87,6 +89,7 @@ const AUTH_LOGIN_LIMIT: usize = 20;
 const AUTH_LOGIN_WINDOW_MS: u64 = 60_000;
 const MAX_BODY_LIMIT: usize = 64 * 1024;
 const MAX_ASSERTION_GRANTS: usize = 64;
+const METER_HISTORY_HEADER: &str = "x-home-meter-history";
 
 #[derive(Debug)]
 pub enum SpaceError {
@@ -158,6 +161,21 @@ impl RemoteTargetPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellyGridChannel {
+    Zero,
+    One,
+}
+
+impl ShellyGridChannel {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Zero => "0",
+            Self::One => "1",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SpaceConfig {
     pub static_dir: PathBuf,
@@ -166,6 +184,9 @@ pub struct SpaceConfig {
     pub device_credential: String,
     pub behind_ingress: bool,
     pub remote_control_enabled: bool,
+    pub shelly_grid_channel: Option<ShellyGridChannel>,
+    pub meter_history: bool,
+    pub dns_history: bool,
     pub remote_targets: HashMap<String, RemoteTargetPolicy>,
     pub session_ttl_ms: u64,
     pub session_idle_ms: u64,
@@ -185,6 +206,13 @@ pub struct SpaceConfig {
 }
 
 impl SpaceConfig {
+    fn history_options(&self) -> history::Options {
+        history::Options {
+            grid: self.shelly_grid_channel.filter(|_| self.meter_history),
+            dns: self.dns_history,
+        }
+    }
+
     pub fn new(static_dir: impl Into<PathBuf>) -> Self {
         Self {
             static_dir: static_dir.into(),
@@ -194,6 +222,9 @@ impl SpaceConfig {
             behind_ingress: false,
             remote_control_enabled: false,
             remote_targets: HashMap::new(),
+            shelly_grid_channel: None,
+            meter_history: false,
+            dns_history: false,
             session_ttl_ms: DEFAULT_SESSION_TTL_MS,
             session_idle_ms: DEFAULT_SESSION_IDLE_MS,
             login_ttl_ms: DEFAULT_LOGIN_TTL_MS,
@@ -458,6 +489,12 @@ struct SpaceSession {
     last_seen_ms: u64,
 }
 
+impl SpaceSession {
+    fn is_current(&self, now: u64, idle_ms: u64) -> bool {
+        now < self.expires_at_ms && now.saturating_sub(self.last_seen_ms) < idle_ms
+    }
+}
+
 struct PendingLoginEntry {
     pending: PendingLogin,
     binding_hash: [u8; 32],
@@ -468,6 +505,9 @@ struct BoardLink {
     id: u64,
     tx: mpsc::Sender<ReplicationFrame>,
     shutdown: Option<oneshot::Sender<()>>,
+    progress: ReplicationProgress,
+    weather: Option<Weather>,
+    history: history::Remote,
 }
 
 impl BoardLink {
@@ -476,6 +516,18 @@ impl BoardLink {
             let _ = tx.send(());
         }
     }
+}
+
+// Report transport milestones on a fixed cadence, never individual home events.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ReplicationProgress {
+    snapshot: bool,
+    delta: bool,
+    heartbeat: bool,
+    meter_window: bool,
+    history_restored: bool,
+    dns_ready: bool,
+    weather: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +665,8 @@ struct EventHubInner {
 
 struct EventHub {
     inner: Mutex<EventHubInner>,
+    // Signal only: the data belongs to the authenticated link, never the replay ring.
+    weather_changed: watch::Sender<()>,
 }
 
 impl EventHub {
@@ -625,7 +679,38 @@ impl EventHub {
                 ring: VecDeque::new(),
                 tx,
             }),
+            weather_changed: watch::Sender::new(()),
         }
+    }
+
+    fn publish_weather(
+        &self,
+        board: &Mutex<Option<BoardLink>>,
+        connection_id: u64,
+        bytes: &[u8],
+        now_ms: u64,
+    ) {
+        let Some(weather) = Weather::decode(bytes, now_ms) else {
+            return;
+        };
+        let mut board = board.lock().expect("board lock");
+        let Some(link) = board.as_mut().filter(|link| link.id == connection_id) else {
+            return;
+        };
+        if let Some(current) = &mut link.weather
+            && weather.updated_utc_ms <= current.updated_utc_ms
+        {
+            // An empty update can clear days only once the current forecast expires.
+            let previous = current.updated_utc_ms;
+            current.expire(now_ms);
+            if current.updated_utc_ms == previous {
+                return;
+            }
+        } else {
+            link.progress.weather |= !weather.days.is_empty();
+            link.weather = Some(weather);
+        }
+        self.weather_changed.send_replace(());
     }
 
     fn push(&self, kind: &'static str, build: impl FnOnce(&str) -> Value) {
@@ -677,6 +762,12 @@ impl EventHub {
 
     fn push_resync(&self, epoch: &str, revision: &Revision) {
         self.push("resync", |event_id| resync_data(event_id, epoch, revision));
+    }
+
+    fn invalidate(&self, replica: &Replica) {
+        if let Some(revision) = replica.revision() {
+            self.push_resync(replica.epoch(), revision);
+        }
     }
 
     fn subscribe(
@@ -793,6 +884,7 @@ fn parse_event_id(text: &str) -> Option<u64> {
 struct SpaceInner {
     config: SpaceConfig,
     oidc: Arc<OidcProvider>,
+    history_audience: HeaderValue,
     hf_verifier: Arc<dyn HfTokenVerifier>,
     clock: Arc<dyn Clock>,
     replica: Mutex<Replica>,
@@ -922,6 +1014,7 @@ impl SpaceState {
         let max_requests = config.max_requests.max(1);
         Self {
             inner: Arc::new(SpaceInner {
+                history_audience: config.history_options().audience_header(oidc.config()),
                 config,
                 oidc,
                 hf_verifier,
@@ -1038,9 +1131,7 @@ impl SpaceState {
                 "Authentication is required.",
             ));
         };
-        if now >= session.expires_at_ms
-            || now.saturating_sub(session.last_seen_ms) >= self.inner.config.session_idle_ms
-        {
+        if !session.is_current(now, self.inner.config.session_idle_ms) {
             sessions.remove(&token);
             return Err(SpaceApiError::unauthenticated(
                 "Authentication is required.",
@@ -1169,13 +1260,23 @@ impl SpaceState {
         }
     }
 
-    fn make_resync_frame(&self, reason: ResyncReason) -> ReplicationFrame {
-        let body = self
-            .inner
-            .replica
-            .lock()
-            .expect("replica lock")
-            .resync_body(reason);
+    fn make_resync_frame(&self, full_inventory: bool) -> ReplicationFrame {
+        let reason = ResyncReason::Reconnect;
+        // A restarted collector needs the filtered descriptors even when
+        // this Space happens to retain a valid delta-replay cursor.
+        let body = if full_inventory {
+            ResyncBody {
+                reason,
+                last_epoch: None,
+                last_revision: None,
+            }
+        } else {
+            self.inner
+                .replica
+                .lock()
+                .expect("replica lock")
+                .resync_body(reason)
+        };
         ReplicationFrame::new(self.next_frame_id("resync"), ReplicationBody::Resync(body))
     }
 
@@ -1272,6 +1373,28 @@ impl SpaceState {
         control.grants.retain(|grant| grant.grant_id != grant_id);
     }
 
+    fn restore_history(&self, connection_id: u64, bytes: &[u8]) {
+        // Decode and validate outside the locks, then fence authorization and
+        // application with the same link -> replica -> event hub ordering as live frames.
+        let now = self.inner.clock.now_ms() as i64;
+        let Some(batch) = history::Batch::decode(bytes, now) else {
+            return;
+        };
+        let mut board = self.inner.board.lock().expect("board lock");
+        let Some(link) = board.as_mut().filter(|link| link.id == connection_id) else {
+            return;
+        };
+        let mut replica = self.inner.replica.lock().expect("replica lock");
+        if link.history.restore(&mut replica, batch, now) {
+            link.progress.history_restored = true;
+            link.progress.meter_window |= replica.meter_window_ready();
+            // A browser could already have fetched the snapshot between its
+            // terminal marker and this backfill. Normal DNS ticks need no SSE.
+            self.inner.events.invalidate(&replica);
+        }
+        link.progress.dns_ready |= link.history.dns_ready();
+    }
+
     fn handle_board_frame(
         &self,
         connection_id: u64,
@@ -1280,10 +1403,11 @@ impl SpaceState {
     ) -> Result<Option<ReplicationFrame>, ()> {
         // Keep replacement serialized with applying the old connection's
         // final frame, especially when it carries a grant or a command result.
-        let board = self.inner.board.lock().expect("board lock");
-        if !board.as_ref().is_some_and(|link| link.id == connection_id) {
-            return Err(());
-        }
+        let mut board = self.inner.board.lock().expect("board lock");
+        let link = board
+            .as_mut()
+            .filter(|link| link.id == connection_id)
+            .ok_or(())?;
         match frame.body {
             ReplicationBody::Result(body) => {
                 self.handle_board_result(body);
@@ -1321,33 +1445,59 @@ impl SpaceState {
             ReplicationBody::Authorize(AuthorizeBody::Assertion { .. }) => Err(()),
             _ => {
                 let mut replica = self.inner.replica.lock().expect("replica lock");
-                if let ReplicationBody::Hello(hello) = &frame.body
-                    && !replica.epoch().is_empty()
-                    && replica.epoch() != hello.epoch
-                {
-                    // Report uncertainty against the last valid cursor before
-                    // the new epoch clears the replica and its authority.
-                    self.inner
-                        .control
-                        .lock()
-                        .expect("control lock")
-                        .reset_connection(&replica, &self.inner.events);
+                if let ReplicationBody::Hello(hello) = &frame.body {
+                    let same_epoch = replica.epoch() == hello.epoch;
+                    let same_scope =
+                        same_epoch && replica.instance_id() == Some(&hello.instance_id);
+                    link.history.greet(same_scope);
+                    if !replica.epoch().is_empty() && !same_epoch {
+                        // Report uncertainty against the last valid cursor before
+                        // the new epoch clears the replica and its authority.
+                        self.inner
+                            .control
+                            .lock()
+                            .expect("control lock")
+                            .reset_connection(&replica, &self.inner.events);
+                    }
                 }
+                let was_ready = replica.is_ready();
                 let apply = replica.apply_board_frame(&frame).map_err(|_| ())?;
+                if was_ready && !replica.is_ready() {
+                    // A healthy browser connection can outlive a board gap,
+                    // scope change or incomplete inventory replacement.
+                    self.inner.events.invalidate(&replica);
+                }
                 match apply {
                     ReplicaApply::Ack(ack) => {
+                        if let Some(grid) = self.inner.config.history_options().grid
+                            && link.history.hello
+                            && replica.is_ready()
+                        {
+                            if matches!(frame.body, ReplicationBody::SnapshotEnd(_)) {
+                                replica.bind_meter(usize::from(grid == ShellyGridChannel::One));
+                            }
+                            replica.record_meter(self.inner.clock.now_ms() as i64);
+                            link.progress.meter_window |= replica.meter_window_ready();
+                        }
                         match &frame.body {
                             ReplicationBody::SnapshotEnd(_) => {
-                                // Hello and partial snapshots do not provide a
-                                // refetchable baseline. Publish only at commit.
+                                link.progress.snapshot = true;
                                 self.inner.events.push_resync(&ack.epoch, &ack.revision);
                             }
+                            ReplicationBody::Delta(_) if !was_ready => {
+                                // Never project a partial replay. The consumer
+                                // refetches only once the gap has been bridged.
+                                if replica.is_ready() {
+                                    self.inner.events.push_resync(&ack.epoch, &ack.revision);
+                                }
+                            }
                             ReplicationBody::Delta(delta) => {
-                                let changes = delta
+                                let changes: Vec<_> = delta
                                     .changes
                                     .iter()
                                     .filter_map(|change| replica.sanitize_delta_change(change))
                                     .collect();
+                                link.progress.delta |= !changes.is_empty();
                                 self.inner
                                     .events
                                     .push_delta(&ack.epoch, &ack.revision, changes);
@@ -1363,7 +1513,13 @@ impl SpaceState {
                         self.next_frame_id("resync"),
                         ReplicationBody::Resync(body),
                     ))),
-                    ReplicaApply::None => Ok(None),
+                    ReplicaApply::None => {
+                        if matches!(frame.body, ReplicationBody::Heartbeat(_)) && replica.is_ready()
+                        {
+                            link.progress.heartbeat = true;
+                        }
+                        Ok(None)
+                    }
                 }
             }
         }
@@ -1512,9 +1668,13 @@ impl SpaceInner {
     fn close_active_board(&self) {
         let mut board = self.board.lock().expect("board lock");
         self.reset_board(&mut board);
+        // A new publication credential must not inherit the previous meter,
+        // even if its first hello repeats the same epoch and register IDs.
+        *self.replica.lock().expect("replica lock") = Replica::new();
     }
 
     fn reset_board(&self, board: &mut Option<BoardLink>) {
+        let had_weather = board.as_ref().is_some_and(|link| link.weather.is_some());
         if let Some(link) = board.take() {
             link.shutdown();
         }
@@ -1523,7 +1683,13 @@ impl SpaceInner {
             .lock()
             .expect("control lock")
             .reset_connection(&replica, &self.events);
+        if replica.is_ready() {
+            self.events.invalidate(&replica);
+        }
         replica.mark_disconnected();
+        if had_weather {
+            self.events.weather_changed.send_replace(());
+        }
     }
 
     fn expire_commands(&self) -> Option<tokio::time::Instant> {
@@ -1546,9 +1712,7 @@ fn secrets_equal(left: &str, right: &str) -> bool {
 }
 
 fn prune_sessions(sessions: &mut HashMap<String, SpaceSession>, now: u64, idle_ms: u64) {
-    sessions.retain(|_, session| {
-        now < session.expires_at_ms && now.saturating_sub(session.last_seen_ms) < idle_ms
-    });
+    sessions.retain(|_, session| session.is_current(now, idle_ms));
 }
 
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -1887,17 +2051,177 @@ async fn get_snapshot(State(state): State<SpaceState>, headers: HeaderMap) -> Re
     if let Err(error) = state.authenticate_browser(&headers) {
         return error.into_response();
     }
-    match state.replica_snapshot() {
-        Some(snapshot) => json_response(StatusCode::OK, &snapshot),
-        None => SpaceApiError::unavailable("The board is disconnected or busy.").into_response(),
+    // Board publishers acquire these locks in the same order. Events at
+    // or below this ID are already included, even across a shared revision.
+    let (snapshot, event_id, has_meter, has_dns) = {
+        let board = state.inner.board.lock().expect("board lock");
+        let replica = state.inner.replica.lock().expect("replica lock");
+        let Some(snapshot) = replica.snapshot() else {
+            return SpaceApiError::unavailable("The board is disconnected or busy.")
+                .into_response();
+        };
+        let hub = state.inner.events.inner.lock().expect("event hub lock");
+        let link = board.as_ref();
+        (
+            snapshot,
+            hub.next_id,
+            link.is_some_and(|link| link.history.hello) && replica.has_meter(),
+            link.is_some_and(|link| link.history.has_dns()),
+        )
+    };
+    let mut response = json_response(StatusCode::OK, &snapshot);
+    response.headers_mut().insert(
+        "x-home-event-id",
+        HeaderValue::from_str(&format!("evt-{event_id}")).expect("numeric event ID"),
+    );
+    if let Some(channel) = state.inner.config.shelly_grid_channel {
+        response.headers_mut().insert(
+            "x-home-shelly-grid-channel",
+            HeaderValue::from_static(channel.as_str()),
+        );
+    }
+    if has_meter && let Ok(epoch) = HeaderValue::from_str(&snapshot.epoch) {
+        response.headers_mut().insert(METER_HISTORY_HEADER, epoch);
+    }
+    if has_dns && let Ok(epoch) = HeaderValue::from_str(&snapshot.epoch) {
+        response.headers_mut().insert(history::DNS_HEADER, epoch);
+    }
+    response
+}
+
+fn history_response<Row: Serialize>(query: crate::api::HistoryQuery, rows: Vec<Row>) -> Response {
+    json_response(
+        StatusCode::OK,
+        &crate::api::HistoryResponse {
+            capability: query.capability,
+            resolution: query.resolution,
+            cursor: None,
+            rows,
+        },
+    )
+}
+
+// No board request or local history connection. Only the active filtered
+// register triple and separately approved aggregate DNS counts can be read.
+async fn get_history(
+    State(state): State<SpaceState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Result<Response, SpaceApiError> {
+    state.authenticate_browser(&headers)?;
+    let query = crate::api::parse_history_query(query.as_deref())
+        .map_err(|_| SpaceApiError::invalid_request("Invalid history query."))?;
+    let options = state.inner.config.history_options();
+    let dns = query.capability == "dns.queries";
+    let (scope, resolution, interval) = if dns && options.dns {
+        (history::DNS_HEADER, "1m", history::DAY)
+    } else if !dns && options.grid.is_some() {
+        (METER_HISTORY_HEADER, "raw", history::METER_WINDOW)
+    } else {
+        return Ok(not_found().await);
+    };
+    if query.resolution != resolution
+        || query.cursor.is_some()
+        || query.end_utc_ms - query.start_utc_ms > interval
+    {
+        return Err(SpaceApiError::invalid_request("Invalid history interval."));
+    }
+    let now = state.inner.clock.now_ms() as i64;
+    let board = state.inner.board.lock().expect("board lock");
+    let replica = state.inner.replica.lock().expect("replica lock");
+    let Some(link) = board
+        .as_ref()
+        .filter(|link| link.history.hello && replica.is_ready())
+    else {
+        return Err(SpaceApiError::unavailable(
+            "The board is disconnected or busy.",
+        ));
+    };
+    if headers.get_all(scope).iter().count() != 1
+        || headers[scope].as_bytes() != replica.epoch().as_bytes()
+    {
+        return Err(SpaceApiError::conflict("Refresh the home snapshot."));
+    }
+    let unknown = || SpaceApiError::new(StatusCode::NOT_FOUND, "not_found", "Not found.", false);
+    let (start, end) = (query.start_utc_ms, query.end_utc_ms);
+    if dns {
+        if !link.history.has_dns() {
+            return Err(unknown());
+        }
+        let rows = link.history.dns_rows(start, end, now);
+        drop(replica);
+        drop(board);
+        Ok(history_response(query, rows))
+    } else {
+        let rows = replica
+            .meter_rows(&query.capability, start, end, now)
+            .ok_or_else(unknown)?;
+        drop(replica);
+        drop(board);
+        Ok(history_response(query, rows))
+    }
+}
+
+fn weather_requested(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(HEADER).into_iter();
+    values.next().is_some_and(|value| value == "1") && values.next().is_none()
+}
+
+fn weather_event(
+    board: &Mutex<Option<BoardLink>>,
+    updates: &mut watch::Receiver<()>,
+    now_ms: u64,
+) -> Option<(u64, Event)> {
+    let mut board = board.lock().expect("board lock");
+    // Acknowledge every coalesced update while the publisher is excluded.
+    updates.borrow_and_update();
+    let link = board.as_mut()?;
+    let weather = link.weather.as_mut()?;
+    weather.expire(now_ms);
+    let event = Event::default().event("weather").json_data(weather).ok()?;
+    Some((link.id, event))
+}
+
+struct WeatherStream {
+    inner: Arc<SpaceInner>,
+    updates: watch::Receiver<()>,
+    source: Option<u64>,
+}
+
+impl WeatherStream {
+    fn latest(&mut self) -> Option<Event> {
+        let (id, event) = weather_event(
+            &self.inner.board,
+            &mut self.updates,
+            self.inner.clock.now_ms(),
+        )?;
+        // A disconnect and the next forecast can coalesce into one wake.
+        if self.source.is_some_and(|source| source != id) {
+            return None;
+        }
+        self.source = Some(id);
+        Some(event)
+    }
+
+    async fn next(&mut self) -> Option<Event> {
+        loop {
+            self.updates.changed().await.ok()?;
+            let event = self.latest();
+            // Wait through unconfigured links, but end the stream once its
+            // previous source disappears, even before a first device snapshot.
+            if self.source.is_some() {
+                return event;
+            }
+        }
     }
 }
 
 async fn get_events(State(state): State<SpaceState>, headers: HeaderMap) -> Response {
-    if let Err(error) = state.authenticate_browser(&headers) {
-        return error.into_response();
-    }
-    let _permit = match state.inner.sse_slots.clone().try_acquire_owned() {
+    let token = match state.authenticate_browser(&headers) {
+        Ok(session) => session.token,
+        Err(error) => return error.into_response(),
+    };
+    let permit = match state.inner.sse_slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return SpaceApiError::unavailable("Too many event streams.").into_response(),
     };
@@ -1916,27 +2240,67 @@ async fn get_events(State(state): State<SpaceState>, headers: HeaderMap) -> Resp
     else {
         return SpaceApiError::unavailable("The board is disconnected or busy.").into_response();
     };
-    let replay_stream = stream::iter(
-        replay
-            .into_iter()
-            .map(|event| Ok::<Event, Infallible>(sse_event_to_axum(event))),
-    );
-    // The receiver was registered under the hub lock at the end of replay.
-    // Lagged streams close rather than skipping a second gap.
-    let live_stream = stream::unfold((rx, _permit), |(mut rx, permit)| async move {
-        let event = rx.recv().await.ok()?;
-        Some((
-            Ok::<Event, Infallible>(sse_event_to_axum(event)),
-            (rx, permit),
-        ))
+    // Flush the subscription through the ingress before the browser fetches
+    // its baseline. Comments are transport keep-alives, not board activity.
+    let open = stream::once(async { Ok::<Event, Infallible>(Event::default().comment("open")) });
+    let weather = weather_requested(&headers).then(|| {
+        let mut updates = state.inner.events.weather_changed.subscribe();
+        updates.mark_changed();
+        WeatherStream {
+            inner: state.inner.clone(),
+            updates,
+            source: None,
+        }
     });
-    Sse::new(replay_stream.chain(live_stream))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keep-alive"),
-        )
-        .into_response()
+    let events = stream::unfold(
+        (replay.into_iter(), rx, permit, weather),
+        |(mut replay, mut rx, permit, mut weather)| async move {
+            // Send the initial forecast after `open`, before a long device replay.
+            if let Some(subscription) = &mut weather
+                && subscription.source.is_none()
+                && subscription.updates.has_changed().ok()?
+                && let Some(event) = subscription.latest()
+            {
+                return Some((Ok(event), (replay, rx, permit, weather)));
+            }
+            let device = async {
+                if let Some(event) = replay.next() {
+                    return Some(sse_event_to_axum(event));
+                }
+                match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                    Ok(Ok(event)) => Some(sse_event_to_axum(event)),
+                    Ok(Err(_)) => None, // A lagged reader must refetch.
+                    Err(_) => Some(Event::default().comment("keep-alive")),
+                }
+            };
+            let event = match &mut weather {
+                // Drain any queued resync before ending a replaced link's stream.
+                Some(updates) => tokio::select! {
+                    biased;
+                    event = device => event?,
+                    event = updates.next() => event?,
+                },
+                None => device.await?,
+            };
+            Some((Ok(event), (replay, rx, permit, weather)))
+        },
+    );
+    // Passive reads never extend a session. Check replay, live traffic and
+    // idle streams so logout and expiry also release their streaming slots.
+    let authorized = open.chain(events).take_while(move |_| {
+        let sessions = state.inner.sessions.lock().expect("sessions lock");
+        std::future::ready(sessions.get(&token).is_some_and(|session| {
+            session.is_current(
+                state.inner.clock.now_ms(),
+                state.inner.config.session_idle_ms,
+            )
+        }))
+    });
+    let mut response = Sse::new(authorized).into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
 }
 
 fn sse_event_to_axum(event: SseEvent) -> Event {
@@ -2028,18 +2392,36 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
         Ok(ws) => ws,
         Err(rejection) => return rejection.into_response(),
     };
+    let weather = weather_requested(&parts.headers);
+    let history = state
+        .inner
+        .config
+        .history_options()
+        .accept_offer(&parts.headers);
     let (tx, rx) = mpsc::channel::<ReplicationFrame>(64);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     // Queue the cursor before registering the new link for commands.
     let connection_id = state.inner.next_connection.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut board = state.inner.board.lock().expect("board lock");
-        let _ = tx.try_send(state.make_resync_frame(ResyncReason::Reconnect));
+        // Credential rotation can finish while the private-Space check awaits.
+        if !parts
+            .headers
+            .get(DEVICE_CREDENTIAL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|presented| state.verify_device_credential(presented))
+        {
+            return SpaceApiError::unauthenticated("Authentication is required.").into_response();
+        }
+        let _ = tx.try_send(state.make_resync_frame(history.enabled()));
         state.inner.reset_board(&mut board);
         *board = Some(BoardLink {
             id: connection_id,
             tx,
             shutdown: Some(shutdown_tx),
+            progress: ReplicationProgress::default(),
+            weather: None,
+            history: history::Remote::new(history),
         });
     }
     let ws = ws
@@ -2047,7 +2429,32 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
         .max_frame_size(MAX_FRAME_BYTES)
         .read_buffer_size(16 * 1024)
         .write_buffer_size(8 * 1024);
-    ws.on_upgrade(move |socket| handle_board_ws(state, socket, connection_id, rx, shutdown_rx))
+    let audience = history
+        .enabled()
+        .then(|| state.inner.history_audience.clone());
+    let mut response = ws.on_upgrade(move |socket| {
+        handle_board_ws(
+            state,
+            socket,
+            connection_id,
+            rx,
+            shutdown_rx,
+            weather,
+            history.enabled(),
+        )
+    });
+    if weather {
+        response
+            .headers_mut()
+            .insert(HEADER, HeaderValue::from_static("1"));
+    }
+    history.advertise(response.headers_mut());
+    if let Some(audience) = audience {
+        response
+            .headers_mut()
+            .insert(history::AUDIENCE_HEADER, audience);
+    }
+    response
 }
 
 async fn send_board_ws(
@@ -2072,6 +2479,8 @@ async fn handle_board_ws(
     connection_id: u64,
     mut out_rx: mpsc::Receiver<ReplicationFrame>,
     mut shutdown_rx: oneshot::Receiver<()>,
+    weather: bool,
+    history_enabled: bool,
 ) {
     let mut heartbeat = tokio::time::interval(Duration::from_millis(
         state.inner.config.heartbeat_interval_ms.max(1),
@@ -2081,6 +2490,8 @@ async fn handle_board_ws(
     let idle_after = Duration::from_millis(state.inner.config.offline_after_ms.max(1));
     let mut idle_deadline = tokio::time::Instant::now() + idle_after;
     let mut command_deadline = None;
+    let mut reported = ReplicationProgress::default();
+    tracing::info!("authenticated board stream opened");
 
     loop {
         if !state.is_active_board(connection_id) {
@@ -2130,6 +2541,20 @@ async fn handle_board_ws(
                 let received_at = tokio::time::Instant::now();
                 let bytes = match &message {
                     Message::Text(text) => text.as_str().as_bytes(),
+                    Message::Binary(bytes) if history_enabled && bytes.starts_with(history::PREFIX) => {
+                        state.restore_history(connection_id, &bytes[history::PREFIX.len()..]);
+                        continue;
+                    }
+                    Message::Binary(bytes) if weather => {
+                        state.inner.events.publish_weather(
+                            &state.inner.board,
+                            connection_id,
+                            bytes,
+                            state.inner.clock.now_ms(),
+                        );
+                        // Not a v1 frame: no reply, command, or liveness renewal.
+                        continue;
+                    }
                     Message::Binary(bytes) => bytes.as_ref(),
                     Message::Close(_) => break,
                     Message::Ping(_) | Message::Pong(_) => continue,
@@ -2137,7 +2562,10 @@ async fn handle_board_ws(
                 if !state.is_active_board(connection_id) { break; }
                 let frame = match parse_frame_for_direction(bytes, Direction::BoardToSpace) {
                     Ok(frame) => frame,
-                    Err(_) => break,
+                    Err(_) => {
+                        tracing::warn!("board replication frame rejected");
+                        break;
+                    }
                 };
                 idle_deadline = received_at + idle_after;
                 match state.handle_board_frame(connection_id, frame, received_at) {
@@ -2147,7 +2575,26 @@ async fn handle_board_ws(
                 }
             }
             _ = heartbeat.tick() => {
-                if !state.is_active_board(connection_id) { break; }
+                let progress = {
+                    let board = state.inner.board.lock().expect("board lock");
+                    let Some(link) = board.as_ref().filter(|link| link.id == connection_id) else {
+                        break;
+                    };
+                    link.progress
+                };
+                if progress != reported {
+                    tracing::info!(
+                        snapshot_committed = progress.snapshot,
+                        delta_published = progress.delta,
+                        board_heartbeat = progress.heartbeat,
+                        meter_window_ready = progress.meter_window,
+                        weather_ready = progress.weather,
+                        history_restored = progress.history_restored,
+                        dns_ready = progress.dns_ready,
+                        "board replication milestones"
+                    );
+                    reported = progress;
+                }
                 state.make_heartbeat_frame()
             }
         };
@@ -2161,6 +2608,7 @@ async fn handle_board_ws(
         }
     }
     state.disconnect_board(connection_id);
+    tracing::info!("board stream closed");
 }
 
 // ---------------------------------------------------------------------------
@@ -2682,6 +3130,11 @@ pub fn build_router(state: SpaceState) -> Router {
         .route("/v1/events", get(get_events))
         .route("/v1/commands", post(post_command))
         .route("/v1/commands/{id}", get(get_command));
+    let browser_api = if state.inner.config.history_options().enabled() {
+        browser_api.route("/v1/history", get(get_history))
+    } else {
+        browser_api
+    };
     let auth_routes = Router::new()
         .route("/v1/auth/login", get(get_login))
         .route("/v1/auth/callback", get(get_callback))
@@ -2730,6 +3183,19 @@ fn env_exact(name: &'static str) -> Result<Option<String>, SpaceError> {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(_) => Err(SpaceError::Config("environment variable is not UTF-8")),
+    }
+}
+
+pub(crate) fn parse_shelly_grid_channel(
+    value: Option<&str>,
+) -> Result<Option<ShellyGridChannel>, SpaceError> {
+    match value {
+        None => Ok(None),
+        Some("0") => Ok(Some(ShellyGridChannel::Zero)),
+        Some("1") => Ok(Some(ShellyGridChannel::One)),
+        Some(_) => Err(SpaceError::Config(
+            "HOME_HTTP_SHELLY_GRID_CHANNEL must be 0 or 1",
+        )),
     }
 }
 
@@ -2869,6 +3335,26 @@ fn space_config_from_env() -> Result<(SpaceConfig, String, String, String), Spac
     config.device_credential = credential;
     config.behind_ingress =
         parse_behind_ingress(env_exact("HOME_HTTP_SPACE_BEHIND_INGRESS")?.as_deref())?;
+    config.shelly_grid_channel =
+        parse_shelly_grid_channel(env_exact("HOME_HTTP_SHELLY_GRID_CHANNEL")?.as_deref())?;
+    config.meter_history = match env_exact("HOME_HTTP_SPACE_METER_HISTORY")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") if config.shelly_grid_channel.is_some() => true,
+        _ => {
+            return Err(SpaceError::Config(
+                "HOME_HTTP_SPACE_METER_HISTORY requires 0 or 1 and a configured grid channel when enabled",
+            ));
+        }
+    };
+    config.dns_history = match env_exact("HOME_HTTP_SPACE_DNS_HISTORY")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => {
+            return Err(SpaceError::Config(
+                "HOME_HTTP_SPACE_DNS_HISTORY must be 0 or 1",
+            ));
+        }
+    };
     config.remote_control_enabled = env_optional("HOME_HTTP_REMOTE_CONTROL_ENABLED")?
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
@@ -2982,6 +3468,101 @@ pub async fn run() -> Result<(), SpaceError> {
 mod tests {
     use super::*;
     use tokio::time::{Instant, timeout};
+
+    const WEATHER_NOW: u64 = 1_798_545_600_000;
+
+    fn forecast(updated: u64) -> Vec<u8> {
+        let days = [
+            "2026-12-29",
+            "2026-12-30",
+            "2026-12-31",
+            "2027-01-01",
+            "2027-01-02",
+        ]
+        .map(|date| {
+            json!({
+                "date": date, "code": 61, "high_c10": 84, "low_c10": 47,
+                "precipitation_pct": 13, "wind_kmh": 11,
+            })
+        });
+        serde_json::to_vec(&json!({
+            "city": "Lyon", "updated_utc_ms": updated, "days": days,
+        }))
+        .unwrap()
+    }
+
+    fn test_link(id: u64) -> (BoardLink, mpsc::Receiver<ReplicationFrame>) {
+        let (tx, rx) = mpsc::channel(1);
+        let link = BoardLink {
+            id,
+            tx,
+            shutdown: None,
+            progress: ReplicationProgress::default(),
+            weather: None,
+            history: history::Remote::default(),
+        };
+        (link, rx)
+    }
+
+    #[test]
+    fn weather_only_publishes_new_forecasts_without_device_activity() {
+        let hub = EventHub::new();
+        let (link, mut commands) = test_link(1);
+        let board = Mutex::new(Some(link));
+        let mut updates = hub.weather_changed.subscribe();
+        let publish = |bytes: &[u8]| hub.publish_weather(&board, 1, bytes, WEATHER_NOW);
+        publish(br#"{"city":"Lyon"}"#);
+        assert!(!updates.has_changed().unwrap());
+        let unavailable = br#"{"city":"Lyon","updated_utc_ms":null,"days":[]}"#;
+        publish(unavailable);
+        assert!(updates.has_changed().unwrap());
+        assert!(!board.lock().unwrap().as_ref().unwrap().progress.weather);
+        updates.borrow_and_update();
+        publish(&forecast(WEATHER_NOW - 1));
+        publish(&forecast(WEATHER_NOW));
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        publish(&forecast(WEATHER_NOW));
+        publish(&forecast(WEATHER_NOW - 1));
+        publish(unavailable);
+        assert!(!updates.has_changed().unwrap());
+        let board = board.lock().unwrap();
+        let link = board.as_ref().unwrap();
+        let current = link.weather.as_ref().unwrap();
+        assert_eq!(current.updated_utc_ms, Some(WEATHER_NOW));
+        assert!(link.progress.weather);
+        assert!(!link.progress.heartbeat);
+        assert!(commands.try_recv().is_err());
+        let device_events = hub.inner.lock().unwrap();
+        assert_eq!(device_events.next_id, 0);
+        assert!(device_events.ring.is_empty());
+    }
+
+    #[test]
+    fn weather_pending_at_disconnect_cannot_escape_into_a_replacement_link() {
+        let hub = EventHub::new();
+        let board = Mutex::new(Some(test_link(1).0));
+        let mut updates = hub.weather_changed.subscribe();
+        let data = forecast(WEATHER_NOW);
+        hub.publish_weather(&board, 1, &data, WEATHER_NOW);
+        assert!(updates.has_changed().unwrap());
+        board.lock().unwrap().take().unwrap().shutdown();
+        assert!(weather_event(&board, &mut updates, WEATHER_NOW).is_none());
+        *board.lock().unwrap() = Some(test_link(2).0);
+        hub.publish_weather(&board, 1, &data, WEATHER_NOW);
+        assert!(!updates.has_changed().unwrap());
+        assert!(weather_event(&board, &mut updates, WEATHER_NOW).is_none());
+        hub.publish_weather(&board, 2, &data, WEATHER_NOW);
+        assert!(weather_event(&board, &mut updates, WEATHER_NOW).is_some());
+        let later = WEATHER_NOW + 6 * 60 * 60 * 1000;
+        let mut late = hub.weather_changed.subscribe();
+        assert!(weather_event(&board, &mut late, later).is_some());
+        let board = board.lock().unwrap();
+        let expired = board.as_ref().unwrap().weather.as_ref().unwrap();
+        assert!(expired.days.is_empty());
+        assert_eq!(expired.updated_utc_ms, None);
+        assert_eq!(expired.city, "Lyon");
+    }
 
     #[tokio::test]
     async fn stalled_board_write_respects_idle_deadline_and_link_shutdown() {
@@ -3120,6 +3701,37 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn shelly_grid_channel_parses_strictly_without_echoing_input() {
+        assert_eq!(parse_shelly_grid_channel(None).unwrap(), None);
+        assert_eq!(
+            parse_shelly_grid_channel(Some("0")).unwrap(),
+            Some(ShellyGridChannel::Zero)
+        );
+        assert_eq!(
+            parse_shelly_grid_channel(Some("1")).unwrap(),
+            Some(ShellyGridChannel::One)
+        );
+        for value in [
+            "", " ", " 0", "0 ", " 1", "1 ", "\t0", "0\n", "2", "00", "01", "true", "false", "zero",
+        ] {
+            assert!(
+                matches!(
+                    parse_shelly_grid_channel(Some(value)),
+                    Err(SpaceError::Config(_))
+                ),
+                "{value:?} must be rejected"
+            );
+        }
+        let error = parse_shelly_grid_channel(Some("unexpected-channel-value")).unwrap_err();
+        let diagnostic = format!("{error} {error:?}");
+        assert!(
+            !diagnostic.contains("unexpected-channel-value"),
+            "diagnostic must not echo input: {diagnostic:?}"
+        );
+        assert!(SpaceConfig::new("ui/build").shelly_grid_channel.is_none());
     }
 
     #[test]

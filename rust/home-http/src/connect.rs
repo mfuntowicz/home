@@ -16,6 +16,7 @@ use rustls::RootCertStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -24,12 +25,14 @@ use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use url::Url;
 
+use crate::replica::history::{self, Recorder};
 use crate::replication::{
     Clock, DEVICE_CREDENTIAL_HEADER, Direction, FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS,
-    MAX_FRAME_BYTES, OFFLINE_AFTER_MS, RECONNECT_MAX_MS, RECONNECT_MIN_MS, SystemClock,
-    parse_frame_for_direction,
+    MAX_FRAME_BYTES, OFFLINE_AFTER_MS, RECONNECT_MAX_MS, RECONNECT_MIN_MS, ReplicationFrame,
+    SystemClock, parse_frame_for_direction,
 };
 use crate::tls;
+use crate::weather::{self, Location, Weather};
 
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 type WsStream = WebSocketStream<TlsStream>;
@@ -89,6 +92,12 @@ pub struct ConnectConfig {
     pub reconnect_min_ms: u64,
     pub reconnect_max_ms: u64,
     pub clock: Arc<dyn Clock>,
+    /// Only the latest approved forecast survives an interrupted WSS session.
+    pub weather: Option<watch::Receiver<Weather>>,
+    /// Opt in to a rolling cache of already-filtered, approved series.
+    pub history_dir: Option<PathBuf>,
+    pub shelly_grid_channel: Option<crate::space::ShellyGridChannel>,
+    pub dns_counters: Option<PathBuf>,
 }
 
 impl fmt::Debug for ConnectConfig {
@@ -150,6 +159,13 @@ impl ConnectConfig {
             reconnect_min_ms: RECONNECT_MIN_MS,
             reconnect_max_ms: RECONNECT_MAX_MS,
             clock: Arc::new(SystemClock),
+            weather: None,
+            history_dir: optional_env("HOME_HTTP_HISTORY_DIR")?.map(PathBuf::from),
+            shelly_grid_channel: crate::space::parse_shelly_grid_channel(
+                optional_env("HOME_HTTP_SHELLY_GRID_CHANNEL")?.as_deref(),
+            )
+            .map_err(|_| ConnectError::Config("HOME_HTTP_SHELLY_GRID_CHANNEL must be 0 or 1"))?,
+            dns_counters: optional_env("HOME_HTTP_DNS_COUNTERS")?.map(PathBuf::from),
         };
         config.validate()?;
         Ok(config)
@@ -178,6 +194,16 @@ impl ConnectConfig {
         }
         if self.board_socket.as_os_str().is_empty() {
             return Err(ConnectError::Config("remote socket path is required"));
+        }
+        if self.history_dir.as_ref().is_some_and(|p| !p.is_absolute())
+            || self
+                .dns_counters
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute() || self.history_dir.is_none())
+        {
+            return Err(ConnectError::Config(
+                "history requires an absolute state directory and absolute input paths",
+            ));
         }
         validate_secret("hf token", &self.hf_token)?;
         validate_secret("device credential", &self.device_credential)?;
@@ -236,10 +262,25 @@ impl ConnectConfig {
         request
             .headers_mut()
             .insert(FORWARDED_IDENTITY_HEADER, forwarded);
+        if self.weather.is_some() {
+            request
+                .headers_mut()
+                .insert(weather::HEADER, HeaderValue::from_static("1"));
+        }
+        self.history_options().offer(request.headers_mut());
         Ok(request)
     }
 
-    async fn connect_ws(&self) -> Result<WsStream, ConnectError> {
+    pub(crate) fn history_options(&self) -> history::Options {
+        history::Options {
+            grid: self
+                .shelly_grid_channel
+                .filter(|_| self.history_dir.is_some()),
+            dns: self.history_dir.is_some() && self.dns_counters.is_some(),
+        }
+    }
+
+    async fn connect_ws(&self) -> Result<Upgrade, ConnectError> {
         let host = self
             .endpoint
             .host_str()
@@ -280,7 +321,21 @@ impl ConnectConfig {
         if response.headers().contains_key(SEC_WEBSOCKET_EXTENSIONS) {
             return Err(ConnectError::WebSocket("compression is disabled"));
         }
-        Ok(stream)
+        // An older Space or a proxy may not negotiate the extension. Never
+        // send location data unless the authenticated peer opted in too.
+        let updates = self.weather.as_ref().and_then(|rx| {
+            let mut headers = response.headers().get_all(weather::HEADER).iter();
+            if headers.next().is_some_and(|value| value == "1") && headers.next().is_none() {
+                let mut rx = rx.clone();
+                rx.mark_changed();
+                Some(rx)
+            } else {
+                tracing::warn!("weather extension not negotiated");
+                None
+            }
+        });
+        let history = self.history_options().subscription(response.headers());
+        Ok((stream, updates, history))
     }
 }
 
@@ -455,34 +510,56 @@ fn random_unit() -> f64 {
 // Session relay
 // ---------------------------------------------------------------------------
 
+type Upgrade = (
+    WsStream,
+    Option<watch::Receiver<Weather>>,
+    Option<history::Subscription>,
+);
+
 pub async fn run_session(config: &ConnectConfig) -> Result<(), ConnectError> {
+    config.validate()?;
+    let mut history = Recorder::open(config).await;
     let mut established = false;
-    run_session_inner(config, &mut established).await
+    let outcome = run_session_inner(config, &mut established, &mut history, None).await;
+    if let Some(history) = history {
+        history.finish().await;
+    }
+    outcome
 }
 
 async fn run_session_inner(
     config: &ConnectConfig,
     established: &mut bool,
+    history: &mut Option<Recorder>,
+    upgrade: Option<Upgrade>,
 ) -> Result<(), ConnectError> {
-    config.validate()?;
     let mut board = timeout(CONNECT_TIMEOUT, UnixStream::connect(&config.board_socket))
         .await
         .map_err(|_| ConnectError::Io("board socket timeout"))?
         .map_err(|_| ConnectError::Io("board socket unavailable"))?;
     let (board_read, board_write) = board.split();
-    let (sink, stream) = config.connect_ws().await?.split();
+    let (ws, weather, accepted) = match upgrade {
+        Some(link) => link,
+        None => config.connect_ws().await?,
+    };
+    if let Some(recorder) = history {
+        recorder.begin(accepted);
+    }
+    let (sink, stream) = ws.split();
     let idle = Duration::from_millis(config.offline_after_ms);
     let heartbeat = Duration::from_millis(config.heartbeat_interval_ms);
 
     // Neither direction queues work or cancels an in-progress length/payload
     // read when the other side is active. Failure drops both halves together.
     tokio::select! {
-        result = board_to_space(board_read, sink, idle, heartbeat, established) => result,
+        result = board_to_space(board_read, sink, idle, heartbeat, established, weather, history) => result,
         result = space_to_board(stream, board_write, idle) => result,
     }
 }
 
-async fn read_board_message(board: &mut ReadHalf<'_>) -> Result<Message, ConnectError> {
+async fn read_board_message(
+    board: &mut ReadHalf<'_>,
+) -> Result<(Message, ReplicationFrame), ConnectError> {
     let len = board.read_u32().await.map_err(|_| ConnectError::Closed)? as usize;
     if !(1..=MAX_FRAME_BYTES).contains(&len) {
         return Err(ConnectError::Protocol("invalid_board_frame_length"));
@@ -492,11 +569,22 @@ async fn read_board_message(board: &mut ReadHalf<'_>) -> Result<Message, Connect
         .read_exact(&mut payload)
         .await
         .map_err(|_| ConnectError::Closed)?;
-    parse_frame_for_direction(&payload, Direction::BoardToSpace)
+    let frame = parse_frame_for_direction(&payload, Direction::BoardToSpace)
         .map_err(|_| ConnectError::Protocol("invalid_board_frame"))?;
     // Preserve the board's IDs, epoch, cursor and grant data byte-for-byte.
     let text = String::from_utf8(payload).map_err(|_| ConnectError::Protocol("invalid_utf8"))?;
-    Ok(Message::text(text))
+    Ok((Message::text(text), frame))
+}
+
+async fn next_weather(updates: &mut Option<watch::Receiver<Weather>>) -> Message {
+    if let Some(rx) = updates
+        && rx.changed().await.is_ok()
+    {
+        let bytes = serde_json::to_vec(&*rx.borrow_and_update()).expect("serializable forecast");
+        return Message::binary(bytes);
+    }
+    // A stopped provider must never terminate the device relay or spin.
+    std::future::pending().await
 }
 
 async fn board_to_space(
@@ -505,6 +593,8 @@ async fn board_to_space(
     idle: Duration,
     heartbeat: Duration,
     established: &mut bool,
+    mut weather: Option<watch::Receiver<Weather>>,
+    history: &mut Option<Recorder>,
 ) -> Result<(), ConnectError> {
     let mut ping = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -516,7 +606,25 @@ async fn board_to_space(
         timeout(idle, async {
             loop {
                 tokio::select! {
-                    frame = &mut next => return sink.send(frame?).await.map_err(map_ws_error),
+                    frame = &mut next => {
+                        let (message, frame) = frame?;
+                        let replay = history.as_mut().and_then(|h| h.observe(&frame));
+                        sink.send(message).await.map_err(map_ws_error)?;
+                        if let Some(bytes) = replay {
+                            sink.send(Message::binary(bytes)).await.map_err(map_ws_error)?;
+                        }
+                        return Ok(());
+                    }
+                    update = Recorder::next_dns(history), if history.is_some() => {
+                        if let Some(bytes) = update {
+                            sink.send(Message::binary(bytes)).await.map_err(map_ws_error)?;
+                        }
+                    }
+                    // The pinned IPC read and its original deadline survive
+                    // weather pushes. Only real board frames reset that timer.
+                    message = next_weather(&mut weather), if *established && weather.is_some() => {
+                        sink.send(message).await.map_err(map_ws_error)?;
+                    }
                     _ = ping.tick() => {
                         sink.send(Message::Ping(Default::default())).await.map_err(map_ws_error)?;
                     }
@@ -566,24 +674,92 @@ async fn space_to_board(
 /// 1-60 s backoff after failures or disconnects.
 pub async fn run_with_config(config: ConnectConfig) -> Result<(), ConnectError> {
     config.validate()?;
+    let mut history = Recorder::open(&config).await;
     let mut backoff = ReconnectBackoff::new(config.reconnect_min_ms, config.reconnect_max_ms);
+    let mut upgrade = None;
     loop {
         let mut established = false;
-        let outcome = run_session_inner(&config, &mut established).await;
+        let outcome =
+            run_session_inner(&config, &mut established, &mut history, upgrade.take()).await;
         if established {
             backoff.reset();
         }
         if let Err(err) = &outcome {
             tracing::debug!(error = %err, "Space connector session ended");
         }
-        let delay = backoff.next_delay(random_unit());
-        tokio::time::sleep(delay).await;
+        if history.is_none() {
+            tokio::time::sleep(backoff.next_delay(random_unit())).await;
+            continue;
+        }
+        // Keep sampling through backoff, TCP, TLS and the authenticated
+        // upgrade. Only a successful upgrade needs a new IPC control stream.
+        let reconnect = async {
+            loop {
+                tokio::time::sleep(backoff.next_delay(random_unit())).await;
+                match config.connect_ws().await {
+                    Ok(link) => return link,
+                    Err(err) => tracing::debug!(error = %err, "Space connector session ended"),
+                }
+            }
+        };
+        tokio::select! {
+            link = reconnect => upgrade = Some(link),
+            () = collect_offline(&config, &mut history) => {},
+        }
+    }
+}
+
+// Disconnect the old control stream first. During WSS backoff a fresh,
+// read-only subscription keeps the rolling window alive. It cannot acknowledge
+// anything for the Space, keep a grant alive, or queue work for the next link.
+async fn collect_offline(config: &ConnectConfig, history: &mut Option<Recorder>) {
+    let idle = Duration::from_millis(config.offline_after_ms);
+    loop {
+        if let Ok(mut board) = UnixStream::connect(&config.board_socket).await {
+            let (mut reader, _) = board.split();
+            if let Some(recorder) = history.as_mut() {
+                recorder.begin_passive();
+            }
+            loop {
+                let next = timeout(idle, read_board_message(&mut reader));
+                tokio::pin!(next);
+                let result = loop {
+                    tokio::select! {
+                        frame = &mut next => break frame,
+                        _ = Recorder::next_dns(history) => {}
+                    }
+                };
+                let Ok(Ok((_, frame))) = result else { break };
+                if let Some(recorder) = history.as_mut() {
+                    recorder.observe(&frame);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
 pub async fn run() -> Result<(), ConnectError> {
-    let config = ConnectConfig::from_env()?;
-    run_with_config(config).await
+    let mut config = ConnectConfig::from_env()?;
+    let location = match Location::from_env() {
+        Ok(Some(location)) => location,
+        Ok(None) => return run_with_config(config).await,
+        Err(_) => {
+            tracing::warn!("invalid weather configuration; forecast disabled");
+            return run_with_config(config).await;
+        }
+    };
+    let clock = config.clock.clone();
+    let (tx, rx) = watch::channel(Weather::empty(&location));
+    config.weather = Some(rx);
+    // Poll once per process, not per connection or dashboard. Reconnecting
+    // republishes the cached reading without another provider request.
+    let relay = run_with_config(config);
+    tokio::pin!(relay);
+    tokio::select! {
+        result = &mut relay => result,
+        () = weather::poll(location, clock, tx) => relay.await,
+    }
 }
 
 #[cfg(test)]

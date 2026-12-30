@@ -1,5 +1,7 @@
 use home_http::{ipc_client, oidc, replica, replication, space, tls};
 
+#[path = "space_commands/history.rs"]
+mod history;
 mod support;
 
 use std::collections::HashMap;
@@ -20,7 +22,9 @@ use replication::{
     HelloBody, MAX_FRAME_BYTES, ReplicationBody, ReplicationFrame, ResyncReason, SnapshotEndBody,
     SnapshotPartBody, encode_frame, parse_frame,
 };
-use space::{RemoteTargetPolicy, SpaceConfig, SpaceState, StaticHfVerifier, build_router};
+use space::{
+    RemoteTargetPolicy, ShellyGridChannel, SpaceConfig, SpaceState, StaticHfVerifier, build_router,
+};
 use support::space_http::{
     TestOidcServer, login_cookie, raw_https_get_location, start_tls_router_on, tls_root_store,
 };
@@ -306,7 +310,14 @@ impl TestEnv {
     }
 
     async fn with_config(configure: impl FnOnce(&mut SpaceConfig)) -> Self {
-        let oidc_server = TestOidcServer::start().await;
+        Self::with_issuer(TestOidcServer::start().await, configure, |_| {}).await
+    }
+
+    async fn with_issuer(
+        oidc_server: TestOidcServer,
+        configure: impl FnOnce(&mut SpaceConfig),
+        configure_viewers: impl FnOnce(&mut OidcConfig),
+    ) -> Self {
         let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = tcp.local_addr().unwrap().port();
         let mut config = SpaceConfig::new(static_dir());
@@ -332,7 +343,7 @@ impl TestEnv {
         );
         configure(&mut config);
         let static_dir = config.static_dir.clone();
-        let oidc_config = OidcConfig::new(
+        let mut oidc_config = OidcConfig::new(
             oidc_server.issuer.clone(),
             oidc_server.client_id.clone(),
             oidc_server.redirect_uri.clone(),
@@ -350,6 +361,7 @@ impl TestEnv {
             "subject-2",
             "guest",
         ));
+        configure_viewers(&mut oidc_config);
         let http = Arc::new(HttpsClient::with_roots(tls_root_store()).expect("https client"));
         let oidc = Arc::new(OidcProvider::new(oidc_config, http).await.expect("oidc"));
         let clock = Arc::new(replication::FixedClock::new(1_760_000_000_000));
@@ -556,11 +568,16 @@ impl TestEnv {
 }
 
 async fn next_event(stream: &mut axum::body::BodyDataStream, kind: &str) -> serde_json::Value {
-    let bytes = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await
-        .expect("timed out receiving SSE")
-        .expect("stream ended")
-        .unwrap();
+    let bytes = loop {
+        let bytes = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out receiving SSE")
+            .expect("stream ended")
+            .unwrap();
+        if !bytes.starts_with(b":") {
+            break bytes;
+        }
+    };
     let text = std::str::from_utf8(&bytes).unwrap();
     let field = |prefix: &str| {
         text.lines()
@@ -570,6 +587,10 @@ async fn next_event(stream: &mut axum::body::BodyDataStream, kind: &str) -> serd
     };
     assert_eq!(field("event:"), kind);
     let data: serde_json::Value = serde_json::from_str(field("data:")).unwrap();
+    if kind == "weather" {
+        assert!(!text.lines().any(|line| line.starts_with("id:")));
+        return data;
+    }
     assert_eq!(data["type"], kind);
     assert_eq!(data["event_id"], field("id:"));
     data
@@ -965,6 +986,191 @@ async fn space_relays_snapshot_delta_resync_heartbeat_command_and_result() {
 }
 
 #[tokio::test]
+async fn view_only_snapshot_fences_buffered_events_and_expired_streams_stop() {
+    let env = TestEnv::with_config(|config| {
+        config.remote_control_enabled = false;
+        config.session_idle_ms = 60_000;
+    })
+    .await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let mut stream = env
+        .events(&session, "")
+        .await
+        .into_body()
+        .into_data_stream();
+    send_frame(&mut board, &delta("boot-1", "2", LAMP, TypedValue::Int(42))).await;
+    assert!(matches!(
+        recv_frame(&mut board).await.body,
+        ReplicationBody::Ack(_)
+    ));
+    let (status, headers, body) = env
+        .send(
+            Request::builder()
+                .uri("/v1/snapshot")
+                .header("host", format!("localhost:{}", env.server.port))
+                .header("cookie", &session.0)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot["revision"], "2");
+    let buffered = next_delta(&mut stream).await;
+    assert_eq!(
+        headers["x-home-event-id"],
+        buffered["event_id"].as_str().unwrap()
+    );
+    env.clock.advance(60_001);
+    send_frame(&mut board, &delta("boot-1", "3", LAMP, TypedValue::Int(73))).await;
+    assert!(matches!(
+        recv_frame(&mut board).await.body,
+        ReplicationBody::Ack(_)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn weather_reaches_only_opted_in_sessions_without_consuming_device_events() {
+    use home_http::connect::{ConnectConfig, run_session};
+    use home_http::weather::Weather;
+    use tokio::io::AsyncWriteExt as _;
+
+    let env = TestEnv::with_config(|config| config.remote_control_enabled = false).await;
+    let session = env.login().await;
+    let subscribe = |cookie: &str| {
+        let request = Request::builder()
+            .uri("/v1/events")
+            .header("host", format!("localhost:{}", env.server.port))
+            .header("cookie", cookie)
+            .header("x-home-weather", "1")
+            .body(Body::empty())
+            .unwrap();
+        env.app.clone().oneshot(request)
+    };
+    assert_eq!(
+        subscribe("").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (tx, rx) = tokio::sync::watch::channel(Weather {
+        city: "Lyon".into(),
+        updated_utc_ms: None,
+        days: vec![],
+    });
+    let board_socket = env.static_dir.join("weather.sock");
+    let listener = tokio::net::UnixListener::bind(&board_socket).unwrap();
+    let config = ConnectConfig {
+        endpoint: format!("wss://localhost:{}/v1/connect", env.server.port)
+            .parse()
+            .unwrap(),
+        board_socket,
+        instance_id: "board".into(),
+        forwarded_user: "owner".into(),
+        hf_token: HF_TOKEN.into(),
+        device_credential: DEVICE_CREDENTIAL.into(),
+        trust_roots: Some(tls_root_store()),
+        allow_test_endpoint: true,
+        heartbeat_interval_ms: 15_000,
+        offline_after_ms: 45_000,
+        reconnect_min_ms: 1000,
+        reconnect_max_ms: 60_000,
+        clock: env.clock.clone(),
+        weather: Some(rx),
+        history_dir: None,
+        shelly_grid_channel: None,
+        dns_counters: None,
+    };
+    let connector = tokio::spawn(async move { run_session(&config).await });
+    let (mut board, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (devices, descriptors, observations) = test_devices_and_descriptors();
+    for frame in [
+        hello("boot-1", "1"),
+        snapshot_part(
+            "snapshot",
+            1,
+            "boot-1",
+            "1",
+            devices,
+            descriptors,
+            observations,
+        ),
+        snapshot_end("snapshot", "boot-1", "1", 1),
+    ] {
+        let data = encode_frame(&frame).unwrap();
+        board.write_u32(data.len() as u32).await.unwrap();
+        board.write_all(&data).await.unwrap();
+    }
+    support::wait_until("weather baseline", || {
+        env.state.replica_snapshot().is_some()
+    })
+    .await;
+    let mut live = subscribe(&session.0)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let mut legacy = env
+        .events(&session, "")
+        .await
+        .into_body()
+        .into_data_stream();
+    let initial = next_event(&mut live, "weather").await;
+    assert_eq!(initial["city"], "Lyon");
+    assert_eq!(initial["days"], serde_json::json!([]));
+
+    // The update must not cancel an in-progress IPC read, even partway
+    // through the four-byte device frame prefix.
+    let bytes = encode_frame(&delta("boot-1", "2", LAMP, TypedValue::Int(42))).unwrap();
+    let len = (bytes.len() as u32).to_be_bytes();
+    board.write_all(&len[..2]).await.unwrap();
+    let days: Vec<_> = (9..=13)
+        .map(|d| {
+            serde_json::json!({
+                "date": format!("2025-10-{d:02}"), "code": 61, "high_c10": 174,
+                "low_c10": 80, "precipitation_pct": 35, "wind_kmh": 19,
+            })
+        })
+        .collect();
+    let update = serde_json::json!({
+        "city": "Lyon", "updated_utc_ms": env.clock.now_ms(), "days": days
+    });
+    tx.send(serde_json::from_value(update.clone()).unwrap())
+        .unwrap();
+    assert_eq!(next_event(&mut live, "weather").await, update);
+    let mut late = subscribe(&session.0)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    assert_eq!(next_event(&mut late, "weather").await, update);
+    board.write_all(&len[2..]).await.unwrap();
+    board.write_all(&bytes).await.unwrap();
+    let change = next_delta(&mut live).await;
+    assert_eq!(change["revision"], "2");
+    assert_eq!(change["event_id"], "evt-2");
+    assert_eq!(next_delta(&mut legacy).await, change);
+    env.clock.advance(1_800_001);
+    tx.send_modify(|weather| weather.updated_utc_ms = Some(env.clock.now_ms()));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), live.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    connector.abort();
+}
+
+#[tokio::test]
 async fn live_and_resumed_streams_refetch_committed_inventory_across_reconnect() {
     let env = TestEnv::new().await;
     let session = env.login().await;
@@ -985,6 +1191,11 @@ async fn live_and_resumed_streams_refetch_committed_inventory_across_reconnect()
     let mut id = cursor.strip_prefix("evt-").unwrap().parse::<u64>().unwrap();
     drop(board);
     support::wait_until("board disconnect", || !env.state.board_connected()).await;
+    let offline = next_event(&mut stream, "resync").await;
+    id += 1;
+    assert_eq!(offline["event_id"], format!("evt-{id}"));
+    assert_eq!(offline["revision"], "2");
+    assert!(env.state.replica_snapshot().is_none());
     let mut board = env.connect_authorized_board().await;
     send_frame(&mut board, &hello("boot-1", "7")).await;
     for revision in ["7", "8"] {
@@ -1012,6 +1223,12 @@ async fn live_and_resumed_streams_refetch_committed_inventory_across_reconnect()
             recv_frame(&mut board).await.body,
             ReplicationBody::Ack(_)
         ));
+        if revision == "8" {
+            let replacing = next_event(&mut stream, "resync").await;
+            id += 1;
+            assert_eq!(replacing["event_id"], format!("evt-{id}"));
+            assert_eq!(replacing["revision"], "7");
+        }
         let event = next_event(&mut stream, "resync").await;
         id += 1;
         assert_eq!(
@@ -1039,7 +1256,7 @@ async fn live_and_resumed_streams_refetch_committed_inventory_across_reconnect()
         .await
         .into_body()
         .into_data_stream();
-    for revision in ["7", "8"] {
+    for revision in ["2", "7", "7", "8"] {
         assert_eq!(
             next_event(&mut resumed, "resync").await["revision"],
             revision
@@ -1567,6 +1784,7 @@ async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live
         recv_frame(&mut board).await.body,
         ReplicationBody::Resync(_)
     ));
+    assert_eq!(next_event(&mut resumed, "resync").await["revision"], "260");
     assert_eq!(
         env.events(&session, cursor).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -1610,7 +1828,7 @@ async fn stale_sse_cursor_recovers_all_observations_and_availability_before_live
         event,
         serde_json::json!({
             "type": "resync",
-            "event_id": format!("evt-{}", first_id + 260),
+            "event_id": format!("evt-{}", first_id + 262),
             "epoch": "boot-1",
             "revision": "2"
         })
@@ -2049,6 +2267,9 @@ async fn stale_epoch_stops_writes_and_new_scope_cannot_reuse_old_grants() {
     };
     assert_eq!(body.reason, ResyncReason::StaleEpoch);
     assert_eq!((body.last_epoch, body.last_revision), (None, None));
+    let invalidation = next_event(&mut stream, "resync").await;
+    assert_eq!(invalidation["epoch"], "boot-1");
+    assert_eq!(invalidation["revision"], "1");
     env.clock.advance(500);
     assert_eq!(
         env.post_command(&session, lamp_command("during"), Some(ORIGIN))
@@ -2421,4 +2642,270 @@ async fn hvac_commands_have_a_stricter_minimum_interval_than_general_targets() {
     });
     let (status, _) = env.post_command(&session, climate3, Some(ORIGIN)).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+async fn get_with_session(
+    env: &TestEnv,
+    path: &str,
+    session: Option<&(String, String)>,
+) -> (StatusCode, HeaderMap) {
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", format!("localhost:{}", env.server.port));
+    if let Some(session) = session {
+        builder = builder.header("cookie", &session.0);
+    }
+    let (status, headers, _) = env.send(builder.body(Body::empty()).unwrap()).await;
+    (status, headers)
+}
+
+#[tokio::test]
+async fn snapshot_shelly_grid_channel_header_requires_explicit_config() {
+    let env = TestEnv::new().await;
+    let session = env.login().await;
+    let mut board = env.connect_authorized_board().await;
+    install_snapshot(&env, &mut board).await;
+    let (status, headers) = get_with_session(&env, "/v1/snapshot", Some(&session)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !headers.contains_key("x-home-shelly-grid-channel"),
+        "unconfigured Space must not expose a grid channel"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_shelly_grid_channel_header_only_on_authenticated_success() {
+    for (channel, expected) in [
+        (ShellyGridChannel::Zero, "0"),
+        (ShellyGridChannel::One, "1"),
+    ] {
+        let env = TestEnv::with_config(|config| {
+            config.shelly_grid_channel = Some(channel);
+        })
+        .await;
+
+        let (status, headers) = get_with_session(&env, "/v1/snapshot", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!headers.contains_key("x-home-shelly-grid-channel"));
+
+        let session = env.login().await;
+        let (status, headers) = get_with_session(&env, "/v1/snapshot", Some(&session)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!headers.contains_key("x-home-shelly-grid-channel"));
+
+        let mut board = env.connect_authorized_board().await;
+        install_snapshot(&env, &mut board).await;
+        let (status, headers) = get_with_session(&env, "/v1/snapshot", Some(&session)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.contains_key("x-home-event-id"));
+        assert_eq!(
+            headers
+                .get("x-home-shelly-grid-channel")
+                .and_then(|value| value.to_str().ok()),
+            Some(expected)
+        );
+
+        let (status, headers) = get_with_session(&env, "/v1/session", Some(&session)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-home-shelly-grid-channel"));
+
+        let (status, headers) = get_with_session(&env, "/index.html", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-home-shelly-grid-channel"));
+    }
+}
+
+fn meter_fixture(at: i64) -> (Vec<Device>, Vec<Descriptor>, Vec<Observation>) {
+    let (mut devices, _, _) = test_devices_and_descriptors();
+    let mut descriptors = Vec::new();
+    let mut observations = Vec::new();
+    for (index, device) in devices.iter_mut().enumerate() {
+        device.name = format!("Shelly Pro EM channel {index}");
+        device.area_id = None;
+        for (i, kind) in ["power_flow", "energy", "energy_returned"]
+            .iter()
+            .enumerate()
+        {
+            let target = format!("{:032x}", 3 * index + i + 1);
+            let unit = if i == 0 { "W" } else { "Wh" };
+            let mut field = descriptor(&device.id, &target, kind, unit, None, None, None);
+            field.access = "read".to_owned();
+            descriptors.push(field);
+            observations.push(Observation {
+                device_id: device.id.clone(),
+                target,
+                value: TypedValue::Int(100 * (1 + observations.len() as i64)),
+                quality: "confirmed".to_owned(),
+                observed_utc_ms: at,
+                revision: rev("1"),
+                desired: None,
+                pending_command_id: None,
+            });
+        }
+    }
+    (devices, descriptors, observations)
+}
+
+#[tokio::test]
+async fn rolling_meter_history_is_bound_to_the_authenticated_filtered_epoch() {
+    let env = TestEnv::with_config(|config| {
+        config.shelly_grid_channel = Some(ShellyGridChannel::Zero);
+        config.meter_history = true;
+        config.remote_control_enabled = false;
+    })
+    .await;
+    let mut board = env.connect_authorized_board().await;
+    let now = env.clock.now_ms() as i64;
+    let (devices, fields, mut readings) = meter_fixture(now);
+    let request = |session: &(String, String), target: usize, epoch: &str| {
+        let path = format!(
+            "/v1/history?capability={target:032x}&start_utc_ms={now}&end_utc_ms={}&resolution=raw",
+            now + 120_000
+        );
+        Request::builder()
+            .uri(path)
+            .header("host", format!("localhost:{}", env.server.port))
+            .header("cookie", &session.0)
+            .header("x-home-meter-history", epoch)
+            .body(Body::empty())
+            .unwrap()
+    };
+    send_frame(&mut board, &hello("scope-1", "1")).await;
+    let snapshot = snapshot_part("day", 1, "scope-1", "1", devices, fields, readings.clone());
+    send_frame(&mut board, &snapshot).await;
+    send_frame(&mut board, &snapshot_end("day", "scope-1", "1", 1)).await;
+    assert!(matches!(
+        recv_frame(&mut board).await.body,
+        ReplicationBody::Ack(_)
+    ));
+
+    env.clock.advance(60_000);
+    for (n, index) in [1, 2, 4].into_iter().enumerate() {
+        let reading = &mut readings[index];
+        reading.value = TypedValue::Int(800 + n as i64);
+        reading.observed_utc_ms = now + 60_000;
+        reading.revision = rev("2");
+        let change = ReplicationFrame::new(
+            "meter",
+            ReplicationBody::Delta(DeltaBody {
+                epoch: "scope-1".into(),
+                revision: rev(&(n + 2).to_string()),
+                changes: vec![DeltaChange::Observation(reading.clone())],
+            }),
+        );
+        send_frame(&mut board, &change).await;
+        assert!(matches!(
+            recv_frame(&mut board).await.body,
+            ReplicationBody::Ack(_)
+        ));
+    }
+    // Nothing was connected in the browser during the two polls.
+    let session = env.login().await;
+    let (status, headers, body) = env.send(request(&session, 2, "scope-1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    support::validate_with_schema("api-responses.schema.json", &data).unwrap();
+    assert_eq!(
+        data["rows"],
+        serde_json::json!([
+            {"value":200,"ts_utc_ms":now,"quality":"confirmed"},
+            {"value":800,"ts_utc_ms":now+60_000,"quality":"confirmed"}
+        ])
+    );
+    let (_, headers) = get_with_session(&env, "/v1/snapshot", Some(&session)).await;
+    assert_eq!(headers["x-home-meter-history"], "scope-1");
+    let (_, public) = get_with_session(&env, "/v1/snapshot", None).await;
+    assert!(!public.contains_key("x-home-meter-history"));
+    for (target, wh) in [(5, 802), (3, 801)] {
+        let (_, _, bytes) = env.send(request(&session, target, "scope-1")).await;
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["rows"][1]["value"], wh);
+    }
+    let mut unscoped = request(&session, 2, "scope-1");
+    unscoped.headers_mut().remove("x-home-meter-history");
+    assert_eq!(env.send(unscoped).await.0, StatusCode::CONFLICT);
+    for params in [
+        "end_utc_ms=90000000&resolution=raw",
+        "end_utc_ms=1000&resolution=1h",
+        "end_utc_ms=1000&resolution=raw&cursor=next",
+    ] {
+        let mut invalid = request(&session, 2, "scope-1");
+        *invalid.uri_mut() = format!("/v1/history?capability={:032x}&start_utc_ms=0&{params}", 2)
+            .parse()
+            .unwrap();
+        assert_eq!(env.send(invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        get_with_session(&env, "/v1/history", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_with_session(&env, "/v1/history", Some(&session))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for target in [1, 4, 6, 9] {
+        assert_eq!(
+            env.send(request(&session, target, "scope-1")).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        env.send(request(&session, 2, "old")).await.0,
+        StatusCode::CONFLICT
+    );
+    send_frame(&mut board, &hello("scope-2", "1")).await;
+    let (devices, fields, readings) = meter_fixture(now + 60_000);
+    send_frame(
+        &mut board,
+        &snapshot_part("new", 1, "scope-2", "1", devices, fields, readings),
+    )
+    .await;
+    send_frame(&mut board, &snapshot_end("new", "scope-2", "1", 1)).await;
+    assert!(matches!(
+        recv_frame(&mut board).await.body,
+        ReplicationBody::Ack(_)
+    ));
+    let (status, _, body) = env.send(request(&session, 2, "scope-2")).await;
+    assert_eq!(status, StatusCode::OK);
+    let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        data["rows"],
+        serde_json::json!([
+            {"value":200,"ts_utc_ms":now+60_000,"quality":"confirmed"}
+        ])
+    );
+
+    // Same epoch, different inventory: a writeable or cross-instance
+    // capability must not retain or expose the previous binding.
+    for mode in ["writeable", "different-instance", "missing"] {
+        let (mut devices, mut fields, readings) = meter_fixture(now + 60_000);
+        match mode {
+            "writeable" => fields[1].access = "read_write".into(),
+            "different-instance" => devices[1].instance_id = "another".into(),
+            _ => {
+                fields.remove(4);
+            }
+        }
+        send_frame(
+            &mut board,
+            &snapshot_part(mode, 1, "scope-2", "1", devices, fields, readings),
+        )
+        .await;
+        send_frame(&mut board, &snapshot_end(mode, "scope-2", "1", 1)).await;
+        assert!(matches!(
+            recv_frame(&mut board).await.body,
+            ReplicationBody::Ack(_)
+        ));
+        let (status, headers) = get_with_session(&env, "/v1/snapshot", Some(&session)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-home-meter-history"), "{mode}");
+        assert_eq!(
+            env.send(request(&session, 2, "scope-2")).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
 }

@@ -16,6 +16,9 @@ use crate::replication::{
     ResyncReason, SnapshotEndBody, SnapshotPartBody,
 };
 
+pub(crate) mod history;
+mod meter;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplicaApply {
     None,
@@ -62,6 +65,7 @@ pub struct Replica {
     observations: BTreeMap<String, Observation>,
     pending: Option<PendingSnapshot>,
     replay_through: Option<u64>,
+    meter: Option<meter::MeterHistory>,
 }
 
 impl Replica {
@@ -195,6 +199,9 @@ impl Replica {
             self.clear_state();
             self.epoch = body.epoch.clone();
         }
+        if self.instance_id.as_ref() != Some(&body.instance_id) {
+            self.meter = None;
+        }
         self.instance_id = Some(body.instance_id.clone());
         self.revision = Some(body.revision.clone());
         // A new connection always requires a fresh consistent snapshot before control.
@@ -210,6 +217,7 @@ impl Replica {
         self.devices.clear();
         self.descriptors.clear();
         self.observations.clear();
+        self.meter = None;
         self.pending = None;
         self.replay_through = None;
     }

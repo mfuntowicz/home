@@ -19,8 +19,8 @@ VPN, mTLS or general reverse proxy.
 > machine WSS upgrades: without it the Space returns 401, and with the
 > connector-supplied identity header the upgrade succeeds. The Space still
 > verifies the private Space through the HF API and requires a hashed device
-> credential. Remote control remains disabled by default; browser owner login
-> and the full board connector service still require deployment credentials.
+> credential. Remote control remains disabled by default. Browser owner login
+> and the board connector use separate credentials.
 
 ## Hugging Face Space settings
 
@@ -58,14 +58,23 @@ values fail startup.
 
 ## Build the image
 
+For the existing private `mfuntowicz/home` Space, `make deploy space DRY_RUN=1`
+previews the changed build inputs using your local Hugging Face login and `uv`.
+`make deploy space` publishes those changes against the checked revision and
+waits for that revision to run. It does not change settings or credentials.
+When adding a new Hearth source file, include it in the production input
+list in `deploy/space/deploy.py`. Unlisted frontend files stay local.
+For coordinated history upgrades, update the Space first, then run
+`make deploy board` from the same checkout.
+
 `deploy/space/Dockerfile` is a multi-stage build that reuses the repository's
 own build steps:
 
 1. Hearth stage (`oven/bun:1.5.0`): `bun install --frozen-lockfile` + `vite
-   build` from `hearth/` produces the static frontend served at `/`. It probes
-   the same-origin `/v1/session`, `/v1/snapshot` and `/v1/events` endpoints and
-   reports commands as read-only while the Space `remote_view` feature set is
-   active. Host `node_modules` and build output are excluded.
+   build` from `hearth/` produces the static frontend served at `/`. In
+   `remote_view`, Home shows the board's filtered devices, readings and recent
+   activity, including devices without a floor-plan match. A failed connection
+   never selects simulated data. Host `node_modules` and build output are excluded.
 2. Rust stage (`rust:1.100.0-bookworm`): `cargo build --release --locked` from
    the workspace produces `home-http`.
 3. Runtime stage (`debian:bookworm-slim`): non-root `home` user, binary at
@@ -144,9 +153,81 @@ Optional:
 | `HOME_HTTP_SPACE_ORIGIN` | `https://<host>` | Public origin. |
 | `HOME_HTTP_STATIC_DIR` | `ui/build` | Static site directory. |
 | `HOME_HTTP_REMOTE_CONTROL_ENABLED` | `false` | Enable relayed commands (read-only first). |
+| `HOME_HTTP_SHELLY_GRID_CHANNEL` | unset | Opt in to a two-clamp Shelly Pro EM display. Set `0` or `1` to the net grid channel (positive import, negative export). The other channel must be positive for solar generation. Leave unset if the wiring is unknown. |
+| `HOME_HTTP_SPACE_METER_HISTORY` | `0` | With the grid channel configured, `1` enables the authenticated rolling 24-hour chart. The Space keeps only the three exported energy counters in memory. |
+| `HOME_HTTP_SPACE_DNS_HISTORY` | `0` | Set to `1` to accept the board's opt-in DNS minute counts and serve them to signed-in viewers. No query log, domains or client addresses. |
 | `HOME_HTTP_REMOTE_TARGETS_FILE` | none | JSON object of target policies (`allowed_values`, `min`, `max`). |
 | `HOME_HTTP_FORWARDED_IDENTITY_HEADER` | `x-forwarded-user` | Platform-forwarded authenticated identity header. |
 | `HOME_HTTP_HF_API_BASE` | `https://huggingface.co` | HF API base for private-Space verification. |
+
+The meter view requires one unambiguous pair named `Shelly Pro EM channel 0`
+and `Shelly Pro EM channel 1` from the same integration instance. Only an
+authenticated snapshot carries the `X-Home-Shelly-Grid-Channel` setting. It
+does not enable a driver, expand the export filter or grant control. With
+fresh readings from the same poll, home load is solar generation plus signed
+grid flow. In Energy, Consumption is solar plus import, before subtracting
+export. All four power readings are in watts.
+The rolling 24-hour chart uses differences of the meter's Wh registers.
+Each bar stacks solar and import above zero, with export below zero. The
+legend shows accumulated energy over the measured portion of the last day,
+not the meter's lifetime or current watts. For example, 300 W for four
+minutes adds 20 Wh (0.020 kWh). Small totals use Wh, larger totals kWh.
+Intervals spanning long gaps or counter resets do not count as usage.
+
+### Rolling board history
+
+The Space keeps its working copy in RAM. To recover the last day after a
+controller, connector, Space or whole-board restart, [enable the connector's
+private state directory on the board](systemd.md#optional-dashboard-history). Set
+`HOME_HTTP_SHELLY_GRID_CHANNEL` on the connector to the same channel as on
+the Space. To include DNS, enable `--dashboard-counters` on `dnsd` and set
+`HOME_HTTP_DNS_COUNTERS=/run/dnsd-metrics/counters.json` on the connector.
+Each source is optional. Only enable history if all signed-in viewers may
+see those activity patterns.
+
+On the existing authenticated WSS upgrade, both ends must opt in to history
+and to the particular series. Each controller boot still starts a fresh
+stream. The connector waits for the full filtered snapshot before it can
+publish the saved window under the **new** epoch and revision. Old browser
+cursors, grants and commands do not carry over.
+
+The board remembers a random ID for its current sharing policy. Changing
+the exported channels or remote origin, or using the emergency stop, replaces
+that ID. Restoring the previous settings does not recover the old window.
+Changing the Space, connector identity, device credential, viewer allowlist
+or Space history permissions also starts fresh. A temporary outage is not
+a permission change.
+
+Energy additionally requires the same meter instance, channel assignment,
+device IDs and three register IDs. Replacing the meter does not erase DNS
+history. Changing the DNS source drops its history; a resolver restart only
+resets the counter baseline. Missing intervals stay blank. No browser or
+Space request runs a board database query. Space-only meter history still
+collects between browser visits but cannot restore a cold Space.
+
+If an upgrade left a gap, the local owner can [preview and recover missing
+Energy minutes](systemd.md#recover-missing-energy-minutes) from confirmed
+meter samples on the board. Only the portion still inside the rolling window
+can appear here. The board's Activity view can show older readings. The
+`1 h` and `15 min` controls change bar width, not retention.
+
+To request a series, use the signed-in snapshot's epoch header on
+`GET /v1/history?capability=…&start_utc_ms=…&end_utc_ms=…&resolution=…`:
+
+- `X-Home-Meter-History`: one of the exported import, generation or return
+  capability IDs, resolution `raw`. Confirmed readings are synchronized at
+  most once per minute. Allow up to two extra minutes at the left edge for
+  clipping the first interval.
+- `X-Home-DNS-History`: `dns.queries`, resolution `1m`, up to 24 hours.
+  Rows are `[UTC minute start in ms, total queries, served, blocked]`.
+  Served includes successful forwarded, cached, local and coalesced answers.
+  Failed and access-denied queries count towards total queries but not
+  served or filter-blocked. The blocked percentage uses the total as its
+  denominator. A sampled zero is distinct from a missing minute.
+
+Refresh the snapshot if the epoch changes. History is unavailable when
+disconnected. These routes do not permit arbitrary events, local-only
+capabilities, names, per-client details, or raw DNS requests.
 
 ## Header forwarding and private upgrade verification
 
@@ -217,6 +298,38 @@ Space's listener mode, the board connector must still connect with TLS 1.3 to
 the HF edge (`wss://` on port 443); `HOME_HTTP_SPACE_BEHIND_INGRESS` does not
 relax the connector's TLS validation.
 
+### Optional Open-Meteo forecast
+
+Set all three values below in the connector's **board-only** environment
+file. Use the centre of your town rather than a precise address. For example:
+
+```ini
+HOME_HTTP_WEATHER_CITY="Lyon"
+HOME_HTTP_WEATHER_LATITUDE=45.76
+HOME_HTTP_WEATHER_LONGITUDE=4.84
+```
+
+Restart `home-http-connect.service` to apply the change. Remove all three
+settings and restart it to opt out. Neither the Space nor the browser needs
+an API key or location settings.
+
+The board sends the coordinates to [Open-Meteo](https://open-meteo.com/)
+at startup and once an hour, even with no dashboard open. It retries failed
+requests after five minutes. The private dashboard receives the town name,
+update time and five daily forecasts in Europe/Paris time, not the coordinates.
+The last forecast is marked stale after 90 minutes and hidden after six hours.
+An outage does not stop meter updates or local control.
+
+The connector and Space negotiate `X-Home-Weather: 1` on the existing WSS
+upgrade. Only on that link, binary messages carry the latest forecast;
+the controller's v1 replication messages remain text. A signed-in dashboard
+requests the same extension on `/v1/events` to receive the latest `weather`
+event and subsequent updates. These events have no device event ID, do not
+advance the device cursor and cannot keep a disconnected board online.
+
+Forecast data: [Open-Meteo](https://open-meteo.com/) under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), rounded for display.
+
 ## Deployment sequence (read-only first, then scoped grants)
 
 1. **Deploy read-only.** Start the Space with `HOME_HTTP_REMOTE_CONTROL_ENABLED`
@@ -246,3 +359,10 @@ snapshot on gaps or stale epochs, drops duplicates, and re-requests resync. A
 new random epoch is assigned at boot and whenever export scope changes. Hidden
 changes cannot create apparent gaps. The wide snapshot limit (256 KiB) is
 separate from the 8 KiB command limit.
+
+The browser opens `/v1/events` before requesting `/v1/snapshot`. The Space
+returns the last included event ID in the snapshot's `X-Home-Event-ID` header.
+Only later event IDs advance the view. A disconnect, scope change or gap marks
+the view out of date until a complete snapshot is available. The activity list
+is bounded and held in the browser, not a durable event log. SSE keep-alive
+comments neither extend the browser session nor establish board liveness.
