@@ -1,6 +1,6 @@
 # Hearth · Maison
 
-Standalone Svelte 5 fixture implementation of the private home console. The canonical source is `src/`; `Hearth.html` is the preserved single-file reference and must not be hand-edited.
+Svelte 5 dashboard for the private Home Space, with an isolated fixture demo. The canonical source is `src/`; `Hearth.html` is the preserved single-file reference and must not be hand-edited.
 
 ## Requirements
 
@@ -72,7 +72,7 @@ The diagnostic is a separate review aid, **not** a replacement for the dashboard
 ## Structure
 
 - `src/App.svelte` — root layout and shared baseline theme.
-- `src/lib/dashboard`, `energy`, `time`, `house`, `controls`, `activity` — extracted Svelte 5 components using rune props and callback props.
+- `src/lib/dashboard`, `energy`, `time`, `house`, `controls`, `activity`, `janitor` — Svelte 5 components using rune props and callback props.
 - `src/lib/domain/ids.js` — the one-time mapping from the 14 legacy zone indices to stable IDs. Entities and zone bindings are separate.
 - `src/lib/domain/contracts.js` — runtime snapshot, cursor, command, delta and receipt validation.
 - `src/lib/domain/reducer.js` — pure snapshot application, ordered delta replay, duplicate/gap/epoch handling and revision/tombstone protection.
@@ -84,16 +84,34 @@ The diagnostic is a separate review aid, **not** a replacement for the dashboard
 
 The Vite demo and offline file use synthetic fixtures. Reloading resets edits.
 
-## Remaining boundaries
+## Using Home
 
 Hearth is the frontend codename from `Hearth-Svelte5-Plan.md`; the Space
 deploys it directly at `/` and brands the visible UI as Home. It probes the
 same-origin `/v1/session` endpoint. After Hugging Face sign-in, Home shows
-the Ventuno Q's filtered devices and recent activity read-only, including
+the Ventuno Q's filtered devices and recent activity, including
 signals with no matching room in the house model. It subscribes to
 `/v1/events` before loading `/v1/snapshot` and reconnects automatically.
 If the board or Space is unavailable, the dashboard never substitutes demo
 readings. Only Vite development and the offline file use the fixture gateway.
+
+Switch between Overview, Lights, Climate and Network without losing your
+conversation or house selection. Filter rooms by floor in Lights or Climate;
+select a room name to locate its pin without operating a device.
+
+Press `/` to focus **Ask Janitor**, Enter to send and Shift+Enter for a new
+line. Expand for a longer answer and press Escape to restore the dashboard.
+The conversation stays in the page, not browser storage. Each live question
+stands alone and passes through the private Space to the board. Do not enter
+secrets. [Janitor is optional](../docs/space.md#optional-janitor); only the
+demo uses simulated replies.
+
+Questions such as “Which lights are on?” do not require a control grant.
+For a proposed change, check the device and both values, then **Confirm**
+or **Cancel**. Text alone never operates a device. Live changes require a
+current board grant; a changed reading or expired review blocks approval.
+Pending is not confirmation. If the outcome is unknown, check the device
+rather than sending the action again.
 
 For a [configured two-channel Shelly Pro EM](../docs/space.md#environment-space),
 the roof shows solar production, the header shows home consumption, and the
@@ -109,20 +127,19 @@ Partial means less than a day of usable readings. Enable
 [board history](../docs/space.md#rolling-board-history) to restore these
 totals on a fresh Space.
 
-In the live Outside view the DNS chart replaces the solar inspector. Served
+In Network, the live DNS chart shows aggregate activity. Served
 queries are above zero, filter blocks below. The three cards cover the same
 24 hours as the bars. Failed or access-denied queries count towards the total
 but are neither successful answers nor filter blocks. Only aggregate counts
-leave the board. On desktop, the house and DNS chart share the available
-height. On small screens, scroll to see the rest of the dashboard. The
-offline demo retains the simulated room controls and scene footer.
+leave the board. Per-device network counts, simulated room controls and
+scenes are demo-only.
 
 With the [optional Open-Meteo forecast](../docs/space.md#optional-open-meteo-forecast),
 the clock shows the configured town and the next five days in Europe/Paris
 time. Select a day to see conditions, precipitation probability and maximum
 wind. The Ventuno refreshes the forecast hourly, even with no browser open.
 
-Outside the Space read-only projection, the simulator has no live Rust/Zig
+The simulator has no live Rust/Zig
 transport, durable journal, real device confirmation, persistent activity data
 or live weather/calendar providers. The offline forecast uses only daily
 fixture metrics. The model pipeline expects rectified traces and explicit

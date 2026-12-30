@@ -3,7 +3,7 @@
 The Space is a **private** Hugging Face Docker Space running `home-http` in
 `space` mode and serving the Hearth Svelte frontend at the root path (branded
 Home). Hearth is the frontend codename from `Hearth-Svelte5-Plan.md`; it loads
-the same-origin filtered replica read-only. The Space keeps a disposable,
+the same-origin filtered replica read-only by default. The Space keeps a disposable,
 filtered in-memory replica, authenticates browser users via HF OIDC, and
 accepts the board's outbound authenticated WSS connection at `/v1/connect`. It
 cannot read board credentials or open connections to the house. The board
@@ -297,6 +297,38 @@ discarded; the Space never queues offline device commands. Regardless of the
 Space's listener mode, the board connector must still connect with TLS 1.3 to
 the HF edge (`wss://` on port 443); `HOME_HTTP_SPACE_BEHIND_INGRESS` does not
 relax the connector's TLS validation.
+
+### Optional Janitor
+
+Update the private Space first, then the board connector and resident
+LFM3-Omni worker. Leave remote control off while checking chat. Both
+[board opt-ins](systemd.md#optional-janitor) are required: the operator
+enables `homed-janitor.socket` and sets `HOME_HTTP_JANITOR=1` on the
+connector, **not** the Space. There is no model URL or API key.
+
+The connector and Space negotiate `X-Home-Janitor: 1` on the existing
+authenticated WSS upgrade. The same header on a signed-in `GET /v1/snapshot`
+indicates a ready link, not a model health check. Ask a read-only question
+to check the worker. If unavailable, check the board units and negotiation;
+do not expose a port. A failed question is not queued or replayed.
+
+**Privacy:** the private Space sees the question and streamed reply.
+`POST /v1/janitor` sends the question and current view, not the transcript.
+The Space selects a limited set of already shared facts, such as room and
+device labels, readings, and opted-in aggregate DNS counts. The model gets
+temporary target names, not device IDs. Answers return only on the asking
+request, not the shared event stream. Do not enter secrets or capture
+request and response bodies in logs.
+
+`remote_view` can ask but cannot act. A proposed light or climate change
+requires [scoped control](#deployment-sequence-read-only-first-then-scoped-grants),
+an active board grant and a fresh confirmed reading. Prose never issues a
+command. Review the target and old and new values before **Confirm**.
+The one-use review expires within 30 seconds; another question replaces it.
+`POST /v1/janitor/confirm` rechecks the session, link, grant, policy and
+target revision before submitting through the normal command path. If the
+result is uncertain, check `GET /v1/commands/{id}` with the same ID; **do
+not retry the POST**. Only `confirmed` indicates device evidence.
 
 ### Optional Open-Meteo forecast
 

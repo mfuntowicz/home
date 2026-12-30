@@ -55,7 +55,8 @@ live control grants.
 
 Use the signed packages below **or** install the binaries and units manually.
 `homed` provides `homed`, `home-http`, `omni-infer`, the controller and
-assistant units and three HTTP units. `dnsd` provides the DNS daemon, its CPU-selection helper and unit.
+assistant units, the optional Janitor socket and three HTTP units.
+`dnsd` provides the DNS daemon, its CPU-selection helper and unit.
 Both install binaries under `/opt/home/bin`, vendor units under
 `/usr/lib/systemd/system` and separate `sysusers.d` fragments. Neither ships
 configuration, credentials, state, agent models, an HVX image or the UI bundle.
@@ -508,6 +509,7 @@ sudo install -m 0644 deploy/systemd/home-http-transport.service /etc/systemd/sys
 sudo install -m 0644 deploy/systemd/dnsd.service /etc/systemd/system/dnsd.service
 sudo install -m 0644 deploy/systemd/homed.service /etc/systemd/system/homed.service
 sudo install -m 0644 deploy/systemd/homed-assistant.service /etc/systemd/system/homed-assistant.service
+sudo install -m 0644 deploy/systemd/homed-janitor.socket /etc/systemd/system/homed-janitor.socket
 sudo install -m 0644 deploy/systemd/home-http-local.service /etc/systemd/system/home-http-local.service
 sudo install -m 0644 deploy/systemd/home-http-connect.service /etc/systemd/system/home-http-connect.service
 ```
@@ -571,6 +573,58 @@ sudo systemctl restart homed.service
 After pairing and owner enrollment, check that each service can read its own
 mode-0600 state, restart the services, then verify offline login and the paired
 inventory without re-enrolling. Do not print secret files or enrollment codes.
+
+### Optional Janitor
+
+Off by default. First verify the [resident assistant](#resident-lfm3-omni-assistant)
+and [private Space](space.md#optional-janitor) with the connector already
+running. Manual binary updates do not install the socket unit; install it
+as in section 4 and reload systemd. Schedule a brief interruption to local
+chat and remote sessions. Restarting the connector revokes live grants.
+
+1. **Enable the socket.** Close local chat and stop the assistant first:
+   systemd may refuse to start the socket while the service is running.
+   The worker must start **with the socket already active** to inherit it.
+
+   ```sh
+   sudo systemctl stop homed-assistant.service
+   sudo systemctl enable --now homed-janitor.socket
+   sudo systemctl start homed-assistant.service
+   systemctl show homed-assistant.service -p ActiveState -p StatusText -p NRestarts
+   stat -c '%U:%G %a' /run/home-janitor.sock
+   ```
+
+   Expect `active` and `root:home-http-connect 660`. This private Unix
+   socket carries a single stateless OpenAI Chat Completions request and
+   streamed response per connection. It uses the board's LFM3-Omni, not an
+   external model, HTTP endpoint or CLI. Never give the connector access to
+   `/run/homed-assistant/agent.sock`, `local.sock` or the assistant group.
+
+2. **Enable the connector.** Set `HOME_HTTP_JANITOR=1` in
+   `/etc/home/home-http-connect.env`, then run:
+
+   ```sh
+   sudo systemctl restart home-http-connect.service
+   systemctl is-active homed-janitor.socket homed-assistant.service home-http-connect.service
+   ```
+
+   Reload Home, check fresh readings and ask a read-only question over
+   the existing WSS connection. Neither opt-in authorizes device control.
+
+**Roll back:** remove `HOME_HTTP_JANITOR` from the connector environment.
+Restart the connector first to stop requests. Stopping the socket alone
+does not close the worker's inherited descriptor; explicitly stop the
+worker and socket before disabling it, then restore local chat:
+
+```sh
+sudo systemctl restart home-http-connect.service
+sudo systemctl stop homed-assistant.service homed-janitor.socket
+sudo systemctl disable homed-janitor.socket
+sudo systemctl start homed-assistant.service
+```
+
+Check that Home still receives updates without Janitor and the local CLI
+is available. Do not resubmit a pending action after the reconnect.
 
 ### Optional dashboard history
 
