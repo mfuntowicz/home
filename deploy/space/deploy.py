@@ -24,13 +24,14 @@ INPUTS = {
     'hearth/src': 'main.js App.svelte AuthGate.svelte house.js',
     'hearth/src/lib/activity': 'LiveActivity.svelte NotificationList.svelte SuggestionCard.svelte TaskList.svelte WeekAgenda.svelte',
     'hearth/src/lib/controls': 'ClimateControl.svelte CoverControl.svelte LightControl.svelte PercentSlider.svelte RoomInspector.svelte SolarInspector.svelte ToolBar.svelte',
-    'hearth/src/lib/dashboard': 'ActionFeedback.svelte Dashboard.svelte Masthead.svelte SceneBar.svelte',
+    'hearth/src/lib/dashboard': 'ActionFeedback.svelte Dashboard.svelte Masthead.svelte Network.svelte Rooms.svelte SceneBar.svelte',
     'hearth/src/lib/dns': 'DnsPanel.svelte DnsPlot.svelte',
-    'hearth/src/lib/domain': ('cameraGate.js contracts.js dnsHistory.js dnsWindow.js fixtureGateway.js fixtures.js '
-                              'gateway.js homeState.js ids.js meterWindow.js reducer.js scenes.js shellyMeter.js '
+    'hearth/src/lib/domain': ('cameraGate.js contracts.js demoNetwork.js dnsHistory.js dnsWindow.js fixtureGateway.js fixtures.js '
+                              'gateway.js homeState.js ids.js janitorGateway.js meterWindow.js reducer.js scenes.js shellyMeter.js '
                               'spaceEvents.js spaceGateway.js time.js viewModel.js weather.js'),
     'hearth/src/lib/energy': 'EnergyPanel.svelte EnergyPlot.svelte FlowTotals.svelte LiveEnergyPlot.svelte format.js',
     'hearth/src/lib/house': 'CameraControls.svelte HousePanel.svelte HouseViewport.svelte LevelBar.svelte PinLayer.svelte ZonePin.svelte',
+    'hearth/src/lib/janitor': 'Janitor.svelte demo.js reading.js session.svelte.js',
     'hearth/src/lib/session': 'home.svelte.js',
     'hearth/src/lib/time': 'ClockFace.svelte DayDetail.svelte ForecastStrip.svelte TimeWeatherCard.svelte',
 }

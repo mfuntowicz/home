@@ -84,7 +84,12 @@ class DeployTest(unittest.TestCase):
             runpy.run_path(str(SCRIPT), run_name='__main__')
 
     def test_only_changed_production_inputs_are_committed(self):
-        for name in (SOURCE, APP, 'deploy/space/Dockerfile', '.dockerignore'):
+        janitor = [
+            'hearth/src/lib/dashboard/Network.svelte', 'hearth/src/lib/dashboard/Rooms.svelte',
+            'hearth/src/lib/janitor/Janitor.svelte', 'hearth/src/lib/janitor/session.svelte.js',
+            'hearth/src/lib/domain/janitorGateway.js',
+        ]
+        for name in (SOURCE, APP, *janitor, 'deploy/space/Dockerfile', '.dockerignore'):
             Path(name).write_bytes(b'changed\n')
         for name in ('ui/src/main.js', 'hearth/tools/model.js', 'hearth/src/.private/x.js',
                      'hearth/src/note.js', 'hearth/src/mock.test.js', 'hearth/.env', 'hearth/dist/app.js',
@@ -95,7 +100,7 @@ class DeployTest(unittest.TestCase):
         self.deploy()
         [(parent, adds)] = self.hub.commits
         self.assertEqual(parent, PARENT)
-        self.assertCountEqual([op.path_in_repo for op in adds], [SOURCE, APP, 'Dockerfile', '.dockerignore'])
+        self.assertCountEqual([op.path_in_repo for op in adds], [SOURCE, APP, *janitor, 'Dockerfile', '.dockerignore'])
         self.assertTrue(all(op.path_or_fileobj == b'changed\n' for op in adds))
 
     def test_dry_run_prints_only_paths_without_commit_or_wait(self):
