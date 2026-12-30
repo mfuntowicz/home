@@ -50,7 +50,7 @@ pub const Tracker = struct {
             hash.update("D");
             hash.update(&device.id.bytes);
             hash.update(&device.instance_id.bytes);
-            addString(&hash, device.name);
+            addString(&hash, device.displayName());
             addOptional(&hash, device.area_id);
             hash.update(&.{@intFromBool(device.reachability != .@"unreachable")});
         }

@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "instances",
+  "request_id": "req-ipc-instances-rename-device-1",
+  "body": {
+    "action": "rename_device",
+    "device_id": "0123456789abcdef0123456789abcdef",
+    "expected_epoch": "boot-6dd9",
+    "expected_name": "Lamp",
+    "name": "Entrée\nLamp"
+  }
+}

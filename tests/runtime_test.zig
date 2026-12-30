@@ -3883,6 +3883,72 @@ test "history buckets return the last typed value from retained hourly and daily
     }
 }
 
+test "owner names one device, not its integration, across inventory refresh and restart" {
+    var home = TestHome.init();
+    defer home.deinit();
+    try home.prepare();
+    home.options.reconcile_interval_ms = 100;
+    var device_id: [32]u8 = undefined;
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        const lamp = findRuntimeCapabilityByEndpoint(rt, "lamp-1", .power).?;
+        _ = runtime.encodePublicId(lamp.device_id, &device_id);
+        const initial = try PolledSnapshot.request(&home, rt, "local", 0, .full);
+        const original = for (initial.part.devices) |device| {
+            if (std.mem.eql(u8, device.id, &device_id)) break device.name;
+        } else return error.MissingDevice;
+        const rename = .{
+            .action = "rename_device",
+            .device_id = @as([]const u8, &device_id),
+            .expected_epoch = initial.part.epoch,
+            .expected_name = original,
+            .name = "Lave-Linge",
+        };
+        var stale = rename;
+        stale.expected_epoch = "other-boot";
+        try std.testing.expectEqualStrings("conflict", (try home.admin(rt, .instances, stale)).@"error".code);
+        rt.storage.?.setInjectedFailure(.disk_full);
+        const failed = try home.admin(rt, .instances, rename);
+        rt.storage.?.setInjectedFailure(.none);
+        try std.testing.expectEqualStrings("unavailable", failed.@"error".code);
+        _ = try PolledSnapshot.request(&home, rt, initial.part.epoch, initial.cursor, .same);
+        try std.testing.expectEqual(0, try dbCount(rt, "SELECT count(*) FROM devices WHERE alias IS NOT NULL;"));
+
+        const receipt = (try home.admin(rt, .instances, rename)).instances.renamed_device;
+        try std.testing.expectEqualStrings(&device_id, receipt.device_id);
+        try std.testing.expectEqualStrings("Lave-Linge", receipt.name);
+        const updated = try PolledSnapshot.request(&home, rt, initial.part.epoch, initial.cursor, .full);
+        for (initial.part.devices, updated.part.devices) |before, after| {
+            try std.testing.expectEqualStrings(before.id, after.id);
+            try std.testing.expectEqualStrings(if (std.mem.eql(u8, before.id, &device_id)) "Lave-Linge" else before.name, after.name);
+        }
+        for (rt.replication.?.state.devices.items) |device| {
+            if (!std.mem.eql(u8, device.id, &device_id)) continue;
+            try std.testing.expectEqualStrings("Lave-Linge", device.name);
+            break;
+        } else return error.MissingDevice;
+        try std.testing.expectEqualStrings("conflict", (try home.admin(rt, .instances, rename)).@"error".code);
+        try std.testing.expectEqual(0, rt.simulator.?.writeCount());
+        try writeTestText(home.options.simulator_state_path.?,
+            \\{"version":1,"writes":0,"hue":{"bridge_name":"Stage3 Bridge","lights":[{"id":"lamp-1","device_id":"dev-lamp-1","name":"Changed by vendor","on":false,"brightness":50,"mirek":350,"xy":[0.4573,0.41]}],"sensors":[]}}
+        );
+        try home.tick(rt, 100);
+        const refreshed = try home.snapshot(rt);
+        try std.testing.expectEqual(1, refreshed.devices.len);
+        try std.testing.expectEqualStrings("Lave-Linge", refreshed.devices[0].name);
+    }
+    const restored = try home.start();
+    defer restored.deinit();
+    try restored.startServer();
+    const snapshot = try home.snapshot(restored);
+    try std.testing.expectEqualStrings(&device_id, snapshot.devices[0].id);
+    try std.testing.expectEqualStrings("Lave-Linge", snapshot.devices[0].name);
+    try std.testing.expectEqual(1, try dbCount(restored, "SELECT count(*) FROM devices WHERE alias = 'Lave-Linge' AND revision = 1;"));
+    try std.testing.expectEqual(0, restored.simulator.?.writeCount());
+}
+
 test "owner IPC instance settings commit together and block local and rule writes after restart" {
     var home = TestHome.init();
     defer home.deinit();

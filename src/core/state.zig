@@ -86,11 +86,17 @@ pub const Device = struct {
     instance_id: PublicId,
     external_id: []u8,
     name: []u8,
+    // Enumeration owns name. Only the local owner changes the alias.
+    alias: ?[]const u8 = null,
     handle: Handle,
     area_id: ?PublicId = null,
     reachability: home.Reachability = .unknown,
     tombstoned: bool = false,
     needs_reconcile: bool = false,
+
+    pub fn displayName(self: *const Device) []const u8 {
+        return self.alias orelse self.name;
+    }
 };
 
 pub const Capability = struct {
@@ -490,6 +496,7 @@ pub const StateStore = struct {
         for (self.devices.items) |device| {
             allocator.free(device.external_id);
             allocator.free(device.name);
+            if (device.alias) |alias| allocator.free(alias);
         }
         for (self.capabilities.items) |capability| {
             allocator.free(capability.external_device);

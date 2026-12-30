@@ -4732,7 +4732,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn restoreState(self: *Runtime, snapshot: *const st.StateSnapshot) !void {
+    fn restoreState(self: *Runtime, snapshot: *st.StateSnapshot) !void {
         for (snapshot.ignored) |entry| {
             if (entry.ignored_utc_ms == 0) continue;
             const key = std.fmt.allocPrint(self.allocator, "{s}\x1f{s}", .{ entry.integration, entry.external_identity }) catch return error.OutOfMemory;
@@ -4775,11 +4775,13 @@ pub const Runtime = struct {
                 }
             }
         }
-        for (snapshot.devices) |loaded| {
+        for (snapshot.devices) |*loaded| {
             const expected = core.state.deviceId(loaded.instance_id, loaded.external_device_id);
             if (!expected.eql(loaded.id)) return error.CorruptState;
-            _ = self.engine.state.ensureDevice(loaded.instance_id, loaded.external_device_id, loaded.alias orelse loaded.external_device_id) catch return error.CorruptState;
+            _ = self.engine.state.ensureDevice(loaded.instance_id, loaded.external_device_id, loaded.external_device_id) catch return error.CorruptState;
             if (self.engine.state.deviceById(loaded.id)) |device| {
+                device.alias = loaded.alias;
+                loaded.alias = null; // Transfer ownership out of the boot snapshot.
                 device.reachability = loaded.reachability;
                 device.tombstoned = loaded.tombstoned;
                 device.area_id = loaded.area_id;
@@ -5038,7 +5040,7 @@ pub const Runtime = struct {
             .id = device.id,
             .instance_id = device.instance_id,
             .external_device_id = device.external_id,
-            .alias = null,
+            .alias = device.alias,
             .area_id = device.area_id,
             .reachability = device.reachability,
             .enabled = !device.tombstoned,
@@ -5951,7 +5953,7 @@ pub const Runtime = struct {
                 .device = .{
                     .id = try idString(alloc, device.id),
                     .instance_id = instance_id,
-                    .name = channels.name(device.name),
+                    .name = channels.name(device.displayName()),
                     .area_id = if (device.area_id) |id| try idString(alloc, id) else null,
                     .available = device.reachability != .@"unreachable",
                 },
@@ -6706,7 +6708,7 @@ pub const Runtime = struct {
                 try devices.append(alloc, .{
                     .id = try idString(alloc, device.id),
                     .instance_id = try idString(alloc, device.instance_id),
-                    .name = device.name,
+                    .name = device.displayName(),
                     .area_id = if (device.area_id) |id| try idString(alloc, id) else null,
                     .available = device.reachability != .@"unreachable",
                 });
@@ -7002,6 +7004,34 @@ pub const Runtime = struct {
                     views.appendAssumeCapacity(try self.instanceView(alloc, instance));
                 }
                 try call.sendOwnerReply(.{ .action = "list", .instances = views.items });
+            },
+            .rename_device => |request| {
+                const id = decodePublicId(request.device_id) orelse return error.InvalidRequest;
+                const device = state.deviceById(id) orelse return error.InvalidValue;
+                const instance = state.instanceById(device.instance_id) orelse return error.InvalidValue;
+                if (device.tombstoned or instance.tombstoned) return error.InvalidValue;
+                if (!std.mem.eql(u8, self.epoch, request.expected_epoch) or
+                    !std.mem.eql(u8, device.displayName(), request.expected_name))
+                    return call.sendError(.conflict, false);
+
+                if (!optionalTextEql(device.alias, request.name)) {
+                    // Own the new name before the durable write. A failed
+                    // reply must not undo the committed name or free it.
+                    const storage = self.storage orelse return error.Unavailable;
+                    const name = try self.allocator.dupe(u8, request.name);
+                    errdefer self.allocator.free(name);
+                    self.updateClock();
+                    storage.renameDevice(id, name, self.clock_view.utc_ms) catch |err| switch (err) {
+                        error.NotFound => return error.InvalidValue,
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.Unavailable,
+                    };
+                    if (device.alias) |old| self.allocator.free(old);
+                    device.alias = name;
+                    self.replication_inventory_dirty = true;
+                    self.syncReplication();
+                }
+                try call.sendOwnerReply(.{ .action = "renamed_device", .device_id = request.device_id, .name = request.name });
             },
             .patch => |request| {
                 const id = decodePublicId(request.instance_id) orelse return error.InvalidRequest;

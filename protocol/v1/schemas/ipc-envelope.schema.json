@@ -1964,6 +1964,14 @@
         }
       }
     },
+    "device_alias": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "not": {
+        "pattern": "^ | $|[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]"
+      }
+    },
     "instances_body": {
       "oneOf": [
         {
@@ -2030,6 +2038,54 @@
             },
             "instance": {
               "$ref": "#/$defs/instance"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "device_id",
+            "expected_epoch",
+            "expected_name",
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "rename_device"
+            },
+            "device_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "expected_epoch": {
+              "$ref": "#/$defs/id"
+            },
+            "expected_name": {
+              "$ref": "#/$defs/id"
+            },
+            "name": {
+              "$ref": "#/$defs/device_alias"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "device_id",
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "renamed_device"
+            },
+            "device_id": {
+              "$ref": "#/$defs/hex32"
+            },
+            "name": {
+              "$ref": "#/$defs/device_alias"
             }
           }
         }

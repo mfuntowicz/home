@@ -366,6 +366,7 @@ pub const Op = union(enum) {
     put_instance: InstanceRecord,
     patch_instance: InstancePatch,
     put_device: DeviceRecord,
+    rename_device: struct { id: PublicId, name: []const u8, updated_utc_ms: u64 },
     put_capability: CapabilityRecord,
     tombstone_device: TombstoneDevice,
     observe: Observation,
@@ -747,6 +748,10 @@ pub const Storage = struct {
 
     pub fn putDevice(self: *Storage, record: DeviceRecord) Error!void {
         _ = try self.runOp(.{ .put_device = record });
+    }
+
+    pub fn renameDevice(self: *Storage, id: PublicId, name: []const u8, updated_utc_ms: u64) Error!void {
+        _ = try self.runOp(.{ .rename_device = .{ .id = id, .name = name, .updated_utc_ms = updated_utc_ms } });
     }
 
     pub fn putCapability(self: *Storage, record: CapabilityRecord) Error!void {
@@ -2415,7 +2420,7 @@ fn execPutDevice(db: *sqlite.Db, r: DeviceRecord) Error!void {
         \\ON CONFLICT(id) DO UPDATE SET
         \\  instance_id = excluded.instance_id, external_device_id = excluded.external_device_id,
         \\  alias = excluded.alias, area_id = excluded.area_id, reachability = excluded.reachability,
-        \\  enabled = excluded.enabled, tombstoned = excluded.tombstoned, revision = excluded.revision,
+        \\  enabled = excluded.enabled, tombstoned = excluded.tombstoned, revision = max(devices.revision, excluded.revision),
         \\  updated_utc_ms = excluded.updated_utc_ms;
     );
     defer stmt.finalize();
@@ -2430,6 +2435,20 @@ fn execPutDevice(db: *sqlite.Db, r: DeviceRecord) Error!void {
     try stmt.bindU64(9, r.revision);
     try stmt.bindU64(10, r.updated_utc_ms);
     _ = try stmt.step();
+}
+
+fn execRenameDevice(db: *sqlite.Db, r: @FieldType(Op, "rename_device")) Error!void {
+    try requireNonEmpty(r.name);
+    var stmt = try db.prepare(
+        \\UPDATE devices SET alias = ?, revision = revision + 1, updated_utc_ms = ?
+        \\WHERE id = ? AND tombstoned = 0;
+    );
+    defer stmt.finalize();
+    try stmt.bindText(1, r.name);
+    try stmt.bindU64(2, r.updated_utc_ms);
+    try bindId(&stmt, 3, r.id);
+    _ = try stmt.step();
+    if (db.changes() == 0) return error.NotFound;
 }
 
 fn execPutCapability(db: *sqlite.Db, r: CapabilityRecord) Error!void {
@@ -2848,6 +2867,7 @@ fn executeOp(storage: *Storage, req: *Request, summaries: *history.SummaryCache)
         .put_instance => |r| try execPutInstance(db, r),
         .patch_instance => |r| try execPatchInstance(db, r),
         .put_device => |r| try execPutDevice(db, r),
+        .rename_device => |r| try execRenameDevice(db, r),
         .put_capability => |r| try execPutCapability(db, r),
         .tombstone_device => |r| try execTombstoneDevice(db, r),
         .observe => |o| req.result = .{ .observation = try execObservation(db, o) },
@@ -4296,12 +4316,14 @@ test "tombstone retains device capabilities and history" {
         .id = ids.device_id,
         .updated_utc_ms = 2_000,
     });
+    try std.testing.expectError(error.NotFound, storage.renameDevice(ids.device_id, "New name", 2_001));
 
     var snapshot = try storage.loadState(allocator);
     defer snapshot.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), snapshot.devices.len);
     try std.testing.expect(snapshot.devices[0].tombstoned);
     try std.testing.expect(!snapshot.devices[0].enabled);
+    try std.testing.expectEqualStrings("Lamp", snapshot.devices[0].alias.?);
     try std.testing.expectEqual(@as(usize, 1), snapshot.capabilities.len);
     try std.testing.expectEqual(@as(usize, 1), snapshot.states.len);
     const samples = try storage.loadSamples(allocator, ids.capability_id);

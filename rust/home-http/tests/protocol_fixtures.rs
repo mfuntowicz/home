@@ -228,6 +228,46 @@ fn valid_ipc_fixtures_round_trip_strictly() {
 }
 
 #[test]
+fn device_rename_bounds_the_alias_but_preserves_the_current_label() {
+    let parse = |value: &Value| ipc_client::parse_frame(&serde_json::to_vec(value).unwrap());
+    let invalid_name = fixture_json("ipc/invalid/instances-rename-device-invalid-name.json");
+    assert!(validate_with_schema("ipc-envelope.schema.json", &invalid_name).is_err());
+    let mut request = fixture_json("ipc/valid/instances-rename-device.json");
+    for field in ["expected_epoch", "expected_name"] {
+        let mut invalid = request.clone();
+        invalid["body"][field] = json!("");
+        assert!(parse(&invalid).is_err());
+        invalid["body"].as_object_mut().unwrap().remove(field);
+        assert!(parse(&invalid).is_err());
+    }
+    request["body"]["expected_name"] = json!("Vendor\nlabel");
+    let receipt = fixture_json("ipc/valid/instances-renamed-device.json");
+    for mut frame in [request, receipt] {
+        frame["body"]["name"] = json!("\u{10400}".repeat(64));
+        assert_eq!(serde_json::to_value(parse(&frame).unwrap()).unwrap(), frame);
+        validate_with_schema("ipc-envelope.schema.json", &frame).unwrap();
+        for (field, value) in [
+            ("device_id", json!("A".repeat(32))),
+            ("role", json!("owner")),
+            ("name", json!("é".repeat(65))),
+            ("name", json!("")),
+            ("name", json!(" Lamp")),
+            ("name", json!("Lamp ")),
+            ("name", json!("A\u{85}B")),
+            ("name", json!("A\u{61c}B")),
+            ("name", json!("A\u{200f}B")),
+            ("name", json!("A\u{2028}B")),
+            ("name", json!("A\u{202e}B")),
+            ("name", json!("A\u{2066}B")),
+        ] {
+            let mut invalid = frame.clone();
+            invalid["body"][field] = value;
+            assert!(parse(&invalid).is_err(), "{invalid:?}");
+        }
+    }
+}
+
+#[test]
 fn history_rows_bound_pages_and_distinguish_unsigned_times_from_signed_values() {
     let mut page = fixture_json("ipc/valid/history-rows.json");
     let mut row = page["body"]["rows"][0].clone();

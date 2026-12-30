@@ -287,6 +287,13 @@ pub const InstancesBody = union(enum) {
     list_result: []const InstanceView,
     patch: struct { instance_id: []const u8, patch: InstancePatch },
     patched: struct { instance: InstanceView },
+    rename_device: struct {
+        device_id: []const u8,
+        expected_epoch: []const u8,
+        expected_name: []const u8,
+        name: []const u8,
+    },
+    renamed_device: struct { device_id: []const u8, name: []const u8 },
 };
 
 pub const InputValue = union(enum) {
@@ -1021,6 +1028,22 @@ fn parseInstance(value: JsonValue) ValidateError!InstanceView {
     };
 }
 
+pub fn validDeviceAlias(text: []const u8) bool {
+    if (text.len == 0 or text.len > 64 * 4 or text[0] == ' ' or text[text.len - 1] == ' ') return false;
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var it = view.iterator();
+    var count: usize = 0;
+    while (it.nextCodepoint()) |cp| {
+        switch (cp) {
+            0...31, 0x7f...0x9f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => return false,
+            else => {},
+        }
+        count += 1;
+        if (count > 64) return false;
+    }
+    return true;
+}
+
 fn parseInstancesBody(allocator: std.mem.Allocator, value: JsonValue) ValidateError!InstancesBody {
     const fields = try expectObject(value);
     const action = try textField(fields, "action");
@@ -1035,6 +1058,23 @@ fn parseInstancesBody(allocator: std.mem.Allocator, value: JsonValue) ValidateEr
     if (std.mem.eql(u8, action, "patched")) {
         try allowFields(fields, &.{ "action", "instance" });
         return .{ .patched = .{ .instance = try parseInstance(try requireField(fields, "instance")) } };
+    }
+    const rename = std.mem.eql(u8, action, "rename_device");
+    if (rename or std.mem.eql(u8, action, "renamed_device")) {
+        const id = try idText(try requireField(fields, "device_id"));
+        const name = try textField(fields, "name");
+        if (!validDeviceAlias(name)) return error.InvalidValue;
+        if (!rename) {
+            try allowFields(fields, &.{ "action", "device_id", "name" });
+            return .{ .renamed_device = .{ .device_id = id, .name = name } };
+        }
+        try allowFields(fields, &.{ "action", "device_id", "expected_epoch", "expected_name", "name" });
+        return .{ .rename_device = .{
+            .device_id = id,
+            .expected_epoch = try textField(fields, "expected_epoch"),
+            .expected_name = try textField(fields, "expected_name"),
+            .name = name,
+        } };
     }
     if (!std.mem.eql(u8, action, "patch")) return error.InvalidValue;
     try allowFields(fields, &.{ "action", "instance_id", "patch" });
@@ -3901,6 +3941,14 @@ test "all valid IPC fixtures dispatch and all invalid fixtures close the stream"
     try runValidFixtures(testing.allocator);
 }
 
+test "device aliases bound characters, not UTF-8 bytes, and reject terminal controls" {
+    const wide: [65][2]u8 = @splat("é".*);
+    try testing.expect(validDeviceAlias(std.mem.asBytes(&wide)[0..128]));
+    for ([_][]const u8{ "", " ", " x", "x ", std.mem.asBytes(&wide), "a\nb", "\x1b[2J", "a\u{202e}b", "\xff" }) |bad| {
+        try testing.expect(!validDeviceAlias(bad));
+    }
+}
+
 test "the IPC codec accepts owner requests and responses and rejects malformed bodies" {
     const valid = [_][]const u8{
         "commands-status",            "commands-status-response",      "history-query",              "history-query-next",                  "history-rows",            "history-rows-next",
@@ -3908,7 +3956,7 @@ test "the IPC codec accepts owner requests and responses and rejects malformed b
         "rules-delete",               "rules-delete-response",         "rules-list",                 "rules-list-response",                 "rules-put",               "rules-put-response",
         "discovery-candidates",       "discovery-candidates-response", "discovery-confirm-locator",  "discovery-history-unavailable",       "discovery-ignore-result", "discovery-ignored",
         "discovery-ignored-response", "discovery-locator-confirmed",   "discovery-pending-locators", "discovery-pending-locators-response", "discovery-scan",          "discovery-scan-started",
-        "discovery-set-ignore",
+        "discovery-set-ignore",       "instances-rename-device",       "instances-renamed-device",
     };
     const invalid = [_][]const u8{
         "commands-status-bad-id",                      "commands-status-unknown-action",           "commands-status-unknown-field",      "commands-status-unknown-status",
@@ -3920,7 +3968,7 @@ test "the IPC codec accepts owner requests and responses and rejects malformed b
         "history-rows-bad-rgb",                        "history-rows-negative-time",               "instances-list-bad-status",          "instances-patch-bad-area",
         "instances-patch-bad-id",                      "instances-patch-empty",                    "instances-patch-unknown-field",      "instances-patched-missing-area",
         "rules-delete-false",                          "rules-delete-missing-id",                  "rules-list-bad-revision",            "rules-list-missing-revisions",
-        "rules-put-mixed-revisions",                   "rules-put-numeric-revision",               "rules-put-unknown-action-field",
+        "rules-put-mixed-revisions",                   "rules-put-numeric-revision",               "rules-put-unknown-action-field",     "instances-rename-device-invalid-name",
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

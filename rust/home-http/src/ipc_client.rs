@@ -1005,6 +1005,16 @@ pub enum InstancesBody {
     Patched {
         instance: Instance,
     },
+    RenameDevice {
+        device_id: String,
+        expected_epoch: String,
+        expected_name: String,
+        name: String,
+    },
+    RenamedDevice {
+        device_id: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2112,6 +2122,28 @@ fn parse_instance(value: StrictJson) -> Result<Instance, FrameError> {
     Ok(instance)
 }
 
+fn parse_device_alias(value: StrictJson) -> Result<String, FrameError> {
+    let name = parse_non_empty_string(value)?;
+    if name.starts_with(' ')
+        || name.ends_with(' ')
+        || name.chars().enumerate().any(|(i, ch)| {
+            i >= 64
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+    {
+        return Err(invalid("invalid_device_alias"));
+    }
+    Ok(name)
+}
+
 fn parse_instances_body(value: StrictJson) -> Result<InstancesBody, FrameError> {
     let mut map = parse_object(value)?;
     let action = take(&mut map, "action", parse_string)?;
@@ -2126,6 +2158,16 @@ fn parse_instances_body(value: StrictJson) -> Result<InstancesBody, FrameError> 
         },
         "patched" => InstancesBody::Patched {
             instance: take(&mut map, "instance", parse_instance)?,
+        },
+        "rename_device" => InstancesBody::RenameDevice {
+            device_id: take(&mut map, "device_id", parse_hex32)?,
+            expected_epoch: take(&mut map, "expected_epoch", parse_non_empty_string)?,
+            expected_name: take(&mut map, "expected_name", parse_non_empty_string)?,
+            name: take(&mut map, "name", parse_device_alias)?,
+        },
+        "renamed_device" => InstancesBody::RenamedDevice {
+            device_id: take(&mut map, "device_id", parse_hex32)?,
+            name: take(&mut map, "name", parse_device_alias)?,
         },
         _ => return Err(invalid("unknown_instances_action")),
     };
