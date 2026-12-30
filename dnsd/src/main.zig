@@ -578,9 +578,10 @@ fn usage(io: std.Io) !void {
     try writeOut(io, "dnsd - bounded DNS caching/filtering forwarder\n" ++
         "  dnsd validate-config --config FILE\n" ++
         "  dnsd explain-route --config FILE --source IP --qname NAME [--qtype TYPE] [--listener-id ID] [--lease-epoch N]\n" ++
-        "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...] [--latency-report PATH] [--query-log]\n" ++
+        "  dnsd serve --config FILE --listen LISTENER_ID [--listen LISTENER_ID ...] [--latency-report PATH] [--query-log] [--dashboard-counters]\n" ++
         "    --latency-report PATH writes aggregate stage timings as JSON on graceful shutdown.\n" ++
         "    --query-log logs client names or IPs and domains at INFO in the local dnsd-queries journal only (off by default).\n" ++
+        "    --dashboard-counters publishes global counts only in /run/dnsd-metrics/counters.json (off by default).\n" ++
         "JSON config sections: listeners, views, destinations, routes, revservers, allow, public_upstream, protected_prefixes, protected_suffixes, local_records, proxy_sources, limits, blocklist_path.\n" ++
         "public_upstream uses DNS-over-TLS only: address (IP), port (usually 853), tls_server_name; optional transport: tls (default) or dot.\n" ++
         "No listener is created unless serve names configured listener ids explicitly.\n");
@@ -1583,6 +1584,68 @@ const LatencyReport = struct {
     }
 };
 
+/// No query-path work. Copy only aggregate numbers from a closed statistics
+/// window. A busy or unavailable writer skips a publication, not DNS traffic;
+/// the next cumulative sample includes the intervening queries.
+const DashboardCounters = struct {
+    dir: std.Io.Dir,
+    generation: [32]u8,
+    next_ms: u64 = 1,
+    writers: std.Io.Group = .init,
+    busy: std.atomic.Value(bool) = .init(false),
+    dropped: std.atomic.Value(u64) = .init(0),
+
+    const Reading = struct { at: i64, queries: u64, served: u64, blocked: u64 };
+
+    fn init(io: std.Io) !DashboardCounters {
+        var id: [16]u8 = undefined;
+        try io.randomSecure(&id);
+        return .{
+            .generation = std.fmt.bytesToHex(id, .lower),
+            .dir = try std.Io.Dir.openDirAbsolute(io, "/run/dnsd-metrics", .{ .follow_symlinks = false }),
+        };
+    }
+
+    fn offer(self: *DashboardCounters, io: std.Io, service: *const server.Service, at: i64) void {
+        const totals = service.aggregator.global.toSnapshot();
+        if (at <= 0 or !totals.exactReconciliation() or self.busy.swap(true, .acq_rel)) {
+            _ = self.dropped.fetchAdd(1, .monotonic);
+            return;
+        }
+        const reading = Reading{
+            .at = at,
+            .queries = totals.queries,
+            .served = totals.forwarded + totals.cached + totals.local + totals.coalesced,
+            .blocked = totals.blocked,
+        };
+        self.writers.concurrent(io, writeReading, .{ self, io, reading }) catch {
+            _ = self.dropped.fetchAdd(1, .monotonic);
+            self.busy.store(false, .release);
+        };
+    }
+
+    fn writeReading(self: *DashboardCounters, io: std.Io, reading: Reading) void {
+        defer self.busy.store(false, .release);
+        self.publish(io, reading) catch {
+            _ = self.dropped.fetchAdd(1, .monotonic);
+        };
+    }
+
+    fn publish(self: *DashboardCounters, io: std.Io, reading: Reading) !void {
+        var buf: [256]u8 = undefined;
+        const json = try std.fmt.bufPrint(&buf,
+            \\{{"generation":"{s}","at":{d},"queries":{d},"served":{d},"blocked":{d}}}
+        , .{ self.generation, reading.at, reading.queries, reading.served, reading.blocked });
+        var output = try self.dir.createFileAtomic(io, "counters.json", .{
+            .replace = true,
+            .permissions = .fromMode(0o640),
+        });
+        defer output.deinit(io);
+        try output.file.writeStreamingAll(io, json);
+        try output.replace(io);
+    }
+};
+
 const RuntimeState = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1601,6 +1664,7 @@ const RuntimeState = struct {
     service_ready: bool = false,
     latency_report: ?*LatencyReport = null,
     query_journal: ?QueryJournal = null,
+    dashboard: ?DashboardCounters = null,
     listeners: [max_listener_specs]Listener = @splat(Listener{}),
     listener_count: usize = 0,
     connections: []TcpConnection = &.{},
@@ -1740,8 +1804,21 @@ const RuntimeState = struct {
         self.service.options.latency_clock = .{ .ptr = self, .now_fn = realNowNs };
     }
 
+    fn enableDashboard(self: *RuntimeState) void {
+        self.dashboard = DashboardCounters.init(self.io) catch {
+            writeErr(self.io, "dnsd: dashboard counters unavailable\n") catch {};
+            return;
+        };
+    }
+
     fn deinit(self: *RuntimeState) void {
         if (self.service_ready) self.service.shutdown();
+        if (self.dashboard) |*output| {
+            output.writers.cancel(self.io);
+            output.dir.close(self.io);
+            const drops = output.dropped.load(.monotonic);
+            if (drops != 0) errorText(self.io, "dnsd: dropped {d} counter snapshots\n", .{drops}) catch {};
+        }
         // Stop and join blocking-upstream workers before tearing down the
         // shared CA bundle or runtime allocator.
         if (self.upstream_pool) |pool| {
@@ -2206,6 +2283,13 @@ fn prepareReceiver(self: *RuntimeState) !i32 {
     self.service.tick();
     const tcp = try driveTcp(self, now_ms, false);
     self.service.advanceStatsWindowIfDue(now_ms);
+    if (self.dashboard) |*output| {
+        const closed = self.service.last_stats_window_end_ms;
+        if (closed >= output.next_ms) {
+            output.next_ms = closed +| 10_000;
+            output.offer(self.io, &self.service, std.Io.Timestamp.now(self.io, .real).toMilliseconds());
+        }
+    }
     armPendingAsyncUdpSockets(self);
 
     // IoService additionally clips the wait to its own operation deadlines.
@@ -2249,6 +2333,7 @@ fn runServe(
     selected_ids: []const u16,
     latency_report_path: ?[]const u8,
     query_log: bool,
+    dashboard_counters: bool,
 ) !u8 {
     if (selected_ids.len == 0) {
         try errorText(io, "dnsd: serve requires at least one explicit --listen LISTENER_ID\n", .{});
@@ -2291,6 +2376,7 @@ fn runServe(
         return 1;
     };
     if (query_log) state.enableQueryLog();
+    if (dashboard_counters) state.enableDashboard();
     serveRuntime(state) catch |err| {
         try errorText(io, "dnsd: listener stopped: {s}\n", .{@errorName(err)});
         return 1;
@@ -2406,10 +2492,19 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const st
     var selected_count: usize = 0;
     var latency_report_path: ?[]const u8 = null;
     var query_log = false;
+    var dashboard_counters = false;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--config")) {
             index += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[index], "--dashboard-counters")) {
+            if (dashboard_counters) {
+                try errorText(io, "dnsd: --dashboard-counters may be specified only once\n", .{});
+                return 2;
+            }
+            dashboard_counters = true;
             continue;
         }
         if (std.mem.eql(u8, args[index], "--query-log")) {
@@ -2451,7 +2546,7 @@ fn runServeArgs(allocator: std.mem.Allocator, io: std.Io, environ_map: *const st
         try errorText(io, "dnsd: unexpected argument '{s}'\n", .{args[index]});
         return 2;
     }
-    return runServe(allocator, io, environ_map, path, selected[0..selected_count], latency_report_path, query_log);
+    return runServe(allocator, io, environ_map, path, selected[0..selected_count], latency_report_path, query_log, dashboard_counters);
 }
 
 fn run(init: std.process.Init) !u8 {
@@ -2689,6 +2784,79 @@ test "query journal counts drops without blocking and recovers after missing and
     journal.emit(&event);
     try testing.expectEqualStrings(TestQueryPeer.header ++ "2001:db8:0:0:0:0:0:7 type=A domain=resumed.test cache=miss duration_us=12 outcome=local\n", try peer.receive());
     try testing.expectEqual(2, journal.dropped);
+}
+
+test "dashboard publishes only reconciled global DNS counters, never queries or upstream attempts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state = try testReceiver(true);
+    defer state.deinit();
+    try testing.expect(state.dashboard == null);
+    var output: DashboardCounters = .{ .dir = tmp.dir, .generation = @splat('a') };
+    defer output.writers.cancel(testing.io);
+    const global = &state.service.aggregator.global;
+    global.addOutcomeCount(.forwarded, 4);
+    global.addOutcomeCount(.cached, 3);
+    global.addOutcome(.local);
+    global.addOutcomeCount(.coalesced, 2);
+    global.addOutcomeCount(.blocked, 5);
+    global.addOutcome(.failed);
+    global.addOutcome(.denied);
+    global.addPhysicalSendCount(42);
+
+    output.offer(testing.io, &state.service, 1700000012345);
+    try output.writers.await(testing.io);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "counters.json", testing.allocator, .limited(512));
+    defer testing.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try testing.expectEqual(5, fields.count());
+    try testing.expectEqualStrings(&output.generation, fields.get("generation").?.string);
+    try testing.expectEqual(1700000012345, fields.get("at").?.integer);
+    try testing.expectEqual(17, fields.get("queries").?.integer);
+    try testing.expectEqual(10, fields.get("served").?.integer);
+    try testing.expectEqual(5, fields.get("blocked").?.integer);
+
+    // Neither an invalid clock nor saturation can replace a valid reading.
+    output.offer(testing.io, &state.service, -1);
+    global.addOutcomeCount(.blocked, std.math.maxInt(u64));
+    output.offer(testing.io, &state.service, 1700000022345);
+    try output.writers.await(testing.io);
+    const retained = try tmp.dir.readFileAlloc(testing.io, "counters.json", testing.allocator, .limited(512));
+    defer testing.allocator.free(retained);
+    try testing.expectEqualStrings(bytes, retained);
+}
+
+test "dashboard uses closed stats windows, including idle zeros, and recovers after a failed write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "counters.json", .default_dir);
+    const state = try testReceiver(true);
+    defer state.deinit();
+    state.dashboard = .{ .dir = tmp.dir, .generation = @splat('b') };
+    // The test owns tmp.dir; production opens its own handle.
+    defer state.dashboard = null;
+    const output = &state.dashboard.?;
+    defer output.writers.cancel(testing.io);
+    try state.receiver.testAdvanceClock(1_000);
+    _ = try prepareReceiver(state);
+    try output.writers.await(testing.io);
+    try testing.expectEqual(1, output.dropped.load(.monotonic));
+    try tmp.dir.deleteDir(testing.io, "counters.json");
+    try state.receiver.testAdvanceClock(9_000);
+    _ = try prepareReceiver(state);
+    try output.writers.await(testing.io);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "counters.json", .{}));
+    try state.receiver.testAdvanceClock(1_000);
+    _ = try prepareReceiver(state);
+    try output.writers.await(testing.io);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "counters.json", testing.allocator, .limited(512));
+    defer testing.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(0, parsed.value.object.get("queries").?.integer);
+    try testing.expectEqualStrings(&output.generation, parsed.value.object.get("generation").?.string);
 }
 
 test "latency report rejects input paths and publishes only on successful shutdown" {
