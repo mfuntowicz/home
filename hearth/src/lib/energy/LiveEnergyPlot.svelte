@@ -1,11 +1,11 @@
 <script>
   import {energyLabel} from './format.js'
-  let {window: period} = $props()
+  let {window: period, pinned, onPin} = $props()
 
   const intervals = $derived(period.intervals)
   const duration = $derived((period.end - period.start) / intervals.length)
   let hovered = $state(null)
-  let pinned = $state(null)
+  let focused = $state(null)
   let chart = $state()
 
   const clock = new Intl.DateTimeFormat('en-GB', {
@@ -32,7 +32,8 @@
     return {range, values, label}
   }))
   const last = $derived(bars.findLastIndex(Boolean))
-  const active = $derived(hovered ?? pinned)
+  const tabStop = $derived(bars[focused] ? focused : pinned ?? last)
+  const active = $derived(hovered ?? focused)
   const detail = $derived(bars[active])
 
   function navigate(event) {
@@ -43,7 +44,7 @@
       case 'ArrowRight': next = button.nextElementSibling; break
       case 'Home': next = chart.firstElementChild; break
       case 'End': next = chart.lastElementChild; break
-      case 'Escape': pinned = hovered = null; break
+      case 'Escape': onPin(null); focused = null; break
       default: return
     }
     event.preventDefault()
@@ -71,12 +72,12 @@
           {#if bar}
             <button type="button" style:grid-column={i + 1} aria-label={bar.label}
               class:active={active === i} aria-pressed={pinned === i}
-              tabindex={(bars[pinned] ? pinned : last) === i ? 0 : -1}
+              tabindex={tabStop === i ? 0 : -1}
               onpointerenter={event => { if (event.pointerType === 'mouse') hovered = i }}
               onpointerleave={() => hovered = null}
-              onfocus={event => { if (event.currentTarget.matches(':focus-visible')) pinned = i }}
-              onblur={() => pinned = null}
-              onclick={() => pinned = pinned === i ? null : i}
+              onfocus={event => { if (event.currentTarget.matches(':focus-visible')) focused = i }}
+              onblur={() => focused = null}
+              onclick={() => onPin(pinned === i ? null : interval.at)}
               onkeydown={navigate}>
               {#if interval.solarWh > 0}
                 <span class="c1" class:base={interval.importWh > 0} style:height={height(interval.solarWh)}></span>
@@ -113,7 +114,7 @@
   .liveChart button span{width:80%;max-width:none;box-shadow:inset 0 0 0 1px var(--series);background:color-mix(in srgb,var(--series) 65%,transparent)}
   .liveChart .base{border-radius:0}
   .liveChart button.active{background:#ffffff17}
-  .liveChart button.active span{background:var(--series)}
+  .liveChart button.active span,.liveChart button[aria-pressed=true] span{background:var(--series)}
   .energyTip{--width:168px;position:absolute;z-index:2;pointer-events:none;width:var(--width);top:50%;transform:translateY(-50%);
     left:min(calc(100% - var(--width)),calc(var(--center) + 18px));padding:10px 12px;color:#f4f8ff;
     background:#0b132bf5;border:1px solid #7294c277;border-radius:10px;box-shadow:0 6px 16px #0004;font-size:12px}
