@@ -1,4 +1,5 @@
-// Read-only live gateway for the private Home Space relay.
+// Read-only live projection for the private Home Space relay. Only a reviewed
+// Janitor proposal has a separate, one-use confirmation path.
 // The Space exposes the filtered Ventuno replica at /v1/snapshot and /v1/events.
 // Hearth keeps its existing component/reducer boundary by translating that
 // projection into the stable Hearth snapshot and entity-reported delta contract.
@@ -9,6 +10,7 @@ import {readMeter, seedMeterHistory, shellyChannels} from './shellyMeter.js'
 import {readDnsHistory} from './dnsHistory.js'
 import {decodeWeather} from './weather.js'
 import {assertHomeGateway} from './gateway.js'
+import {createJanitorGateway} from './janitorGateway.js'
 import {
   BINDINGS_BY_ZONE,
   CAPABILITIES_BY_KIND,
@@ -58,17 +60,17 @@ function text(value) {
 
 function signalFor(descriptor, observation) {
   const {target, kind, unit} = descriptor
-  if (!observation) return Object.freeze({target, kind, unit, value:null, quality:'missing', observed_utc_ms:null})
-  const {value, quality, observed_utc_ms} = observation
+  if (!observation) return Object.freeze({target, kind, unit, value:null, quality:'missing', observed_utc_ms:null, revision:null})
+  const {value, quality, observed_utc_ms, revision} = observation
   const rgb = Array.isArray(value) && value.length === 3 && value.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
   if (observation.device_id !== descriptor.device_id || !text(quality) ||
       !Number.isSafeInteger(observed_utc_ms) || observed_utc_ms < 0 ||
       !(value === null || typeof value === 'boolean' || Number.isInteger(value) || text(value) || rgb)) {
     throw new Error('Invalid Space observation')
   }
-  counter(observation.revision)
+  counter(revision)
   if (rgb) Object.freeze(value)
-  return Object.freeze({target, kind, unit, value, quality, observed_utc_ms})
+  return Object.freeze({target, kind, unit, value, quality, observed_utc_ms, revision})
 }
 
 function qualityOf(signal) {
@@ -212,7 +214,9 @@ function floorplan(raw, catalog, devices, nowIso, latest, channels, meter) {
       const capabilities = capabilitiesFor(kind, fields)
       if (capabilities) selected.set(id, {id, kind, zoneId:zone, device, fields, capabilities})
     }
-    if (fields.has('brightness')) bind('light')
+    // The descriptor identifies a dimmable lamp even when an OFF report
+    // currently has no brightness sample. Power alone can be an appliance.
+    if (fields.get('brightness')?.unit === 'percent') bind('light')
     if (fields.has('cover_position')) bind('cover')
     if (fields.has('climate_mode') && fields.has('target_temperature')) bind('climate')
     if (fields.has('temperature') || fields.has('humidity')) bind('sensor')
@@ -228,7 +232,9 @@ function floorplan(raw, catalog, devices, nowIso, latest, channels, meter) {
     const binding = {id, kind, zoneId, fields, capabilities}
     entry.bindings.push(binding)
     const reported = reportFor(device, binding, nowIso, meter)
-    entities[id] = {id, kind, zoneId, capabilities, reported, revision:entry.revision}
+    // This local display version advances only for a changed Hearth report.
+    // Exact board revisions live on individual signals, never on a room.
+    entities[id] = {id, kind, zoneId, capabilities, reported, revision:1}
     bindingsByZone[zoneId][kind + 'Id'] = id
     if (kind === 'sensor') zones[zoneId].reading = zoneReading(reported)
   }
@@ -247,7 +253,7 @@ function floorplan(raw, catalog, devices, nowIso, latest, channels, meter) {
   }
 }
 
-function baseline(raw, now, gridChannel) {
+function baseline(raw, now, gridChannel, janitor = false) {
   if (!text(raw?.epoch) || raw.epoch.length > 128 || !raw.epoch.trim() ||
       !Array.isArray(raw.areas) || !Array.isArray(raw.devices) ||
       !Array.isArray(raw.descriptors) || !Array.isArray(raw.observations)) {
@@ -262,7 +268,7 @@ function baseline(raw, now, gridChannel) {
   const catalog = new Map()
   const devices = raw.devices.map(({id, name, area_id, available}, index) => {
     if (!text(id) || !text(name) || typeof available !== 'boolean' || catalog.has(id)) throw new Error('Invalid Space device')
-    catalog.set(id, {index, fields:new Map(), bindings:[], revision:0})
+    catalog.set(id, {index, fields:new Map(), bindings:[]})
     return {id, name, area:areas.get(area_id) ?? null, available, signals:[]}
   })
   const targets = new Map()
@@ -286,8 +292,6 @@ function baseline(raw, now, gridChannel) {
     if (signals[field.slot].observed_utc_ms !== null) throw new Error('Duplicate Space observation')
     signals[field.slot] = signal
     if (signal.observed_utc_ms > (latest ?? -1)) latest = signal.observed_utc_ms
-    const revision = Number(observation.revision)
-    if (revision < Number.MAX_SAFE_INTEGER) entry.revision = Math.max(entry.revision, revision)
   }
   for (const device of devices) {
     Object.freeze(device.signals)
@@ -296,7 +300,7 @@ function baseline(raw, now, gridChannel) {
   const date = now()
   const channels = shellyChannels(raw, devices, gridChannel)
   const meter = channels && readMeter(channels, devices, date.getTime())
-  const view = Object.freeze({revision:raw.revision, devices:Object.freeze(devices), activity:Object.freeze([]), meter})
+  const view = Object.freeze({revision:raw.revision, devices:Object.freeze(devices), activity:Object.freeze([]), meter, janitor})
   const snapshot = floorplan(raw, catalog, devices, date.toISOString(), latest, channels, meter)
   return {catalog, targets, view, snapshot, channels}
 }
@@ -410,23 +414,39 @@ const DNS_UNAVAILABLE = Object.freeze({status:'unavailable'})
 
 export function createSpaceGateway({
   fetch: fetchImpl = globalThis.fetch?.bind(globalThis),
-  now = () => new Date(),
-  baseUrl = ''
+  now = () => new Date()
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('Space gateway requires fetch')
   let current = null
+  const currentTime = () => now().getTime()
+  const janitor = createJanitorGateway(request, () => current, currentTime)
 
-  async function request(path, signal, accept = 'application/json', scope) {
+  async function request(path, signal, accept = 'application/json', scope, body) {
+    const stream = current
     const headers = {Accept:accept, ...scope}
     if (path === '/v1/events') headers['X-Home-Weather'] = '1'
-    const response = await fetchImpl(baseUrl + path, {
+    const init = {
       credentials:'same-origin', mode:'same-origin', redirect:'error', cache:'no-store',
       headers, signal
-    })
-    if (signal.aborted || !response.ok || !response.body ||
+    }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      init.method = 'POST'
+      init.body = JSON.stringify(body)
+    }
+    const response = await fetchImpl(path, init)
+    const expected = path === '/v1/janitor/confirm' ? 202 : 200
+    if (signal.aborted || response.status !== expected || !response.body ||
         response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== accept) {
       void response.body?.cancel().catch(() => {})
       signal.throwIfAborted()
+      if (response.status === 401 && stream === current && stream?.state && !stream.controller.signal.aborted) {
+        const notify = stream.onGap
+        stream.denied = true
+        stream.state = null
+        stream.close()
+        notify?.('auth')
+      }
       const error = new Error('Space response unavailable')
       error.status = response.status
       throw error
@@ -438,9 +458,8 @@ export function createSpaceGateway({
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS)
     try {
-      const response = await request('/v1/session', controller.signal)
-      const body = await response.json()
-      return Array.isArray(body?.features) && body.features.includes('remote_view') ? 'live' : 'unavailable'
+      await janitor.refreshSession(controller.signal)
+      return 'live'
     } catch (error) {
       return error.status === 401 || error.status === 403 ? 'auth' : 'unavailable'
     } finally {
@@ -473,14 +492,6 @@ export function createSpaceGateway({
         'application/json', {'X-Home-DNS-History':stream.dnsScope}))
     } catch (error) {
       if (controller.signal.aborted) return
-      if (error?.status === 401) {
-        const notify = stream.onGap
-        stream.denied = true
-        stream.state = null
-        stream.close()
-        notify?.('auth')
-        return
-      }
       if (error?.status === 403 || error?.status === 409) {
         // A scope refusal requires a fresh snapshot grant, not more polls.
         clearInterval(stream.dnsTimer)
@@ -502,10 +513,12 @@ export function createSpaceGateway({
     function close() {
       if (controller.signal.aborted) return
       signal?.removeEventListener('abort', close)
+      janitor.reset()
       clearInterval(stream.dnsTimer)
       stream.cancelDns?.()
       stream.onView = stream.onGap = null
-      if (stream.state?.view.dns) stream.state.view = Object.freeze({...stream.state.view, dns:null})
+      const view = stream.state?.view
+      if (view?.dns || view?.janitor) stream.state.view = Object.freeze({...view, dns:null, janitor:false})
       void stream.reader?.cancel().catch(() => {})
       stream.reader = null
       controller.abort()
@@ -523,7 +536,8 @@ export function createSpaceGateway({
       stream.last = eventNumber(response.headers.get('x-home-event-id'))
       const raw = await response.json()
       controller.signal.throwIfAborted()
-      const state = baseline(raw, now, response.headers.get('x-home-shelly-grid-channel'))
+      const state = baseline(raw, now, response.headers.get('x-home-shelly-grid-channel'),
+        response.headers.get('x-home-janitor') === '1')
       const epoch = response.headers.get('x-home-meter-history')
       if (epoch && state.channels) {
         if (epoch !== raw.epoch) throw new Error('Unexpected meter history scope')
@@ -533,6 +547,7 @@ export function createSpaceGateway({
         state.view = Object.freeze({...state.view, meter})
       }
       stream.state = state
+      stream.contact = currentTime()
       const scope = response.headers.get('x-home-dns-history')
       if (scope === raw.epoch) {
         stream.dnsScope = scope
@@ -560,22 +575,21 @@ export function createSpaceGateway({
       return () => {}
     }
     stream.subscribed = true
+    stream.onGap = onGap
     const {reader, controller, state, close} = stream
     const {signal} = controller
     if (stream.dnsScope) {
       stream.onView = onView
-      stream.onGap = onGap
       stream.dnsTimer = setInterval(() => void refreshDns(stream), 60_000)
     }
     function receive(message) {
       if (!message) {
         // A transport keepalive ages observations but cannot refresh them.
         const {view} = state
-        if (view.meter) {
-          const date = now()
-          if (date.getTime() > view.meter.validUntil) {
-            publish(state, view.devices, new Set(), view.revision, view.activity, date, onDelta, signal)
-          }
+        const date = now()
+        stream.contact = date.getTime()
+        if (view.meter && stream.contact > view.meter.validUntil) {
+          publish(state, view.devices, new Set(), view.revision, view.activity, date, onDelta, signal)
         }
         onView?.(state.view)
         return
@@ -593,7 +607,10 @@ export function createSpaceGateway({
       stream.last = number
       if (body.type === 'command_result' && text(body.command_id) && text(body.status)) return
       if (body.type !== 'delta') return 'offline'
-      applyChanges(state, body, now(), onDelta, signal)
+      janitor.changes(body.changes)
+      const date = now()
+      stream.contact = date.getTime()
+      applyChanges(state, body, date, onDelta, signal)
       if (!signal.aborted) onView?.(state.view)
     }
     async function run() {
@@ -612,7 +629,7 @@ export function createSpaceGateway({
   }
 
   return assertHomeGateway({
-    kind:'live', probe, snapshot, subscribe,
+    kind:'live', probe, snapshot, subscribe, ...janitor.methods,
     async submit() {
       throw new Error('Remote control is read-only in this Space preview')
     },
@@ -621,6 +638,6 @@ export function createSpaceGateway({
     },
     getSnapshotSync:() => current?.state?.snapshot ?? null,
     getLiveView:() => current?.state?.view ?? null,
-    currentTime:() => now().getTime()
+    currentTime
   })
 }

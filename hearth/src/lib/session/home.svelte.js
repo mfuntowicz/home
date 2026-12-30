@@ -44,7 +44,7 @@ export class HomeSession {
   ui = $state.raw(createUiState())
   gateway
   #unsubscribe = null
-  #abort = null
+  #abort = $state.raw(null)
   #started = false
   #retry = null
   #retryDelay = 1000
@@ -71,6 +71,12 @@ export class HomeSession {
       forecastDate: this.domain.forecast[0]?.date ?? parisDate(now),
       selectedEnergyStartUtc
     })
+  }
+
+  // A resnapshot can reuse the same epoch. Work tied to the old connection
+  // must still be discarded, even when both snapshots arrive in one UI turn.
+  get connectionSignal() {
+    return this.domain.connected && !this.domain.needsResync ? this.#abort?.signal ?? null : null
   }
 
   get connectionLabel() {
@@ -145,7 +151,7 @@ export class HomeSession {
     this.#abort = null
   }
 
-  #signedOut() {
+  signedOut() {
     this.stop()
     this.liveView = null
     this.domain = {...createEmptyState(), status:'auth'}
@@ -177,7 +183,7 @@ export class HomeSession {
       },
       reason => {
         if (generation !== this.#generation) return
-        if (reason === 'auth') return this.#signedOut()
+        if (reason === 'auth') return this.signedOut()
         if (reason === 'resync' && this.gateway.kind === 'live') {
           this.liveView = null
           this.domain = {...createEmptyState(), zones:liveZones(new Date().toISOString())}
@@ -222,6 +228,12 @@ export class HomeSession {
       return
     }
     if (!result.accepted) return
+    if (connected && !this.domain.connected && this.gateway.kind === 'fixture') {
+      // Fixture health can cycle offline and back in the same render turn
+      // without closing the subscription. Invalidate the old work anyway.
+      this.#abort.abort()
+      this.#abort = new AbortController()
+    }
     this.#retryDelay = 1000
     this.#expectHeartbeat()
     if (delta.kind === 'command.updated' && !this.domain.pendingCommands[delta.id]) this.#clearCheck(delta.id)
@@ -247,7 +259,7 @@ export class HomeSession {
       if (generation === this.#generation) await this.#reconcilePending()
     } catch (error) {
       if (generation !== this.#generation) return
-      if (error?.status === 401 || error?.status === 403) this.#signedOut()
+      if (error?.status === 401 || error?.status === 403) this.signedOut()
       else this.#scheduleRetry()
     }
   }
@@ -373,7 +385,7 @@ export class HomeSession {
     if (ids.length) await Promise.all(ids.map(id => this.#checkStatus(id,this.#generation)))
   }
 
-  async #submitPhysical({entityId, op, args, message, record = false}) {
+  async #submitPhysical({entityId, op, args, message, record = false, review}) {
     const entity = this.domain.entities[entityId]
     const reason = commandBlock(this.domain,entity,op,args)
     if (!this.#started || reason) {
@@ -381,13 +393,14 @@ export class HomeSession {
       return null
     }
     const generation = this.#generation
+    const deadline = (this.gateway.currentTime?.() ?? Date.now()) + 10000
     const command = makeCommand({
-      id: 'demo-' + crypto.randomUUID(),
+      id: review?.command_id ?? 'demo-' + crypto.randomUUID(),
       entityId,
       expectedRevision: entity.revision,
       op,
       args,
-      expiresAt: new Date((this.gateway.currentTime?.() ?? Date.now()) + 10000).toISOString()
+      expiresAt: new Date(review ? Math.min(deadline, review.expires_utc_ms) : deadline).toISOString()
     })
     this.domain = markCommandPending(this.domain, command)
     this.#watch(command.id,generation)
@@ -406,6 +419,36 @@ export class HomeSession {
       this.announce(message,record)
     }
     return receipt
+  }
+
+  // A review is an absolute change to the original binding, not a fresh
+  // toggle of whichever device occupies the room when Confirm is pressed.
+  reviewedDemoCommand(review) {
+    if (this.gateway.kind !== 'fixture' || !this.connectionSignal ||
+        this.domain.cursor.epoch !== review.expected_epoch ||
+        this.gateway.currentTime() >= review.expires_utc_ms) return null
+    const entity = this.domain.entities[review.target]
+    if (!entity || entity.zoneId !== review.zoneId || String(entity.revision) !== review.expected_revision ||
+        this.domain.zones[entity.zoneId]?.displayName !== review.name) return null
+    const prior = entity.reported.value
+    let op, args, message
+    if (review.kind === 'brightness' && prior?.brightnessPct === review.old_value) {
+      op = 'light.set'
+      args = {brightnessPct:review.value}
+      message = review.value ? review.value + '% brightness' : 'Lights off'
+    } else if (review.kind === 'target_temperature' && prior?.targetC * 10 === review.old_value &&
+        prior.mode === review.old_mode) {
+      op = 'climate.set'
+      args = {mode:'heat', targetC:review.value / 10}
+      message = 'Heat at ' + args.targetC + '°C'
+    } else return null
+    if (commandBlock(this.domain, entity, op, args)) return null
+    return {entityId:entity.id, op, args, message:review.name + ' · ' + message, record:true, review}
+  }
+
+  confirmDemo(review) {
+    const change = this.reviewedDemoCommand(review)
+    return change && this.#submitPhysical(change)
   }
 
   setBrightness(zoneId, brightnessPct) {

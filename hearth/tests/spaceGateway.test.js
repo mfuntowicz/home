@@ -69,9 +69,11 @@ function sseResponse(events) {
   return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
 }
 
-test('only an authenticated remote view opens a live Space; failures never select fixtures', async () => {
-  const live = createSpaceGateway({fetch: async () => jsonResponse(200, {features: ['remote_view']})})
-  assert.equal(await live.probe(), 'live')
+test('only an authenticated remote session opens a live Space; failures never select fixtures', async () => {
+  for (const feature of ['remote_view', 'remote_control']) {
+    const live = createSpaceGateway({fetch: async () => sessionResponse(feature)})
+    assert.equal(await live.probe(), 'live', feature)
+  }
 
   const signedOut = createSpaceGateway({fetch: async () => jsonResponse(401, {code: 'unauthenticated'})})
   assert.equal(await signedOut.probe(), 'auth')
@@ -81,7 +83,7 @@ test('only an authenticated remote view opens a live Space; failures never selec
 
   const offline = createSpaceGateway({fetch: async () => { throw new Error('offline') }})
   assert.equal(await offline.probe(), 'unavailable')
-  for (const response of [jsonResponse(503, {}), jsonResponse(200, {features: []})]) {
+  for (const response of [jsonResponse(503, {}), jsonResponse(200, {features: []}), sessionResponse('local_ui')]) {
     assert.equal(await createSpaceGateway({fetch: async () => response}).probe(), 'unavailable')
   }
 })
@@ -289,4 +291,431 @@ test('a later foreign target invalidates the entire delta without publishing par
   assert.deepEqual(deltas, [])
   assert.deepEqual(views, [])
   assert.equal(gateway.getLiveView(), initial)
+})
+
+const csrf = 'synthetic-session-token'
+const prompt = {question:'Dim the living lamp\nplease', view:'overview'}
+const review = {
+  command_id:'4305274d-8a4c-4150-92e9-24881646ed08', target:'light.brightness',
+  name:'Living lamp', kind:'brightness', unit:'percent', old_value:72, value:55,
+  expected_epoch:'epoch-7', expected_revision:'9007199254740993', expires_utc_ms:OBSERVED + 30_000
+}
+const proposal = {type:'proposal', proposal:review}
+const done = {type:'done'}
+const delta = text => ({type:'delta', text})
+const encoder = new TextEncoder()
+const lines = (...records) => encoder.encode(records.map(record => JSON.stringify(record) + '\n').join(''))
+const ndjson = body => new Response(body, {headers:{'content-type':'application/x-ndjson; charset=utf-8'}})
+const answer = (...records) => ndjson(lines(...records))
+const lampReading = view => view.devices.find(d => d.id === 'd-light').signals.find(s => s.target === review.target)
+
+function sessionResponse(feature, token = csrf) {
+  const response = jsonResponse(200, {features:[feature]})
+  if (token) response.headers.set('x-csrf-token', token)
+  return response
+}
+
+async function openJanitor(t, replies, {
+  feature = 'remote_control', headers = ['1'], session = () => sessionResponse(feature),
+  onContact, customize, now = () => new Date(OBSERVED)
+} = {}) {
+  const seed = liveSnapshot()
+  seed.revision = '9223372036854775806'
+  seed.observations.find(o => o.target === review.target).revision = review.expected_revision
+  customize?.(seed)
+  const calls = []
+  let events
+  const gateway = createSpaceGateway({now, fetch:async (url, init) => {
+    if (url === '/v1/session') return session()
+    if (url === '/v1/events') return new Response(new ReadableStream({
+      start(controller) { events = controller }
+    }), {headers:{'content-type':'text/event-stream'}})
+    if (url === '/v1/snapshot') {
+      const response = jsonResponse(200, seed)
+      const header = headers.shift()
+      if (header !== null) response.headers.set('x-home-janitor', header)
+      return response
+    }
+    calls.push({url, ...init, headers:new Headers(init.headers)})
+    const reply = replies.shift()
+    if (reply instanceof Error) throw reply
+    if (typeof reply === 'function') return reply(init)
+    return reply
+  }})
+  assert.equal(await gateway.probe(), 'live')
+  const snapshot = await gateway.snapshot()
+  const gap = new Promise(resolve => {
+    t.after(gateway.subscribe(snapshot.cursor, () => {}, resolve, onContact))
+  })
+  return {gateway, snapshot, calls, events, gap, signal:new AbortController().signal}
+}
+
+test('Janitor availability requires exactly one snapshot opt-in, not a session feature', async t => {
+  for (const header of [null, '0', '1, 1']) {
+    const {gateway, calls, signal} = await openJanitor(t, [], {feature:'remote_view', headers:[header]})
+    assert.notEqual(gateway.getLiveView().janitor, true)
+    await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('a later snapshot without opt-in withdraws Janitor even after reconnecting', async t => {
+  const {gateway, events, gap, calls, signal} = await openJanitor(t, [answer(delta('Review'), proposal, done)],
+    {headers:['1', null]})
+  assert.equal(gateway.getLiveView().janitor, true)
+  await gateway.askJanitor(prompt, () => {}, signal)
+  events.close()
+  assert.equal(await gap, 'offline')
+  const snapshot = await gateway.snapshot()
+  t.after(gateway.subscribe(snapshot.cursor, () => {}, () => {}))
+  assert.equal(snapshot.connected, true)
+  assert.notEqual(gateway.getLiveView().janitor, true)
+  await assert.rejects(gateway.confirmJanitor(review.command_id, signal))
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+})
+
+test('a view-only session refreshes missing CSRF and streams plain text across split UTF-8 before done', async t => {
+  let sessions = 0
+  let stream
+  const bytes = lines(delta('Café <b>on</b>'))
+  const split = bytes.indexOf(0xc3) + 1
+  const reply = ndjson(new ReadableStream({start(controller) {
+    stream = controller
+    controller.enqueue(bytes.subarray(0, split))
+    controller.enqueue(bytes.subarray(split))
+  }}))
+  const {gateway, calls, signal} = await openJanitor(t, [reply], {
+    session:() => sessionResponse('remote_view', ++sessions === 1 ? null : csrf)
+  })
+  assert.equal(gateway.getLiveView().janitor, true)
+  const chunks = []
+  const result = await gateway.askJanitor(prompt, text => {
+    chunks.push(text)
+    if (chunks.length === 1) {
+      stream.enqueue(lines(delta('\nTurn the lamp off'), {type:'done', view:'lights'}))
+      stream.close()
+    }
+  }, signal)
+  assert.deepEqual(chunks, ['Café <b>on</b>', '\nTurn the lamp off'])
+  assert.equal(result.view, 'lights')
+  assert.equal(result.proposal, undefined)
+  assert.equal(sessions, 2)
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+  assert.equal(calls[0].headers.get('x-csrf-token'), csrf)
+})
+
+test('a view-only session cannot accept or confirm a writable proposal', async t => {
+  const {gateway, calls, signal} = await openJanitor(t, [answer(delta('Review'), proposal, done)],
+    {feature:'remote_view'})
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  await assert.rejects(gateway.confirmJanitor(review.command_id, signal))
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+})
+
+test('a review preserves the exact target revision and old value; only explicit confirmation dispatches', async t => {
+  const {command_id} = review
+  const submitted = {command_id, status:'submitted'}
+  const confirmed = {command_id, status:'confirmed'}
+  const {gateway, snapshot, signal, calls} = await openJanitor(t, [
+    answer(delta('Review'), proposal, done), jsonResponse(202, submitted),
+    jsonResponse(200, submitted), jsonResponse(200, confirmed)
+  ])
+  assert.equal(snapshot.writable, false)
+  assert.equal(applySnapshot(createEmptyState(), snapshot).writable, false)
+  const reading = lampReading(gateway.getLiveView())
+  assert.equal(reading.revision, review.expected_revision)
+  assert.equal(reading.value, review.old_value)
+  const result = await gateway.askJanitor(prompt, () => {}, signal)
+  assert.deepEqual(result.proposal, review)
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+  assert.deepEqual(await gateway.confirmJanitor(command_id, signal), submitted)
+  await assert.rejects(gateway.confirmJanitor(command_id, signal))
+  assert.deepEqual(await gateway.janitorStatus(command_id, signal), submitted)
+  assert.deepEqual(await gateway.janitorStatus(command_id, signal), confirmed)
+  assert.deepEqual(calls.map(c => [c.method ?? 'GET', c.url]), [
+    ['POST', '/v1/janitor'], ['POST', '/v1/janitor/confirm'],
+    ['GET', `/v1/commands/${command_id}`], ['GET', `/v1/commands/${command_id}`]
+  ])
+  for (const call of calls) {
+    assert.equal(call.credentials, 'same-origin')
+    assert.equal(call.mode, 'same-origin')
+    assert.equal(call.redirect, 'error')
+    assert.equal(call.cache, 'no-store')
+    if (call.method === 'POST') {
+      assert.equal(call.headers.get('x-csrf-token'), csrf)
+      assert.match(call.headers.get('content-type'), /^application\/json\b/)
+    }
+  }
+  assert.deepEqual(JSON.parse(calls[0].body), prompt)
+  assert.deepEqual(JSON.parse(calls[1].body), {command_id})
+  const reported = lampReading(gateway.getLiveView())
+  assert.equal(reported.value, review.old_value)
+  assert.equal(reported.revision, review.expected_revision)
+  assert.equal(gateway.getSnapshotSync().entities['light.living'].reported.value.brightnessPct, review.old_value)
+})
+
+test('a newer revision with the same value invalidates review while still connected', async t => {
+  let onContact
+  const contact = new Promise(resolve => { onContact = resolve })
+  const {gateway, events, calls, signal} = await openJanitor(t, [
+    answer(delta('Review'), proposal, done), answer(delta('Still connected'), done)
+  ], {onContact})
+  await gateway.askJanitor(prompt, () => {}, signal)
+  const before = lampReading(gateway.getLiveView())
+  const update = {type:'delta', event_id:'evt-9', epoch:review.expected_epoch, revision:'9223372036854775807',
+    changes:[{type:'observation', target:review.target, device_id:'d-light', value:review.old_value,
+      quality:'confirmed', observed_utc_ms:OBSERVED, revision:'9007199254740994'}]}
+  events.enqueue(encoder.encode(`id: evt-9\nevent: delta\ndata: ${JSON.stringify(update)}\n\n`))
+  const current = lampReading(await contact)
+  assert.equal(before.revision, review.expected_revision)
+  assert.equal(current.revision, '9007199254740994')
+  assert.equal(current.value, review.old_value)
+  await assert.rejects(gateway.confirmJanitor(review.command_id, signal))
+  await gateway.askJanitor(prompt, () => {}, signal)
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor', '/v1/janitor'])
+})
+
+test('a stale stream before Confirm releases the target, but a lost POST reply stays pending', async t => {
+  const {createServer} = await import('vite')
+  const server = await createServer({server:{middlewareMode:true,hmr:false},appType:'custom',optimizeDeps:{noDiscovery:true}})
+  t.after(() => server.close())
+  const {JanitorSession} = await server.ssrLoadModule('/src/lib/janitor/session.svelte.js')
+  let time = OBSERVED
+  const contact = Promise.withResolvers()
+  const offer = (command_id, expires_utc_ms) => answer(delta('Review'), {
+    type:'proposal', proposal:{...review, command_id, expires_utc_ms}
+  }, done)
+  const nextId = '4305274d-8a4c-4150-92e9-24881646ed09'
+  const {gateway, snapshot, calls, events, signal} = await openJanitor(t, [
+    offer(review.command_id, OBSERVED + 50_000), offer(nextId, OBSERVED + 75_000), new TypeError('lost reply')
+  ], {now:() => new Date(time), onContact:contact.resolve})
+  const conversation = new JanitorSession({gateway, connectionSignal:signal, liveView:gateway.getLiveView(),
+    domain:applySnapshot(createEmptyState(), snapshot)})
+  t.after(() => conversation.destroy())
+
+  time += 20_000
+  await conversation.send(prompt.question, prompt.view)
+  const first = conversation.entries[0]
+  assert.equal(first.proposal.command_id, review.command_id)
+  time += 25_000 // The proposal is still valid, but the live stream has gone quiet.
+  await conversation.confirm(first)
+  assert.match(first.outcome, /ask again/i)
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+
+  events.enqueue(encoder.encode(': keep-alive\n\n'))
+  await contact.promise
+  await conversation.send(prompt.question, prompt.view)
+  const next = conversation.entries[1]
+  await conversation.confirm(next)
+  assert.equal(next.outcome, 'Pending')
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor', '/v1/janitor', '/v1/janitor/confirm'])
+  assert.deepEqual(JSON.parse(calls[2].body), {command_id:nextId})
+})
+
+test('a gap prevents both confirmation and new questions', async t => {
+  const {gateway, events, gap, calls, signal} = await openJanitor(t, [answer(delta('Review'), proposal, done)])
+  await gateway.askJanitor(prompt, () => {}, signal)
+  events.close()
+  assert.equal(await gap, 'offline')
+  await assert.rejects(gateway.confirmJanitor(review.command_id, signal))
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+})
+
+test('partial, malformed and failed streams never return actionable reviews', async t => {
+  const badUtf8 = lines(delta('X'), proposal, done)
+  badUtf8[badUtf8.indexOf(88)] = 0xff
+  const failures = [
+    answer(delta('Partial'), proposal), answer(proposal, {type:'error', code:'timeout'}),
+    answer(proposal, proposal, done), answer(delta('x'), {type:'done', view:'https://example.invalid'}),
+    answer({...proposal, proposal:{...review, expected_revision:9007199254740992}}, done),
+    answer({...proposal, proposal:{...review, command_id:'../session'}}, done),
+    ndjson(badUtf8), ndjson('{"type":"delta","text":"unfinished'), jsonResponse(200, done)
+  ]
+  const count = failures.length
+  const {gateway, calls, signal} = await openJanitor(t, failures)
+  for (let i = 0; i < count; i++) await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  assert.deepEqual(calls.map(c => c.url), Array(count).fill('/v1/janitor'))
+})
+
+test('Janitor limits the answer in UTF-8 bytes and chunks, not JS characters or transport reads', async t => {
+  const limit = Array(256).fill(delta('é'.repeat(16)))
+  const {gateway, calls, signal} = await openJanitor(t, [
+    answer(...limit, done), answer(...limit.slice(1), delta('é'.repeat(17)), done),
+    answer(...Array(257).fill(delta('x')), done)
+  ])
+  let received = ''
+  await gateway.askJanitor(prompt, text => { received += text }, signal)
+  assert.equal(received, 'é'.repeat(4096))
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  assert.equal(calls.length, 3)
+})
+
+test('abort during streaming discards buffered review and does not retry', async t => {
+  const controller = new AbortController()
+  const {gateway, calls} = await openJanitor(t, [answer(delta('First'), delta('Second'), proposal, done)])
+  const seen = []
+  await assert.rejects(gateway.askJanitor(prompt, text => {
+    seen.push(text)
+    controller.abort()
+  }, controller.signal))
+  assert.deepEqual(seen, ['First'])
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+  assert.equal(calls[0].signal.aborted, true)
+})
+
+test('aborting an in-flight confirmation never retries or reopens the review', async t => {
+  const controller = new AbortController()
+  const {gateway, calls, signal} = await openJanitor(t, [answer(delta('Review'), proposal, done), init => {
+    controller.abort()
+    init.signal.throwIfAborted()
+    return jsonResponse(202, {command_id:review.command_id, status:'submitted'})
+  }])
+  await gateway.askJanitor(prompt, () => {}, signal)
+  await assert.rejects(gateway.confirmJanitor(review.command_id, controller.signal))
+  assert.equal(calls[1].signal.aborted, true)
+  await assert.rejects(gateway.confirmJanitor(review.command_id, signal))
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor', '/v1/janitor/confirm'])
+})
+
+for (const status of [401, 403]) {
+  test(`a late ${status} on an earlier confirmation ${status === 401 ? 'revokes' : 'preserves'} a newer review`, async t => {
+    const posted = Promise.withResolvers()
+    const response = Promise.withResolvers()
+    const mode = {...review, command_id:'4305274d-8a4c-4150-92e9-24881646ed09', target:'climate.mode',
+      name:'Living AC', kind:'climate_mode', unit:'symbol', old_value:'heat', value:'off', expected_revision:'1'}
+    const submitted = {command_id:mode.command_id, status:'submitted'}
+    const {gateway, signal, calls, gap} = await openJanitor(t, [
+      answer(delta('Review'), proposal, done),
+      () => { posted.resolve(); return response.promise },
+      answer(delta('Review AC'), {type:'proposal', proposal:mode}, done),
+      jsonResponse(202, submitted)
+    ])
+    await gateway.askJanitor(prompt, () => {}, signal)
+    const first = assert.rejects(gateway.confirmJanitor(review.command_id, signal), {status})
+    await posted.promise
+    const next = await gateway.askJanitor({question:'Turn off the AC', view:'climate'}, () => {}, signal)
+    assert.deepEqual(next.proposal, mode)
+    response.resolve(jsonResponse(status, {code:status === 401 ? 'unauthenticated' : 'denied'}))
+    await first
+    if (status === 401) {
+      assert.equal(await gap, 'auth')
+      await assert.rejects(gateway.confirmJanitor(mode.command_id, signal))
+      await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+      assert.equal(calls.length, 3)
+    } else {
+      assert.deepEqual(await gateway.confirmJanitor(mode.command_id, signal), submitted)
+      assert.deepEqual(calls.filter(c => c.url === '/v1/janitor/confirm').map(c => JSON.parse(c.body)),
+        [{command_id:review.command_id}, {command_id:mode.command_id}])
+    }
+  })
+}
+
+test('a missing or revoked session cannot silently fall back to another POST', async t => {
+  let sessions = 0
+  const {gateway, signal, calls} = await openJanitor(t, [], {
+    session:() => ++sessions === 1 ? sessionResponse('remote_view', null) : jsonResponse(401, {code:'unauthenticated'})
+  })
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal), {status:401})
+  assert.deepEqual(calls, [])
+})
+
+test('conflict, denial, lost acknowledgements and unrelated command responses never cause a second dispatch', async t => {
+  const other = {command_id:'4305274d-8a4c-4150-92e9-24881646ed09', status:'confirmed'}
+  for (const failure of [jsonResponse(409, {code:'conflict'}), jsonResponse(403, {code:'denied'}),
+    new TypeError('offline'), jsonResponse(202, other)]) {
+    const {gateway, signal, calls} = await openJanitor(t, [answer(delta('Review'), proposal, done), failure])
+    await gateway.askJanitor(prompt, () => {}, signal)
+    await assert.rejects(gateway.confirmJanitor(review.command_id, signal),
+      failure.ok === false ? {status:failure.status} : undefined)
+    assert.deepEqual(calls.map(c => c.url), ['/v1/janitor', '/v1/janitor/confirm'])
+  }
+  const {gateway, signal, calls} = await openJanitor(t, [
+    jsonResponse(200, other), jsonResponse(200, {command_id:review.command_id, status:'applied'}),
+    jsonResponse(401, {code:'unauthenticated'})
+  ])
+  await assert.rejects(gateway.janitorStatus(review.command_id, signal))
+  await assert.rejects(gateway.janitorStatus(review.command_id, signal))
+  await assert.rejects(gateway.janitorStatus(review.command_id, signal), {status:401})
+  assert.deepEqual(calls.map(c => c.url), Array(3).fill(`/v1/commands/${review.command_id}`))
+})
+
+test('a writable fan descriptor cannot authorize a remote fan mode proposal', async t => {
+  const fan = {...review, target:'climate.fan', name:'Living AC', kind:'fan_mode', unit:'symbol',
+    old_value:'auto', value:'high', expected_revision:'9007199254740995'}
+  const {gateway, signal, calls} = await openJanitor(t, [
+    answer(delta('Review fan'), {type:'proposal', proposal:fan}, done)
+  ], {customize(seed) {
+    seed.descriptors.push({target:fan.target, device_id:'d-climate', kind:'fan_mode', unit:'symbol',
+      access:'read_write', enum_values:['auto', 'low', 'medium', 'high']})
+    seed.observations.push({target:fan.target, device_id:'d-climate', value:'auto', quality:'confirmed',
+      observed_utc_ms:OBSERVED, revision:fan.expected_revision})
+  }})
+  await assert.rejects(gateway.askJanitor({question:'Raise the fan', view:'climate'}, () => {}, signal))
+  await assert.rejects(gateway.confirmJanitor(fan.command_id, signal))
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor'])
+})
+
+test('remote setpoints stay on the half-degree grid even with a finer thermostat descriptor', async t => {
+  const target = {...review, target:'climate.target', name:'Living AC', kind:'target_temperature',
+    unit:'tenths_c', old_value:215, value:222, expected_revision:'9007199254740997'}
+  const valid = {...target, value:220}
+  const {gateway, signal} = await openJanitor(t, [
+    answer(delta('Review'), {type:'proposal', proposal:target}, done),
+    answer(delta('Review'), {type:'proposal', proposal:valid}, done)
+  ], {customize(seed) {
+    seed.descriptors.find(d => d.target === target.target).step = 1
+    seed.observations.find(o => o.target === target.target).revision = target.expected_revision
+  }})
+  await assert.rejects(gateway.askJanitor({question:'Set 22.2 C', view:'climate'}, () => {}, signal))
+  await assert.rejects(gateway.confirmJanitor(target.command_id, signal))
+  const result = await gateway.askJanitor({question:'Set 22 C', view:'climate'}, () => {}, signal)
+  assert.deepEqual(result.proposal, valid)
+})
+
+test('a mired companion identifies a lamp for power review, but a power-only socket is not a light', async t => {
+  const lamp = {...review, target:'light.power', kind:'power', unit:'boolean', old_value:false, value:true,
+    expected_revision:'9007199254740999'}
+  const plug = {...lamp, target:'plug.power', name:'Kitchen socket', expected_revision:'3'}
+  const {gateway, snapshot, signal, calls} = await openJanitor(t, [
+    answer(delta('Review socket'), {type:'proposal', proposal:plug}, done),
+    answer(delta('Review lamp'), {type:'proposal', proposal:lamp}, done)
+  ], {customize(seed) {
+    Object.assign(seed.descriptors.find(d => d.target === review.target), {
+      target:'light.color', kind:'color_temperature', unit:'mired', min:153, max:500
+    })
+    Object.assign(seed.observations.find(o => o.target === review.target), {target:'light.color', value:300})
+    Object.assign(seed.observations.find(o => o.target === lamp.target), {value:false, revision:lamp.expected_revision})
+    seed.devices.push({id:'plug', name:'Kitchen socket', area_id:'a-kitchen', available:true})
+    seed.descriptors.push({target:'plug.power', device_id:'plug', kind:'power', unit:'boolean', access:'read_write'})
+    seed.observations.push({target:'plug.power', device_id:'plug', value:false, quality:'confirmed',
+      observed_utc_ms:OBSERVED, revision:'3'})
+  }})
+  assert.equal(snapshot.entities['light.kitchen'], undefined)
+  assert.equal(snapshot.bindingsByZone['ground.kitchen'].lightId, undefined)
+  assert.equal(gateway.getLiveView().devices.find(d => d.id === 'plug').signals[0].value, false)
+  await assert.rejects(gateway.askJanitor({question:'Turn on the socket', view:'lights'}, () => {}, signal))
+  await assert.rejects(gateway.confirmJanitor(plug.command_id, signal))
+  const result = await gateway.askJanitor({question:'Turn on the lamp', view:'lights'}, () => {}, signal)
+  assert.deepEqual(result.proposal, lamp)
+  assert.deepEqual(calls.map(c => c.url), ['/v1/janitor', '/v1/janitor'])
+})
+
+test('a never-terminated oversized line is cut off before the next fetch read', async t => {
+  let cancelled = false
+  let reads = 0
+  const oversized = encoder.encode(' '.repeat(16 * 1024 + 1))
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (++reads <= 8) controller.enqueue(oversized)
+      else controller.close()
+    },
+    cancel() { cancelled = true }
+  }, {highWaterMark:0})
+  const {gateway, signal} = await openJanitor(t, [ndjson(stream)])
+  await assert.rejects(gateway.askJanitor(prompt, () => {}, signal))
+  assert.equal(reads, 1)
+  assert.equal(cancelled, true)
 })
