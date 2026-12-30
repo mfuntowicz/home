@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod connect;
 pub mod ipc_client;
+mod janitor;
 pub mod local;
 pub mod mode;
 pub mod oidc;

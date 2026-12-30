@@ -5,6 +5,8 @@
 //! relays filtered replication frames to the board's `remote.sock` IPC socket, and never
 //! binds an inbound listener or queues offline commands.
 
+mod janitor;
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use url::Url;
 
+use crate::janitor::{HEADER, PREFIX, opted_in};
 use crate::replica::history::{self, Recorder};
 use crate::replication::{
     Clock, DEVICE_CREDENTIAL_HEADER, Direction, FORWARDED_IDENTITY_HEADER, HEARTBEAT_INTERVAL_MS,
@@ -40,6 +43,7 @@ type WsSink = SplitSink<WsStream, Message>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REMOTE_SOCKET: &str = "/run/homed/remote.sock";
+const JANITOR_SOCKET: &str = "/run/home-janitor.sock";
 const DEFAULT_INSTANCE_ID: &str = "home-board";
 
 #[derive(Debug)]
@@ -98,6 +102,8 @@ pub struct ConnectConfig {
     pub history_dir: Option<PathBuf>,
     pub shelly_grid_channel: Option<crate::space::ShellyGridChannel>,
     pub dns_counters: Option<PathBuf>,
+    /// Dedicated, opt-in inference socket, never the board or local assistant IPC.
+    pub janitor_socket: Option<PathBuf>,
 }
 
 impl fmt::Debug for ConnectConfig {
@@ -166,6 +172,8 @@ impl ConnectConfig {
             )
             .map_err(|_| ConnectError::Config("HOME_HTTP_SHELLY_GRID_CHANNEL must be 0 or 1"))?,
             dns_counters: optional_env("HOME_HTTP_DNS_COUNTERS")?.map(PathBuf::from),
+            janitor_socket: (optional_env("HOME_HTTP_JANITOR")?.as_deref() == Some("1"))
+                .then(|| PathBuf::from(JANITOR_SOCKET)),
         };
         config.validate()?;
         Ok(config)
@@ -194,6 +202,13 @@ impl ConnectConfig {
         }
         if self.board_socket.as_os_str().is_empty() {
             return Err(ConnectError::Config("remote socket path is required"));
+        }
+        if self.janitor_socket.as_ref().is_some_and(|path| {
+            !path.is_absolute()
+                || path == &self.board_socket
+                || (!self.allow_test_endpoint && path.as_os_str() != JANITOR_SOCKET)
+        }) {
+            return Err(ConnectError::Config("invalid Janitor socket"));
         }
         if self.history_dir.as_ref().is_some_and(|p| !p.is_absolute())
             || self
@@ -267,6 +282,11 @@ impl ConnectConfig {
                 .headers_mut()
                 .insert(weather::HEADER, HeaderValue::from_static("1"));
         }
+        if self.janitor_socket.is_some() {
+            request
+                .headers_mut()
+                .insert(HEADER, HeaderValue::from_static("1"));
+        }
         self.history_options().offer(request.headers_mut());
         Ok(request)
     }
@@ -335,7 +355,8 @@ impl ConnectConfig {
             }
         });
         let history = self.history_options().subscription(response.headers());
-        Ok((stream, updates, history))
+        let janitor = self.janitor_socket.is_some() && opted_in(response.headers());
+        Ok((stream, updates, history, janitor))
     }
 }
 
@@ -514,6 +535,7 @@ type Upgrade = (
     WsStream,
     Option<watch::Receiver<Weather>>,
     Option<history::Subscription>,
+    bool,
 );
 
 pub async fn run_session(config: &ConnectConfig) -> Result<(), ConnectError> {
@@ -538,7 +560,7 @@ async fn run_session_inner(
         .map_err(|_| ConnectError::Io("board socket timeout"))?
         .map_err(|_| ConnectError::Io("board socket unavailable"))?;
     let (board_read, board_write) = board.split();
-    let (ws, weather, accepted) = match upgrade {
+    let (ws, weather, accepted, negotiated) = match upgrade {
         Some(link) => link,
         None => config.connect_ws().await?,
     };
@@ -547,13 +569,13 @@ async fn run_session_inner(
     }
     let (sink, stream) = ws.split();
     let idle = Duration::from_millis(config.offline_after_ms);
-    let heartbeat = Duration::from_millis(config.heartbeat_interval_ms);
+    let (questions, replies) = janitor::link(config, negotiated);
 
     // Neither direction queues work or cancels an in-progress length/payload
     // read when the other side is active. Failure drops both halves together.
     tokio::select! {
-        result = board_to_space(board_read, sink, idle, heartbeat, established, weather, history) => result,
-        result = space_to_board(stream, board_write, idle) => result,
+        result = board_to_space(board_read, sink, config, established, weather, history, replies) => result,
+        result = space_to_board(stream, board_write, idle, questions) => result,
     }
 }
 
@@ -590,12 +612,14 @@ async fn next_weather(updates: &mut Option<watch::Receiver<Weather>>) -> Message
 async fn board_to_space(
     mut board: ReadHalf<'_>,
     mut sink: WsSink,
-    idle: Duration,
-    heartbeat: Duration,
+    config: &ConnectConfig,
     established: &mut bool,
     mut weather: Option<watch::Receiver<Weather>>,
     history: &mut Option<Recorder>,
+    mut replies: Option<janitor::Replies>,
 ) -> Result<(), ConnectError> {
+    let idle = Duration::from_millis(config.offline_after_ms);
+    let heartbeat = Duration::from_millis(config.heartbeat_interval_ms);
     let mut ping = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -621,7 +645,10 @@ async fn board_to_space(
                         }
                     }
                     // The pinned IPC read and its original deadline survive
-                    // weather pushes. Only real board frames reset that timer.
+                    // extension traffic. Only real board frames reset that timer.
+                    message = janitor::next(&mut replies), if replies.is_some() => {
+                        sink.send(message).await.map_err(map_ws_error)?;
+                    }
                     message = next_weather(&mut weather), if *established && weather.is_some() => {
                         sink.send(message).await.map_err(map_ws_error)?;
                     }
@@ -641,32 +668,46 @@ async fn space_to_board(
     mut stream: SplitStream<WsStream>,
     mut board: WriteHalf<'_>,
     idle: Duration,
+    mut questions: janitor::Questions<'_>,
 ) -> Result<(), ConnectError> {
     let mut deadline = Instant::now() + idle;
     loop {
-        let message = timeout_at(deadline, stream.next())
+        let message = questions
+            .during(timeout_at(deadline, stream.next()))
             .await
             .map_err(|_| ConnectError::Offline)?
             .ok_or(ConnectError::Closed)?
             .map_err(map_ws_error)?;
+        if Instant::now() >= deadline {
+            return Err(ConnectError::Offline);
+        }
         let bytes = match &message {
             Message::Text(text) => text.as_bytes(),
             Message::Binary(bytes) => bytes.as_ref(),
             Message::Close(_) => return Err(ConnectError::Closed),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
         };
+        if bytes.starts_with(PREFIX) {
+            if matches!(&message, Message::Binary(_)) {
+                timeout_at(deadline, questions.receive(bytes))
+                    .await
+                    .map_err(|_| ConnectError::Offline)?;
+            }
+            continue;
+        }
         parse_frame_for_direction(bytes, Direction::SpaceToBoard)
             .map_err(|_| ConnectError::Protocol("invalid_space_frame"))?;
         // Forward resync and ACK cursors as received: homed owns replay and
         // stale-epoch decisions, including when a full snapshot is required.
         deadline = Instant::now() + idle;
-        timeout_at(deadline, async {
-            board.write_u32(bytes.len() as u32).await?;
-            board.write_all(bytes).await
-        })
-        .await
-        .map_err(|_| ConnectError::Offline)?
-        .map_err(|_| ConnectError::Closed)?;
+        questions
+            .during(timeout_at(deadline, async {
+                board.write_u32(bytes.len() as u32).await?;
+                board.write_all(bytes).await
+            }))
+            .await
+            .map_err(|_| ConnectError::Offline)?
+            .map_err(|_| ConnectError::Closed)?;
     }
 }
 

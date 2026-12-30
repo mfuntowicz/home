@@ -373,6 +373,7 @@ impl BoardFiles {
             history_dir: Some(self.0.clone()),
             shelly_grid_channel: Some(ShellyGridChannel::Zero),
             dns_counters: Some(self.0.join("counters.json")),
+            janitor_socket: None,
         }
     }
 }
@@ -559,6 +560,89 @@ async fn record_dns_minute(files: &BoardFiles, env: &TestEnv, now: i64) {
             .is_ok_and(|s| s.contains(&(now + 5000).to_string()))
     })
     .await;
+}
+
+// Exercise the real connector and Space together. Only the two Unix peers are
+// fixtures: a controller publishing the authorized projection and a model.
+#[tokio::test]
+async fn janitor_sees_scoped_dns_and_power_over_the_existing_history_link() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::timeout;
+
+    let files = BoardFiles::new();
+    let env = TestEnv::with_config(both).await;
+    let session = env.login().await;
+    let now = env.clock.now_ms() as i64;
+    files.counters(now, 10, 6, 2);
+    let socket = files.0.join("model.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let mut config = files.config(&env);
+    config.janitor_socket = Some(socket);
+    let (mut board, task) = open_relay(config, projected(now, "start", HOME)).await;
+    record_dns_minute(&files, &env, now).await;
+    let next = now + 2 * MINUTE;
+    env.clock.set(next as u64);
+    sync_board(&mut board, projected(next, "current", HOME)).await;
+    assert_eq!(
+        query(&env, &session.0, "dns.queries", "current").await["rows"][0][3],
+        4
+    );
+
+    let prompt = "How many requests were blocked?\nWhat is the current power?";
+    let request = super::janitor::post(
+        &session,
+        "/v1/janitor",
+        json!({"question":prompt, "view":"network"}).to_string(),
+    );
+    let response = env.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let wait = Duration::from_secs(3);
+    let (stream, _) = timeout(wait, listener.accept()).await.unwrap().unwrap();
+    let mut worker = BufReader::new(stream);
+    let mut line = String::new();
+    timeout(wait, worker.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["messages"][1]["content"], prompt);
+    let context = request["messages"][0]["content"].as_str().unwrap();
+    assert!(!context.contains(HOME) && !context.contains("dev-1"));
+    let context: Value = serde_json::from_str(context).unwrap();
+    let facts = context["facts"].as_array().unwrap();
+    assert!(facts.iter().all(|fact| fact["writable"] == false));
+    assert!(
+        facts
+            .iter()
+            .any(|fact| fact["unit"] == "W" && fact["value"] == 100)
+    );
+    assert!(facts.iter().any(|fact| {
+        fact["value"] == 4
+            && format!("{} {}", fact["kind"], fact["name"])
+                .to_lowercase()
+                .contains("block")
+    }));
+
+    // The projected history and the private response must not share a cursor.
+    let answer = "4 blocked";
+    for (delta, finish) in [(json!({"content":answer}), None), (json!({}), Some("stop"))] {
+        let chunk = json!({"object":"chat.completion.chunk", "choices":[
+            {"index":0, "delta":delta, "finish_reason":finish}
+        ]});
+        worker
+            .write_all(format!("data: {chunk}\n\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    worker.write_all(b"data: [DONE]\n\n").await.unwrap();
+    let replies = super::janitor::messages(response.into_body().into_data_stream()).await;
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0], json!({"type":"delta","text":answer}));
+    assert_eq!(replies[1]["type"], "done");
+    assert_eq!(env.state.replica_snapshot().unwrap().revision.as_str(), "2");
+    drop(board);
+    task.await.unwrap().unwrap_err();
 }
 
 #[tokio::test]

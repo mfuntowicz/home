@@ -60,6 +60,8 @@ use crate::static_csp;
 use crate::tls;
 use crate::weather::{HEADER, Weather};
 
+mod janitor;
+
 pub const SPACE_SESSION_COOKIE_NAME: &str = "__Host-home_space_session";
 const LOGIN_COOKIE_NAME: &str = "__Host-home_space_login";
 pub const SPACE_CSRF_COOKIE_NAME: &str = "home_space_csrf";
@@ -508,6 +510,7 @@ struct BoardLink {
     progress: ReplicationProgress,
     weather: Option<Weather>,
     history: history::Remote,
+    janitor: Option<janitor::Link>,
 }
 
 impl BoardLink {
@@ -593,6 +596,7 @@ struct RateLimits {
     identity: HashMap<String, VecDeque<u64>>,
     target: HashMap<String, VecDeque<u64>>,
     auth_starts: VecDeque<u64>,
+    janitor: janitor::Rate,
 }
 
 impl RateLimits {
@@ -1050,12 +1054,20 @@ impl SpaceState {
     }
 
     pub fn set_remote_control_enabled(&self, enabled: bool) {
+        let mut board = self.inner.board.lock().expect("board lock");
+        if !enabled && let Some(link) = board.as_mut().and_then(|link| link.janitor.as_mut()) {
+            link.invalidate();
+        }
         self.inner
             .remote_control_enabled
             .store(enabled, Ordering::SeqCst);
     }
 
     pub fn set_remote_targets(&self, targets: HashMap<String, RemoteTargetPolicy>) {
+        let mut board = self.inner.board.lock().expect("board lock");
+        if let Some(link) = board.as_mut().and_then(|link| link.janitor.as_mut()) {
+            link.invalidate();
+        }
         *self.inner.remote_targets.lock().expect("targets lock") = targets;
     }
 
@@ -1439,6 +1451,9 @@ impl SpaceState {
                 Ok(None)
             }
             ReplicationBody::Authorize(AuthorizeBody::Revoked { grant_id, .. }) => {
+                if let Some(janitor) = &mut link.janitor {
+                    janitor.revoke(&grant_id);
+                }
                 self.handle_board_revoke(&grant_id);
                 Ok(None)
             }
@@ -1462,7 +1477,16 @@ impl SpaceState {
                 }
                 let was_ready = replica.is_ready();
                 let apply = replica.apply_board_frame(&frame).map_err(|_| ())?;
+                if was_ready
+                    && matches!(apply, ReplicaApply::Ack(_))
+                    && let Some(janitor) = &mut link.janitor
+                {
+                    janitor.observe(&replica, self.inner.clock.now_ms());
+                }
                 if was_ready && !replica.is_ready() {
+                    if let Some(janitor) = &mut link.janitor {
+                        janitor.invalidate();
+                    }
                     // A healthy browser connection can outlive a board gap,
                     // scope change or incomplete inventory replacement.
                     self.inner.events.invalidate(&replica);
@@ -1528,8 +1552,26 @@ impl SpaceState {
     fn submit_command(
         &self,
         session: &SpaceSession,
-        request: SpaceCommandRequest,
+        submission: Submission,
     ) -> Result<CommandResponse, SpaceApiError> {
+        let mut board_guard = self.inner.board.lock().expect("board lock");
+        let replica = self.inner.replica.lock().expect("replica lock");
+        // Consume a review on this exact link. Keep logout, replacement,
+        // policy changes and grant rotation serialized through try_send.
+        let _sessions;
+        let (request, reviewed_grant) = match submission {
+            Submission::Direct(request) => (request, None),
+            Submission::Reviewed(id) => {
+                _sessions = janitor::session_fence(&self.inner, &session.token)?;
+                let link = board_guard
+                    .as_mut()
+                    .and_then(|link| link.janitor.as_mut())
+                    .ok_or_else(janitor::stale_review)?;
+                let (request, grant) =
+                    link.consume(&session.token, &id, &replica, self.inner.clock.now_ms())?;
+                (request, Some(grant))
+            }
+        };
         let fingerprint = serde_json::to_string(&(
             &request.target,
             &request.value,
@@ -1538,15 +1580,14 @@ impl SpaceState {
         ))
         .map_err(|_| SpaceApiError::internal())?;
 
-        let board_guard = self.inner.board.lock().expect("board lock");
-        let replica = self.inner.replica.lock().expect("replica lock");
         let mut control = self.inner.control.lock().expect("control lock");
         let now_ms = self.inner.clock.now_ms();
         control.expire_commands(now_ms, &replica, &self.inner.events);
         // A retry only reads the authenticated principal's outcome. It must
         // remain possible even after disconnect, revocation or a new epoch.
         if let Some(existing) = control.command_results.get(&request.command_id) {
-            if existing.principal_id == session.identity.principal_id
+            if reviewed_grant.is_none()
+                && existing.principal_id == session.identity.principal_id
                 && existing.fingerprint == fingerprint
             {
                 return Ok(CommandResponse {
@@ -1599,7 +1640,7 @@ impl SpaceState {
         let Some((grant, freshness)) = control.command_authority(
             &session.identity.principal_id,
             &request.target,
-            None,
+            reviewed_grant.as_deref(),
             now_ms,
         ) else {
             return Err(SpaceApiError::forbidden(
@@ -2016,6 +2057,7 @@ async fn post_logout(State(state): State<SpaceState>, headers: HeaderMap) -> Res
         .lock()
         .expect("sessions lock")
         .remove(&session.token);
+    janitor::logout(&state.inner, &session.token);
     let mut response = Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(
@@ -2053,7 +2095,7 @@ async fn get_snapshot(State(state): State<SpaceState>, headers: HeaderMap) -> Re
     }
     // Board publishers acquire these locks in the same order. Events at
     // or below this ID are already included, even across a shared revision.
-    let (snapshot, event_id, has_meter, has_dns) = {
+    let (snapshot, event_id, has_meter, has_dns, has_janitor) = {
         let board = state.inner.board.lock().expect("board lock");
         let replica = state.inner.replica.lock().expect("replica lock");
         let Some(snapshot) = replica.snapshot() else {
@@ -2067,6 +2109,7 @@ async fn get_snapshot(State(state): State<SpaceState>, headers: HeaderMap) -> Re
             hub.next_id,
             link.is_some_and(|link| link.history.hello) && replica.has_meter(),
             link.is_some_and(|link| link.history.has_dns()),
+            link.is_some_and(|link| link.janitor.is_some()),
         )
     };
     let mut response = json_response(StatusCode::OK, &snapshot);
@@ -2085,6 +2128,11 @@ async fn get_snapshot(State(state): State<SpaceState>, headers: HeaderMap) -> Re
     }
     if has_dns && let Ok(epoch) = HeaderValue::from_str(&snapshot.epoch) {
         response.headers_mut().insert(history::DNS_HEADER, epoch);
+    }
+    if has_janitor {
+        response
+            .headers_mut()
+            .insert(crate::janitor::HEADER, HeaderValue::from_static("1"));
     }
     response
 }
@@ -2369,7 +2417,7 @@ async fn post_command(State(state): State<SpaceState>, headers: HeaderMap, body:
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    match state.submit_command(&session, request) {
+    match state.submit_command(&session, Submission::Direct(request)) {
         Ok(response) => json_response(StatusCode::ACCEPTED, &response),
         Err(error) => error.into_response(),
     }
@@ -2393,6 +2441,8 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
         Err(rejection) => return rejection.into_response(),
     };
     let weather = weather_requested(&parts.headers);
+    let janitor = crate::janitor::opted_in(&parts.headers);
+    let ready = janitor.then(|| Arc::new(tokio::sync::Notify::new()));
     let history = state
         .inner
         .config
@@ -2422,6 +2472,7 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
             progress: ReplicationProgress::default(),
             weather: None,
             history: history::Remote::new(history),
+            janitor: ready.clone().map(janitor::Link::new),
         });
     }
     let ws = ws
@@ -2439,14 +2490,22 @@ async fn machine_connect(State(state): State<SpaceState>, req: Request) -> Respo
             connection_id,
             rx,
             shutdown_rx,
-            weather,
-            history.enabled(),
+            Extensions {
+                weather,
+                history_enabled: history.enabled(),
+                janitor: ready,
+            },
         )
     });
     if weather {
         response
             .headers_mut()
             .insert(HEADER, HeaderValue::from_static("1"));
+    }
+    if janitor {
+        response
+            .headers_mut()
+            .insert(crate::janitor::HEADER, HeaderValue::from_static("1"));
     }
     history.advertise(response.headers_mut());
     if let Some(audience) = audience {
@@ -2465,12 +2524,27 @@ async fn send_board_ws(
 ) -> Result<(), ()> {
     let bytes = encode_frame(frame).map_err(|_| ())?;
     let text = String::from_utf8(bytes).map_err(|_| ())?;
+    send_board_message(socket, Message::text(text), idle_deadline, shutdown).await
+}
+
+async fn send_board_message(
+    socket: &mut (impl Sink<Message> + Unpin),
+    message: Message,
+    idle_deadline: tokio::time::Instant,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> Result<(), ()> {
     tokio::select! {
         biased;
         _ = shutdown => Err(()),
         _ = tokio::time::sleep_until(idle_deadline) => Err(()),
-        result = socket.send(Message::text(text)) => result.map_err(|_| ()),
+        result = socket.send(message) => result.map_err(|_| ()),
     }
+}
+
+struct Extensions {
+    weather: bool,
+    history_enabled: bool,
+    janitor: Option<Arc<tokio::sync::Notify>>,
 }
 
 async fn handle_board_ws(
@@ -2479,8 +2553,7 @@ async fn handle_board_ws(
     connection_id: u64,
     mut out_rx: mpsc::Receiver<ReplicationFrame>,
     mut shutdown_rx: oneshot::Receiver<()>,
-    weather: bool,
-    history_enabled: bool,
+    extensions: Extensions,
 ) {
     let mut heartbeat = tokio::time::interval(Duration::from_millis(
         state.inner.config.heartbeat_interval_ms.max(1),
@@ -2535,17 +2608,40 @@ async fn handle_board_ws(
                 }
                 frame
             }
+            _ = janitor::notified(extensions.janitor.as_deref()) => {
+                let Some(bytes) = janitor::next_request(&state.inner, connection_id) else {
+                    continue;
+                };
+                let message = Message::Binary(bytes.into());
+                if send_board_message(&mut socket, message, idle_deadline, &mut shutdown_rx)
+                    .await.is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             message = socket.recv() => {
                 let Some(message) = message else { break };
                 let Ok(message) = message else { break };
                 let received_at = tokio::time::Instant::now();
                 let bytes = match &message {
+                    Message::Text(text) if text.as_bytes().starts_with(crate::janitor::PREFIX) => {
+                        // The negotiated extension is binary-only.
+                        continue;
+                    }
                     Message::Text(text) => text.as_str().as_bytes(),
-                    Message::Binary(bytes) if history_enabled && bytes.starts_with(history::PREFIX) => {
+                    Message::Binary(bytes) if bytes.starts_with(crate::janitor::PREFIX) => {
+                        if extensions.janitor.is_some() {
+                            janitor::receive(&state.inner, connection_id, bytes);
+                        }
+                        // Private inference is never a heartbeat, event or cursor.
+                        continue;
+                    }
+                    Message::Binary(bytes) if extensions.history_enabled && bytes.starts_with(history::PREFIX) => {
                         state.restore_history(connection_id, &bytes[history::PREFIX.len()..]);
                         continue;
                     }
-                    Message::Binary(bytes) if weather => {
+                    Message::Binary(bytes) if extensions.weather => {
                         state.inner.events.publish_weather(
                             &state.inner.board,
                             connection_id,
@@ -2750,6 +2846,11 @@ fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
 struct CommandResponse {
     command_id: String,
     status: String,
+}
+
+enum Submission {
+    Direct(SpaceCommandRequest),
+    Reviewed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -3128,6 +3229,8 @@ pub fn build_router(state: SpaceState) -> Router {
         .route("/v1/session", get(get_session))
         .route("/v1/snapshot", get(get_snapshot))
         .route("/v1/events", get(get_events))
+        .route("/v1/janitor", post(janitor::ask))
+        .route("/v1/janitor/confirm", post(janitor::confirm))
         .route("/v1/commands", post(post_command))
         .route("/v1/commands/{id}", get(get_command));
     let browser_api = if state.inner.config.history_options().enabled() {
@@ -3500,6 +3603,7 @@ mod tests {
             progress: ReplicationProgress::default(),
             weather: None,
             history: history::Remote::default(),
+            janitor: None,
         };
         (link, rx)
     }

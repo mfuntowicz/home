@@ -1,5 +1,7 @@
 use home_http::{connect, ipc_client, replication, tls};
 
+#[path = "connect_relay/janitor.rs"]
+mod janitor;
 mod support;
 
 use std::path::PathBuf;
@@ -51,6 +53,10 @@ impl Drop for MockWssServer {
 }
 
 async fn mock_wss_server() -> MockWssServer {
+    mock_wss_server_with_janitor(&[]).await
+}
+
+async fn mock_wss_server_with_janitor(versions: &'static [&'static str]) -> MockWssServer {
     let tcp = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock wss");
@@ -76,8 +82,13 @@ async fn mock_wss_server() -> MockWssServer {
                     .max_frame_size(Some(MAX_FRAME_BYTES));
                 let ws = match tokio_tungstenite::accept_hdr_async_with_config(
                     tls,
-                    move |request: &WsRequest, response: WsResponse| {
+                    move |request: &WsRequest, mut response: WsResponse| {
                         *captured.lock().expect("headers lock") = request.headers().clone();
+                        for version in versions {
+                            response
+                                .headers_mut()
+                                .append("x-home-janitor", version.parse().unwrap());
+                        }
                         Ok(response)
                     },
                     Some(ws_config),
@@ -116,7 +127,7 @@ async fn send_frame(ws: &mut ServerWs, frame: &ReplicationFrame) {
         .expect("send server ws frame");
 }
 
-async fn recv_frame(ws: &mut ServerWs) -> ReplicationFrame {
+async fn recv_message(ws: &mut ServerWs) -> Message {
     loop {
         let message = tokio::time::timeout(Duration::from_secs(3), ws.next())
             .await
@@ -124,15 +135,16 @@ async fn recv_frame(ws: &mut ServerWs) -> ReplicationFrame {
             .expect("client ws stream closed")
             .expect("client ws error");
         match message {
-            Message::Text(text) => {
-                return parse_frame(text.as_bytes()).expect("valid schema frame");
-            }
-            Message::Binary(bytes) => return parse_frame(&bytes).expect("valid schema frame"),
+            Message::Text(_) | Message::Binary(_) => return message,
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(frame) => panic!("unexpected close: {frame:?}"),
             Message::Frame(_) => continue,
         }
     }
+}
+
+async fn recv_frame(ws: &mut ServerWs) -> ReplicationFrame {
+    parse_frame(&recv_message(ws).await.into_data()).expect("valid schema frame")
 }
 
 struct RawBoard {
@@ -143,15 +155,15 @@ struct RawBoard {
 impl RawBoard {
     fn new(name: &str) -> Self {
         let path = support::unique_socket_path(name);
-        let listener = UnixListener::bind(&path).expect("bind remote.sock");
+        let listener = UnixListener::bind(&path).expect("bind mock Unix socket");
         Self { path, listener }
     }
 
     async fn accept(&self) -> UnixStream {
         tokio::time::timeout(Duration::from_secs(3), self.listener.accept())
             .await
-            .expect("connector did not open remote.sock")
-            .expect("board accept")
+            .expect("connector did not open Unix socket")
+            .expect("Unix socket accept")
             .0
     }
 }
@@ -310,6 +322,7 @@ fn make_config(
         history_dir: None,
         shelly_grid_channel: None,
         dns_counters: None,
+        janitor_socket: None,
     }
 }
 
@@ -699,6 +712,7 @@ async fn connect_config_sets_tls13_no_early_data_and_production_endpoint_rules()
         history_dir: None,
         shelly_grid_channel: None,
         dns_counters: None,
+        janitor_socket: None,
     };
     config.validate().expect("valid production config");
     let tls = config.tls_config().expect("tls config");

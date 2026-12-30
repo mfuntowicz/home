@@ -130,6 +130,76 @@ impl Replica {
         self.descriptors.get(target)
     }
 
+    pub(crate) fn descriptors(&self) -> impl Iterator<Item = &Descriptor> {
+        self.descriptors.values()
+    }
+
+    pub(crate) fn inventory_ids(&self) -> impl Iterator<Item = &str> {
+        let devices = self
+            .devices
+            .values()
+            .flat_map(|device| [&device.id, &device.instance_id]);
+        self.areas
+            .keys()
+            .chain(devices)
+            .chain(self.descriptors.keys())
+            .chain(&self.instance_id)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn observation(&self, target: &str) -> Option<&Observation> {
+        self.observations.get(target)
+    }
+
+    pub(crate) fn area(&self, id: &str) -> Option<&Area> {
+        self.areas.get(id)
+    }
+
+    /// The binding already verified unique, read-only power and energy
+    /// channels on the same meter. Keep the installation's chosen grid order.
+    pub(crate) fn meter_power(&self) -> Option<[&Observation; 2]> {
+        let meter = self.meter.as_ref()?;
+        let power = |index: usize| {
+            let register = self.descriptor(&meter.binding.targets[index])?;
+            let device = self.device(&register.device_id)?;
+            if !device.available {
+                return None;
+            }
+            let field = self
+                .descriptors()
+                .find(|field| field.device_id == device.id && field.kind == "power_flow")?;
+            self.observation(&field.target)
+        };
+        Some([power(0)?, power(1)?])
+    }
+
+    /// Sum only covered intervals, never a counter reset or a hole in the
+    /// minute series. The duration is part of the result, not an assumed day.
+    pub(crate) fn meter_totals(&self, now: i64) -> Option<(i64, [i64; 3], i64)> {
+        let mut rows = self
+            .meter
+            .as_ref()?
+            .rows
+            .iter()
+            .filter(|row| (now - history::DAY..=now).contains(&row[0]));
+        let mut last = rows.next()?;
+        let mut coverage = 0;
+        let mut latest = 0;
+        let mut totals = [0; 3];
+        for row in rows {
+            let interval = row[0] - last[0];
+            if (1..=5 * history::MINUTE).contains(&interval) && (1..4).all(|i| row[i] >= last[i]) {
+                coverage += interval;
+                latest = row[0];
+                for (i, total) in totals.iter_mut().enumerate() {
+                    *total += row[i + 1] - last[i + 1];
+                }
+            }
+            last = row;
+        }
+        (coverage > 0).then_some((coverage, totals, latest))
+    }
+
     pub(crate) fn target_revision(&self, target: &str) -> Option<&Revision> {
         self.observations
             .get(target)

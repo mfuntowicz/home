@@ -2,6 +2,8 @@ use home_http::{ipc_client, oidc, replica, replication, space, tls};
 
 #[path = "space_commands/history.rs"]
 mod history;
+#[path = "space_commands/janitor.rs"]
+mod janitor;
 mod support;
 
 use std::collections::HashMap;
@@ -516,7 +518,7 @@ impl TestEnv {
             let header_name =
                 tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
                     .map_err(|e| e.to_string())?;
-            request.headers_mut().insert(
+            request.headers_mut().append(
                 header_name,
                 HeaderValue::from_str(value).map_err(|e| e.to_string())?,
             );
@@ -1086,6 +1088,7 @@ async fn weather_reaches_only_opted_in_sessions_without_consuming_device_events(
         history_dir: None,
         shelly_grid_channel: None,
         dns_counters: None,
+        janitor_socket: None,
     };
     let connector = tokio::spawn(async move { run_session(&config).await });
     let (mut board, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
