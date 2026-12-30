@@ -1,19 +1,19 @@
 <script>
   import {Lightbulb} from '@lucide/svelte'
-  import {brightnessForZone, entitiesForZone, solarForZone} from '../domain/viewModel.js'
+  import {brightnessForZone, entitiesForZone} from '../domain/viewModel.js'
   import {commandBlock} from '../domain/gateway.js'
 
-  let {domain, zoneId = 'outside.solar', currentWatts = 0, onToggleLight} = $props()
-  const solar = $derived(solarForZone(domain, zoneId))
-  const difference = $derived(currentWatts - solar.watts)
+  let {domain, gridWatts = null, onToggleLight} = $props()
   const outdoorLights = ['outside.garden', 'outside.porch']
 </script>
 
 <div class="row solar" role="group" aria-label="Solar generation and outdoor lights">
-  {#if solar.watts === null}
-    <span>Grid difference unavailable</span>
+  {#if gridWatts === null}
+    <span>Grid flow unavailable</span>
+  {:else if gridWatts === 0}
+    <span>Grid balanced · 0 W</span>
   {:else}
-    <span>{difference > 0 ? 'Grid import' : 'Grid export'} · {Math.abs(difference)} W</span>
+    <span>{gridWatts > 0 ? 'Grid import' : 'Grid export'} · {Math.abs(gridWatts)} W</span>
   {/if}
   {#each outdoorLights as outdoorZoneId (outdoorZoneId)}
     <button

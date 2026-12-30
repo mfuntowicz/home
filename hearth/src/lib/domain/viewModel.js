@@ -16,9 +16,12 @@ export const PLOT_UPPER_WH = 3000
 export const PLOT_LOWER_WH = -1500
 export const PLOT_ZERO_BASE_WH = 1500
 
-export const kWh = wh => (wh / 1000).toFixed(2)
-export const flowValue = (value, signedExport = false) =>
-  (signedExport && value !== 0 ? '−' : '') + kWh(Math.abs(value))
+export const kWh = (wh, decimals = 2) => wh == null ? '—' : (wh / 1000).toFixed(decimals)
+export function flowValue(value, signedExport = false, decimals = 2) {
+  if (value == null) return '—'
+  const magnitude = kWh(Math.abs(value), decimals)
+  return signedExport && Number(magnitude) > 0 ? '−' + magnitude : magnitude
+}
 
 export function buildEnergyView(domain) {
   const intervals = domain.energy.map((bucket, index) => ({
@@ -103,11 +106,12 @@ export function sensorForZone(domain, zoneId) {
 
 export function solarForZone(domain, zoneId = 'outside.solar') {
   const {solar, binding} = entitiesForZone(domain, zoneId)
+  const quality = solar && (!domain.connected || domain.needsResync) ? 'stale' : solar?.reported?.quality ?? 'missing'
   return {
     entityId: binding.solarId ?? null,
-    watts: solar?.reported.quality === 'ok' ? solar.reported.value?.watts ?? null : null,
+    watts: quality === 'ok' ? solar.reported.value?.watts ?? null : null,
     observedAt: solar?.reported?.observedAt ?? null,
-    quality: solar?.reported?.quality ?? 'missing'
+    quality
   }
 }
 
@@ -140,7 +144,7 @@ export function climateAllowed(levelId) {
 
 export function pinView(domain, ui, zoneId) {
   const zone = domain.zones[zoneId]
-  const {light,climate,solar} = entitiesForZone(domain,zoneId)
+  const {light,climate} = entitiesForZone(domain,zoneId)
   const tool = TOOL_BY_ID[ui.tool]
   let reading
   let live = false
@@ -148,7 +152,8 @@ export function pinView(domain, ui, zoneId) {
   let actionLabel = tool.label
   let blocked
   if (isSolarZoneId(zoneId)) {
-    reading = solar?.reported.quality === 'ok' ? solar.reported.value.watts + ' W' : '—'
+    const {watts} = solarForZone(domain, zoneId)
+    reading = watts === null ? '—' : watts + ' W'
     icon = 'sun'
     actionLabel = 'Inspect solar generation'
   } else if (ui.tool === 'lights') {
@@ -208,25 +213,46 @@ export function buildRendererHome(domain, ui) {
   }
 }
 
-export function layoutZonePins(zones, levelId, pose, modelWidth) {
+export const GRID_ANCHOR = Object.freeze([2.8, 8.95, 0.95])
+
+export function gridPinView(hasGrid, gridWatts) {
+  if (!hasGrid) return null
+  const known = typeof gridWatts === 'number' && Number.isFinite(gridWatts)
+  const direction = !known ? 'unavailable' : gridWatts === 0 ? 'balanced' : gridWatts > 0 ? 'import' : 'export'
+  const label = known ? `Grid ${direction} · ${Math.abs(gridWatts)} W` : 'Grid unavailable'
+  return {
+    id:'grid',
+    grid:direction,
+    name:'Grid',
+    reading:label,
+    live:known,
+    icon:'grid',
+    actionLabel:'Inspect solar and grid',
+    ariaLabel:label + ' · Inspect solar and grid',
+    title:label + ' · Inspect solar and grid',
+    dataTool:'0',
+    dataLive:known ? 'yes' : 'no',
+    selected:false
+  }
+}
+
+export function layoutZonePins(zones, levelId, pose, modelWidth, options = {}) {
+  const includeGrid = options.hasGrid === true && levelId === 'outside'
   const width = Math.max(1, modelWidth)
   const height = width / 1.23
   const project = camera(pose.angle, pose.plan, LEVEL_INDEX_BY_ID[levelId]).project
-  const points = ZONES_BY_LEVEL[levelId].map(zoneId => {
-    const anchor = zones[zoneId]?.anchor
-    if (!anchor) return null
+  const projectPoint = (id, anchor, half) => {
     const [u, v] = project(anchor)
     const sourceX = (0.5 + (u - 0.5) * pose.zoom) * width
     const sourceY = (0.5 + (v - 0.5) * pose.zoom) * height
-    return {
-      id:zoneId,
-      x:sourceX,
-      y:sourceY - 17,
-      sourceX,
-      sourceY,
-      half:isSolarZoneId(zoneId) ? 40 : 35
-    }
+    return {id, x:sourceX, y:sourceY - 17, sourceX, sourceY, half}
+  }
+  const points = ZONES_BY_LEVEL[levelId].map(zoneId => {
+    const anchor = zones[zoneId]?.anchor
+    return anchor ? projectPoint(zoneId, anchor, isSolarZoneId(zoneId) ? 40 : 35) : null
   }).filter(Boolean)
+  // Reserve the entire directional label even for a six-digit watt reading.
+  if (includeGrid) points.push({...projectPoint('grid', GRID_ANCHOR, 88), kind:'grid'})
   // One shared overlap pass per pose, matching the reference placement rules.
   for (let pass = 0; pass < 16; pass++) {
     let moved = false
@@ -262,7 +288,9 @@ export function layoutZonePins(zones, levelId, pose, modelWidth) {
   // native buttons out as a compact grid instead of stacking hit targets.
   if (points.some((a,i) => points.some((b,j) => i < j &&
       Math.abs(a.x-b.x) < a.half+b.half && Math.abs(a.y-b.y) < 44))) {
-    const columns = Math.max(1,Math.min(points.length,Math.floor(width/82)))
+    const columns = includeGrid
+      ? Math.max(1, Math.min(points.length, Math.floor(width / (Math.max(...points.map(point => point.half)) * 2 + 8))))
+      : Math.max(1, Math.min(points.length, Math.floor(width / 82)))
     const rows = Math.ceil(points.length/columns)
     for (const [i,p] of points.entries()) {
       p.x = width * ((i % columns)+0.5) / columns

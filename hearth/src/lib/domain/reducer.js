@@ -22,6 +22,7 @@ export function createEmptyState() {
     v: 1,
     status: 'idle',
     connected: false,
+    writeAllowed: false,
     writable: false,
     needsResync: false,
     error: null,
@@ -60,6 +61,8 @@ export function applySnapshot(state, unknownSnapshot) {
     ...state,
     status: snapshot.connected ? 'ready' : 'offline',
     connected: snapshot.connected,
+    // Health can restore connectivity, not grant authority beyond the snapshot.
+    writeAllowed: snapshot.writable !== false,
     writable: snapshot.connected && snapshot.writable !== false,
     needsResync: false,
     error: null,
@@ -352,7 +355,7 @@ function applyGatewayHealth(state, delta) {
     health: {...payload, at: delta.at},
     modelVersion: payload.modelVersion ?? state.modelVersion,
     status: payload.connected ? 'ready' : 'offline',
-    writable: payload.connected
+    writable: payload.connected && state.writeAllowed
   })
 }
 

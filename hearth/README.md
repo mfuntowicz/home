@@ -29,6 +29,10 @@ bun test
 
 With the development server running, open `/tests/browser.html` on its loopback URL in a browser. This optional, isolated demo page mounts a fixed Paris clock and checks keyboard focus, keyed updates, the forecast, every room pin, responsive card order and hit areas from 320 to 1440 px. It displays the result and unmounts the dashboard. It does not drive real touch hardware.
 
+Open `/tests/browser.html?live` for a synthetic, read-only dashboard with
+both charts and expanded device activity. Resize the window to check the
+layout; the result is in the page’s `output` element. No board is contacted.
+
 Build the production IIFE bundle and synthetic model together:
 
 ```sh
@@ -78,22 +82,49 @@ The diagnostic is a separate review aid, **not** a replacement for the dashboard
 - `tools/compile-model`, `tools/model.js` — offline metric conversion, validation, floor triangulation, deterministic geometry and diagnostic output.
 - `tests/` — domain, gateway fault injection, real Svelte session, picking, synthetic model and browser invariants. The original root kit tests are unchanged.
 
-All readings, calendar entries, forecasts and device states are synthetic fixtures. Reloading resets edits. No real home data, plans, screenshots, credentials or device authority is included.
+The Vite demo and offline file use synthetic fixtures. Reloading resets edits.
 
 ## Remaining boundaries
 
 Hearth is the frontend codename from `Hearth-Svelte5-Plan.md`; the Space
 deploys it directly at `/` and brands the visible UI as Home. It probes the
-same-origin `/v1/session` endpoint, and after Hugging Face sign-in it loads the
-Space's filtered Ventuno replica from `/v1/snapshot` and `/v1/events` in
-read-only mode, mapping live areas, lights, covers, climate, sensors and solar
-signals into the fixed house model. Commands stay disabled while the Space
-exposes only `remote_view`. Vite dev and the offline artifact have no `/v1`
-backend and continue to use the in-memory fixture gateway.
+same-origin `/v1/session` endpoint. After Hugging Face sign-in, Home shows
+the Ventuno Q's filtered devices and recent activity read-only, including
+signals with no matching room in the house model. It subscribes to
+`/v1/events` before loading `/v1/snapshot` and reconnects automatically.
+If the board or Space is unavailable, the dashboard never substitutes demo
+readings. Only Vite development and the offline file use the fixture gateway.
+
+For a [configured two-channel Shelly Pro EM](../docs/space.md#environment-space),
+the roof shows solar production, the header shows home consumption, and the
+grid pin shows net import or export, all in watts. The
+four power cards inside Energy update even before the first chart interval.
+Consumption adds solar and grid import. The home load in the header also
+subtracts grid export.
+The chart stacks solar and import above zero and draws export below zero.
+Switch between hourly and 15-minute bars. Hover, tap or use the arrow keys
+to read an interval. The legend shows energy accumulated over the measured
+portion of the last 24 hours, in Wh below 1 kWh and kWh for larger totals.
+Partial means less than a day of usable readings. Enable
+[board history](../docs/space.md#rolling-board-history) to restore these
+totals on a fresh Space.
+
+In the live Outside view the DNS chart replaces the solar inspector. Served
+queries are above zero, filter blocks below. The three cards cover the same
+24 hours as the bars. Failed or access-denied queries count towards the total
+but are neither successful answers nor filter blocks. Only aggregate counts
+leave the board. On desktop, the house and DNS chart share the available
+height. On small screens, scroll to see the rest of the dashboard. The
+offline demo retains the simulated room controls and scene footer.
+
+With the [optional Open-Meteo forecast](../docs/space.md#optional-open-meteo-forecast),
+the clock shows the configured town and the next five days in Europe/Paris
+time. Select a day to see conditions, precipitation probability and maximum
+wind. The Ventuno refreshes the forecast hourly, even with no browser open.
 
 Outside the Space read-only projection, the simulator has no live Rust/Zig
 transport, durable journal, real device confirmation, persistent activity data
-or live weather/calendar providers. Forecast details contain only the daily
+or live weather/calendar providers. The offline forecast uses only daily
 fixture metrics. The model pipeline expects rectified traces and explicit
 registration; it does not infer plans from images, certify alignment, model
 holes or import a measured house into the renderer. Real touch, browser/theme

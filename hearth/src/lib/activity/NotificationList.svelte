@@ -1,6 +1,7 @@
 <script>
   import {Bell, X} from '@lucide/svelte'
-  let {notices = [], onDismiss} = $props()
+  import LiveActivity from './LiveActivity.svelte'
+  let {notices = [], view = null, connection, onDismiss} = $props()
   let section = $state(null)
 
   function dismiss(id, index) {
@@ -12,13 +13,14 @@
 </script>
 
 <section aria-label="Notifications" bind:this={section}>
-  <h2 tabindex="-1"><Bell /> Notifications <small>{notices.length}</small></h2>
+  <h2 tabindex="-1"><Bell /> Notifications <small>{notices.length + (view?.activity.length ?? 0)}</small></h2>
   {#each notices.slice(0, 2) as notice, index (notice.id)}
     <div class="notice">
       <span>{notice.text}</span>
       <button aria-label={'Dismiss ' + notice.text} onclick={() => dismiss(notice.id,index)}><X /></button>
     </div>
   {:else}
-    <div class="notice"><small>You’re all caught up</small></div>
+    {#if !view}<div class="notice"><small>You’re all caught up</small></div>{/if}
   {/each}
+  {#if view}<LiveActivity {view} {connection} />{/if}
 </section>

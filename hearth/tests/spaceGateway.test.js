@@ -49,7 +49,9 @@ function liveSnapshot() {
 }
 
 function jsonResponse(status, body) {
-  return new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}})
+  const headers = {'content-type': 'application/json'}
+  if (body.epoch) headers['x-home-event-id'] = 'evt-8'
+  return new Response(JSON.stringify(body), {status, headers})
 }
 
 function sseResponse(events) {
@@ -67,7 +69,7 @@ function sseResponse(events) {
   return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
 }
 
-test('probe distinguishes live Space, signed-out Space, and standalone fixture mode', async () => {
+test('only an authenticated remote view opens a live Space; failures never select fixtures', async () => {
   const live = createSpaceGateway({fetch: async () => jsonResponse(200, {features: ['remote_view']})})
   assert.equal(await live.probe(), 'live')
 
@@ -75,10 +77,13 @@ test('probe distinguishes live Space, signed-out Space, and standalone fixture m
   assert.equal(await signedOut.probe(), 'auth')
 
   const standalone = createSpaceGateway({fetch: async () => new Response('<!doctype html>', {status: 200, headers: {'content-type': 'text/html'}})})
-  assert.equal(await standalone.probe(), 'fixture')
+  assert.equal(await standalone.probe(), 'unavailable')
 
   const offline = createSpaceGateway({fetch: async () => { throw new Error('offline') }})
-  assert.equal(await offline.probe(), 'fixture')
+  assert.equal(await offline.probe(), 'unavailable')
+  for (const response of [jsonResponse(503, {}), jsonResponse(200, {features: []})]) {
+    assert.equal(await createSpaceGateway({fetch: async () => response}).probe(), 'unavailable')
+  }
 })
 
 test('live snapshot maps Ventuno areas, devices, descriptors and observations into Hearth', async () => {
@@ -87,6 +92,7 @@ test('live snapshot maps Ventuno areas, devices, descriptors and observations in
     now: () => new Date('2026-12-22T18:01:00Z'),
     fetch: async (url, init) => {
       calls.push({url, init})
+      if (url === '/v1/events') return new Response(new ReadableStream(), {headers: {'content-type': 'text/event-stream'}})
       if (url === '/v1/snapshot') return jsonResponse(200, liveSnapshot())
       return jsonResponse(404, {code: 'not_found'})
     }
@@ -123,7 +129,10 @@ test('live snapshot maps Ventuno areas, devices, descriptors and observations in
   assert.equal(Object.values(snapshot.entities).some(entity => entity.zoneId === 'attic'), false)
   assert.match(snapshot.notices['notice.live'].text, /Ventuno/)
   assert.equal(gateway.getSnapshotSync(), snapshot)
-  assert.equal(calls[0].url, '/v1/snapshot')
+  assert.deepEqual(calls.map(call => call.url), ['/v1/events', '/v1/snapshot'])
+  assert.equal(gateway.getLiveView().devices.find(d => d.id === 'd-unknown').name, 'Mystery')
+  assert.equal(gateway.getLiveView().devices.find(d => d.id === 'd-sensor').signals[0].value, 214)
+  gateway.subscribe(snapshot.cursor, () => {}, () => {})()
   assert.equal(calls[0].init.credentials, 'same-origin')
 })
 
@@ -178,4 +187,106 @@ test('SSE observation deltas update mapped Hearth entities and resync triggers g
   assert.equal(delta.payload.quality, 'ok')
   assert.equal(delta.revision, 2)
   assert.ok(delta.revision > snapshot.entities['light.living'].revision)
+})
+
+test('buffered and duplicate IDs cannot overwrite the baseline; same-revision changes reach unmapped devices', async () => {
+  const baseline = liveSnapshot()
+  baseline.descriptors.push({target: 'attic.motion', device_id: 'd-unknown', kind: 'motion', unit: 'boolean', access: 'read'})
+  const change = value => ({type: 'observation', target: 'attic.motion', device_id: 'd-unknown', value,
+    observed_utc_ms: OBSERVED, revision: '2', quality: 'confirmed'})
+  const frames = [
+    [8, change(false)], [9, change(true)], [9, change(true)],
+    [10, {type: 'availability', device_id: 'd-unknown', available: false}],
+    [12, change(false)]
+  ].map(([n, item]) => {
+    const data = {type:'delta', event_id:`evt-${n}`, epoch:baseline.epoch, revision:'42', changes:[item]}
+    return `id: ${data.event_id}\r\nevent: delta\r\ndata: ${JSON.stringify(data)}\r\n\r\n`
+  }).join('')
+  let cancelled = false
+  const gateway = createSpaceGateway({fetch: async url => {
+    if (url === '/v1/snapshot') return jsonResponse(200, baseline)
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (const part of [frames.slice(0, 10), frames.slice(10)]) controller.enqueue(new TextEncoder().encode(part))
+      },
+      cancel() { cancelled = true }
+    }), {headers:{'content-type':'text/event-stream'}})
+  }})
+  const snapshot = await gateway.snapshot(new AbortController().signal)
+  let gap = false
+  const updates = []
+  const stop = gateway.subscribe(snapshot.cursor, () => {}, () => { gap = true }, view => updates.push(view))
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(gap, true)
+  assert.equal(cancelled, true)
+  const view = updates.at(-1)
+  const device = view.devices.find(d => d.id === 'd-unknown')
+  assert.equal(device.available, false)
+  assert.equal(device.signals[0].value, true)
+  assert.equal(view.revision, '42')
+  assert.equal(view.activity.length, 2)
+  assert.equal(view.activity[0].available, false)
+  assert.equal(view.activity[1].value, true)
+  stop()
+})
+
+test('a refused snapshot cancels the already-open stream and preserves auth status', async () => {
+  let cancelled = false
+  const gateway = createSpaceGateway({fetch: async url => url === '/v1/events'
+    ? new Response(new ReadableStream({cancel() { cancelled = true }}), {headers:{'content-type':'text/event-stream'}})
+    : new Response(null, {status:403})})
+  await assert.rejects(gateway.snapshot(), {status:403})
+  assert.equal(cancelled, true)
+  assert.equal(gateway.getLiveView(), null)
+})
+
+test('heartbeat is only contact, adjacent 64-bit IDs are distinct and older views stay unchanged', async () => {
+  const seed = liveSnapshot()
+  seed.devices[4].name = 'Grid meter'
+  seed.descriptors.push({target:'switch', device_id:'d-cover', kind:'power', unit:'boolean', access:'read'})
+  const data = {type:'delta', event_id:'evt-9007199254740993', epoch:seed.epoch, revision:seed.revision,
+    changes:[{type:'availability', device_id:'d-cover', available:false}]}
+  const stream = `: open\r\n\r\n: keep-alive\r\n\r\nid: ${data.event_id}\r\nevent: delta\r\ndata: ${JSON.stringify(data)}\r\n\r\n`
+  const gateway = createSpaceGateway({fetch: async url => {
+    if (url === '/v1/events') return new Response(stream, {headers:{'content-type':'text/event-stream'}})
+    const response = jsonResponse(200, seed)
+    response.headers.set('x-home-event-id', 'evt-9007199254740992')
+    return response
+  }})
+  const snapshot = await gateway.snapshot()
+  assert.equal(snapshot.entities['solar.array'], undefined)
+  assert.equal(snapshot.entities['light.kitchen'], undefined)
+  const initial = gateway.getLiveView()
+  const contacts = []
+  const reason = await new Promise(resolve => gateway.subscribe(snapshot.cursor, () => {}, resolve, view => contacts.push(view)))
+  assert.equal(reason, 'offline')
+  assert.equal(contacts.length, 2)
+  assert.equal(contacts[0], initial)
+  assert.equal(initial.devices[1].available, true)
+  assert.equal(initial.devices[1].signals[1].quality, 'missing')
+  assert.equal(initial.devices[1].signals[1].value, null)
+  assert.equal(initial.activity.length, 0)
+  assert.equal(contacts[1].devices[1].available, false)
+  assert.equal(contacts[1].activity.length, 1)
+})
+
+test('a later foreign target invalidates the entire delta without publishing partial state', async () => {
+  const seed = liveSnapshot()
+  const event = {type:'delta', event_id:'evt-9', epoch:seed.epoch, revision:'42', changes:[
+    {type:'availability', device_id:'d-light', available:false},
+    {...seed.observations[0], type:'observation', device_id:'d-cover'}
+  ]}
+  const gateway = createSpaceGateway({fetch: async url => url === '/v1/events'
+    ? sseResponse([{id:event.event_id, name:'delta', data:event}])
+    : jsonResponse(200, seed)})
+  const snapshot = await gateway.snapshot()
+  const initial = gateway.getLiveView()
+  const deltas = []
+  const views = []
+  const reason = await new Promise(resolve => gateway.subscribe(snapshot.cursor,
+    delta => deltas.push(delta), resolve, view => views.push(view)))
+  assert.equal(reason, 'offline')
+  assert.deepEqual(deltas, [])
+  assert.deepEqual(views, [])
+  assert.equal(gateway.getLiveView(), initial)
 })

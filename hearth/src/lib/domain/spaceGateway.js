@@ -3,16 +3,17 @@
 // Hearth keeps its existing component/reducer boundary by translating that
 // projection into the stable Hearth snapshot and entity-reported delta contract.
 
-import {createFixtureSnapshot} from './fixtures.js'
+import {zones as geometry} from '../../house.js'
+import {counter, eventNumber, readEvents} from './spaceEvents.js'
+import {readMeter, seedMeterHistory, shellyChannels} from './shellyMeter.js'
+import {readDnsHistory} from './dnsHistory.js'
+import {decodeWeather} from './weather.js'
 import {assertHomeGateway} from './gateway.js'
 import {
-  SOLAR_ENTITY_ID,
+  BINDINGS_BY_ZONE,
+  CAPABILITIES_BY_KIND,
   ZONE_IDS_BY_LEGACY_INDEX,
-  climateEntityId,
-  coverEntityId,
-  isSolarZoneId,
-  lightEntityId,
-  sensorEntityId
+  ZONE_LEVEL_BY_ID
 } from './ids.js'
 
 const ZONE_ALIASES = [
@@ -51,453 +52,361 @@ function zoneMatch(value) {
   return null
 }
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value))
+function text(value) {
+  return typeof value === 'string' && value.length > 0
 }
 
-function isRecord(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+function signalFor(descriptor, observation) {
+  const {target, kind, unit} = descriptor
+  if (!observation) return Object.freeze({target, kind, unit, value:null, quality:'missing', observed_utc_ms:null})
+  const {value, quality, observed_utc_ms} = observation
+  const rgb = Array.isArray(value) && value.length === 3 && value.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
+  if (observation.device_id !== descriptor.device_id || !text(quality) ||
+      !Number.isSafeInteger(observed_utc_ms) || observed_utc_ms < 0 ||
+      !(value === null || typeof value === 'boolean' || Number.isInteger(value) || text(value) || rgb)) {
+    throw new Error('Invalid Space observation')
+  }
+  counter(observation.revision)
+  if (rgb) Object.freeze(value)
+  return Object.freeze({target, kind, unit, value, quality, observed_utc_ms})
 }
 
-function mapQuality(raw) {
-  switch (raw) {
+function qualityOf(signal) {
+  switch (signal?.quality) {
     case 'confirmed':
-    case 'estimated':
-      return 'ok'
+    case 'estimated': return 'ok'
     case 'restored':
     case 'assumed':
-    case 'stale':
-      return 'stale'
-    case 'unavailable':
-      return 'error'
-    default:
-      return 'missing'
+    case 'stale': return 'stale'
+    case 'unavailable': return 'error'
+    default: return 'missing'
   }
 }
 
-function worstQuality(qualities) {
-  let result = 'ok'
-  for (const quality of qualities) {
-    if ((QUALITY_RANK[quality] ?? 2) > (QUALITY_RANK[result] ?? 0)) result = quality
+function celsius(signal) {
+  if (!Number.isFinite(signal?.value)) return null
+  const degrees = signal.unit.includes('tenths') ? signal.value / 10 : signal.value
+  return degrees >= -80 && degrees <= 100 ? degrees : null
+}
+
+function percent(signal) {
+  return Number.isFinite(signal?.value) && signal.value >= 0 && signal.value <= 100 ? signal.value : null
+}
+
+function iso(ms, fallback) {
+  return ms !== null && ms <= 8640000000000000 ? new Date(ms).toISOString() : fallback
+}
+
+// Only project reports Hearth can represent. All other readings, including
+// switches, non-solar meters and incomplete reports, stay in the live view.
+function reportFor(device, binding, fallback, meter) {
+  const {kind, fields, capabilities} = binding
+  const get = key => device.signals[fields.get(key)?.slot]
+  let latest = null
+  let quality = device.available ? 'ok' : 'error'
+  function use(signal) {
+    const next = qualityOf(signal)
+    if (QUALITY_RANK[next] > QUALITY_RANK[quality]) quality = next
+    if (signal?.observed_utc_ms != null && signal.observed_utc_ms > (latest ?? -1)) latest = signal.observed_utc_ms
+    return signal
   }
-  return result
-}
-
-function isoFromMs(ms, fallback) {
-  if (typeof ms === 'number' && Number.isFinite(ms)) {
-    const date = new Date(ms)
-    if (Number.isFinite(date.getTime())) return date.toISOString()
-  }
-  return fallback
-}
-
-function isoFromObservation(observation, fallback) {
-  return isoFromMs(observation?.observed_utc_ms, fallback)
-}
-
-function latestObservationTime(observations, fallback) {
-  let latest = -Infinity
-  for (const observation of observations) {
-    if (typeof observation?.observed_utc_ms === 'number' && Number.isFinite(observation.observed_utc_ms)) {
-      latest = Math.max(latest, observation.observed_utc_ms)
+  let value = null
+  if (kind === 'light') {
+    const power = get('power')
+    const brightness = get('brightness')
+    const off = power?.value === false
+    const brightnessPct = off ? 0 : percent(use(brightness))
+    if (typeof power?.value === 'boolean') use(power)
+    if (brightnessPct !== null) value = {brightnessPct, on:brightnessPct > 0}
+  } else if (kind === 'cover') {
+    const percentOpen = percent(use(get('cover_position')))
+    if (percentOpen !== null) value = {percentOpen}
+  } else if (kind === 'sensor') {
+    const temperature = get('temperature')
+    const humidity = get('humidity')
+    const temperatureC = celsius(temperature)
+    const humidityPct = percent(humidity)
+    if (temperatureC !== null) use(temperature)
+    if (humidityPct !== null) use(humidity)
+    if (temperatureC !== null || humidityPct !== null) value = {temperatureC, humidityPct}
+  } else if (kind === 'climate') {
+    const raw = use(get('climate_mode')).value
+    const mode = raw === 'heating' ? 'heat' : raw === 'cooling' ? 'cool' : raw
+    const targetC = celsius(use(get('target_temperature')))
+    const measuredC = celsius(get('temperature'))
+    const {min, max} = capabilities.targetC
+    if (capabilities.modes.includes(mode) && targetC !== null && targetC >= min && targetC <= max) {
+      value = {mode, targetC}
+      if (measuredC !== null) {
+        use(get('temperature'))
+        value.measuredC = measuredC
+      }
+    }
+  } else if (kind === 'solar' && meter) {
+    // The generation pin follows the power timestamp, never a later Wh update.
+    const power = use(get('power_flow'))
+    if (meter.solarW !== null) value = {watts:meter.solarW}
+    else if (quality === 'ok') quality = power.value === null ? 'missing' : 'stale'
+  } else if (kind === 'solar') {
+    const watts = use(get('power_draw') ?? get('power_flow')).value
+    if (Number.isFinite(watts) && watts >= 0 && watts <= 1e9) {
+      value = {watts}
+      const energy = get('energy') ?? get('energy_returned')
+      if (Number.isFinite(energy?.value) && energy.value >= 0 && energy.value <= 1e12) {
+        use(energy)
+        value.generatedWh = energy.value
+      }
     }
   }
-  return isoFromMs(latest, fallback)
+  if (value === null && quality === 'ok') quality = 'missing'
+  if (quality === 'error' || quality === 'missing') value = null
+  return {value, quality, observedAt:iso(latest, fallback)}
 }
 
-function safeRevision(value, fallback = 0) {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
-  if (typeof value === 'string' && /^\d+$/.test(value)) {
-    const number = Number(value)
-    if (Number.isSafeInteger(number)) return number
+function capabilitiesFor(kind, fields) {
+  const caps = CAPABILITIES_BY_KIND[kind]
+  if (kind !== 'climate') return caps
+  const target = fields.get('target_temperature')
+  const scale = target.unit.includes('tenths') ? 10 : 1
+  const min = Math.max(-40, (target.min ?? -40 * scale) / scale)
+  const max = Math.min(80, (target.max ?? 80 * scale) / scale)
+  const stepC = (target.step ?? 1) / scale
+  if (min > max || stepC < 0.01 || stepC > 120) return null
+  return {...caps, targetC:{min, max, stepC}}
+}
+
+function zoneReading(reported) {
+  if (reported.value) return reported
+  return {...reported, value:{temperatureC:null, humidityPct:null}}
+}
+
+// The house geometry is local. It remains navigable before the first
+// snapshot and during a resync without inventing any board readings.
+export function liveZones(nowIso) {
+  const zones = {}
+  for (const [legacyIndex, id] of ZONE_IDS_BY_LEGACY_INDEX.entries()) {
+    const [displayName, , , x, y, z] = geometry[legacyIndex]
+    zones[id] = {
+      id, legacyIndex, displayName, levelId:ZONE_LEVEL_BY_ID[id], anchor:[x, y, z],
+      reading:zoneReading({observedAt:nowIso, quality:'missing'})
+    }
   }
-  return fallback
+  return zones
 }
 
-function observationRevision(observations) {
-  return observations.reduce((max, observation) => Math.max(max, safeRevision(observation?.revision, 0)), 0)
-}
-
-function numericValue(observation) {
-  return observation && typeof observation.value === 'number' && Number.isFinite(observation.value)
-    ? observation.value
-    : null
-}
-
-function celsiusFrom(observation, descriptor) {
-  const value = numericValue(observation)
-  if (value === null) return null
-  const unit = String(descriptor?.unit ?? '').toLowerCase()
-  if (unit.includes('tenths') || unit.includes('celsius_tenths')) return value / 10
-  return value
-}
-
-function targetBounds(descriptor) {
-  if (!descriptor) return {min: 14, max: 26}
-  const unit = String(descriptor.unit ?? '').toLowerCase()
-  const scale = unit.includes('tenths') || unit.includes('celsius_tenths') ? 0.1 : 1
-  const rawMin = typeof descriptor.min === 'number' ? descriptor.min * scale : 14
-  const rawMax = typeof descriptor.max === 'number' ? descriptor.max * scale : 26
-  const min = clamp(Math.min(rawMin, rawMax), -40, 80)
-  const max = clamp(Math.max(rawMin, rawMax), -40, 80)
-  return {min, max: Math.max(min, max)}
-}
-
-function percentBounds(descriptor) {
-  if (!descriptor) return {min: 0, max: 100}
-  const rawMin = typeof descriptor.min === 'number' ? descriptor.min : 0
-  const rawMax = typeof descriptor.max === 'number' ? descriptor.max : 100
-  return {
-    min: clamp(Math.min(rawMin, rawMax), 0, 100),
-    max: clamp(Math.max(rawMin, rawMax), 0, 100)
-  }
-}
-
-function climateMode(value) {
-  const raw = typeof value === 'string' ? value.toLowerCase() : ''
-  if (raw === 'heat' || raw === 'heating' || raw === 'heat_cool' || raw === 'auto') return 'heat'
-  if (raw === 'cool' || raw === 'cooling') return 'cool'
-  return 'off'
-}
-
-function climateModes(modeDescriptor, activeMode) {
-  const modes = new Set(['off'])
-  const declared = Array.isArray(modeDescriptor?.enum_values) ? modeDescriptor.enum_values : []
-  for (const value of declared) modes.add(climateMode(value))
-  modes.add(activeMode)
-  return ['off', 'heat', 'cool'].filter(mode => modes.has(mode))
-}
-
-function cloneLive(raw) {
-  if (!isRecord(raw) || !Array.isArray(raw.areas) || !Array.isArray(raw.devices) ||
-      !Array.isArray(raw.descriptors) || !Array.isArray(raw.observations)) {
-    throw new Error('invalid Space snapshot')
-  }
-  return {
-    epoch: typeof raw.epoch === 'string' && raw.epoch ? raw.epoch : 'live',
-    revision: typeof raw.revision === 'string' ? raw.revision : String(raw.revision ?? '0'),
-    areas: raw.areas.map(area => ({...area})),
-    devices: raw.devices.map(device => ({...device})),
-    descriptors: raw.descriptors.map(descriptor => ({...descriptor})),
-    observations: raw.observations.map(observation => ({...observation}))
-  }
-}
-
-function indexLive(live) {
-  const areas = new Map(live.areas.map(area => [area.id, area]))
-  const devices = new Map(live.devices.map(device => [device.id, device]))
-  const byDevice = new Map()
-  for (const descriptor of live.descriptors) {
-    if (!byDevice.has(descriptor.device_id)) byDevice.set(descriptor.device_id, [])
-    byDevice.get(descriptor.device_id).push(descriptor)
-  }
-  const observations = new Map(live.observations.map(observation => [observation.target, observation]))
-  return {areas, devices, byDevice, observations}
-}
-
-function describeDevice(device, descriptors) {
-  const first = kind => descriptors.find(descriptor => descriptor.kind === kind)
-  const brightness = first('brightness')
-  const power = first('power')
-  const cover = first('cover_position')
-  const mode = first('climate_mode')
-  const target = first('target_temperature')
-  const temperature = first('temperature')
-  const humidity = first('humidity')
-  const powerRead = first('power_draw') ?? first('power_flow')
-  const energy = first('energy') ?? first('energy_returned')
-  if (brightness || power) return {kind: 'light', brightness, power}
-  if (cover) return {kind: 'cover', cover}
-  if (mode || target) return {kind: 'climate', mode, target, temperature}
-  if (temperature || humidity) return {kind: 'sensor', temperature, humidity}
-  if (powerRead || energy) return {kind: 'solar', power: powerRead, energy}
-  return null
-}
-
-function betterCandidate(candidate, current) {
-  if (!current) return true
-  if (candidate.device.available !== current.device.available) return candidate.device.available
-  return String(candidate.device.id) < String(current.device.id)
-}
-
-function observationFor(index, descriptor, deviceId) {
-  if (!descriptor) return null
-  const observation = index.observations.get(descriptor.target)
-  if (!observation) return null
-  if (observation.device_id !== undefined && observation.device_id !== deviceId) return null
-  return observation
-}
-
-function reportedFor(observation, fallback, qualityOverride, value) {
-  const quality = qualityOverride ?? mapQuality(observation?.quality)
-  return {
-    value: quality === 'error' || quality === 'missing' ? null : value,
-    observedAt: isoFromObservation(observation, fallback),
-    quality
-  }
-}
-
-function buildLight(candidate, index, id, zoneId, nowIso) {
-  const {device, brightness, power} = candidate
-  const brightnessObs = observationFor(index, brightness, device.id)
-  const powerObs = observationFor(index, power, device.id)
-  const brightnessValue = numericValue(brightnessObs)
-  const powerBool = typeof powerObs?.value === 'boolean' ? powerObs.value : null
-  const hasValue = device.available !== false && (brightnessValue !== null || powerBool !== null || numericValue(powerObs) !== null)
-  const brightnessPct = brightnessValue !== null
-    ? clamp(brightnessValue, 0, 100)
-    : powerBool !== null
-      ? (powerBool ? 100 : 0)
-      : numericValue(powerObs) !== null ? clamp(numericValue(powerObs), 0, 100) : 0
-  const selected = brightnessValue !== null ? brightnessObs : powerObs
-  const quality = device.available === false
-    ? 'error'
-    : hasValue ? mapQuality(selected?.quality) : 'missing'
-  const reported = reportedFor(selected, nowIso, quality, hasValue ? {brightnessPct, on: brightnessPct > 0} : null)
-  const bounds = percentBounds(brightness)
-  const revision = observationRevision([brightnessObs, powerObs])
-  return {
-    id, kind: 'light', zoneId,
-    revision,
-    capabilities: {onOff: true, brightnessPct: bounds},
-    reported
-  }
-}
-
-function buildCover(candidate, index, id, zoneId, nowIso) {
-  const {device, cover} = candidate
-  const observation = observationFor(index, cover, device.id)
-  const raw = numericValue(observation)
-  const hasValue = device.available !== false && raw !== null
-  const percentOpen = raw === null ? 0 : clamp(raw, 0, 100)
-  const quality = device.available === false ? 'error' : hasValue ? mapQuality(observation?.quality) : 'missing'
-  return {
-    id, kind: 'cover', zoneId,
-    revision: observationRevision([observation]),
-    capabilities: {percentOpen: percentBounds(cover), stop: false},
-    reported: reportedFor(observation, nowIso, quality, hasValue ? {percentOpen, moving: false} : null)
-  }
-}
-
-function buildClimate(candidate, index, id, zoneId, nowIso) {
-  const {device, mode, target, temperature} = candidate
-  const modeObs = observationFor(index, mode, device.id)
-  const targetObs = observationFor(index, target, device.id)
-  const tempObs = observationFor(index, temperature, device.id)
-  const activeMode = climateMode(modeObs?.value)
-  const bounds = targetBounds(target)
-  const targetC = clamp(celsiusFrom(targetObs, target) ?? 20, bounds.min, bounds.max)
-  const measuredC = celsiusFrom(tempObs, temperature)
-  const hasValue = device.available !== false && Boolean(modeObs || targetObs)
-  const quality = device.available === false
-    ? 'error'
-    : hasValue ? worstQuality([mapQuality(modeObs?.quality), mapQuality(targetObs?.quality)].filter((_, i) => (i === 0 ? Boolean(modeObs) : Boolean(targetObs)))) : 'missing'
-  const rawStep = typeof target?.step === 'number' ? target.step : 5
-  const unit = String(target?.unit ?? '').toLowerCase()
-  const stepC = Math.max(0.01, (unit.includes('tenths') || unit.includes('celsius_tenths') ? rawStep / 10 : 0.5))
-  return {
-    id, kind: 'climate', zoneId,
-    revision: observationRevision([modeObs, targetObs, tempObs]),
-    capabilities: {modes: climateModes(mode, activeMode), targetC: {...bounds, stepC}, lockout: false},
-    reported: reportedFor(modeObs ?? targetObs, nowIso, quality, hasValue ? {
-      mode: activeMode,
-      targetC,
-      ...(measuredC !== null ? {measuredC} : {}),
-      lockout: false
-    } : null)
-  }
-}
-
-function buildSensor(candidate, index, id, zoneId, nowIso) {
-  const {device, temperature, humidity} = candidate
-  const tempObs = observationFor(index, temperature, device.id)
-  const humObs = observationFor(index, humidity, device.id)
-  const temperatureC = celsiusFrom(tempObs, temperature)
-  const humidityPct = numericValue(humObs)
-  const hasValue = device.available !== false && (temperatureC !== null || humidityPct !== null)
-  const qualities = []
-  if (tempObs && temperatureC !== null) qualities.push(mapQuality(tempObs.quality))
-  if (humObs && humidityPct !== null) qualities.push(mapQuality(humObs.quality))
-  const quality = device.available === false ? 'error' : hasValue ? worstQuality(qualities) : 'missing'
-  const reference = temperatureC !== null ? tempObs : humObs
-  return {
-    id, kind: 'sensor', zoneId,
-    revision: observationRevision([tempObs, humObs]),
-    capabilities: {readOnly: true},
-    reported: reportedFor(reference, nowIso, quality, hasValue ? {
-      temperatureC: temperatureC ?? null,
-      humidityPct: humidityPct === null ? null : clamp(humidityPct, 0, 100)
-    } : null),
-    reading: {temperatureC, humidityPct, observedAt: isoFromObservation(reference, nowIso), quality}
-  }
-}
-
-function buildSolar(candidate, index, id, zoneId, nowIso) {
-  const {device, power, energy} = candidate
-  const powerObs = observationFor(index, power, device.id)
-  const energyObs = observationFor(index, energy, device.id)
-  const rawWatts = numericValue(powerObs)
-  const generatedWh = numericValue(energyObs)
-  const hasValue = device.available !== false && rawWatts !== null
-  const watts = rawWatts === null ? 0 : Math.max(0, rawWatts)
-  const quality = device.available === false ? 'error' : hasValue ? mapQuality(powerObs?.quality) : 'missing'
-  return {
-    id, kind: 'solar', zoneId,
-    revision: observationRevision([powerObs, energyObs]),
-    capabilities: {readOnly: true},
-    reported: reportedFor(powerObs, nowIso, quality, hasValue ? {
-      watts,
-      ...(generatedWh !== null && generatedWh >= 0 ? {generatedWh} : {})
-    } : null)
-  }
-}
-
-export function mapLiveSnapshot(raw, {now = () => new Date()} = {}) {
-  const live = cloneLive(raw)
-  const nowDate = now()
-  const nowIso = Number.isFinite(nowDate.getTime()) ? nowDate.toISOString() : new Date().toISOString()
-  const index = indexLive(live)
-  const base = createFixtureSnapshot({now: nowIso})
-  const zones = Object.fromEntries(ZONE_IDS_BY_LEGACY_INDEX.map(zoneId => [zoneId, {
-    ...base.zones[zoneId],
-    reading: {value: {temperatureC: null, humidityPct: null}, observedAt: nowIso, quality: 'missing'}
-  }]))
+// Keep bindings stable until the next catalog, even on availability changes.
+function floorplan(raw, catalog, devices, nowIso, latest, channels, meter) {
+  const zones = liveZones(nowIso)
   const bindingsByZone = Object.fromEntries(ZONE_IDS_BY_LEGACY_INDEX.map(zoneId => [zoneId, {zoneId}]))
   const selected = new Map()
-  let unmappedCount = 0
-
-  for (const device of index.devices.values()) {
-    const descriptors = index.byDevice.get(device.id) ?? []
-    if (!descriptors.length) continue
-    const described = describeDevice(device, descriptors)
-    if (!described) continue
-    const area = device.area_id ? index.areas.get(device.area_id) : null
-    let zoneId = zoneMatch(area?.name) ?? zoneMatch(area?.id) ?? zoneMatch(device.name) ?? zoneMatch(device.id)
-    if (described.kind === 'solar') {
-      zoneId = 'outside.solar'
-    } else if (zoneId === 'outside.solar') {
-      continue
+  for (const device of devices) {
+    const {fields} = catalog.get(device.id)
+    const area = zoneMatch(device.area)
+    const name = zoneMatch(device.name)
+    const zoneId = area ?? name
+    function bind(kind, zone = zoneId) {
+      const id = BINDINGS_BY_ZONE[zone]?.[kind + 'Id']
+      if (!id) return
+      const current = selected.get(id)?.device
+      if (current && (current.available !== device.available ? current.available : current.id < device.id)) return
+      const capabilities = capabilitiesFor(kind, fields)
+      if (capabilities) selected.set(id, {id, kind, zoneId:zone, device, fields, capabilities})
     }
-    if (!zoneId) {
-      unmappedCount++
-      continue
-    }
-    const candidate = {device, ...described}
-    const zone = selected.get(zoneId) ?? {}
-    if (betterCandidate(candidate, zone[described.kind])) {
-      zone[described.kind] = candidate
-      selected.set(zoneId, zone)
-    }
-    if (described.kind === 'climate' && described.temperature) {
-      const sensor = {device, kind: 'sensor', temperature: described.temperature, humidity: null}
-      if (betterCandidate(sensor, zone.sensor)) {
-        zone.sensor = sensor
-        selected.set(zoneId, zone)
-      }
+    if (fields.has('brightness')) bind('light')
+    if (fields.has('cover_position')) bind('cover')
+    if (fields.has('climate_mode') && fields.has('target_temperature')) bind('climate')
+    if (fields.has('temperature') || fields.has('humidity')) bind('sensor')
+    if (channels ? devices[channels.solar.index] === device :
+      (area === 'outside.solar' || name === 'outside.solar') && (fields.has('power_draw') || fields.has('power_flow'))) {
+      bind('solar', 'outside.solar')
     }
   }
 
   const entities = {}
-  for (const [zoneId, roles] of selected) {
-    const add = (entity) => {
-      if (!entity) return
-      entities[entity.id] = entity
-      bindingsByZone[zoneId][entity.kind + 'Id'] = entity.id
-    }
-    if (roles.light) add(buildLight(roles.light, index, lightEntityId(zoneId), zoneId, nowIso))
-    if (roles.cover) add(buildCover(roles.cover, index, coverEntityId(zoneId), zoneId, nowIso))
-    if (roles.climate) add(buildClimate(roles.climate, index, climateEntityId(zoneId), zoneId, nowIso))
-    if (roles.sensor) {
-      const sensor = buildSensor(roles.sensor, index, sensorEntityId(zoneId), zoneId, nowIso)
-      add(sensor)
-      if (sensor.reading && sensor.reading.quality !== 'missing') {
-        zones[zoneId].reading = {
-          value: {
-            temperatureC: sensor.reading.temperatureC ?? null,
-            humidityPct: sensor.reading.humidityPct ?? null
-          },
-          observedAt: sensor.reading.observedAt,
-          quality: sensor.reading.quality
-        }
-      }
-    }
-    if (roles.solar && zoneId === 'outside.solar') {
-      add(buildSolar(roles.solar, index, SOLAR_ENTITY_ID, zoneId, nowIso))
-    }
+  for (const {id, kind, zoneId, device, fields, capabilities} of selected.values()) {
+    const entry = catalog.get(device.id)
+    const binding = {id, kind, zoneId, fields, capabilities}
+    entry.bindings.push(binding)
+    const reported = reportFor(device, binding, nowIso, meter)
+    entities[id] = {id, kind, zoneId, capabilities, reported, revision:entry.revision}
+    bindingsByZone[zoneId][kind + 'Id'] = id
+    if (kind === 'sensor') zones[zoneId].reading = zoneReading(reported)
   }
-
-  for (const zoneId of ZONE_IDS_BY_LEGACY_INDEX) {
-    if (!bindingsByZone[zoneId]) bindingsByZone[zoneId] = {zoneId}
-  }
-
-  const mappedZones = new Set(Object.values(entities).map(entity => entity.zoneId)).size
-  const mappedText = [
-    `Ventuno live · ${Object.keys(entities).length} mapped signals · ${mappedZones}/${ZONE_IDS_BY_LEGACY_INDEX.length} rooms`,
-    unmappedCount ? `${unmappedCount} unmapped devices` : null
-  ].filter(Boolean).join(' · ')
-
   return {
-    v: 1,
-    cursor: {epoch: String(live.epoch).slice(0, 128) || 'live', seq: 0},
-    serverTime: latestObservationTime(live.observations, nowIso),
-    timeZone: 'Europe/Paris',
-    modelVersion: ('ventuno-' + (live.epoch || 'live')).slice(0, 128),
-    zones,
-    entities,
-    bindingsByZone,
-    energy: [],
-    forecast: [],
-    events: {},
-    tasks: {},
-    notices: {
-      'notice.live': {
-        id: 'notice.live',
-        text: mappedText.slice(0, 512),
-        order: 1,
-        severity: 'info',
-        read: false
+    v:1, cursor:{epoch:raw.epoch, seq:0}, serverTime:iso(latest, nowIso),
+    timeZone:'Europe/Paris', modelVersion:('ventuno-' + raw.epoch).slice(0, 128),
+    zones, entities, bindingsByZone, energy:[], forecast:[], events:{}, tasks:{},
+    notices:{
+      'notice.live':{
+        id:'notice.live', text:meter ? 'Ventuno live · Grid and solar mapped' :
+          `Ventuno live · ${selected.size} mapped signals · ${new Set([...selected.values()].map(item => item.zoneId)).size}/${ZONE_IDS_BY_LEGACY_INDEX.length} rooms`,
+        order:1, severity:'info', read:false
       }
     },
-    suggestions: {},
-    scenes: {},
-    connected: true,
-    writable: false
+    suggestions:{}, scenes:{}, connected:true, writable:false
   }
 }
 
-function parseSseBlock(block) {
-  let id = null
-  let event = ''
-  const data = []
-  for (const line of block.replaceAll('\r', '').split('\n')) {
-    if (!line || line.startsWith(':')) continue
-    const separator = line.indexOf(':')
-    const field = separator === -1 ? line : line.slice(0, separator)
-    const raw = separator === -1 ? '' : line.slice(separator + 1)
-    const value = raw.startsWith(' ') ? raw.slice(1) : raw
-    if (field === 'id') id = value
-    else if (field === 'event') event = value
-    else if (field === 'data') data.push(value)
+function baseline(raw, now, gridChannel) {
+  if (!text(raw?.epoch) || raw.epoch.length > 128 || !raw.epoch.trim() ||
+      !Array.isArray(raw.areas) || !Array.isArray(raw.devices) ||
+      !Array.isArray(raw.descriptors) || !Array.isArray(raw.observations)) {
+    throw new Error('Invalid Space snapshot')
   }
-  if (!data.length) return null
-  return {id, event, data: data.join('\n')}
-}
-
-function wait(ms, signal) {
-  return new Promise(resolve => {
-    if (signal.aborted) return resolve()
-    const timer = setTimeout(done, ms)
-    function done() {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }
-    function onAbort() {
-      done()
-    }
-    signal.addEventListener('abort', onAbort, {once: true})
+  counter(raw.revision)
+  const areas = new Map()
+  for (const {id, name} of raw.areas) {
+    if (!text(id) || !text(name) || areas.has(id)) throw new Error('Invalid Space area')
+    areas.set(id, name)
+  }
+  const catalog = new Map()
+  const devices = raw.devices.map(({id, name, area_id, available}, index) => {
+    if (!text(id) || !text(name) || typeof available !== 'boolean' || catalog.has(id)) throw new Error('Invalid Space device')
+    catalog.set(id, {index, fields:new Map(), bindings:[], revision:0})
+    return {id, name, area:areas.get(area_id) ?? null, available, signals:[]}
   })
+  const targets = new Map()
+  for (const descriptor of raw.descriptors) {
+    const {target, device_id, kind, unit} = descriptor
+    const entry = catalog.get(device_id)
+    if (!entry || !text(target) || !text(kind) || !text(unit) || targets.has(target)) throw new Error('Invalid Space descriptor')
+    const signals = devices[entry.index].signals
+    const field = {...descriptor, slot:signals.length}
+    targets.set(target, field)
+    if (!entry.fields.has(kind)) entry.fields.set(kind, field)
+    signals.push(signalFor(field, null))
+  }
+  let latest = null
+  for (const observation of raw.observations) {
+    const field = targets.get(observation.target)
+    if (!field) throw new Error('Unknown Space target')
+    const signal = signalFor(field, observation)
+    const entry = catalog.get(field.device_id)
+    const signals = devices[entry.index].signals
+    if (signals[field.slot].observed_utc_ms !== null) throw new Error('Duplicate Space observation')
+    signals[field.slot] = signal
+    if (signal.observed_utc_ms > (latest ?? -1)) latest = signal.observed_utc_ms
+    const revision = Number(observation.revision)
+    if (revision < Number.MAX_SAFE_INTEGER) entry.revision = Math.max(entry.revision, revision)
+  }
+  for (const device of devices) {
+    Object.freeze(device.signals)
+    Object.freeze(device)
+  }
+  const date = now()
+  const channels = shellyChannels(raw, devices, gridChannel)
+  const meter = channels && readMeter(channels, devices, date.getTime())
+  const view = Object.freeze({revision:raw.revision, devices:Object.freeze(devices), activity:Object.freeze([]), meter})
+  const snapshot = floorplan(raw, catalog, devices, date.toISOString(), latest, channels, meter)
+  return {catalog, targets, view, snapshot, channels}
 }
+
+export function mapLiveSnapshot(raw, {now = () => new Date(), gridChannel = null} = {}) {
+  return baseline(raw, now, gridChannel).snapshot
+}
+
+const ACTIVITY_LIMIT = 60
+
+function sameValue(a, b) {
+  if (a === b) return true
+  if (!a || !b) return false
+  for (const key in a) if (a[key] !== b[key]) return false
+  for (const key in b) if (!(key in a)) return false
+  return true
+}
+
+function applyChanges(state, body, date, onDelta, signal) {
+  if (!Array.isArray(body.changes) || !body.changes.length) throw new Error('Invalid Space changes')
+  const {view, catalog, targets} = state
+  const devices = view.devices.slice()
+  const touched = new Set()
+  const activity = []
+  const at = date.getTime()
+  // Stage the entire event before publishing anything. A foreign target in
+  // the last change invalidates the first change as well.
+  for (const [i, change] of body.changes.entries()) {
+    const entry = catalog.get(change.device_id)
+    if (!entry) throw new Error('Unknown Space device')
+    const {index} = entry
+    if (!touched.has(entry)) {
+      devices[index] = {...devices[index]}
+      touched.add(entry)
+    }
+    const device = devices[index]
+    let update
+    if (change.type === 'availability' && typeof change.available === 'boolean') {
+      device.available = change.available
+      update = {available:change.available}
+    } else if (change.type === 'observation') {
+      const field = targets.get(change.target)
+      if (!field) throw new Error('Unknown Space target')
+      update = signalFor(field, change)
+      if (device.signals === view.devices[index].signals) device.signals = device.signals.slice()
+      device.signals[field.slot] = update
+    } else {
+      throw new Error('Invalid Space change')
+    }
+    if (body.changes.length - i <= ACTIVITY_LIMIT) {
+      activity.push(Object.freeze({id:`${body.event_id}-${i}`, name:device.name, at, ...update}))
+    }
+  }
+  activity.reverse()
+  for (const item of view.activity) {
+    if (activity.length === ACTIVITY_LIMIT) break
+    activity.push(item)
+  }
+  publish(state, devices, touched, body.revision, activity, date, onDelta, signal)
+}
+
+function publish(state, devices, touched, revision, activity, date, onDelta, signal) {
+  const {snapshot, channels, catalog, view} = state
+  let meter = view.meter
+  if (channels) {
+    const solar = catalog.get(devices[channels.solar.index].id)
+    const grid = catalog.get(devices[channels.grid.index].id)
+    if (touched.has(solar) || touched.has(grid) || date.getTime() > meter.validUntil) {
+      meter = readMeter(channels, devices, date.getTime(), meter)
+      if (meter.solarW !== view.meter.solarW) touched.add(solar)
+    }
+  }
+  const nowIso = date.toISOString()
+  let entities = snapshot.entities
+  let zones = snapshot.zones
+  let seq = snapshot.cursor.seq
+  for (const {index, bindings} of touched) {
+    const device = devices[index]
+    Object.freeze(device.signals)
+    Object.freeze(device)
+    for (const binding of bindings) {
+      const {id, kind, zoneId} = binding
+      const before = entities[id]
+      const reported = reportFor(device, binding, before.reported.observedAt, meter)
+      const {value, quality, observedAt} = reported
+      if (quality === before.reported.quality && observedAt === before.reported.observedAt &&
+          sameValue(value, before.reported.value)) continue
+      const revision = before.revision + 1
+      if (entities === snapshot.entities) entities = {...entities}
+      entities[id] = {...before, reported, revision}
+      if (kind === 'sensor') {
+        if (zones === snapshot.zones) zones = {...zones}
+        zones[zoneId] = {...zones[zoneId], reading:zoneReading(reported)}
+      }
+      seq++
+      onDelta?.({
+        v:1, epoch:snapshot.cursor.epoch, seq, kind:'entity.reported', id, revision, at:nowIso,
+        payload:{...value, quality, observedAt}
+      })
+      if (signal.aborted) return
+    }
+  }
+  if (entities !== snapshot.entities) {
+    state.snapshot = {...snapshot, entities, zones, serverTime:nowIso, cursor:{...snapshot.cursor, seq}}
+  }
+  state.view = Object.freeze({...view, revision, devices:Object.freeze(devices), activity:Object.freeze(activity), meter})
+}
+
+const OPEN_TIMEOUT_MS = 30_000
+const DNS_UNAVAILABLE = Object.freeze({status:'unavailable'})
 
 export function createSpaceGateway({
   fetch: fetchImpl = globalThis.fetch?.bind(globalThis),
@@ -505,255 +414,213 @@ export function createSpaceGateway({
   baseUrl = ''
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('Space gateway requires fetch')
-  let cached = null
-  let liveState = null
-  let mapped = null
-  const revisions = new Map()
-  let seq = 0
+  let current = null
 
-  function url(path) {
-    return `${baseUrl}${path}`
-  }
-
-  async function probe() {
-    let response
-    try {
-      response = await fetchImpl(url('/v1/session'), {
-        credentials: 'same-origin',
-        mode: 'same-origin',
-        redirect: 'error',
-        cache: 'no-store',
-        headers: {Accept: 'application/json'}
-      })
-    } catch {
-      return 'fixture'
-    }
-    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-    if (!contentType.startsWith('application/json')) return 'fixture'
-    if (response.status === 401) return 'auth'
-    if (!response.ok) return 'fixture'
-    try {
-      const body = await response.json()
-      return body && Array.isArray(body.features) ? 'live' : 'fixture'
-    } catch {
-      return 'fixture'
-    }
-  }
-
-  async function snapshot(signal) {
-    const response = await fetchImpl(url('/v1/snapshot'), {
-      credentials: 'same-origin',
-      mode: 'same-origin',
-      redirect: 'error',
-      cache: 'no-store',
-      headers: {Accept: 'application/json'},
-      signal
+  async function request(path, signal, accept = 'application/json', scope) {
+    const headers = {Accept:accept, ...scope}
+    if (path === '/v1/events') headers['X-Home-Weather'] = '1'
+    const response = await fetchImpl(baseUrl + path, {
+      credentials:'same-origin', mode:'same-origin', redirect:'error', cache:'no-store',
+      headers, signal
     })
-    if (!response.ok) {
-      const error = new Error('Ventuno snapshot unavailable')
+    if (signal.aborted || !response.ok || !response.body ||
+        response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== accept) {
+      void response.body?.cancel().catch(() => {})
+      signal.throwIfAborted()
+      const error = new Error('Space response unavailable')
       error.status = response.status
       throw error
     }
-    liveState = cloneLive(await response.json())
-    cached = mapLiveSnapshot(liveState, {now})
-    mapped = cached
-    seq = 0
-    revisions.clear()
-    for (const [id, entity] of Object.entries(cached.entities)) revisions.set(id, entity.revision)
-    return cached
+    return response
   }
 
-  function updateAvailability(deviceId, available) {
-    if (!liveState) return
-    const device = liveState.devices.find(item => item.id === deviceId)
-    if (device) device.available = Boolean(available)
-  }
-
-  function emitChanges(onDelta, onGap) {
-    if (!liveState || !mapped) return null
-    const next = mapLiveSnapshot(liveState, {now})
-    const oldIds = Object.keys(mapped.entities).sort()
-    const newIds = Object.keys(next.entities).sort()
-    if (oldIds.length !== newIds.length || oldIds.some((id, index) => id !== newIds[index])) {
-      return 'gap'
-    }
-    const changed = []
-    for (const id of newIds) {
-      const before = mapped.entities[id]
-      const after = next.entities[id]
-      if (before.reported.quality !== after.reported.quality ||
-          before.reported.observedAt !== after.reported.observedAt ||
-          JSON.stringify(before.reported.value) !== JSON.stringify(after.reported.value)) {
-        changed.push([id, after])
-      }
-    }
-    mapped = next
-    cached = next
-    const at = (() => {
-      const date = now()
-      return Number.isFinite(date.getTime()) ? date.toISOString() : new Date().toISOString()
-    })()
-    for (const [id, entity] of changed) {
-      const revision = (revisions.get(id) ?? entity.revision) + 1
-      revisions.set(id, revision)
-      next.entities[id] = {...entity, revision}
-      const {value, observedAt, quality} = entity.reported
-      const payload = value && typeof value === 'object'
-        ? {...value, observedAt, quality}
-        : {observedAt, quality}
-      onDelta?.({
-        v: 1,
-        epoch: mapped.cursor.epoch,
-        seq: ++seq,
-        kind: 'entity.reported',
-        id,
-        revision,
-        at,
-        payload
-      })
-    }
-    return null
-  }
-
-  function handleEvent(message) {
-    if (!message?.data) return null
-    let data
-    try {
-      data = JSON.parse(message.data)
-    } catch {
-      return null
-    }
-    if (!isRecord(data)) return null
-    if (message.event === 'resync' || data.type === 'resync') return 'gap'
-    if (data.type === 'command_result') return null
-    const changes = data.type === 'delta' && Array.isArray(data.changes) ? data.changes : []
-    if (data.type === 'availability' && typeof data.device_id === 'string') {
-      updateAvailability(data.device_id, data.available)
-      return 'changed'
-    }
-    if (!changes.length) return null
-    let changed = false
-    for (const change of changes) {
-      if (!isRecord(change)) continue
-      if (change.type === 'observation' && typeof change.target === 'string') {
-        const observation = {...change, device_id: change.device_id}
-        delete observation.type
-        if (liveState) {
-          liveState.observations = liveState.observations.filter(item => item.target !== observation.target)
-          liveState.observations.push(observation)
-          changed = true
-        }
-      } else if (change.type === 'availability' && typeof change.device_id === 'string') {
-        updateAvailability(change.device_id, change.available)
-        changed = true
-      }
-    }
-    return changed ? 'changed' : null
-  }
-
-  function subscribe(after, onDelta, onGap) {
-    if (!liveState || !mapped) {
-      onGap?.()
-      return () => {}
-    }
+  async function probe() {
     const controller = new AbortController()
-    let closed = false
-    let lastEventId = null
-    let attempt = 0
-    seq = after?.seq ?? 0
-
-    const run = async () => {
-      while (!closed) {
-        try {
-          const headers = {Accept: 'text/event-stream'}
-          if (lastEventId) headers['Last-Event-ID'] = lastEventId
-          const response = await fetchImpl(url('/v1/events'), {
-            credentials: 'same-origin',
-            mode: 'same-origin',
-            redirect: 'error',
-            cache: 'no-store',
-            headers,
-            signal: controller.signal
-          })
-          if (response.status === 401) {
-            closed = true
-            onGap?.()
-            return
-          }
-          if (!response.ok || !response.body) throw new Error('event stream unavailable')
-          const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-          if (!contentType.startsWith('text/event-stream')) throw new Error('invalid event stream')
-          attempt = 0
-          const reader = response.body.getReader()
-          const decoder = new TextDecoder('utf-8')
-          let buffer = ''
-          let gap = false
-          while (!closed) {
-            const {value, done} = await reader.read()
-            if (done) break
-            if (value?.length) buffer += decoder.decode(value, {stream: true})
-            let boundary
-            while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-              const block = buffer.slice(0, boundary)
-              buffer = buffer.slice(boundary + 2)
-              const message = parseSseBlock(block)
-              if (message?.id) lastEventId = message.id
-              const result = handleEvent(message)
-              if (result === 'gap') {
-                gap = true
-                break
-              }
-              if (result === 'changed') {
-                const outcome = emitChanges(onDelta, onGap)
-                if (outcome === 'gap') {
-                  gap = true
-                  break
-                }
-              }
-            }
-            if (gap) break
-          }
-          if (closed) return
-          if (gap) {
-            onGap?.()
-            return
-          }
-        } catch {
-          if (closed) return
-        }
-        if (closed) return
-        attempt++
-        if (attempt > 4) {
-          onGap?.()
-          return
-        }
-        await wait(Math.min(30000, 500 * 2 ** (attempt - 1)), controller.signal)
-      }
+    const timer = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS)
+    try {
+      const response = await request('/v1/session', controller.signal)
+      const body = await response.json()
+      return Array.isArray(body?.features) && body.features.includes('remote_view') ? 'live' : 'unavailable'
+    } catch (error) {
+      return error.status === 401 || error.status === 403 ? 'auth' : 'unavailable'
+    } finally {
+      clearTimeout(timer)
     }
-    void run()
-    return () => {
-      closed = true
+  }
+
+  // This optional read must never hold up the snapshot or advance the SSE
+  // watermark. Merge into the latest view, not the one the poll started with.
+  function publishDns(stream, dns) {
+    const {state} = stream
+    state.view = Object.freeze({...state.view, dns})
+    stream.onView?.(state.view, 'history')
+  }
+
+  async function refreshDns(stream) {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => {
+      controller.abort()
+      publishDns(stream, DNS_UNAVAILABLE)
+    }, 10_000)
+    function cancel() {
+      clearTimeout(timeout)
       controller.abort()
     }
+    stream.cancelDns = cancel
+    let dns
+    try {
+      dns = await readDnsHistory(now().getTime(), controller.signal, path => request(path, controller.signal,
+        'application/json', {'X-Home-DNS-History':stream.dnsScope}))
+    } catch (error) {
+      if (controller.signal.aborted) return
+      if (error?.status === 401) {
+        const notify = stream.onGap
+        stream.denied = true
+        stream.state = null
+        stream.close()
+        notify?.('auth')
+        return
+      }
+      if (error?.status === 403 || error?.status === 409) {
+        // A scope refusal requires a fresh snapshot grant, not more polls.
+        clearInterval(stream.dnsTimer)
+        stream.dnsScope = null
+      }
+      dns = DNS_UNAVAILABLE
+    } finally {
+      clearTimeout(timeout)
+      if (stream.cancelDns === cancel) stream.cancelDns = null
+    }
+    if (!controller.signal.aborted) publishDns(stream, dns)
   }
 
-  const gateway = {
-    kind: 'live',
-    probe,
-    snapshot,
-    subscribe,
+  async function snapshot(signal) {
+    current?.close()
+    const controller = new AbortController()
+    const stream = {controller, close}
+    current = stream
+    function close() {
+      if (controller.signal.aborted) return
+      signal?.removeEventListener('abort', close)
+      clearInterval(stream.dnsTimer)
+      stream.cancelDns?.()
+      stream.onView = stream.onGap = null
+      if (stream.state?.view.dns) stream.state.view = Object.freeze({...stream.state.view, dns:null})
+      void stream.reader?.cancel().catch(() => {})
+      stream.reader = null
+      controller.abort()
+    }
+    signal?.addEventListener('abort', close, {once:true})
+    const timer = setTimeout(close, OPEN_TIMEOUT_MS)
+    try {
+      signal?.throwIfAborted()
+      // Start the subscription first. Leave bytes in Fetch's backpressured
+      // stream until the atomic snapshot watermark and callbacks are ready.
+      const events = await request('/v1/events', controller.signal, 'text/event-stream')
+      stream.reader = events.body.getReader()
+      controller.signal.throwIfAborted()
+      const response = await request('/v1/snapshot', controller.signal)
+      stream.last = eventNumber(response.headers.get('x-home-event-id'))
+      const raw = await response.json()
+      controller.signal.throwIfAborted()
+      const state = baseline(raw, now, response.headers.get('x-home-shelly-grid-channel'))
+      const epoch = response.headers.get('x-home-meter-history')
+      if (epoch && state.channels) {
+        if (epoch !== raw.epoch) throw new Error('Unexpected meter history scope')
+        const meter = await seedMeterHistory(state.channels, state.view, now().getTime(),
+          path => request(path, controller.signal, 'application/json', {'X-Home-Meter-History':epoch}))
+        controller.signal.throwIfAborted()
+        state.view = Object.freeze({...state.view, meter})
+      }
+      stream.state = state
+      const scope = response.headers.get('x-home-dns-history')
+      if (scope === raw.epoch) {
+        stream.dnsScope = scope
+        publishDns(stream, Object.freeze({status:'loading'}))
+        void refreshDns(stream)
+      } else if (scope !== null) {
+        publishDns(stream, DNS_UNAVAILABLE)
+      }
+      return stream.state.snapshot
+    } catch (error) {
+      close()
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  function subscribe(after, onDelta, onGap, onView, onWeather) {
+    const stream = current
+    const cursor = stream?.state?.snapshot.cursor
+    if (!cursor || stream.subscribed || stream.controller.signal.aborted ||
+        after?.epoch !== cursor.epoch || after.seq !== cursor.seq) {
+      if (stream && !stream.subscribed) stream.close()
+      onGap?.(stream?.denied ? 'auth' : 'offline')
+      return () => {}
+    }
+    stream.subscribed = true
+    const {reader, controller, state, close} = stream
+    const {signal} = controller
+    if (stream.dnsScope) {
+      stream.onView = onView
+      stream.onGap = onGap
+      stream.dnsTimer = setInterval(() => void refreshDns(stream), 60_000)
+    }
+    function receive(message) {
+      if (!message) {
+        // A transport keepalive ages observations but cannot refresh them.
+        const {view} = state
+        if (view.meter) {
+          const date = now()
+          if (date.getTime() > view.meter.validUntil) {
+            publish(state, view.devices, new Set(), view.revision, view.activity, date, onDelta, signal)
+          }
+        }
+        onView?.(state.view)
+        return
+      }
+      if (message.weather !== undefined) {
+        const weather = decodeWeather(message.weather, now().getTime())
+        if (weather) onWeather?.(weather)
+        return
+      }
+      const {number, body} = message
+      if (number <= stream.last) return
+      if (body.type === 'resync') return 'resync'
+      if (number !== stream.last + 1n || body.epoch !== cursor.epoch) return 'offline'
+      counter(body.revision)
+      stream.last = number
+      if (body.type === 'command_result' && text(body.command_id) && text(body.status)) return
+      if (body.type !== 'delta') return 'offline'
+      applyChanges(state, body, now(), onDelta, signal)
+      if (!signal.aborted) onView?.(state.view)
+    }
+    async function run() {
+      let reason
+      try {
+        reason = await readEvents(reader, signal, receive)
+      } catch {
+        reason = 'offline'
+      }
+      if (signal.aborted) return
+      close()
+      onGap?.(reason)
+    }
+    void run()
+    return close
+  }
+
+  return assertHomeGateway({
+    kind:'live', probe, snapshot, subscribe,
     async submit() {
       throw new Error('Remote control is read-only in this Space preview')
     },
     async status() {
       throw new Error('Remote control is read-only in this Space preview')
     },
-    getSnapshotSync() {
-      return cached
-    },
-    currentTime() {
-      return now().getTime()
-    }
-  }
-  return Object.assign(assertHomeGateway(gateway), {probe, getSnapshotSync: () => cached})
+    getSnapshotSync:() => current?.state?.snapshot ?? null,
+    getLiveView:() => current?.state?.view ?? null,
+    currentTime:() => now().getTime()
+  })
 }

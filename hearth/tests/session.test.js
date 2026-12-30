@@ -19,6 +19,94 @@ function start(gateway = createFixtureGateway()) {
   return session
 }
 
+test('the live Space opens on the 3D exterior without simulated power and keeps the selected floor during updates', async () => {
+  const seed = {...createFixtureSnapshot(), writable:false}
+  let update
+  const session = start({
+    kind:'live', snapshot:async () => seed, getLiveView:() => ({revision:'7', devices:[], activity:[]}),
+    subscribe(cursor, onDelta, onGap, onView) { update = onView; return () => {} }
+  })
+  try {
+    assert.equal(session.ui.levelId, 'outside')
+    assert.equal(session.ui.selectedZoneId, 'outside.solar')
+    assert.equal(session.ui.camera.plan, false)
+    assert.equal(session.watts, null)
+    session.selectLevel('ground')
+    await Promise.resolve()
+    session.setPlan(true)
+    update({revision:'8',devices:[],activity:[{id:'motion',value:true}]})
+    assert.equal(session.ui.levelId, 'ground')
+    assert.equal(session.ui.camera.plan, true)
+    assert.equal(session.watts, null)
+  } finally { session.stop() }
+})
+
+test('a live session shows unmapped activity, never gains write authority and rejects stale views', async () => {
+  const seed = {...createFixtureSnapshot(), writable:false}
+  const listeners = []
+  const initial = {revision:'3', devices:[], activity:[]}
+  const session = start({
+    kind:'live', snapshot:async () => seed, getLiveView:() => initial,
+    subscribe(cursor, onDelta, onGap, onView) {
+      listeners.push({onDelta, onView})
+      return () => {}
+    }
+  })
+  try {
+    await Promise.resolve()
+    assert.equal(session.liveView.revision, '3')
+    const next = {...initial, revision:'4', activity:[{id:'motion',value:true}]}
+    listeners[0].onView(next)
+    assert.equal(session.liveView.activity[0].value, true)
+    listeners[0].onDelta({v:1, epoch:seed.cursor.epoch, seq:seed.cursor.seq+1, kind:'gateway.health',
+      id:'gateway', revision:1, at:seed.serverTime, payload:{connected:true}})
+    assert.equal(session.domain.writable, false)
+    await session.refresh()
+    listeners[0].onView(next)
+    assert.equal(session.liveView.revision, '3')
+  } finally { session.stop() }
+})
+
+test('a disconnected stream cannot change the last view and access loss clears it', async () => {
+  const seed = createFixtureSnapshot()
+  const initial = {revision:'3', devices:[], activity:[], meter:{gridW:-700,loadW:500}}
+  let stream, denied = false
+  const session = new HomeSession({gateway:{
+    kind:'live',
+    getSnapshotSync:() => seed,
+    getLiveView:() => initial,
+    async snapshot() {
+      if (denied) throw Object.assign(new Error('denied'), {status:403})
+      return seed
+    },
+    subscribe(cursor, onDelta, onGap, onView) {
+      stream = {onGap, onView}
+      return () => {}
+    }
+  }})
+  try {
+    assert.equal(session.domain.cursor, null)
+    session.start()
+    await Promise.resolve()
+    assert.equal(session.domain.writable, false)
+    assert.equal(session.watts, 500)
+    assert.equal(session.gridWatts, -700)
+    stream.onGap('offline')
+    stream.onView({...initial, revision:'4'})
+    assert.equal(session.connectionLabel, 'Offline')
+    assert.equal(session.watts, null)
+    assert.equal(session.gridWatts, null)
+    assert.equal(session.meter, null)
+    assert.equal(session.liveView.revision, '3')
+    denied = true
+    await session.refresh()
+    stream.onView(initial)
+    assert.equal(session.domain.status, 'auth')
+    assert.deepEqual(session.domain.entities, {})
+    assert.equal(session.liveView, null)
+  } finally { session.stop() }
+})
+
 test('forecast, agenda, tasks, dropdown and camera gestures stay independent with Lights armed', () => {
   const session = start()
   try {

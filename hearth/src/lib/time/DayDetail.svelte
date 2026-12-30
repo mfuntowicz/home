@@ -1,18 +1,18 @@
 <script>
-  let {day, source = 'Demo', updatedAt = null, onClose} = $props()
+  let {day, label, live = false, updatedAt = null, onClose} = $props()
 </script>
 
 <div class="dayDetail" role="region" aria-label={'Details for ' + day.date}>
   <button class="close" aria-label="Close day details" onclick={() => onClose?.()}>Close</button>
-  <strong>{day.label} · {day.date}</strong>
+  <strong>{label} · {day.date}</strong>
   <dl>
     <dt>Condition</dt><dd>{day.condition}</dd>
     <dt>Precipitation</dt><dd>{day.precipitationChancePct == null ? '—' : day.precipitationChancePct + '% chance'}</dd>
-    <dt>Wind</dt><dd>{day.windKmh == null ? '—' : day.windKmh + ' km/h'}</dd>
-    <dt>Source</dt><dd>{source}</dd>
-    <dt>Updated</dt><dd>{updatedAt ?? 'Demo fixture'}</dd>
+    <dt>{live ? 'Max wind' : 'Wind'}</dt><dd>{day.windKmh == null ? '—' : day.windKmh + ' km/h'}</dd>
+    <dt>Source</dt><dd>{live ? 'Open-Meteo' : 'Demo'}</dd>
+    <dt>Updated</dt><dd>{updatedAt ?? (live ? '—' : 'Demo fixture')}</dd>
   </dl>
-  <p>Hourly conditions are not included in this demo fixture.</p>
+  {#if !live}<p>Hourly conditions are not included in this demo fixture.</p>{/if}
 </div>
 
 <style>

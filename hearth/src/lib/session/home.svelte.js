@@ -10,6 +10,7 @@ import {
   upsertLocalTask
 } from '../domain/reducer.js'
 import {createFixtureGateway} from '../domain/fixtureGateway.js'
+import {liveZones} from '../domain/spaceGateway.js'
 import {commandBlock, makeCommand} from '../domain/gateway.js'
 import {ContractError, decodeReceipt} from '../domain/contracts.js'
 import {fixtureForecast, sortedByOrder, sortedNotices} from '../domain/fixtures.js'
@@ -38,6 +39,8 @@ const CLIMATE_LABEL = {off: 'Off', heat: 'Heat', cool: 'Cool'}
 
 export class HomeSession {
   domain = $state.raw(createEmptyState())
+  liveView = $state.raw(null)
+  weather = $state.raw(null)
   ui = $state.raw(createUiState())
   gateway
   #unsubscribe = null
@@ -55,12 +58,15 @@ export class HomeSession {
     this.gateway = gateway ?? createFixtureGateway({now})
     // The fixture gateway exposes a synchronous seed for SSR. Live gateways
     // start empty and populate through snapshot() in start().
-    const initial = this.gateway.getSnapshotSync?.()
-    if (initial) this.domain = applySnapshot(createEmptyState(), initial)
+    const initial = this.gateway.kind === 'fixture' && this.gateway.getSnapshotSync?.()
+    if (initial) this.domain = applySnapshot(this.domain, initial)
+    const live = this.gateway.kind === 'live'
+    if (live) this.domain = {...this.domain, zones:liveZones(now.toISOString())}
     const selectedEnergyStartUtc = this.domain.energy.find(bucket => parisHour(bucket.startUtc) === '12:00')?.startUtc
       ?? this.domain.energy[0]?.startUtc
       ?? DEFAULT_ENERGY_START_UTC
     this.ui = createUiState({
+      ...(live ? {levelId:'outside', selectedZoneId:'outside.solar', message:'Solar array selected', agendaDate:parisDate(now)} : {}),
       selectedView: this.gateway.kind === 'fixture' ? 'demo' : 'live',
       forecastDate: this.domain.forecast[0]?.date ?? parisDate(now),
       selectedEnergyStartUtc
@@ -68,13 +74,24 @@ export class HomeSession {
   }
 
   get connectionLabel() {
+    if (this.gateway.kind === 'live' && (this.domain.status === 'idle' || this.domain.status === 'resync')) return 'Connecting'
     if (!this.domain.connected) return 'Offline'
     if (this.domain.needsResync || this.domain.status === 'resync') return 'Delayed'
     return this.ui.selectedView === 'live' ? 'Live' : 'Demo'
   }
 
+  get meter() {
+    return this.domain.connected && !this.domain.needsResync ? this.liveView?.meter ?? null : null
+  }
+
   get watts() {
-    return currentWatts(this.domain, this.ui.movie)
+    return this.gateway.kind === 'live' ? this.meter?.loadW ?? null : currentWatts(this.domain, this.ui.movie)
+  }
+
+  get gridWatts() {
+    if (this.gateway.kind === 'live') return this.meter?.gridW ?? null
+    const solar = solarForZone(this.domain).watts
+    return solar === null ? null : this.watts - solar
   }
 
   get litCount() {
@@ -98,12 +115,12 @@ export class HomeSession {
   }
 
   start() {
-    if (this.#started) return
+    if (this.#started || this.domain.status === 'auth') return
     this.#started = true
-    this.#abort = new AbortController()
-    if (!this.domain.cursor || this.domain.needsResync) {
+    if (this.gateway.kind === 'live' || !this.domain.cursor || this.domain.needsResync) {
       void this.refresh()
     } else {
+      this.#abort = new AbortController()
       this.#subscribe()
       void this.#reconcilePending()
     }
@@ -111,7 +128,13 @@ export class HomeSession {
 
   stop() {
     this.#started = false
+    this.#closeConnection()
+  }
+
+  #closeConnection() {
     this.#generation++
+    this.weather = null
+    if (this.liveView?.dns) this.liveView = Object.freeze({...this.liveView, dns:null})
     clearTimeout(this.#retry)
     clearTimeout(this.#heartbeat)
     for (const timeout of this.#checks.values()) clearTimeout(timeout)
@@ -122,9 +145,16 @@ export class HomeSession {
     this.#abort = null
   }
 
+  #signedOut() {
+    this.stop()
+    this.liveView = null
+    this.domain = {...createEmptyState(), status:'auth'}
+  }
+
   #scheduleRetry() {
     if (!this.#started) return
-    clearTimeout(this.#retry)
+    this.#closeConnection()
+    this.domain = {...this.domain, connected:false, writable:false, needsResync:true, status:'offline', error:'gateway_unavailable'}
     const delay = Math.min(30000, this.#retryDelay * (1 + Math.random()))
     this.#retryDelay = Math.min(30000, this.#retryDelay * 2)
     this.#retry = setTimeout(() => void this.refresh(), delay)
@@ -133,7 +163,7 @@ export class HomeSession {
   #expectHeartbeat() {
     if (this.gateway.kind === 'fixture') return
     clearTimeout(this.#heartbeat)
-    this.#heartbeat = setTimeout(() => void this.refresh(), 45000)
+    this.#heartbeat = setTimeout(() => this.#scheduleRetry(), 45000)
   }
 
   #subscribe() {
@@ -145,14 +175,31 @@ export class HomeSession {
       delta => {
         if (generation === this.#generation) this.#onDelta(delta)
       },
-      () => {
+      reason => {
         if (generation !== this.#generation) return
-        if (!opening) void this.refresh()
-        else {
-          // An immediate reset of the cursor just fetched must not spin.
-          this.domain = {...this.domain, status:'resync', needsResync:true, writable:false}
-          this.#scheduleRetry()
+        if (reason === 'auth') return this.#signedOut()
+        if (reason === 'resync' && this.gateway.kind === 'live') {
+          this.liveView = null
+          this.domain = {...createEmptyState(), zones:liveZones(new Date().toISOString())}
         }
+        // A transport failure or an immediate rejection of the snapshot
+        // must not spin through repeated subscription attempts.
+        if (reason === 'offline' || opening) this.#scheduleRetry()
+        else void this.refresh()
+      },
+      (view, source) => {
+        if (generation !== this.#generation) return
+        // Keepalives carry the same immutable view, not a new observation.
+        this.liveView = view
+        // A successful HTTP history read says nothing about the board stream.
+        if (source === 'history') return
+        this.#retryDelay = 1000
+        this.#expectHeartbeat()
+      },
+      weather => {
+        if (generation !== this.#generation) return
+        this.weather = weather
+        this.#alignForecast(weather.days, parisDate(this.gateway.currentTime()))
       }
     )
     opening = false
@@ -161,7 +208,7 @@ export class HomeSession {
       return
     }
     this.#unsubscribe = unsubscribe
-    this.#retryDelay = 1000
+    if (this.gateway.kind === 'fixture') this.#retryDelay = 1000
     this.#expectHeartbeat()
   }
 
@@ -170,10 +217,12 @@ export class HomeSession {
     const result = reduceDelta(this.domain, delta)
     this.domain = result.state
     if (result.resync) {
-      void this.refresh()
+      if (this.gateway.kind === 'live') this.#scheduleRetry()
+      else void this.refresh()
       return
     }
     if (!result.accepted) return
+    this.#retryDelay = 1000
     this.#expectHeartbeat()
     if (delta.kind === 'command.updated' && !this.domain.pendingCommands[delta.id]) this.#clearCheck(delta.id)
     if (!connected && this.domain.connected) void this.#reconcilePending()
@@ -182,33 +231,32 @@ export class HomeSession {
 
   async refresh() {
     if (!this.#started) return
-    clearTimeout(this.#retry)
-    clearTimeout(this.#heartbeat)
-    const generation = ++this.#generation
-    this.#unsubscribe?.()
-    this.#unsubscribe = null
-    this.#abort?.abort()
+    this.#closeConnection()
+    const generation = this.#generation
     this.#abort = new AbortController()
-    this.domain = {...this.domain, writable:false, needsResync:true, status:'resync'}
+    const retrying = this.domain.status === 'offline'
+    this.domain = {...this.domain, writable:false, needsResync:true, status:retrying ? 'offline' : 'resync'}
     try {
       const snapshot = await this.gateway.snapshot(this.#abort.signal)
-      if (generation !== this.#generation || !this.#started || this.#abort.signal.aborted) return
-      this.domain = applySnapshot(this.domain, snapshot)
-      this.#alignForecast()
+      if (generation !== this.#generation) return
+      const live = this.gateway.kind === 'live'
+      this.domain = applySnapshot(this.domain, live && snapshot.writable !== false ? {...snapshot, writable:false} : snapshot)
+      if (live) this.liveView = this.gateway.getLiveView()
+      else this.#alignForecast()
       this.#subscribe()
       if (generation === this.#generation) await this.#reconcilePending()
     } catch (error) {
-      if (generation === this.#generation && error?.name !== 'AbortError') {
-        this.domain = {...this.domain, connected: false, writable: false, status: 'offline', error: 'gateway_unavailable'}
-        this.#scheduleRetry()
-      }
+      if (generation !== this.#generation) return
+      if (error?.status === 401 || error?.status === 403) this.#signedOut()
+      else this.#scheduleRetry()
     }
   }
 
-  #alignForecast() {
-    const days = this.domain.forecast
-    if (days.length && !days.some(day => day.date === this.ui.forecastDate))
-      this.ui = selectForecastDate(this.ui, days[0].date)
+  #alignForecast(days = this.domain.forecast, today = '') {
+    const selected = this.ui.forecastDate
+    if (selected >= today && days.some(day => day.date === selected)) return
+    const first = days.find(day => day.date >= today)
+    if (first) this.ui = selectForecastDate(this.ui, first.date)
   }
 
   selectForecast(date) {
@@ -517,7 +565,7 @@ export class HomeSession {
 
   rollForecast(instant) {
     if (this.gateway.kind !== 'fixture') {
-      this.#alignForecast()
+      if (this.weather) this.#alignForecast(this.weather.days, parisDate(instant))
       return
     }
     const forecast = fixtureForecast(instant)

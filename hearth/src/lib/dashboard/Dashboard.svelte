@@ -1,5 +1,6 @@
 <script>
   import {untrack} from 'svelte'
+  import AuthGate from '../../AuthGate.svelte'
   import Masthead from './Masthead.svelte'
   import SceneBar from './SceneBar.svelte'
   import ActionFeedback from './ActionFeedback.svelte'
@@ -13,19 +14,31 @@
   import {HomeSession} from '../session/home.svelte.js'
   import {buildEnergyView} from '../domain/viewModel.js'
   import {eventsForDate} from '../domain/fixtures.js'
-  import {parisDate} from '../domain/time.js'
+  import {parisDate, parisHour} from '../domain/time.js'
+  import {weatherStatus} from '../domain/weather.js'
 
   // Dashboard owns the selected view, gateway and one reactive home session.
   // Child components receive values and callbacks, never duplicate state.
   let {session = new HomeSession(), now = () => new Date()} = $props()
   let instant = $state.raw(untrack(() => now()))
+  const live = $derived(session.gateway.kind === 'live')
+  const weather = $derived(session.weather)
+  const status = $derived(weatherStatus(weather, instant.getTime()))
+  const forecast = $derived(!live ? session.domain.forecast : status === 'unavailable' ? [] : weather.days)
+  const updatedAt = $derived.by(() => {
+    if (!live) return session.domain.serverTime
+    if (!weather?.updatedAt || status === 'unavailable') return null
+    const date = parisDate(weather.updatedAt)
+    return (date === parisDate(instant) ? '' : date + ' ') + parisHour(weather.updatedAt)
+  })
   const energy = $derived(session.domain.energy)
   const energyView = $derived(buildEnergyView({energy}))
   const agendaEvents = $derived(eventsForDate(session.domain.events, session.ui.agendaDate))
 
   function resyncClock() {
     const next = now()
-    if (Math.floor(next.getTime()/60000) === Math.floor(instant.getTime()/60000)) return
+    if (Math.floor(next.getTime()/60000) === Math.floor(instant.getTime()/60000) &&
+        weatherStatus(weather, next.getTime()) === status) return
     if (parisDate(next) !== parisDate(instant)) session.rollForecast(next)
     instant = next
   }
@@ -45,28 +58,37 @@
 <svelte:document onvisibilitychange={resyncClock} />
 <svelte:window onpageshow={resyncClock} />
 
+{#if session.domain.status === 'auth'}
+  <AuthGate />
+{:else}
 <Masthead watts={session.watts} litCount={session.litCount} connection={session.connectionLabel} />
 
-<div class="layout">
+<div class={['layout',{live}]}>
   <EnergyPanel
     {energyView}
+    meter={session.meter}
+    now={instant.getTime()}
     selectedStartUtc={session.ui.selectedEnergyStartUtc}
     onSelect={startUtc => session.selectEnergy(startUtc)}
   />
   <TimeWeatherCard
-    forecast={session.domain.forecast}
+    {forecast}
+    {live}
+    city={weather?.city}
+    stale={status === 'stale'}
     selectedDate={session.ui.forecastDate}
     onChoose={date => session.selectForecast(date)}
     {instant}
-    updatedAt={session.domain.serverTime}
-    source={session.gateway.kind === 'fixture' ? 'Demo' : 'Live'}
+    {updatedAt}
   />
   <HousePanel
     domain={session.domain}
     ui={session.ui}
+    dns={session.liveView?.dns}
     now={instant.getTime()}
     onInspect={zoneId => session.inspectZone(zoneId)}
-    currentWatts={session.watts}
+    gridWatts={session.gridWatts}
+    hasGrid={session.meter !== null}
     pending={session.pendingForZone(session.ui.selectedZoneId)}
     onLevel={levelId => session.selectLevel(levelId)}
     onPlan={plan => session.setPlan(plan)}
@@ -95,18 +117,23 @@
       onAddTask={text => session.addTask(text)}
       onToggleTask={id => session.toggleTask(id)}
     />
-    <NotificationList notices={session.notices} onDismiss={id => session.dismissNotice(id)} />
+    <NotificationList notices={session.notices} view={session.liveView} connection={session.connectionLabel} onDismiss={id => session.dismissNotice(id)} />
     <SuggestionCard
       suggestion={session.activeSuggestion}
       disabled={!session.domain.writable}
-      source={session.gateway.kind === 'fixture' ? 'Demo' : 'Live'}
+      source={live ? 'Live' : 'Demo'}
       onApply={() => session.applySuggestion()}
       onDismiss={() => session.dismissSuggestion()}
     />
   </aside>
 </div>
 
-<footer>
-  <SceneBar disabled={!session.domain.writable} selectedScene={session.ui.scenePreset} onScene={sceneId => session.applyScene(sceneId)} />
-  <ActionFeedback message={session.ui.message} mode={session.gateway.kind === 'fixture' ? 'Simulated home' : 'Ventuno read-only'} />
-</footer>
+{#if live}
+  <div class="sr-only"><ActionFeedback message={session.ui.message} mode="Ventuno read-only" /></div>
+{:else}
+  <footer>
+    <SceneBar disabled={!session.domain.writable} selectedScene={session.ui.scenePreset} onScene={sceneId => session.applyScene(sceneId)} />
+    <ActionFeedback message={session.ui.message} />
+  </footer>
+{/if}
+{/if}

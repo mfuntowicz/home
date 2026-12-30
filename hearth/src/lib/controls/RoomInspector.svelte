@@ -20,7 +20,7 @@
     ui,
     now,
     pending = '',
-    currentWatts = 0,
+    gridWatts = null,
     onSelectZone,
     onBrightness,
     onCover,
@@ -64,7 +64,7 @@
   </div>
 
   {#if isSolar}
-    <SolarInspector {domain} zoneId={ui.selectedZoneId} {currentWatts} {onToggleLight} />
+    <SolarInspector {domain} {gridWatts} {onToggleLight} />
   {:else}
     <div class="adjust">
       {#if related.light?.reported.value && !['missing','error'].includes(related.light.reported.quality)}

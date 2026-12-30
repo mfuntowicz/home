@@ -1,10 +1,10 @@
 <script>
-  let {clock} = $props()
+  let {clock, city} = $props()
 </script>
 
 <div class="timeRow">
   <div class="clocktext">
-    <small>Paris</small>
+    <small>{city}</small>
     <time datetime={clock.time}>{clock.time}</time>
     <span>{clock.day}</span>
   </div>

@@ -5,14 +5,18 @@
   import CameraControls from './CameraControls.svelte'
   import ToolBar from '../controls/ToolBar.svelte'
   import RoomInspector from '../controls/RoomInspector.svelte'
+  import DnsPanel from '../dns/DnsPanel.svelte'
+  import {isSolarZoneId} from '../domain/ids.js'
   import {buildRendererHome, climateAllowed} from '../domain/viewModel.js'
 
   let {
     domain,
     ui,
+    dns,
     now,
     onInspect,
-    currentWatts = 0,
+    gridWatts = null,
+    hasGrid = false,
     pending = '',
     onLevel,
     onPlan,
@@ -56,23 +60,27 @@
         {onDrag}
         onResize={width => modelWidth = width}
       />
-      <PinLayer {domain} {ui} {modelWidth} onActivate={onActivatePin} />
+      <PinLayer {domain} {ui} {modelWidth} {hasGrid} {gridWatts} onActivate={onActivatePin} {onInspect} />
     </div>
     <CameraControls pose={ui.camera} {onTurn} {onReset} {onZoom} />
   </div>
   <ToolBar selectedTool={ui.tool} {allowed} {onTool} />
-  <RoomInspector
-    {domain}
-    {ui}
-    {now}
-    {pending}
-    {currentWatts}
-    {onSelectZone}
-    {onBrightness}
-    {onCover}
-    {onStopCover}
-    {onClimateMode}
-    {onTarget}
-    {onToggleLight}
-  />
+  {#if ui.selectedView === 'live' && ui.levelId === 'outside' && isSolarZoneId(ui.selectedZoneId)}
+    <DnsPanel {dns} {now} status={domain.status} />
+  {:else}
+    <RoomInspector
+      {domain}
+      {ui}
+      {now}
+      {pending}
+      {gridWatts}
+      {onSelectZone}
+      {onBrightness}
+      {onCover}
+      {onStopCover}
+      {onClimateMode}
+      {onTarget}
+      {onToggleLight}
+    />
+  {/if}
 </section>

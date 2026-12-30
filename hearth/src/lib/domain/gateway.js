@@ -9,7 +9,8 @@ import {validateCommand, validateCursor} from './contracts.js'
  *   args: Record<string, unknown>, expiresAt: string}} Command
  * @typedef {Object} HomeGateway
  * @property {(signal: AbortSignal) => Promise<object>} snapshot
- * @property {(after: Cursor, onDelta: (event: object) => void, onGap: () => void) => (() => void)} subscribe
+ * @property {(after: Cursor, onDelta: (event: object) => void, onGap: (reason?: string) => void,
+ *   onView?: (view: object) => void, onWeather?: (weather: object) => void) => (() => void)} subscribe
  * @property {(command: Command, signal: AbortSignal) => Promise<object>} submit
  * @property {(id: string, signal: AbortSignal) => Promise<object>} status
  */

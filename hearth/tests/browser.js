@@ -5,11 +5,14 @@ import App from '../src/App.svelte'
 import {HomeSession} from '../src/lib/session/home.svelte.js'
 import {createFixtureGateway} from '../src/lib/domain/fixtureGateway.js'
 import {LEVEL_DEFS, ZONES_BY_LEVEL} from '../src/lib/domain/ids.js'
+import {liveGateway} from './liveLayout.js'
 
 const output = document.querySelector('output')
 const target = document.querySelector('main')
 const now = () => new Date('2026-12-22T14:45:00Z')
-const gateway = createFixtureGateway({now:now(),clock:() => 0})
+const live = new URLSearchParams(location.search).has('live')
+if (live) output.style.display = 'none'
+const gateway = live ? liveGateway(now) : createFixtureGateway({now:now(),clock:() => 0})
 const session = new HomeSession({gateway,now:now()})
 const app = mount(App,{target,props:{session,now}})
 const one = selector => target.querySelector(selector)
@@ -22,7 +25,7 @@ function intersects(a,b) {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-try {
+async function checkDemo() {
   await tick()
   const energy = one('.energyBlock'), time = one('.timecard'), house = one('.house'), activity = one('aside')
   check(one('.timeRow time').textContent === '15:45' && one('.dial').ariaHidden === 'true','Paris clock and decorative dial')
@@ -90,10 +93,74 @@ try {
     }
   }
   output.textContent = 'Passed: responsive layout, keyed controls, forecast, clock, chart keyboard access, 14 pins and command isolation.'
-} catch (error) {
-  output.textContent = 'Failed: ' + error.message
-  throw error
-} finally {
-  await unmount(app)
-  target.style.removeProperty('width')
 }
+
+function checkLive() {
+  const desktop = innerWidth >= 1100 && innerHeight >= 900
+  const width = document.documentElement.clientWidth
+  const rect = selector => {
+    const el = one(selector)
+    const box = el?.getBoundingClientRect()
+    check(box?.width && box.height && el.checkVisibility({visibilityProperty:true,opacityProperty:true}), selector + ' visible')
+    return box
+  }
+  check(all('.daystrip button[data-date]').length === 5, 'Five forecast days loaded')
+  rect('aside details[open] .readings strong')
+  rect('.liveChart button')
+  check(rect('.liveChart').height > rect('.dnsChart').height, 'Energy plot has more height than DNS')
+  const compact = rect('.layout').width <= 900
+  check(!!one('select[aria-label="DNS interval"]')?.checkVisibility() === compact, 'DNS time picker only on compact layouts')
+  const served = rect('.dnsChart button .served'), blocked = rect('.dnsChart button .blocked')
+  check(served.bottom <= blocked.top + 1, 'Served above and blocked below zero')
+  check(all('.dns .stat strong').map(el => el.textContent).join('/') === '6,000/4,500/1,200' &&
+    one('.dns .stat.blocked small')?.textContent === '20% blocked', 'DNS totals and blocked share')
+  const canvas = rect('.house canvas')
+  check(Math.abs(canvas.width / canvas.height - 1.23) < 0.01, 'House aspect ratio')
+  check(!intersects(rect('.model'),rect('.rotate')), 'Camera controls leave all projected pins reachable')
+  if (desktop) {
+    check(rect('.dns').height < rect('.energyBlock').height, 'DNS summary is shorter than Energy')
+    check(document.documentElement.scrollHeight <= innerHeight, 'No page scrolling on desktop')
+    check(rect('.tip').bottom <= rect('aside').bottom, 'Expanded readings leave the suggestion visible')
+  }
+  const house = one('.house')
+  check(target.scrollWidth <= width && house.scrollWidth <= house.clientWidth && house.scrollHeight <= house.clientHeight, 'No clipped house or page overflow')
+  const panels = ['.energyBlock','.timecard','aside','.stage','.tools','.dnsChart','.dns .stat.queries','.dns .stat.served','.dns .stat.blocked']
+  const boxes = panels.map(rect)
+  for (const [i,box] of boxes.entries()) {
+    check(box.left >= 0 && box.right <= width, panels[i] + ' fits horizontally')
+    check(!desktop || (box.top >= 0 && box.bottom <= innerHeight), panels[i] + ' inside desktop viewport')
+    check(!boxes.slice(i+1).some(other => intersects(box,other)), panels[i] + ' does not overlap another panel')
+  }
+  check(!one('[aria-label="Home scenes"]') && !one('footer'), 'No live scene footer')
+  output.textContent = `Passed: live telemetry and layout at ${innerWidth} × ${innerHeight}.`
+}
+
+async function run() {
+  try {
+    if (live) checkLive()
+    else await checkDemo()
+  } catch (error) {
+    output.textContent = 'Failed: ' + error.message
+    throw error
+  } finally {
+    if (!live) {
+      await unmount(app)
+      target.style.removeProperty('width')
+    }
+  }
+}
+
+if (live) {
+  await tick()
+  await frame()
+  one('aside summary')?.click()
+  await document.fonts.ready
+  const [hour, quarter] = all('.dns .resolution button')
+  quarter.click()
+  await tick()
+  await run()
+  hour.click()
+  await tick()
+  window.addEventListener('resize',run)
+}
+await run()

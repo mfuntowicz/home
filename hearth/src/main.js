@@ -1,4 +1,4 @@
-import {mount} from 'svelte'
+import {mount, unmount} from 'svelte'
 import App from './App.svelte'
 import AuthGate from './AuthGate.svelte'
 import {createSpaceGateway} from './lib/domain/spaceGateway.js'
@@ -6,37 +6,33 @@ import {HomeSession} from './lib/session/home.svelte.js'
 
 async function boot() {
   const target = document.getElementById('hearth-root')
+  if (import.meta.env.DEV || location.protocol === 'file:') {
+    mount(App, {target})
+    return
+  }
   const gateway = createSpaceGateway()
-  const mode = await gateway.probe()
+  let mode = await gateway.probe()
+  if (mode === 'unavailable') {
+    const waiting = mount(AuthGate, {target, props: {
+      title: 'Connecting to the Space',
+      message: 'The Space is not ready. Retrying automatically.',
+      href: '/', label: 'Retry now'
+    }})
+    let delay = 1000
+    while (mode === 'unavailable') {
+      await new Promise(resolve => setTimeout(resolve, delay))
+      delay = Math.min(30000, delay * 2)
+      mode = await gateway.probe()
+    }
+    await unmount(waiting)
+  }
   if (mode === 'auth') {
     mount(AuthGate, {target})
     return
   }
-  if (mode === 'live') {
-    try {
-      await gateway.snapshot(new AbortController().signal)
-    } catch (error) {
-      if (error?.status === 401) {
-        mount(AuthGate, {target})
-      } else {
-        mount(AuthGate, {
-          target,
-          props: {
-            title: 'Ventuno relay unavailable',
-            message: 'You are signed in, but the Space has not received a replica from the local Ventuno controller yet. Check home-http-connect, then retry.',
-            href: '/',
-            label: 'Retry'
-          }
-        })
-      }
-      return
-    }
-    const now = () => new Date()
-    const session = new HomeSession({gateway, now: now()})
-    mount(App, {target, props: {session, now}})
-    return
-  }
-  mount(App, {target})
+  const now = () => new Date()
+  const session = new HomeSession({gateway, now: now()})
+  mount(App, {target, props: {session, now}})
 }
 
 void boot()

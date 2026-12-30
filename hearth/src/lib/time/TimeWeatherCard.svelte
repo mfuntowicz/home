@@ -9,14 +9,16 @@
     selectedDate = '',
     onChoose,
     instant,
-    source = 'Demo',
+    live = false,
+    city = null,
+    stale = false,
     updatedAt = null
   } = $props()
 
   const clock = $derived(clockAt(instant))
   const today = $derived(parisDate(instant))
   let openedDate = $state(null)
-  const detailsOpen = $derived(openedDate !== null && openedDate === selectedDate)
+  const detailsOpen = $derived(openedDate !== null && openedDate === selectedDate && forecast.length > 0)
   let card = $state(null)
 
   function escape(event) {
@@ -34,8 +36,8 @@
 
 <svelte:window onkeydown={escape} />
 
-<section class="timecard surface" aria-label="Paris time and sample forecast" bind:this={card}>
-  <ClockFace {clock} />
+<section class="timecard surface" aria-label={live ? 'Home time and forecast' : 'Paris time and sample forecast'} bind:this={card}>
+  <ClockFace {clock} city={live ? city ?? 'Home time' : 'Paris'} />
   <ForecastStrip
     days={forecast}
     {today}
@@ -44,7 +46,8 @@
     {detailsOpen}
     onShowDetails={date => openedDate = date}
     onCloseDetails={closeDetails}
-    {source}
+    {live}
+    {stale}
     {updatedAt}
   />
 </section>

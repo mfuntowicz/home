@@ -14,7 +14,7 @@
     --ink:light-dark(#101c37,#f0f6ff);--sub:light-dark(#49617d,#b3c5e1);
     --blue:light-dark(#2755a2,#b6d6ff);--soft:light-dark(#e2eeff,#30466a);
     --line:light-dark(#dce7f5,#344562);--tint:light-dark(#f2f6fd,#253353);
-    color-scheme:light dark;container-type:inline-size;font:15px/1.35 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;
+    color-scheme:light dark;container:dashboard / inline-size;font:15px/1.35 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;
     color:var(--ink);background:var(--base);padding:clamp(10px,2.1%,26px);border-radius:24px;
     margin:auto;max-width:1320px;font-variant-numeric:tabular-nums
   }
@@ -23,7 +23,7 @@
   :global(.villa button,.villa select){line-height:1.2;font-family:inherit;font-weight:550;font-size:14px;cursor:pointer;min-height:40px;border-radius:11px;display:inline-flex;align-items:center;justify-content:center;gap:6px;color:inherit}
   :global(.villa button){transition:background .16s,color .16s}
   :global(.villa button:hover){box-shadow:inset 0 0 0 2px #80abff75}
-  :global(.villa :is(button,input,select):focus-visible){outline:3px solid #6396ef;outline-offset:2px}
+  :global(.villa :is(button,input,select,a):focus-visible){outline:3px solid #6396ef;outline-offset:2px}
   :global(.villa .sr-only){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   :global(.villa button:disabled){opacity:.45;cursor:default}
   :global(.villa svg){width:18px;height:18px;stroke-width:1.75;flex:none}
@@ -75,7 +75,7 @@
   :global(.stat strong small){font-size:12px}
   :global(.villa .timecard){display:grid;align-content:center;gap:12px;background:linear-gradient(145deg,var(--paper),var(--soft));padding:15px}
   :global(.timeRow){display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 6px}
-  :global(.clocktext){display:grid;justify-items:start;gap:3px;color:var(--sub);font-size:14px}
+  :global(.clocktext){display:grid;min-width:0;justify-items:start;gap:3px;color:var(--sub);font-size:14px}
   :global(.forecast){border-top:1px solid color-mix(in srgb,var(--sub) 22%,transparent);padding-top:10px}
   :global(.forecast h2){font-size:14px}
   :global(.daystrip){display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;margin:6px 0 8px}
@@ -83,15 +83,15 @@
   :global(.daystrip button b){font-size:14px;color:var(--ink)}
   :global(.daystrip button small){font-size:12px}
   :global(.daystrip button svg){width:20px;height:20px;color:var(--blue)}
-  :global(.daystrip button:nth-child(4) svg){color:light-dark(#a85a08,#ffcf88)}
+  :global(.daystrip button.sunny svg){color:light-dark(#a85a08,#ffcf88)}
   :global(.daystrip button[aria-pressed=true]){color:var(--blue);background:light-dark(#cfE4ff,#365681);box-shadow:inset 0 0 0 1px #80abff44}
   :global(.weatherDetail,.weatherDetail span){display:flex;align-items:center;gap:4px}
   :global(.weatherDetail){flex-wrap:wrap;justify-content:space-between;color:var(--sub);font-size:12px}
   :global(.weatherDetail span:first-child){font-weight:550;color:var(--ink)}
   :global(.weatherDetail svg){width:14px;height:14px;color:var(--blue)}
   :global(.clocktext time){font-weight:550;font-size:clamp(33px,3.8cqw,46px);line-height:1.04;letter-spacing:-.06em;color:var(--ink)}
-  :global(.clocktext small){font-size:12px;text-transform:uppercase;letter-spacing:.13em;color:var(--blue)}
-  :global(.dial){position:relative;width:clamp(72px,7cqw,86px);aspect-ratio:1;border-radius:50%;background:var(--indigo);box-shadow:0 6px 16px #0b132b20}
+  :global(.clocktext small){font-size:12px;text-transform:uppercase;letter-spacing:.13em;color:var(--blue);overflow-wrap:anywhere}
+  :global(.dial){position:relative;flex:none;width:clamp(72px,7cqw,86px);aspect-ratio:1;border-radius:50%;background:var(--indigo);box-shadow:0 6px 16px #0b132b20}
   :global(.dial::before,.dial::after){position:absolute;content:"";border-radius:50%}
   :global(.dial::before){inset:7px;background:repeating-conic-gradient(from -1.2deg,#b7d5ff 0 2.4deg,transparent 2.4deg 30deg);mask:radial-gradient(circle,transparent 59%,#000 60%)}
   :global(.dial::after){inset:46%;background:#ffcf88}
@@ -108,7 +108,7 @@
   :global(.villa .tabs button[aria-pressed=true]){background:var(--indigo);color:#e4f1ff}
   :global(.villa .stage){display:grid;place-items:center;flex:1;position:relative;isolation:isolate;padding-bottom:50px;color:#f5f8ff;background:radial-gradient(ellipse at 50% 40%,var(--slate),var(--indigo) 64%,var(--navy))}
   :global(.stage::before){content:"";position:absolute;inset:0;z-index:-1;background-image:radial-gradient(#a6cdff2b 1px,transparent 1px);background-size:21px 21px}
-  :global(.villa .model){position:relative;overflow:clip;width:min(100%,652px);aspect-ratio:1.23}
+  :global(.villa .model){--ratio:1.23;position:relative;overflow:clip;width:min(100%,652px);aspect-ratio:var(--ratio)}
   :global(.villa canvas){position:absolute;inset:0;width:100%;height:100%;filter:drop-shadow(0 14px 13px #05091e80)}
   :global(.orbit){touch-action:pan-y;cursor:grab}
   :global(.orbit:active){cursor:grabbing}
@@ -170,6 +170,35 @@
   :global(.villa .presets button){background:var(--paper);min-height:60px;border-radius:15px}
   :global(.villa .presets button[aria-pressed=true]){background:light-dark(#cadfff,#354e76);color:var(--blue)}
   :global(.villa .feedback){padding:12px 3px 0;font-size:13px;color:var(--sub)}
+  :global(.villa:has(> .layout.live)){display:flex;flex-direction:column;min-height:min(100dvh,1440px);padding-block:clamp(8px,1dvh,16px)}
+  :global(.villa .mast:has(+ .layout.live)){padding-bottom:clamp(8px,1dvh,14px)}
+  @container dashboard (width > 715px){
+    /* Size the second row from the viewport, not the expanded device list. */
+    :global(.villa .layout.live){flex:1 0 auto;grid-template-rows:auto minmax(min-content,1fr);row-gap:clamp(8px,1dvh,14px)}
+    :global(.live .side){contain:size;overflow:auto}
+    :global(.live .side section:has(details[open])){min-height:10rem;overflow:auto}
+    :global(.live .side .readings){max-height:none;overflow:visible}
+    :global(.villa .live .bar){padding-block:clamp(4px,.5dvh,8px)}
+    :global(.villa .live .tools){padding-block:clamp(3px,.4dvh,7px)}
+    /* Keep at least a 300px-wide model above the 50px camera strip. */
+    :global(.villa .live .stage){container-type:size;flex:9 0 294px}
+    :global(.villa .live .model){width:min(100%,652px,100cqh * var(--ratio))}
+    :global(.villa .live :is(.energy,.timecard)){padding-block:clamp(6px,.8dvh,12px)}
+    :global(.live .plot){margin-top:13px}
+    :global(.live .labels){margin-top:7px;row-gap:3px}
+    :global(.live .energy.surface :is(.liveChart,.waiting)){height:clamp(108px,12dvh,156px)}
+    :global(.villa .live .meter .stat){padding-block:clamp(2px,1dvh - 7px,6px)}
+    :global(.villa .live .timecard){gap:6px}
+    :global(.live .clocktext time){font-size:clamp(30px,min(3.8cqw,3.8dvh),46px)}
+    :global(.live .dial){width:clamp(60px,min(7cqw,7dvh),86px)}
+    :global(.live .forecast){padding-top:6px}
+    :global(.live .daystrip){margin:4px 0}
+    :global(.villa .live .daystrip button){gap:1px;padding-block:2px}
+  }
+  @container dashboard (width <= 715px){
+    :global(.live .energy.surface :is(.liveChart,.waiting)){height:clamp(128px,16dvh,144px)}
+    :global(.live .dns :is(.dnsChart,.waiting)){height:100px}
+  }
   @container (max-width:900px){
     :global(.villa .layout){gap:10px;grid-template-columns:minmax(0,1fr) 249px}
     :global(.villa .energy .intervalPicker){display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;margin-top:8px;min-width:0}
@@ -202,7 +231,7 @@
     :global(.tip){margin-top:0}
     :global(.villa .tools button){flex-direction:column;padding:4px 6px;flex:1;font-size:12px}
   }
-  @container (max-width:525px){
+  @container dashboard (max-width:525px){
     :global(.villa .side){display:flex}
     :global(.side section+section){border-top:1px solid var(--line);padding-top:12px}
     :global(.villa .status){font-size:13px;gap:12px}
@@ -233,7 +262,7 @@
     :global(.villa .modes){flex:1}
     :global(.villa .modes button){flex:1}
   }
-  @container (max-width:385px){
+  @container dashboard (max-width:385px){
     :global(.villa .tabs){margin-block:20px}
     :global(.villa .rotate){display:grid;grid-template-columns:repeat(3,40px);top:-89px}
   }
