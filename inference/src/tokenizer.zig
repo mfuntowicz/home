@@ -10,8 +10,11 @@ pub const max_model_bytes = 18 * 1024 * 1024;
 /// keeping the worker's preallocated scratch bounded to tens of MiB.
 pub const max_prompt_bytes = 256 * 1024;
 pub const max_tokens = 32_768;
-const max_tools_bytes = 8 * 1024;
-const max_tools = 8;
+const max_tools_bytes = 16 * 1024;
+const max_tools = 16;
+const max_calls_bytes = 8 * 1024;
+const max_calls = 8;
+const max_name_bytes = 64;
 const max_schema_depth = 8;
 const max_messages = 128;
 const max_parts = 128;
@@ -355,6 +358,9 @@ pub const Message = union(enum) {
 pub const Chat = struct {
     system: []const u8 = "",
     tools_json: ?[]const u8 = null,
+    /// Require visible tools and one bare call to a listed function per
+    /// assistant call message. Generic ChatML also supports parallel calls.
+    strict_tools: bool = false,
     messages: []const Message,
     /// Replace the single audio placeholder with the projected-row gap.
     project_audio: bool = false,
@@ -418,7 +424,7 @@ fn validateText(text: []const u8) Error!void {
     if (hasPromptMarker(text)) return error.InvalidPrompt;
 }
 
-fn hasPromptMarker(text: []const u8) bool {
+pub fn hasPromptMarker(text: []const u8) bool {
     if (std.mem.endsWith(u8, text, "CONTINUE_FINAL_MESSAGE_TAG ")) return true;
     if (std.mem.findScalar(u8, text, '<') == null) return false;
     // Reserve the entire <|…|> namespace, including numbered image tiles,
@@ -446,8 +452,10 @@ fn writeChat(w: *std.Io.Writer, chat: Chat) !void {
         try w.writeAll("<|im_start|>system\n");
         try w.writeAll(chat.system);
     }
-    const has_tools = if (chat.tools_json) |json| try writeTools(w, json, has_system) else false;
-    if (has_system or has_tools) try w.writeAll(end_turn);
+    var catalog: ToolNames = .{};
+    if (chat.tools_json) |json| try writeTools(w, json, has_system, &catalog);
+    if (chat.strict_tools and catalog.count == 0) return error.InvalidToolSchema;
+    if (has_system or catalog.count != 0) try w.writeAll(end_turn);
 
     var projected = false;
     const gap = if (chat.project_audio) &projected else null;
@@ -465,7 +473,7 @@ fn writeChat(w: *std.Io.Writer, chat: Chat) !void {
                 if (i >= keep_from) try w.writeAll(assistant.thinking);
                 try w.writeAll("</think>");
                 try writeContent(w, assistant.content, gap);
-                if (assistant.tool_calls_json) |json| try writeToolCalls(w, json);
+                if (assistant.tool_calls_json) |json| try writeToolCalls(w, json, if (chat.strict_tools) &catalog else null);
             },
             .tool => |tool| {
                 try w.writeAll("<|im_start|>tool\n<tool_response>\n");
@@ -534,16 +542,16 @@ fn deferred(tool: std.json.Value) error{InvalidToolSchema}!bool {
     return flag.bool;
 }
 
-fn parseTools(scratch: []u8, json: []const u8) ![]const std.json.Value {
-    if (json.len > max_tools_bytes) return error.InputTooLong;
+fn parseCalls(scratch: []u8, json: []const u8) ![]const std.json.Value {
+    if (json.len > max_calls_bytes) return error.InputTooLong;
     var fixed = std.heap.FixedBufferAllocator.init(scratch);
-    const tools = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), json, .{
+    const calls = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), json, .{
         .duplicate_field_behavior = .@"error",
         // Keep -0 distinct from -0.0 and preserve integers larger than i64.
         .parse_numbers = false,
     }) catch return error.InvalidToolSchema;
-    if (tools != .array or tools.array.items.len > max_tools) return error.InvalidToolSchema;
-    return tools.array.items;
+    if (calls != .array or calls.array.items.len > max_calls) return error.InvalidToolSchema;
+    return calls.array.items;
 }
 
 fn functionOf(tool: std.json.Value) error{InvalidToolSchema}!std.json.Value {
@@ -554,7 +562,7 @@ fn functionOf(tool: std.json.Value) error{InvalidToolSchema}!std.json.Value {
 }
 
 fn validateName(name: []const u8) error{InvalidToolSchema}!void {
-    if (name.len == 0 or name.len > 64) return error.InvalidToolSchema;
+    if (name.len == 0 or name.len > max_name_bytes) return error.InvalidToolSchema;
     for (name) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidToolSchema;
     }
@@ -567,9 +575,14 @@ fn functionName(function: std.json.Value) error{InvalidToolSchema}![]const u8 {
     return name.string;
 }
 
-fn writeToolCalls(w: *std.Io.Writer, json: []const u8) !void {
+fn writeToolCalls(w: *std.Io.Writer, json: []const u8, catalog: ?*const ToolNames) !void {
     var scratch: [64 * 1024]u8 = undefined;
-    const calls = try parseTools(&scratch, json);
+    const calls = try parseCalls(&scratch, json);
+    if (catalog) |known| {
+        if (calls.len != 1 or calls[0] != .object or calls[0].object.count() != 2) return error.InvalidToolSchema;
+        const args = calls[0].object.get("arguments") orelse return error.InvalidToolSchema;
+        if (args != .object or !known.contains(try functionName(calls[0]))) return error.InvalidToolSchema;
+    }
     for (calls, 0..) |call, i| {
         const function = try functionOf(call);
         const name = try functionName(function);
@@ -606,32 +619,66 @@ fn writeToolCalls(w: *std.Io.Writer, json: []const u8) !void {
     }
 }
 
-fn writeTools(w: *std.Io.Writer, json: []const u8, has_system: bool) !bool {
+// Only decoded names outlive a schema's parse scratch.
+const ToolNames = struct {
+    entries: [max_tools]struct { bytes: [max_name_bytes]u8, len: usize } = undefined,
+    count: usize = 0,
+
+    fn contains(self: *const ToolNames, name: []const u8) bool {
+        for (self.entries[0..self.count]) |*entry| {
+            if (std.mem.eql(u8, entry.bytes[0..entry.len], name)) return true;
+        }
+        return false;
+    }
+
+    fn add(self: *ToolNames, name: []const u8) !void {
+        if (self.contains(name)) return error.InvalidToolSchema;
+        const entry = &self.entries[self.count];
+        @memcpy(entry.bytes[0..name.len], name);
+        entry.len = name.len;
+        self.count += 1;
+    }
+};
+
+fn writeTools(w: *std.Io.Writer, json: []const u8, has_system: bool, catalog: *ToolNames) !void {
+    if (json.len > max_tools_bytes) return error.InputTooLong;
+    // The scanner's nesting bit stack survives across entries. Reuse the
+    // larger JSON tree arena for each function, not the entire catalog.
+    // BitStack grows by a target-dependent cache line even on its first push.
+    var stack: [std.ArrayList(u8).growCapacity((max_schema_depth + 10) / 8)]u8 = undefined;
+    var nesting = std.heap.FixedBufferAllocator.init(&stack);
+    var scanner = std.json.Scanner.initCompleteInput(nesting.allocator(), json);
+    defer scanner.deinit();
+    if ((scanner.next() catch return error.InvalidToolSchema) != .array_begin) return error.InvalidToolSchema;
     var scratch: [64 * 1024]u8 = undefined;
-    const tools = try parseTools(&scratch, json);
-    var names: [max_tools][]const u8 = undefined;
-    var count: usize = 0;
-    for (tools) |tool| {
+    var total: usize = 0;
+    while (true) : (total += 1) {
+        const token = scanner.peekNextTokenType() catch return error.InvalidToolSchema;
+        if (token == .array_end) break;
+        if (token != .object_begin or total == max_tools) return error.InvalidToolSchema;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const tool = std.json.innerParse(std.json.Value, fixed.allocator(), &scanner, .{
+            .allocate = .alloc_if_needed,
+            .max_value_len = json.len,
+            .parse_numbers = false,
+        }) catch return error.InvalidToolSchema;
         const function = try functionOf(tool);
         if (try deferred(tool) or try deferred(function)) continue;
         const name = try functionName(function);
         if (function.object.get("parameters")) |parameters| {
             if (parameters != .object) return error.InvalidToolSchema;
         }
-        for (names[0..count]) |other| {
-            if (std.mem.eql(u8, name, other)) return error.InvalidToolSchema;
-        }
-        names[count] = name;
-        if (count == 0) {
+        try catalog.add(name);
+        if (catalog.count == 1) {
             try w.writeAll(if (has_system) "\n\n" else "<|im_start|>system\n");
             try w.writeAll("<tools>");
         }
         try w.writeByte('\n');
         try writeSchema(w, function, 0);
-        count += 1;
     }
-    if (count != 0) try w.writeAll("\n</tools>");
-    return count != 0;
+    _ = scanner.next() catch return error.InvalidToolSchema;
+    if ((scanner.next() catch return error.InvalidToolSchema) != .end_of_document) return error.InvalidToolSchema;
+    if (catalog.count != 0) try w.writeAll("\n</tools>");
 }
 
 const SchemaError = std.Io.Writer.Error || error{InvalidToolSchema};
@@ -730,6 +777,42 @@ test "LFM3 ChatML renders strings and schemas exactly once, without interpreting
         \\<think></think>
     , try renderPrompt(&buffer, test_tools_prompt));
     try testing.expectEqualStrings("<|startoftext|><|im_start|>user\nIci ?<|im_end|>\n<|im_start|>assistant\n<think></think>", try renderPrompt(&buffer, .{ .user = "Ici ?", .tools_json = "[]" }));
+}
+
+test "native catalog fits sixteen nested schemas without lifting parallel call or byte limits" {
+    var input: [max_tools_bytes + 1]u8 = undefined;
+    var output: [24 * 1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&input);
+    try writer.writeByte('[');
+    for (0..16) |i| {
+        if (i != 0) try writer.writeByte(',');
+        try writer.print("{{\"name\":\"read_{d}\",\"description\":\"", .{i});
+        for (0..28) |_| try writer.writeAll("description ");
+        try writer.writeAll(
+            \\","parameters":{"type":"object","properties":{"filter":{"type":"object","properties":{"room":{"type":"string","enum":["a","b","c"]}}},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["filter"],"additionalProperties":false}}
+        );
+    }
+    try writer.writeByte(']');
+    const rendered = try renderPrompt(&output, .{ .user = "?", .tools_json = writer.buffered() });
+    try testing.expectEqual(16, std.mem.count(u8, rendered, "\"name\": \"read_"));
+    writer.end -= 1;
+    try writer.writeAll(",{\"name\":\"extra\"}]");
+    try testing.expectError(error.InvalidToolSchema, renderPrompt(&output, .{ .user = "?", .tools_json = writer.buffered() }));
+
+    writer.end = 0;
+    try writer.writeByte('[');
+    for (0..8) |_| try writer.writeAll("{\"name\":\"read\"},");
+    try writer.writeAll("{\"name\":\"read\"}]");
+    try testing.expectError(error.InvalidToolSchema, renderChat(&output, .{
+        .messages = &.{.{ .assistant = .{ .tool_calls_json = writer.buffered() } }},
+    }));
+    @memset(&input, ' ');
+    const one = "[{\"name\":\"read\"}]";
+    @memcpy(input[0..one.len], one);
+    try testing.expectError(error.InputTooLong, renderChat(&output, .{
+        .messages = &.{.{ .assistant = .{ .tool_calls_json = input[0 .. max_calls_bytes + 1] } }},
+    }));
+    try testing.expectError(error.InputTooLong, renderPrompt(&output, .{ .user = "?", .tools_json = &input }));
 }
 
 test "LFM3 ChatML uses Python JSON integer, float and exponent spellings in nested tool schemas" {
@@ -919,5 +1002,10 @@ test "LFM3 pinned JSON and compiled image match llama.cpp --no-bos goldens" {
         const ids = try t.encode(markers);
         try testing.expectEqualSlices(u32, &.{ 124894, 125009, 125031, 125031, 125010, 125030, 125032, 124901, 124902 }, ids);
         try testing.expectEqualStrings(markers, try t.decode(ids, &buffer));
+        for (templates.required_tokens) |token| {
+            if (token.id < 125019 or token.id > 125024) continue;
+            try testing.expectEqualStrings(token.text, try t.tokenBytes(token.id));
+            try testing.expectEqualStrings(token.text, try t.decode(&.{token.id}, &buffer));
+        }
     }
 }
