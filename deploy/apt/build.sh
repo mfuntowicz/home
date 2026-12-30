@@ -47,43 +47,8 @@ cd "$archive"
 "${zig_env[@]}" "$zig" build "${step[@]}" -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseSafe --prefix "$prefix"
 
 if [[ ${products[0]} == homed ]]; then
-    # Share downloaded crates, not the caller's Cargo configuration or tokens.
-    mkdir "$work/cargo" "$work/lib"
-    registry=${CARGO_HOME:-$HOME/.cargo}/registry
-    if [[ -d $registry ]]; then ln -s "$registry" "$work/cargo/registry"; fi
-    install -m 0755 "$dir/zig-cc.sh" "$work/zig-cc"
-    ln -s zig-cc "$work/zig-c++"
-    target=aarch64-unknown-linux-musl
-    rust_env=("${clean[@]}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$work/cargo"
-        ZIG="$zig" ZIG_GLOBAL_CACHE_DIR="$work/zig-musl" ZIG_LOCAL_CACHE_DIR="$work/zig-musl-local"
-        CC_aarch64_unknown_linux_musl="$work/zig-cc" CXX_aarch64_unknown_linux_musl="$work/zig-c++")
-    if [[ -n ${LIBCLANG_PATH:-} ]]; then rust_env+=(LIBCLANG_PATH="$LIBCLANG_PATH"); fi
-    [[ $("${rust_env[@]}" rustc --version) == 'rustc 1.100.0 '* ]] || fail 'Rust 1.100.0 is required'
-
-    # Bindgen must parse the same musl headers as AWS-LC, not the host libc.
-    includes=$("${rust_env[@]}" "$work/zig-cc" -E -x c -v /dev/null 2>&1 | awk '
-        /^#include <\.\.\.> search starts here:/ { capture=1; next }
-        /^End of search list\./ { capture=0 }
-        capture && sub(/^ +/, "") { printf " -isystem \"%s\"", $0 }')
-    [[ -n $includes ]] || fail 'cannot determine Zig musl include paths'
-
-    # home-http requests -lstdc++. Its AWS-LC C++ objects use Zig's libc++
-    # ABI. Materialize those target archives in a private cache and supply a
-    # linker group under the requested name. Rust owns the only CRT and libc.
-    "${rust_env[@]}" "$work/zig-c++" -O3 -static -x c++ - -o "$work/cxx-link" <<<'int main() {}'
-    shopt -s globstar nullglob
-    runtime=("$work"/zig-musl/**/libc++.a "$work"/zig-musl/**/libc++abi.a)
-    (( ${#runtime[@]} == 2 )) || fail 'cannot locate the Zig musl C++ runtime'
-    printf 'GROUP ( %s %s )\n' "${runtime[@]}" > "$work/lib/libstdc++.a"
-
-    "${rust_env[@]}" BINDGEN_EXTRA_CLANG_ARGS="--target=$target -nostdinc$includes" \
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-        RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes -L native=$work/lib --remap-path-prefix=$work=/build" \
-        cargo build --locked --release -p home-http --target "$target"
-    install -m 0755 "target/$target/release/home-http" "$bin/home-http"
-    # The static Rust executable needs no linker symbols at runtime. Mangled
-    # names in .strtab can resemble tokens; scan the entire stripped payload.
-    "${clean[@]}" llvm-strip --strip-all "$bin/home-http"
+    source "$dir/build-http.sh"
+    build_home_http "$work"
     "${clean[@]}" llvm-strip --strip-debug "$bin/homed" "$bin/omni-infer"
 fi
 if [[ ${products[-1]} == dnsd ]]; then

@@ -1,11 +1,12 @@
 # Systemd deployment (VENTUNO Q)
 
-This guide matches `deploy/systemd/` and `deploy/config/`. The board runs five
-services under separate OS identities:
+This guide matches `deploy/systemd/` and `deploy/config/`. The board runs
+these services under separate OS identities:
 
 | Service | User | Group | Role |
 |---|---|---|---|
-| `homed` | `homed` | `home-ipc` (+`homed`, `home-http-transport`) | Device identity, state, policy, SQLite, archives, IPC. |
+| `homed` | `homed` | `home-ipc` (+`homed`, `home-http-transport`, `homed-assistant`) | Device identity, state, policy, SQLite, archives, IPC. |
+| `homed-assistant` | `homed-assistant` | `homed-assistant` (+`fastrpc`) | Resident LFM3-Omni text chat on the Hexagon NPU when provisioned. |
 | `dnsd` | `dnsd` | `dnsd` | Local caching/filtering DNS forwarder with independent lifetime. |
 | `home-http-local` | `home-http-local` | `home-http-local` (+`home-ipc`) | Local HTTPS dashboard, WebAuthn, owner API. |
 | `home-http-connect` | `home-http-connect` | `home-http-connect` (+`home-ipc`) | Outbound WSS connector to one private Space. |
@@ -15,11 +16,46 @@ Use systemd with `LoadCredential=` and the `%d` credential-directory specifier
 (systemd 247 or newer). The optional archive/inference workers get dedicated
 identities and only their required data; neither has a command socket.
 
+## Update a manually installed board
+
+From the project checkout, use your existing trusted SSH alias `ventuno`
+(`DEPLOY_HOST=other-alias` to override). The commands build the current working
+tree for AArch64, verify the upload, then ask for sudo **in the board terminal**.
+Use APT instead for package-managed binaries. Use Python 3.11 or newer,
+OpenSSH and the [cross-build tools](#building-and-publishing-packages).
+
+| Command | Update |
+|---|---|
+| `make deploy board` | Controller, installed assistant worker and `home-http` together, leaving DNS, UI files, models and settings alone |
+| `make deploy homed` | Controller and local CLI, plus the matching `omni-infer` if already installed |
+| `make deploy home-http` | Shared binary for active local, transport and connector services |
+| `make deploy dnsd` | Resolver only, after validating the existing configuration as `dnsd` |
+| `make deploy space` | [Private Docker Space](space.md#build-the-image), not the board |
+
+Use `DRY_RUN=1` to preview. For a separate activation window, add
+`STAGE_ONLY=1` to a board command, then run its printed `STAGED=…` command
+from the same checkout. Staging does not restart services. Combine `STAGED=…`
+with `DRY_RUN=1` to verify the upload and active systemd paths without sudo.
+Only changed binaries are replaced. If only the worker differs, just
+`homed-assistant` restarts. For an active assistant the installer checks that
+the read-only CLI can connect and exit without sending a question. Boards
+without a worker stay unprovisioned. Models and the DSP image are not replaced;
+follow the [Hexagon instructions](hexagon.md#build-and-run) for DSP changes.
+An active HTTP role can use a separate `home-http-*` copy under `/opt/home/bin`
+if it matches the previous binary exactly. Unused copies and systemd overrides
+are left alone. The installer rejects changed binaries, keeps previous executables
+under `/opt/home` and takes a private online SQLite backup before a controller
+schema upgrade.
+If service startup or readiness fails it restores the prior binaries without
+rewinding the database. Review retained backups after a successful rollout.
+Restarting the controller or connector interrupts remote sessions and revokes
+live control grants.
+
 ## Ubuntu arm64 packages
 
 Use the signed packages below **or** install the binaries and units manually.
-`homed` provides `homed`, `home-http`, `omni-infer` and the controller and three
-HTTP units. `dnsd` provides the DNS daemon, its CPU-selection helper and unit.
+`homed` provides `homed`, `home-http`, `omni-infer`, the controller and
+assistant units and three HTTP units. `dnsd` provides the DNS daemon, its CPU-selection helper and unit.
 Both install binaries under `/opt/home/bin`, vendor units under
 `/usr/lib/systemd/system` and separate `sysusers.d` fragments. Neither ships
 configuration, credentials, state, agent models, an HVX image or the UI bundle.
@@ -136,7 +172,8 @@ The service users can traverse `/etc/home` but cannot list or modify it.
 `dnsd` is not a member of `home-ipc`; it reads only `/etc/dnsd` (mode 0750,
 owned by `root:dnsd`) and never gets IPC socket traversal. Only the system
 manager needs to read the TLS and connector credential sources.
-The connector needs no writable state. `StateDirectory=home-http-local` also
+The connector needs no writable state unless [dashboard history](#optional-dashboard-history)
+is enabled. `StateDirectory=home-http-local` also
 creates or corrects the dashboard's private state directory at service start.
 The transport service uses `RuntimeDirectory=home-http-transport` (mode 0750,
 owned by `home-http-transport:home-http-transport`); `homed` is added to that
@@ -153,6 +190,7 @@ ZIG=~/.zig/latest/zig
 "$ZIG" build -Doptimize=ReleaseSafe
 sudo install -d /opt/home/bin
 sudo install -m 0755 zig-out/bin/homed /opt/home/bin/homed
+sudo install -m 0755 zig-out/bin/omni-infer /opt/home/bin/omni-infer
 sudo install -m 0755 zig-out/bin/dnsd /opt/home/bin/dnsd
 sudo install -m 0755 deploy/systemd/detect-little-cores.sh /opt/home/bin/detect-little-cores.sh
 cargo build --release --locked -p home-http
@@ -169,6 +207,69 @@ sudo cp -a ui/build /opt/home/ui/build
 ```
 
 ## 3. Configuration and secrets
+
+### Resident LFM3-Omni assistant
+
+Starting `homed` pulls in `homed-assistant.service` without waiting for the
+model. Stopping or restarting the controller also stops or restarts its
+assistant. A worker crash or watchdog timeout restarts **only** the worker
+after five seconds. Missing assets skip it; an unavailable NPU never selects
+CPU or prevents home control. Do not enable this static unit separately.
+
+Provision the pinned text model and the [matching V75 DSP image](hexagon.md#build-and-run)
+once on the board. The `homed` package includes the worker and unit, not
+the image or weights. Build the image and worker from the same revision with
+`zig build install-omni -Dtarget=aarch64-linux-gnu -Dcpu=cortex_a55 -Doptimize=ReleaseSafe -Dhexagon=true`.
+For a manual install, use that build's `omni-infer` in section 2. Transfer
+the image to the board and use its local path below. The board needs
+`libcdsprpc.so.1` and read access for the `fastrpc` group to
+`/dev/fastrpc-cdsp-secure` and `/dev/dma_heap/system`. On the VENTUNO Q,
+`qcom-fastrpc1` opens the `-secure` device even for an unsigned cDSP process.
+Allowing only `/dev/fastrpc-cdsp` causes `open_device_node` to fail with
+`Operation not permitted` before the worker can report readiness.
+
+```sh
+src="$HOME/.local/share/home/ai-models/lfm3-omni"
+model=/opt/home/models/lfm3-omni
+sudo install -d -m 0755 /opt/home/lib "$model/backbone" "$model/base"
+sudo install -m 0644 zig-out/lib/libhome_omni_skel.so /opt/home/lib/
+sudo install -g homed-assistant -m 0640 "$src/backbone/LFM3-Omni-2B-Q4_0.gguf" "$model/backbone/"
+sudo install -g homed-assistant -m 0640 "$src/base/tokenizer.json" "$model/base/"
+```
+
+Stop the assistant before replacing mapped files. After section 4, if
+`homed` is already active, `sudo systemctl start homed-assistant.service`
+starts the worker without restarting the controller. Check readiness and attach:
+
+```sh
+systemctl show homed-assistant.service -p ActiveState -p StatusText -p NRestarts
+sudo -u homed /opt/home/bin/homed agent --connect
+# Owner terminal for reviewing device and automation changes:
+sudo -u homed /opt/home/bin/homed agent --connect --privileged
+```
+
+`active` requires verified model files, a successful startup generation with
+actual Hexagon INT8 work, and a listening private Unix socket. The
+[home-aware CLI](configuration.md#local-lfm3-chat) must run as the controller's
+non-root account. It checks peer credentials and socket ownership; do not make
+the sockets public or add the worker to `home-ipc`. Keep the CLI and its parent
+directories root-owned. Do not grant untrusted users access to the `homed`
+account, arbitrary `homed` arguments or its files.
+
+Upgrade the connected `homed` CLI and `omni-infer` together. Restart
+`homed-assistant.service` to load a new worker. The CLI checks that the
+worker supports native tool calls before sending a question. If the CLI is
+installed separately from the controller, replace only that copy and the
+worker; the controller does not need to restart.
+
+`omni-infer --connect` is the raw model terminal, **without** home tools.
+It clears the conversation on disconnect or after two idle minutes. Neither
+terminal is a network endpoint or a Space feature. To keep the
+controller running without inference, `sudo systemctl mask --now homed-assistant.service`
+works for the packaged unit. For a manual unit in `/etc`, stop it and move
+its unit file outside the systemd search path, then reload the manager.
+
+### Controller configuration
 
 Use these examples for a **fresh** installation. Replace the sample bridge and
 rules with locally verified configuration before starting. To start empty, set
@@ -251,7 +352,7 @@ sandboxing: `MemoryDenyWriteExecute`, `ProtectProc=invisible` / `ProcSubset=pid`
 of `@system-service` plus explicit `io_uring_setup`, `io_uring_enter` and
 `io_uring_register` with `@privileged` and `@resources` denied (`EPERM` on
 blocked calls). Explicit io_uring names are used because Ventuno's systemd 255
-does not recognize the newer `@io-uring` group. It has no writable state path.
+does not recognize `@io-uring`. By default the daemon has no writable state path.
 An optional compiled blocklist may be installed as
 `/etc/dnsd/blocklist.bin` (mode 0640, `root:dnsd`) and referenced by
 `blocklist_path`; the daemon only reads it at startup and never fetches feeds.
@@ -406,6 +507,7 @@ Manual installation only (back up previous units before overwriting them):
 sudo install -m 0644 deploy/systemd/home-http-transport.service /etc/systemd/system/home-http-transport.service
 sudo install -m 0644 deploy/systemd/dnsd.service /etc/systemd/system/dnsd.service
 sudo install -m 0644 deploy/systemd/homed.service /etc/systemd/system/homed.service
+sudo install -m 0644 deploy/systemd/homed-assistant.service /etc/systemd/system/homed-assistant.service
 sudo install -m 0644 deploy/systemd/home-http-local.service /etc/systemd/system/home-http-local.service
 sudo install -m 0644 deploy/systemd/home-http-connect.service /etc/systemd/system/home-http-connect.service
 ```
@@ -469,6 +571,110 @@ sudo systemctl restart homed.service
 After pairing and owner enrollment, check that each service can read its own
 mode-0600 state, restart the services, then verify offline login and the paired
 inventory without re-enrolling. Do not print secret files or enrollment codes.
+
+### Optional dashboard history
+
+Enable the relevant [Space history switches](space.md#rolling-board-history)
+and install the corresponding board drop-ins. The connector's `history.json`
+is private to its service account, not part of the controller database.
+Set `HOME_HTTP_SHELLY_GRID_CHANNEL` in `/etc/home/home-http-connect.env`
+only for an approved meter, matching the Space's channel.
+
+For restart recovery, upgrade the Space, `home-http-connect` and `homed`.
+Keep both the controller database and the private connector directory across
+restarts. The controller adds a single current sharing identity to SQLite.
+If it cannot establish that identity at startup, local control stays available
+but remote replication is disabled until storage is repaired and `homed`
+is restarted. Older checkpoints lack the required authorization binding.
+Do not delete the checkpoint or repeat first-install seeding to work around
+an upgrade. A restart cannot recreate lost DNS minutes.
+
+### Recover missing Energy minutes
+
+From the trusted checkout, as the board owner:
+
+```sh
+make recover-energy DRY_RUN=1
+make recover-energy
+```
+
+Both use the same SSH alias and interactive board sudo as `make deploy board`.
+The preview reports how many minutes of yesterday's **Europe/Paris calendar
+day** have synchronized confirmed meter readings in the controller database,
+and how many missing minutes can still be added to the **rolling** Space
+window. It does not stop services or change either store. To see the whole
+day locally, use **Activity** on the board, choose a meter energy register
+and set the two local midnight boundaries. Raw readings normally last 30 days.
+
+Run the second command only to approve sharing those missing Energy minutes
+with the current Space viewers. It requires a working, policy-bound checkpoint
+and the same approved controller, meter, channel assignment and registers.
+It fills gaps only in the last 24 hours plus the chart's two-minute left
+margin. It never replaces a measured minute, changes DNS or imports a legacy
+cache. No missing samples are estimated. When there is something to add it
+briefly stops **only the connector**, revoking live remote grants, and checks
+that a fresh checkpoint retains the result after startup. Reload the Space
+to check measured coverage. The board confirmation is not a browser receipt.
+
+Board updates check existing authorized Energy history before replacing
+executables and check retention after activation. If a scope has changed,
+do not force the old data into it. If storage is unavailable or a checkpoint
+cannot be decoded, the connector warns rather than overwriting unreadable
+state. Repair storage and review the private file before restarting.
+
+### Install the dashboard history drop-ins
+
+```sh
+sudo install -D -m 0644 deploy/systemd/home-http-connect-history.conf \
+  /etc/systemd/system/home-http-connect.service.d/80-history.conf
+```
+
+For DNS, also set `HOME_HTTP_DNS_COUNTERS=/run/dnsd-metrics/counters.json`
+in that environment file. Check the [DoT upgrade requirements](#install-and-upgrade)
+and validate the installed daemon against your current config before a DNS
+restart. Merge existing custom listener IDs or `serve` overrides instead of
+overwriting them. Do **not** enable `--query-log` for the dashboard.
+
+```sh
+sudo -u dnsd /opt/home/bin/dnsd validate-config --config /etc/dnsd/dnsd.json
+sudo install -m 0644 deploy/systemd/dnsd-metrics.conf /etc/tmpfiles.d/dnsd-metrics.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/dnsd-metrics.conf
+sudo install -D -m 0644 deploy/systemd/dnsd-dashboard.conf \
+  /etc/systemd/system/dnsd.service.d/90-dashboard.conf
+sudo systemctl daemon-reload
+sudo systemctl restart dnsd.service
+```
+
+Every ten seconds the resolver replaces a single group-readable aggregate
+in the dedicated runtime directory. The connector does not join `dnsd`'s
+group, and `dnsd` gets no access to the connector's state. Missing output
+does not stop DNS service. DNS history starts with the first observed
+interval; earlier queries cannot be reconstructed from current counts.
+
+**Optional, first installation only:** if `homed` already collected the
+approved Shelly meter, an owner can seed up to one day of confirmed,
+synchronized Wh counters. The following example is for grid channel **0**.
+Use a reviewed, root-owned copy of the utility. It opens SQLite read-only
+as `homed`; it does not give the connector access to SQLite or `local.sock`.
+Run the seed before enabling history. Use a new staging filename and never
+overwrite an existing cache. Skip this step if no meter samples are retained.
+
+```sh
+sudo install -m 0755 deploy/seed_meter_history.py /opt/home/bin/seed_meter_history.py
+sudo install -d -o home-http-connect -g home-http-connect -m 0700 /var/lib/home-http-connect
+sudo -u homed python3 -I /opt/home/bin/seed_meter_history.py \
+  --grid-channel 0 --output /run/homed/meter-seed.json &&
+sudo install -o home-http-connect -g home-http-connect -m 0600 \
+  /run/homed/meter-seed.json /var/lib/home-http-connect/seed.json &&
+sudo -u homed rm /run/homed/meter-seed.json
+```
+
+Finally run `sudo systemctl daemon-reload` and
+`sudo systemctl restart home-http-connect.service`. The connector checks
+the seed against the live, authorized registers before using it. To disable,
+remove the history settings and drop-ins, reload and restart the affected
+services. Keep or securely retire their private state according to local
+retention policy.
 
 ### Optional DNS query log
 
@@ -564,6 +770,11 @@ The units use:
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`; `homed` also allows
   `AF_NETLINK` (no raw Bluetooth or packet sockets; BLE uses the system bus).
   `dnsd` uses `AF_UNIX` for `Type=notify` readiness and optional query logging.
+- `homed-assistant` has only `AF_UNIX`, a private network namespace and a
+  closed device policy permitting read-only opens of the cDSP and system DMA
+  nodes above. Only the worker gets the `fastrpc` supplementary group.
+  `/run/homed-assistant` is private to the service and its client group.
+  It cannot access the controller's state, credentials or command sockets.
 - `homed`: `PrivateDevices=yes` (disable unnecessary devices); grant a device
   node explicitly only if a driver genuinely needs one. `UMask=0027`.
 - `dnsd.service` uses `Type=notify` and `ExecStartPre=... validate-config`, so
