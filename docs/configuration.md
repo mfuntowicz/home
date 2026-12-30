@@ -38,21 +38,86 @@ variables; both are listed below.
 | `--archive-*` | `HOME_ARCHIVE_*` | see below | Cold archive spool/export/dataset/ops options. |
 | `--ai-*` | `HOME_AI_*` | see below | Local inference options. |
 
-Subcommands (no daemon):
+Subcommands (the connected assistant requires running services):
 
 ```text
 homed explain --db PATH [--rule ID] [--correlation ID] [--event ID]
 homed agent [--cpu | --hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
+homed agent --connect [--privileged]
 homed ai explain|propose|draft-rule|status ...
 homed archive delete --path P --owner O --reason R --bucket B [...]
 ```
 
 ### Local LFM3 chat
 
-Run `homed agent` as the user with access to the model files. `zig build`
-installs `homed` and its `omni-infer` worker together; keep them side by side.
-The worker loads LFM3-Omni-2B once and streams each reply. It does not start
-the daemon, open the home database, contact a model server or operate devices.
+Run `sudo -u homed /opt/home/bin/homed agent --connect` on the board for
+**read-only** access. The local CLI checks the controller and
+[resident Hexagon assistant](systemd.md#resident-lfm3-omni-assistant) before
+opening a session. The first household lookup in a question fetches a fresh
+snapshot. The CLI can look up measurements, history, events, command outcomes,
+areas, device health and rules. Only selected facts go to the model. The CLI uses `/run/homed/local.sock`
+and reads history and audit records from `/var/lib/home/homed.db` without
+opening a writer. The model only serves `/run/homed-assistant/agent.sock`.
+Missing services do not trigger another model or a CPU fallback.
+
+Every question goes to LFM3 with the same set of native function definitions
+for the session, regardless of language. Try “Which tools do you support?”,
+“À quels outils as-tu accès ?” or “Welche Geräte sind offline?”. LFM3
+selects a function or replies without a lookup, for example to clarify
+an ambiguous request. `list_tools` shows the complete, permission-filtered
+list without reading household data. The CLI displays the names directly;
+the model can summarize them in your language. The CLI checks each call
+and sends read results back to the model separately from your question.
+
+For the exact list without inference, use `/capabilities` (English) or
+`/capabilities fr` (French). These are display languages, not a restriction
+on the languages you can use with the model.
+For exact data, use `/entities [query]`, `/metrics [query]`, `/events`,
+`/areas`, `/commands`, `/rules` or `/health`. `/tools` shows the available
+tool schemas; `/tool NAME {arguments}` invokes one directly. For example:
+
+```text
+/tool search_entities {"query":"temperature","offset":0}
+/tool get_state {"target":"e1"}
+/tool query_history {"target":"e1","window":"yesterday","resolution":"hourly"}
+/tool explain_event {"event_id":42}
+```
+
+`e1` is an example label within a snapshot. Prefer the public `id` from
+`/entities` across turns. Use the returned offsets or cursors for more data.
+`today` and `yesterday` follow Europe/Paris time. A question can make up to
+four read calls. If the model repeats a lookup, exceeds that limit or sends
+a malformed tool request after a lookup, the terminal shows the results
+already obtained. The CLI never repairs, partially executes or retries a
+malformed call. Plain text and JSON examples cannot make changes.
+A model reply is advice, not a controller receipt.
+
+For session-scoped owner access, run
+`sudo -u homed /opt/home/bin/homed agent --connect --privileged` in a foreground
+terminal. Ask for an absolute change such as “Set the office lamp to 40%”,
+or ask to create, replace or delete an automation. Direct `propose_action`
+and `propose_automation` requests use **public IDs**, not short labels.
+Read the exact targets, values and full rule changes. Type `/confirm CODE`
+using the displayed single-use code within 30 seconds, or `/cancel`. A new
+request, `/clear`, disconnect or a wrong code discards the review. Privilege
+expires after 15 minutes; redirected input or output cannot approve changes.
+The CLI checks for conflicts again before submitting to normal controller
+policy. A batch of up to eight commands is not atomic. After an uncertain
+result, check `/commands`, `/tool get_command_status {"command_id":"..."}` or
+`/rules` rather than repeating the request. `submitted` is not `confirmed`.
+
+To set a device's display name in the privileged terminal, find it with
+`/entities` and copy the full `id` of one of its capabilities (not `e1`).
+Enter `/rename <id> Reading lamp`, replacing `<id>` and the example name.
+Spaces are allowed; leave off the quotes. Check the current name, capability
+ID, kind and new name, then type `/confirm CODE`. This direct command skips
+the model. The controller saves the name for all capabilities of that device,
+even when it is offline. It does not change IDs or send a command to the
+hardware. If the reply is lost, check `/entities <id>` before trying again.
+
+For standalone chat, run `homed agent` as the user with access to the model
+files. `zig build` installs `homed` and `omni-infer` together; keep them side
+by side. Standalone chat and raw `omni-infer --connect` have no home tools.
 
 The default model directory is `$XDG_DATA_HOME/home/ai-models/lfm3-omni`
 (normally `~/.local/share/home/ai-models/lfm3-omni`). Provision
@@ -65,11 +130,15 @@ CPU fallback. Use `homed agent --hexagon` for FP16 prefill or
 With the standard `bin/` and `lib/` layout the launcher finds the matching
 DSP library automatically, unless `DSP_LIBRARY_PATH` is set explicitly.
 
-Enter one prompt per line. Follow-ups share the session until you type
-`/clear`. Use `/help` for commands and `/exit` or Ctrl+D to quit. No history
-file is written. Each line is limited to 16 KiB; the context holds 4096 tokens
-plus the reply budget (`--max-tokens`, default 128, range 1–4096). Clear the
-session when it fills. With piped input, only replies go to stdout.
+Enter one prompt per line. Use `/help` for commands and `/exit` or Ctrl+D to
+quit. No history file is written. Connected home chat uses the prior short
+question (up to 512 bytes) to select the first tool for a follow-up. It
+answers from the current question and fresh results, not old readings.
+Home questions are limited to 2 KiB. `/clear` forgets the conversation.
+Standalone chat retains turns within the 4096-token context plus reply
+budget (`--max-tokens`, default 128, range 1–4096). Its input line limit
+is 16 KiB. With piped input, only
+replies are printed on stdout.
 
 ## Instance configuration (`--config`)
 

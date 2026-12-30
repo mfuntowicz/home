@@ -615,6 +615,19 @@ pub fn build(b: *std.Build) void {
     runtime_module.addImport("archive", archive_mod);
     runtime_module.addImport("ai", ai_mod);
 
+    const agent_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/agent.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "home", .module = home_mod },
+            .{ .name = "ipc", .module = ipc_mod },
+            .{ .name = "rules", .module = rules_mod },
+            .{ .name = "storage", .module = storage_mod },
+            .{ .name = "ai", .module = ai_mod },
+        },
+    };
+    const agent_mod = b.createModule(agent_options);
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -628,6 +641,7 @@ pub fn build(b: *std.Build) void {
     exe_module.addImport("runtime", runtime_module);
     exe_module.addImport("archive", archive_mod);
     exe_module.addImport("ai", ai_mod);
+    exe_module.addImport("agent", agent_mod);
     const exe = b.addExecutable(.{
         .name = "homed",
         .root_module = exe_module,
@@ -685,6 +699,8 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallArtifact(bin, .{});
         b.getInstallStep().dependOn(&install.step);
         omni_install.dependOn(&install.step);
+        if (bin == exe) b.step("install-homed", "Install just the controller and local CLI").dependOn(&install.step);
+        if (bin == omni_infer_exe) b.step("install-omni-worker", "Install just the local Omni inference worker").dependOn(&install.step);
     }
 
     // dnsd shares one module instance per source file across executables and
@@ -1082,6 +1098,14 @@ pub fn build(b: *std.Build) void {
     const ai_unit_tests = b.addTest(.{ .name = "ai_unit_tests", .root_module = ai_mod });
     const ai_test_step = b.step("test-ai", "Run AI adapter, worker and service tests");
     ai_test_step.dependOn(&b.addRunArtifact(ai_unit_tests).step);
+    // Test the CLI catalog against the real worker template without linking
+    // the inference engine into the controller.
+    const agent_test_mod = b.createModule(agent_options);
+    agent_test_mod.addImport("engine", engine_mod);
+    const agent_tests = b.addTest(.{ .name = "agent_tests", .root_module = agent_test_mod });
+    const agent_test_step = b.step("test-agent", "Exercise local home tools, authority and review");
+    agent_test_step.dependOn(&b.addRunArtifact(agent_tests).step);
+    ai_test_step.dependOn(agent_test_step);
 
     const ai_test_module = b.createModule(.{
         .root_source_file = b.path("tests/ai_test.zig"),

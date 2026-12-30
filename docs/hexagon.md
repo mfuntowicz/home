@@ -3,9 +3,13 @@
 `homed agent` defaults to `--hexagon-int8`: W8A8 for eligible prompt panels
 on V75 and FP16 for single-token decode. Use `--hexagon` for FP16 prefill
 or `--cpu` for CPU-only chat. There is no automatic CPU fallback.
-`omni-infer` (one shot) and `omni-bench` use CPU by default; omit the
-accelerator flag rather than passing `--cpu`. No external operator library,
-QNN graph, converter or inference server is required. The `homed` daemon and
+One-shot `omni-infer` and `omni-bench` use CPU by default; omit the accelerator
+flag rather than passing `--cpu`. The [resident assistant](systemd.md#resident-lfm3-omni-assistant)
+requires Hexagon INT8 and runs separately from the controller. Attach with
+`homed agent --connect` for read-only home tools, or add `--privileged` for
+[reviewed changes](configuration.md#local-lfm3-chat). Raw `omni-infer --connect`
+has no home tools. Neither client loads a second copy. No external
+operator library, QNN graph or converter is required. The `homed` daemon and
 its loopback client do not load this backend.
 
 ## Build and run

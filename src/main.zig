@@ -5,6 +5,27 @@ pub fn main(init: std.process.Init) !void {
     const args = init.minimal.args.vector;
     if (args.len < 2 or !std.mem.eql(u8, std.mem.span(args[1]), "agent"))
         return runtime.main(init);
+    if (args.len >= 3 and std.mem.eql(u8, std.mem.span(args[2]), "--connect")) {
+        const agent = @import("agent");
+        if (args.len == 4 and std.mem.eql(u8, std.mem.span(args[3]), "--help"))
+            return std.Io.File.stdout().writeStreamingAll(init.io, agent.usage);
+        const privileged = args.len == 4 and std.mem.eql(u8, std.mem.span(args[3]), "--privileged");
+        if (args.len != 3 and !privileged) {
+            try std.Io.File.stderr().writeStreamingAll(init.io, agent.usage);
+            std.process.exit(2);
+        }
+        agent.run(init, privileged) catch |err| {
+            const reason: []const u8 = switch (err) {
+                error.TerminalRequired => "privileged mode requires a local foreground terminal",
+                error.SessionExpired => "privileged session expired; reconnect for a new review",
+                error.UntrustedPeer => "access denied; use the local homed account and protected service sockets",
+                else => "cannot open trusted local session; check homed and homed-assistant",
+            };
+            std.log.err("homed agent: {s} ({s})", .{ reason, @errorName(err) });
+            std.process.exit(1);
+        };
+        return;
+    }
 
     const arena = init.arena.allocator();
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;

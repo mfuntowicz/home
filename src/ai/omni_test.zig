@@ -213,6 +213,24 @@ test "omni pinned CPU generator rejects invalid turns and recovers after cancell
     var chat: omni.Chat = .{ .adapter = &adapter, .inference = &inference };
     var output: [512]u8 = undefined;
     var out = std.Io.Writer.fixed(&output);
+    // The generator must see the borrowed schema and history. Rejection
+    // leaves no bytes on the terminal and cannot poison the next admission.
+    var turn: omni.chat.ToolTurn = .{ .system = "", .user = request.user_prompt, .tools_json = "not-json" };
+    try testing.expectError(error.InvalidRequest, chat.respondTools(turn, &out));
+    turn.tools_json = "[{\"name\":\"x\"}]";
+    turn.results = &.{.{ .calls_json = "[]", .text = "private" }};
+    try testing.expectError(error.InvalidRequest, chat.respondTools(turn, &out));
+    try testing.expectEqual(0, out.buffered().len);
+    try testing.expect(port.ready(port.ctx));
+    turn = .{ .system = injected_system.system_prompt, .user = request.user_prompt };
+    try testing.expectError(error.InvalidRequest, chat.respondTools(turn, &out));
+    turn.system = "";
+    try chat.respondTools(turn, &out);
+    try testing.expect(std.mem.eql(u8, result.content, out.buffered()));
+    try testing.expectEqual(0, generator.session.next_position);
+    try testing.expectEqual(0, generator.used);
+    out.end = 0;
+
     try chat.respond(request.user_prompt, &out);
     try testing.expect(std.mem.eql(u8, result.content, out.buffered()));
     try testing.expectError(error.InvalidRequest, chat.respond(injected_user.user_prompt, &out));

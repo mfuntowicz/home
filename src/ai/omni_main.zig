@@ -1,5 +1,5 @@
-//! Offline one-shot inference and `homed agent`. Neither opens a listener
-//! or a controller connection.
+//! Offline one-shot inference, private resident chat and the `homed agent`
+//! terminal. None of these modes connects to controller IPC.
 const std = @import("std");
 const ai = @import("ai");
 const engine = @import("engine");
@@ -14,6 +14,14 @@ pub fn main(init: std.process.Init) u8 {
     _ = args.skip();
     var rest = args;
     const chat = std.mem.eql(u8, rest.next() orelse "", "--chat");
+    var client_args = if (chat) rest else args;
+    if (std.mem.eql(u8, client_args.next() orelse "", "--connect") and client_args.next() == null) {
+        omni.connect.run(init.io, omni.service.socket_path) catch |err| {
+            std.debug.print("homed agent: cannot attach to homed-assistant.service ({s})\n", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
     run(init, if (chat) &rest else &args, chat) catch |err| {
         const command = if (chat) "homed agent" else "omni-infer";
         std.debug.print("{s}: {s}\n", .{ command, @errorName(err) });
@@ -41,12 +49,15 @@ const Mode = enum { cpu, hexagon, hexagon_int8 };
 fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !void {
     const io = init.io;
     var requested: ?Mode = null;
+    var serve = false;
     var hexagon_sleep = false;
     var help = false;
     var tokens: ?u16 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             help = true;
+        } else if (!chat and std.mem.eql(u8, arg, "--serve") and !serve) {
+            serve = true;
         } else if (chat and std.mem.eql(u8, arg, "--cpu") and requested == null) {
             requested = .cpu;
         } else if (std.mem.eql(u8, arg, "--hexagon") and requested == null) {
@@ -63,14 +74,18 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
             tokens = limit;
         } else return error.InvalidArgument;
     }
-    const mode: Mode = requested orelse if (chat) .hexagon_int8 else .cpu;
+    const mode: Mode = requested orelse if (chat or serve) .hexagon_int8 else .cpu;
+    if (serve and mode != .hexagon_int8) return error.InvalidArgument;
     if (hexagon_sleep and mode == .cpu) return error.HexagonSleepRequiresHexagon;
     if (help) {
         const usage = if (chat)
             \\Usage: homed agent [--cpu | --hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
+            \\       homed agent --connect [--privileged]
+            \\Use homed agent --connect for local home tools, read-only unless --privileged.
+            \\Privileged changes require review and a single-use confirmation on a local terminal.
             \\Chat locally with LFM3-Omni-2B. Default: --hexagon-int8.
             \\Use --hexagon for FP16 prefill or --cpu for CPU-only chat.
-            \\No automatic fallback, tools or home device access.
+            \\Standalone chat and omni-infer --connect have no tools or device access. No CPU fallback.
             \\One prompt per line. /help, /clear, /exit or Ctrl+D. History stays in memory.
             \\The default store is $XDG_DATA_HOME/home/ai-models/lfm3-omni (usually
             \\~/.local/share/home/ai-models/lfm3-omni): Q4_0 backbone and base/tokenizer.json.
@@ -78,7 +93,10 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
             \\
         else
             \\Usage: omni-infer [--hexagon | --hexagon-int8] [--hexagon-sleep] [--max-tokens N]
-            \\Read one UTF-8 prompt from stdin.
+            \\       omni-infer --serve --hexagon-int8 [--max-tokens N]
+            \\       omni-infer --connect
+            \\--serve runs the supervised Hexagon assistant; --connect attaches to its local terminal.
+            \\Without either option, read one UTF-8 prompt from stdin.
             \\Set HOME_LFM3_BACKBONE and HOME_LFM3_TOKENIZER (tokenizer.json).
             \\
         ;
@@ -94,6 +112,14 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
         );
     }
 
+    const runtime_dir = if (serve) blk: {
+        const dir = init.environ_map.get("RUNTIME_DIRECTORY") orelse return error.MissingRuntimeDirectory;
+        if (!std.fs.path.isAbsolute(dir) or init.environ_map.get("NOTIFY_SOCKET") == null)
+            return error.InvalidConfig;
+        const stat = try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false });
+        if (stat.kind != .directory or stat.permissions.toMode() & 0o027 != 0) return error.UnsafeRuntimeDirectory;
+        break :blk dir;
+    } else null;
     const pins = try engine.manifest.validate(@embedFile("g0_manifest"));
     const backbone = init.environ_map.get("HOME_LFM3_BACKBONE") orelse
         if (chat) try modelPath(init, "backbone", pins.q4_0.backbone.name) else return error.MissingBackbone;
@@ -108,7 +134,7 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
 
     var input: [max_prompt_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &input);
-    const prompt = if (chat) null else try readPrompt(io, &input);
+    const prompt = if (chat or serve) null else try readPrompt(io, &input);
     const interactive = chat and try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io);
     if (interactive) try std.Io.File.stderr().writeStreamingAll(io, "Loading local LFM3-Omni…\n");
 
@@ -119,7 +145,7 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
         .backbone = .{ .path = backbone, .packed_path = packed_path, .options = options },
         .timeout_ms = timeout_ms,
     });
-    var completion = complete(io, &models, tokenizer_path, prompt, tokens orelse 128, &input, interactive) catch |err| {
+    var completion = complete(io, &models, tokenizer_path, prompt, tokens orelse 128, &input, interactive, runtime_dir) catch |err| {
         try models.deinit();
         return err;
     };
@@ -167,6 +193,7 @@ fn complete(
     max_tokens: u16,
     input: []u8,
     interactive: bool,
+    runtime_dir: ?[]const u8,
 ) !?ai.Completion {
     var pool: engine.threadpool.Pool = undefined;
     try pool.initConfig(io, .{ .threads = 4, .placement = .highest_capacity });
@@ -192,6 +219,11 @@ fn complete(
     if (prompt) |line| return try inference.complete(allocator, .{ .user_prompt = line });
 
     var chat: omni.Chat = .{ .adapter = &adapter, .inference = &inference };
+    if (runtime_dir) |dir| {
+        try warmup(&inference, models);
+        try omni.service.run(io, dir, &chat);
+        return null;
+    }
     var reader = std.Io.File.stdin().readerStreaming(io, input);
     var output_buffer: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &output_buffer);
@@ -203,4 +235,19 @@ fn complete(
         "CPU";
     try omni.chat.run(&reader.interface, &stdout.interface, &stderr.interface, interactive, backend, &chat);
     return null;
+}
+
+// Exercise a real INT8 panel, not just model registration or a CPU-only
+// short prompt. This turn is never retained in a client's conversation.
+fn warmup(inference: *ai.Inference, models: *engine.lfm3.Models) !void {
+    const device = if (models.device) |*device| device else return error.NoHexagonWork;
+    const before = device.int8_commands;
+    var answer = try inference.complete(allocator, .{
+        .user_prompt = "This is a local startup test. Confirm that you can read this sentence. " ++
+            "Do not repeat the sentence, explain the test, or provide any additional information. Reply only with OK.",
+        .max_output_tokens = 2,
+    });
+    defer answer.deinit(allocator);
+    if (answer.backend != .home_hexagon or answer.fallback != .none or device.int8_commands == before)
+        return error.NoHexagonWork;
 }
