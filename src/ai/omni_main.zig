@@ -112,14 +112,9 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
         );
     }
 
-    const runtime_dir = if (serve) blk: {
-        const dir = init.environ_map.get("RUNTIME_DIRECTORY") orelse return error.MissingRuntimeDirectory;
-        if (!std.fs.path.isAbsolute(dir) or init.environ_map.get("NOTIFY_SOCKET") == null)
-            return error.InvalidConfig;
-        const stat = try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false });
-        if (stat.kind != .directory or stat.permissions.toMode() & 0o027 != 0) return error.UnsafeRuntimeDirectory;
-        break :blk dir;
-    } else null;
+    var activation: omni.service.Activation = undefined;
+    if (serve) activation = try omni.service.Activation.init(io, init.environ_map);
+    defer if (serve) activation.deinit();
     const pins = try engine.manifest.validate(@embedFile("g0_manifest"));
     const backbone = init.environ_map.get("HOME_LFM3_BACKBONE") orelse
         if (chat) try modelPath(init, "backbone", pins.q4_0.backbone.name) else return error.MissingBackbone;
@@ -145,7 +140,7 @@ fn run(init: std.process.Init, args: *std.process.Args.Iterator, chat: bool) !vo
         .backbone = .{ .path = backbone, .packed_path = packed_path, .options = options },
         .timeout_ms = timeout_ms,
     });
-    var completion = complete(io, &models, tokenizer_path, prompt, tokens orelse 128, &input, interactive, runtime_dir) catch |err| {
+    var completion = complete(io, &models, tokenizer_path, prompt, tokens orelse 128, &input, interactive, if (serve) &activation else null) catch |err| {
         try models.deinit();
         return err;
     };
@@ -193,7 +188,7 @@ fn complete(
     max_tokens: u16,
     input: []u8,
     interactive: bool,
-    runtime_dir: ?[]const u8,
+    activation: ?*const omni.service.Activation,
 ) !?ai.Completion {
     var pool: engine.threadpool.Pool = undefined;
     try pool.initConfig(io, .{ .threads = 4, .placement = .highest_capacity });
@@ -219,9 +214,9 @@ fn complete(
     if (prompt) |line| return try inference.complete(allocator, .{ .user_prompt = line });
 
     var chat: omni.Chat = .{ .adapter = &adapter, .inference = &inference };
-    if (runtime_dir) |dir| {
+    if (activation) |worker| {
         try warmup(&inference, models);
-        try omni.service.run(io, dir, &chat);
+        try omni.service.run(io, worker, &chat);
         return null;
     }
     var reader = std.Io.File.stdin().readerStreaming(io, input);

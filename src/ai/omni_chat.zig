@@ -410,17 +410,22 @@ pub const ToolTurn = struct {
         }
     }
 
-    fn inputText(text: []const u8) error{ InvalidRequest, OversizedPrompt }!void {
+    /// Validate decoded text before it enters the native chat template.
+    pub fn inputText(text: []const u8) error{ InvalidRequest, OversizedPrompt }!void {
         if (text.len > max_prompt_bytes) return error.OversizedPrompt;
         if (!safeText(text) or std.mem.findScalar(u8, text, '\n') != null or
-            std.mem.endsWith(u8, text, "CONTINUE_FINAL_MESSAGE_TAG ")) return error.InvalidRequest;
-        if (std.mem.findScalar(u8, text, '<') == null) return;
-        for ([_][]const u8{
-            "<|",         "<image>",     "<think>",     "</think>",     "<tools>",         "</tools>",         "<tool_call>",        "</tool_call>",
-            "<function=", "</function>", "<parameter=", "</parameter>", "<tool_response>", "</tool_response>", "<additional_tools>", "</additional_tools>",
-        }) |marker| if (std.mem.find(u8, text, marker) != null) return error.InvalidRequest;
+            std.mem.endsWith(u8, text, "CONTINUE_FINAL_MESSAGE_TAG ") or hasNativeMarker(text)) return error.InvalidRequest;
     }
 };
+
+pub fn hasNativeMarker(text: []const u8) bool {
+    if (std.mem.findScalar(u8, text, '<') == null) return false;
+    for ([_][]const u8{
+        "<|",         "<image>",     "<think>",     "</think>",     "<tools>",         "</tools>",         "<tool_call>",        "</tool_call>",
+        "<function=", "</function>", "<parameter=", "</parameter>", "<tool_response>", "</tool_response>", "<additional_tools>", "</additional_tools>",
+    }) |marker| if (std.mem.find(u8, text, marker) != null) return true;
+    return false;
+}
 
 pub fn safeText(text: []const u8) bool {
     const view = std.unicode.Utf8View.init(text) catch return false;

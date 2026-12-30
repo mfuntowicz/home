@@ -96,11 +96,12 @@ pub const Adapter = struct {
     }
 };
 
-/// Exclusive to one local terminal. Inference still admits and validates
-/// each turn, including its own deadline check after native generation.
+/// Exclusive to one caller. Inference still admits and validates each turn,
+/// including its own deadline check after native generation.
 pub const Chat = struct {
     adapter: *Adapter,
     inference: *ai.Inference,
+    janitor_watch: ?*service.GenerationWatch = null,
 
     pub fn respond(self: *Chat, prompt: []const u8, out: *std.Io.Writer) !void {
         const generator = self.adapter.generator;
@@ -122,9 +123,12 @@ pub const Chat = struct {
         const allocator = self.adapter.generator.session.allocator;
         self.adapter.tools = &turn;
         defer self.adapter.tools = null;
+        if (self.janitor_watch) |watch| try watch.start();
+        defer if (self.janitor_watch) |watch| watch.finish();
         var result = try self.inference.complete(allocator, .{
             .system_prompt = turn.system,
             .user_prompt = turn.user,
+            .cancellation = if (self.janitor_watch) |watch| &watch.cancellation else null,
         });
         defer result.deinit(allocator);
         defer std.crypto.secureZero(u8, result.content);
