@@ -177,7 +177,9 @@ pub const GenerationWatch = struct {
         self.done = try eventFd();
         errdefer _ = linux.close(self.done);
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(100));
-        self.thread = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, observe, .{ self, deadline });
+        // Keep the default stack: glibc reserves static TLS (including Zig's
+        // signal stacks) before observe runs. Its size depends on the linked image.
+        self.thread = try std.Thread.spawn(.{}, observe, .{ self, deadline });
     }
 
     pub fn finish(self: *GenerationWatch) void {

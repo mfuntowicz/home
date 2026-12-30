@@ -464,10 +464,14 @@ pub fn build(b: *std.Build) void {
 
     // The local worker can import the engine. The control process imports
     // only ai, so it never needs FastRPC, the tokenizer, or model access.
+    // Test the worker with pthreads too: unlike Zig's libc-free Linux
+    // implementation, glibc takes static TLS out of each thread's stack.
+    const omni_dynamic_libc = target.result.os.tag == .linux;
     const omni_mod = b.addModule("omni", .{
         .root_source_file = b.path("src/ai/omni.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = if (omni_dynamic_libc) true else null,
     });
     omni_mod.addImport("ai", ai_mod);
     omni_mod.addImport("engine", engine_mod);
@@ -668,13 +672,11 @@ pub fn build(b: *std.Build) void {
     voice_sim_step.dependOn(&voice_sim_run.step);
 
     // Linux FastRPC is resolved at runtime only on explicit Hexagon placement.
-    const omni_dynamic_libc = target.result.os.tag == .linux;
     const engine_llvm: ?bool = if (omni_dynamic_libc) true else null;
     const omni_infer_mod = b.createModule(.{
         .root_source_file = b.path("src/ai/omni_main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = if (omni_dynamic_libc) true else null,
     });
     omni_infer_mod.addImport("omni", omni_mod);
     omni_infer_mod.addImport("ai", ai_mod);
