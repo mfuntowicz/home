@@ -12,7 +12,7 @@
   const id = $props.id()
   let expanded = $state(false)
   let draft = $state('')
-  let panel, dock, field, expandButton, log, thread
+  let panel, inputArea, field, expandButton, log, thread
   const question = $derived(draft.trim())
   const error = $derived(inputError(question))
   const status = $derived(!chat.available ? (session.connectionLabel === 'Live' ? 'Unavailable' : session.connectionLabel)
@@ -73,30 +73,19 @@
     sizes.observe(thread)
     sizes.observe(log)
 
-    // Mobile keyboards can shrink and pan the visual viewport without resizing
-    // the layout viewport. Reserve the obscured area after the final dashboard card.
-    const root = panel.closest('.villa')
+    // Keep the input in view as a multiline draft grows or the keyboard opens.
     const viewport = window.visualViewport
-    function fitDock(event) {
-      const height = viewport?.height ?? window.innerHeight
-      const inset = Math.max(0, window.innerHeight - height - (viewport?.offsetTop ?? 0))
-      const size = dock.offsetHeight
-      dock.style.bottom = inset + 'px'
-      root.style.setProperty('--janitor-dock-height', size + inset + 'px')
-      panel.style.setProperty('--reading-room', height - size - 12 + 'px')
-      if (event?.type !== 'scroll' && document.activeElement === field) reveal()
+    function fitViewport() {
+      if (viewport) panel.style.setProperty('--viewport-height', viewport.height + 'px')
+      if (document.activeElement === field) reveal()
     }
-    const composer = new ResizeObserver(fitDock)
-    composer.observe(dock)
-    viewport?.addEventListener('resize', fitDock)
-    viewport?.addEventListener('scroll', fitDock)
-    fitDock()
+    const composer = new ResizeObserver(fitViewport)
+    composer.observe(inputArea)
+    viewport?.addEventListener('resize', fitViewport)
     return () => {
       sizes.disconnect()
       composer.disconnect()
-      viewport?.removeEventListener('resize', fitDock)
-      viewport?.removeEventListener('scroll', fitDock)
-      root.style.removeProperty('--janitor-dock-height')
+      viewport?.removeEventListener('resize', fitViewport)
     }
   })
 
@@ -213,7 +202,7 @@
       </div>
     </div>
   </div>
-  <div class="dock" bind:this={dock}>
+  <div class="inputArea" bind:this={inputArea}>
     {#if error}<div class="error" role="status" id="{id}-error">{error}</div>{/if}
     <form class="composer" onsubmit={event => { event.preventDefault(); send(question) }}>
       <Sparkles />
@@ -234,21 +223,21 @@
 
 <style>
   .conversation{
-    display:flex;flex-direction:column;flex:1 0 auto;min-width:0;min-height:min(190px,56dvh);
+    display:flex;flex-direction:column;flex:1 0 auto;min-width:0;
     color:#eff5ff;background:linear-gradient(112deg,#1d304e,#16243e 55%,#1b2846);
     box-shadow:inset 0 0 0 1px #3c5378;border-radius:18px;
-    scroll-margin-bottom:var(--janitor-dock-height,84px)
+    scroll-margin-block:var(--gap)
   }
-  .conversation.answered{min-height:min(65dvh,clamp(246px,25dvh,400px))}
   .chatHeading{display:flex;align-items:center;justify-content:space-between;padding:9px 16px 3px;gap:6px}
   .chatHeading h2{color:#d7eaff;gap:10px;font-size:17px;flex-wrap:wrap}
   .chatHeading h2 :global(svg),.composer> :global(svg),.reply> :global(svg){color:#aaceff;width:20px;height:20px;flex:none}
   .actions,.prompts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
   .conversation button{min-height:40px;padding:0 10px;font-size:13px;color:var(--blue)}
   .chatHeading .actions{flex:none;color:var(--sub)}
-  .reader{flex:1;position:relative;min-width:0}
-  .log{position:absolute;inset:0;overflow:auto;scrollbar-color:#506889 transparent;scrollbar-width:thin;padding:0 20px 4px;overflow-anchor:none;border-radius:0 0 18px 18px}
-  .answered .log{overscroll-behavior:contain}
+  .reader{display:flex;flex:1 0 auto;position:relative;min-width:0;min-height:128px}
+  .log{flex:1;min-width:0;overflow:auto;scrollbar-color:#506889 transparent;scrollbar-width:thin;padding:0 20px 4px;overflow-anchor:none}
+  .answered .reader{min-height:clamp(192px,20dvh,348px)}
+  .answered .log{position:absolute;inset:0;overscroll-behavior:contain}
   .log:focus-visible{outline:2px solid #82b8f5;outline-offset:-3px}
   .thread,.intro{display:flex;flex-direction:column;min-height:100%}
   .intro{flex:1;justify-content:center;gap:14px;padding:7px 0 12px}
@@ -266,7 +255,7 @@
   .review .confirm{background:#b3daff;color:#101f39;padding:0 15px}
   .reply .jump{padding-left:0}
   .jump :global(svg){width:15px;height:15px}
-  .dock{position:fixed;bottom:0;inset-inline:auto;justify-self:start;z-index:10;width:100cqw;padding:10px 0 max(12px,env(safe-area-inset-bottom));background:linear-gradient(transparent,#0b132b 52%)}
+  .inputArea{padding:10px var(--gap) var(--gap)}
   .error{background:#3f2a30;color:#ffcfb6;border-radius:12px;padding:8px 14px;margin-bottom:4px;font-size:14px}
   .composer{
     display:flex;align-items:center;padding:9px 14px;margin:0;gap:12px;
@@ -280,8 +269,8 @@
   .composer .send:disabled{opacity:.6}
   .composer .shortcut{font-size:13px;padding:0;min-width:28px;min-height:28px;color:var(--sub);border:1px solid #58749b;border-radius:7px}
   @container dashboard (max-width:715px){
-    .conversation{min-height:min(220px,58dvh)}
-    .conversation.answered{min-height:min(60dvh,340px)}
+    .reader{min-height:160px}
+    .answered .reader{min-height:min(45dvh,284px)}
     .conversation button{min-height:44px}
     .chatHeading{padding:7px 9px 3px 14px}
     .chatHeading h2{font-size:15px;gap:6px}
@@ -300,5 +289,5 @@
     .composer> :global(svg){display:none}
     .composer{padding-left:14px}
   }
-  .conversation.expanded{min-height:max(150px,var(--reading-room,calc(100dvh - 96px)))}
+  .conversation.expanded{min-height:calc(var(--viewport-height,100dvh) - 2 * var(--gap))}
 </style>

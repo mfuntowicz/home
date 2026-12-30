@@ -243,21 +243,17 @@
     flex-direction:column;
     flex:1 0 auto;
     min-width:0;
-    padding-bottom:var(--janitor-dock-height,84px)
+    gap:var(--gap);
+    padding-bottom:max(var(--gap),env(safe-area-inset-bottom))
   }
-  .layout > :global(:not(.conversation,.dock) :is(button,input,select,a,summary)) {
-    scroll-margin-bottom:calc(var(--janitor-dock-height,84px) + 10px)
-  }
-  .overview > :global(.house),.side{margin-top:var(--gap)}
   .scenes{border-top:1px solid var(--line);padding-top:6px}
   summary{cursor:pointer;line-height:40px;color:var(--blue);font-weight:550}
   @container dashboard (width > 715px) {
-    /* Activity follows the composer in source order; only desktop moves it up. */
+    /* Activity follows Janitor in source order; only desktop moves it up. */
     .overview {
       display:grid;
       grid-template-columns:minmax(0,1fr) clamp(265px,30%,335px);
-      grid-template-rows:auto auto 1fr;
-      column-gap:var(--gap)
+      grid-template-rows:auto auto 1fr
     }
     .overview > :global(*){grid-column:1/-1}
     .overview > :global(.energyBlock){grid-area:1/1}
@@ -268,9 +264,5 @@
   @container dashboard (width <= 900px) {
     .layout{--gap:10px}
     .overview{grid-template-columns:minmax(0,1fr) 249px}
-  }
-  @container dashboard (width <= 715px) {
-    .overview > :global(.timecard){margin-bottom:var(--gap)}
-    .side{margin-bottom:12px}
   }
 </style>

@@ -33,10 +33,24 @@ const nav = '[aria-label="Home sections"] :is(button,a)'
 const key = (el,key,options) => el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...options}))
 const settle = async () => { await tick(); await frame() }
 
+function checkJanitorLayout() {
+  const card = log().closest('section').getBoundingClientRect()
+  const form = field().form.getBoundingClientRect()
+  check(form.left > card.left && form.right < card.right && form.top >= log().getBoundingClientRect().bottom &&
+    form.bottom < card.bottom,'Janitor input sits inside the card below the conversation')
+  if (!one('.house')) return
+  const house = rect('.house'), activity = rect('aside')
+  const gap = house.top - rect('.energyBlock').bottom
+  const below = activity.left > house.left ? rect('.layout').bottom : activity.top
+  check(gap > 0 && Math.abs(card.top - house.bottom - gap) < 1 && Math.abs(below - card.bottom - gap) < 1,
+    'Janitor has the same gap above and below as the other cards')
+}
+
 function checkPage(name) {
   const current = all(nav).filter(el => el.ariaCurrent === 'page' || el.ariaPressed === 'true')
   check(location.hash === '#' + name.toLowerCase() && current.length === 1 && current[0] === named(name,nav),name + ' route and active navigation')
   check(field()?.checkVisibility() && log()?.checkVisibility() && named('Send')?.checkVisibility(),name + ' Janitor composer')
+  checkJanitorLayout()
 }
 
 async function go(name) {
@@ -91,6 +105,7 @@ async function checkConversation() {
   named('Expand conversation').click()
   await settle()
   check(named('Restore conversation') && log().clientHeight > height,'Expand gives the transcript more reading space')
+  checkJanitorLayout()
   key(document.activeElement,'Escape')
   await settle()
   check(named('Expand conversation') && [field(),named('Expand conversation')].includes(document.activeElement),'Escape restores the conversation and focus')
@@ -235,6 +250,7 @@ async function checkDemo() {
     check(target.scrollWidth <= width, width + ' px horizontal overflow')
     check(container <= 715 ? t.top < e.top && e.top < h.top && h.bottom <= j.top && j.bottom <= a.top :
       e.left < t.left && e.top === t.top && h.left < a.left && Math.max(h.bottom,a.bottom) <= j.top, width + ' px card order')
+    checkJanitorLayout()
     check(!intersects(one('.rotate').getBoundingClientRect(),one('.tabs').getBoundingClientRect()),width + ' px camera overlap')
     check(all('.daystrip button').every(button => button.offsetTop === second.offsetTop),width + ' px forecast row')
     const pins = all('.pin').map(pin => pin.getBoundingClientRect())
@@ -272,6 +288,7 @@ function checkOverview() {
   check(!one('.dnsChart,.readings') && !/Earlier updates|Rev\. 1|Room sensor 8/.test(target.textContent),
     'Raw activity, device inventory, revision and DNS chart stay off Overview')
   check(!one('[aria-label="Home scenes"],footer'), 'No live scene footer')
+  checkJanitorLayout()
   rect('.liveChart button')
   const canvas = rect('.house canvas')
   check(Math.abs(canvas.width / canvas.height - 1.23) < 0.01, 'House aspect ratio')
@@ -426,8 +443,7 @@ async function checkLive() {
   window.scrollTo(0,Math.min(96,document.documentElement.scrollHeight-innerHeight))
   await frame()
   const overviewScroll = window.scrollY
-  const composer = field().getBoundingClientRect()
-  check(composer.top >= 0 && composer.bottom <= innerHeight,'Composer stays in view while scrolling Overview')
+  checkJanitorLayout()
   await go('Network')
   const readings = one('.readings')
   const details = readings?.closest('details')
