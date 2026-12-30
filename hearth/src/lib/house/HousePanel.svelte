@@ -1,5 +1,4 @@
 <script>
-  import {ChevronDown} from '@lucide/svelte'
   import LevelBar from './LevelBar.svelte'
   import HouseViewport from './HouseViewport.svelte'
   import PinLayer from './PinLayer.svelte'
@@ -50,7 +49,7 @@
   }
 
   function selectTool(tool) {
-    if (tool === 'inspect') inspecting = true
+    if (tool === 'inspect') inspecting = !inspecting
     onTool?.(tool)
   }
 </script>
@@ -79,13 +78,7 @@
     </div>
     <CameraControls pose={ui.camera} {onTurn} {onReset} {onZoom} />
   </div>
-  <ToolBar selectedTool={ui.tool} {allowed} onTool={selectTool} />
-  <div class="row inspectorHead">
-    <button aria-expanded={inspecting} aria-controls={inspectorId} onclick={() => inspecting = !inspecting}>
-      {domain.zones[ui.selectedZoneId]?.displayName} · Controls <ChevronDown />
-    </button>
-    <small>{pending || ui.message}</small>
-  </div>
+  <ToolBar selectedTool={ui.tool} {allowed} {inspecting} {inspectorId} onTool={selectTool} />
   <div id={inspectorId} hidden={!inspecting}>
     <RoomInspector
       {domain}
@@ -103,10 +96,3 @@
     />
   </div>
 </section>
-
-<style>
-  .row.inspectorHead{padding:2px 15px;gap:3px;overflow-wrap:anywhere}
-  .inspectorHead button{font-size:13px;color:var(--blue)}
-  .inspectorHead button[aria-expanded=true] :global(svg){transform:rotate(180deg)}
-  .inspectorHead small{font-size:12px}
-</style>

@@ -66,7 +66,7 @@ export class HomeSession {
       ?? this.domain.energy[0]?.startUtc
       ?? DEFAULT_ENERGY_START_UTC
     this.ui = createUiState({
-      ...(live ? {levelId:'outside', selectedZoneId:'outside.solar', message:'Solar array selected', agendaDate:parisDate(now)} : {}),
+      ...(live ? {levelId:'outside', selectedZoneId:'outside.solar', message:'', agendaDate:parisDate(now)} : {}),
       selectedView: this.gateway.kind === 'fixture' ? 'demo' : 'live',
       forecastDate: this.domain.forecast[0]?.date ?? parisDate(now),
       selectedEnergyStartUtc

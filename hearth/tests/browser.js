@@ -410,6 +410,17 @@ async function checkReadingPosition(reply) {
 async function checkLive() {
   if (initialHash && initialHash !== '#overview') await go('Overview')
   checkOverview()
+  check(!/Solar array (?:· Controls|selected)/.test(target.textContent),'No solar controls footer or startup announcement')
+  const inspect = named('Inspect', '.tools button')
+  const zone = one('select[aria-label="Selected zone"]')
+  inspect.click()
+  await tick()
+  check(zone.checkVisibility() && zone.value === 'outside.solar' && inspect.ariaExpanded === 'true','Inspect opens solar details')
+  named('Humidity', '.tools button').click()
+  await tick()
+  inspect.click()
+  await tick()
+  check(!zone.checkVisibility() && inspect.ariaExpanded === 'false','Inspect collapses open details even from another pin mode')
   const energyHeight = rect('.energyBlock').height, plotHeight = rect('.liveChart').height
   await checkMeter()
   window.scrollTo(0,Math.min(96,document.documentElement.scrollHeight-innerHeight))
