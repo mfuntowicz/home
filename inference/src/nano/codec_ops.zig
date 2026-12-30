@@ -13,6 +13,29 @@ test "NeuCodec FSQ uses eight low-to-high base-four digits and an asymmetric upp
     try testing.expectEqualSlices(f32, &@as([8]f32, @splat(0.5)), result[24..32]);
 }
 
+test "NeuCodec windows pack chronological taps per channel with centered zero padding" {
+    var input: [9 * width]f32 = undefined;
+    for (&input, 1..) |*x, i| x.* = @floatFromInt(i);
+    const guard: [16]f32 = @splat(-1);
+    var storage: [2 * guard.len + input.len * 7]f32 = undefined;
+    inline for (.{ 3, 7 }) |taps| {
+        for ([_]usize{ 0, 1, 2, 9 }) |frames| {
+            const end = guard.len + frames * width * taps;
+            @memset(storage[0 .. end + guard.len], -1);
+            const columns = storage[guard.len..end];
+            windows(taps, input[0 .. frames * width], columns);
+            try testing.expectEqualSlices(f32, &guard, storage[0..guard.len]);
+            try testing.expectEqualSlices(f32, &guard, storage[end..][0..guard.len]);
+            for (columns, 0..) |got, i| {
+                const frame = @as(isize, @intCast(i / (width * taps) + i % taps)) - @divTrunc(taps, 2);
+                const channel = i / taps % width;
+                const want: f32 = if (frame < 0 or frame >= frames) 0 else input[@as(usize, @intCast(frame)) * width + channel];
+                try testing.expectEqual(want, got);
+            }
+        }
+    }
+}
+
 test "NeuCodec group normalization spans time and 32 adjacent channels, not neighboring groups" {
     var x: [2 * width]f32 = @splat(17);
     @memset(x[0..16], 1);
@@ -75,6 +98,56 @@ test "NeuCodec attention includes future frames, rotates by head, and cancels be
     try testing.expectApproxEqAbs(@as(f32, 4), out[width + start + 63], 2e-6);
     try testing.expectEqual(4, out[start + 64]);
     try testing.expectEqual(4, out[width + start + 64]);
+}
+
+test "NeuCodec bidirectional attention matches head-position RoPE and ordered FP32 sums" {
+    @setFloatMode(.strict);
+    const frames = 5;
+    var q: [frames * width]f32 = undefined;
+    var k: [q.len]f32 = undefined;
+    var v: [q.len]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4e43_4f44);
+    for ([_][]f32{ &q, &k, &v }) |values| {
+        for (values) |*x| x.* = @as(f32, @floatFromInt(prng.random().int(i16))) / 24001;
+    }
+    var rq = q;
+    var rk = k;
+    const rotation = try Rotation.init();
+    const cancel: threadpool.CancelToken = .{};
+    var pool: threadpool.Pool = undefined;
+    try pool.init(testing.io, 3);
+    defer pool.deinit();
+    const exec: Execution = .{ .pool = &pool, .cancel = &cancel };
+    var out: [q.len]f32 = undefined;
+    var scores: [frames * heads]f32 = undefined;
+    try attention(&rotation, &q, &k, &v, &out, &scores, exec);
+
+    const reference: core.Rope = .{ .n_rot = head_width, .theta = 10000, .layout = .rotate_half };
+    for (0..frames * heads) |i| {
+        try reference.apply(rq[i * head_width ..][0..head_width], i % heads, null);
+        try reference.apply(rk[i * head_width ..][0..head_width], i % heads, null);
+    }
+    for (0..frames * heads) |i| {
+        const start = i * head_width;
+        const first = start % width;
+        var weights: [frames]f32 = undefined;
+        for (&weights, 0..) |*score, s| {
+            var lanes: [16]f32 = @splat(0);
+            for (0..head_width) |j| lanes[j % 16] += rq[start + j] * rk[s * width + first + j];
+            score.* = @reduce(.Add, @as(@Vector(16, f32), lanes)) / 8;
+        }
+        try core.softmax(&weights, &weights, null);
+        for (0..head_width) |j| {
+            var want: f32 = 0;
+            for (weights, 0..) |p, s| want += p * v[s * width + first + j];
+            try testing.expectEqual(want, out[start + j]);
+        }
+    }
+
+    // Finite operands overflow only the final head's last query/key dot.
+    q[q.len - 1] = 0x1p100;
+    k[k.len - 1] = 0x1p100;
+    try testing.expectError(error.NonFinite, attention(&rotation, &q, &k, &v, &out, &scores, exec));
 }
 
 pub const width = 1024;
@@ -229,6 +302,43 @@ const Attention = struct {
         }
     }
 
+    const F4 = @Vector(4, f32);
+
+    // Each of the 16 dot lanes accumulates every sixteenth channel.
+    inline fn dotLanes(comptime n: usize, q: []const f32, k: []const f32) @Vector(n, f32) {
+        @setFloatMode(.strict);
+        const Vec = @Vector(n, f32);
+        var dot: Vec = @splat(0);
+        inline for (0..head_width / 16) |i| {
+            const a: Vec = q[i * 16 ..][0..n].*;
+            const b: Vec = k[i * 16 ..][0..n].*;
+            dot += a * b;
+        }
+        return dot;
+    }
+
+    // Transpose four lanes at a time so each SIMD lane performs one key's
+    // strict @reduce(.Add) in order, without a horizontal reduction.
+    inline fn dot4(q: []const f32, keys: []const f32) F4 {
+        @setFloatMode(.strict);
+        const lo = @Vector(4, i32){ 0, -1, 1, -2 };
+        const hi = @Vector(4, i32){ 2, -3, 3, -4 };
+        var sum: F4 = @splat(-0.0);
+        inline for (0..4) |i| {
+            var rows: [4]F4 = undefined;
+            inline for (0..4) |s| {
+                rows[s] = dotLanes(4, q[i * 4 ..], keys[s * width + i * 4 ..]);
+            }
+            inline for (.{ lo, hi }) |mask| {
+                const ac = @shuffle(f32, rows[0], rows[2], mask);
+                const bd = @shuffle(f32, rows[1], rows[3], mask);
+                sum += @shuffle(f32, ac, bd, lo);
+                sum += @shuffle(f32, ac, bd, hi);
+            }
+        }
+        return sum;
+    }
+
     fn head(self: *Attention, h: usize) core.Error!void {
         @setFloatMode(.strict);
         const frames = self.q.len / width;
@@ -242,15 +352,15 @@ const Attention = struct {
         for (0..frames) |t| {
             const start = t * width + first;
             const q = self.q[start..][0..head_width];
-            for (scores, 0..) |*score, s| {
+            const scale = 1.0 / @sqrt(@as(f32, head_width));
+            var key: usize = 0;
+            while (frames - key >= 4) : (key += 4) {
+                const dots = dot4(q, self.k[key * width + first ..]);
+                scores[key..][0..4].* = dots * @as(F4, @splat(scale));
+            }
+            for (scores[key..], key..) |*score, s| {
                 const k = self.k[s * width + first ..][0..head_width];
-                var dot: V = @splat(0);
-                inline for (0..head_width / 16) |i| {
-                    const a: V = q[i * 16 ..][0..16].*;
-                    const b: V = k[i * 16 ..][0..16].*;
-                    dot += a * b;
-                }
-                score.* = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, head_width)));
+                score.* = @reduce(.Add, dotLanes(16, q, k)) * scale;
             }
             try core.softmax(scores, scores, null);
             var acc: [head_width / 16]V = @splat(@splat(0));

@@ -1,5 +1,5 @@
 //! French NeuTTS Nano's tied Llama backbone. Weights are shared; a session
-//! owns one append-only FP32 history and a reusable prefill/decode tile.
+//! owns one FP32 history and a reusable prefill/decode tile.
 const std = @import("std");
 const ops = @import("../ops.zig");
 const threadpool = @import("../threadpool.zig");
@@ -204,7 +204,7 @@ const Attention = struct {
         self.failures = @splat(null);
         const groups = self.query.len / width * kv_heads;
         if (pool) |p| {
-            try p.run(groups, 1, self, attend, cancel);
+            try p.runHot(groups, 1, self, attend, cancel, Matrix.worker_linger_ns);
         } else {
             try threadpool.runSerial(groups, 1, self, attend, cancel);
         }
@@ -269,6 +269,20 @@ pub const Session = struct {
         self.pool = pool;
         self.position = 0;
         return self;
+    }
+
+    /// Retain only committed prompt rows under the same weights. Even on
+    /// an exact replay, forward needs the last token to produce tied logits.
+    pub fn restart(self: *Session, w: *const Weights, pool: ?*threadpool.Pool, previous: []const u32, prompt: []const u32) usize {
+        var prefix: usize = 0;
+        if (w == self.weights) {
+            const end = @min(self.position, previous.len, prompt.len - 1);
+            while (prefix < end and previous[prefix] == prompt[prefix]) prefix += 1;
+        }
+        self.weights = w;
+        self.pool = pool;
+        self.position = prefix;
+        return prefix;
     }
 
     pub fn deinit(self: *Session) void {

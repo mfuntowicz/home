@@ -239,6 +239,22 @@ and supply **both** texts as UTF-8 IPA. Defaults: `--precision q8` (`f32` for
 original weights), `--seed 42`, `--temperature 1` (0 is greedy), `--max-tokens 512`,
 `--threads 1` (1–8). `--bench` emits one JSON record on stderr.
 
+For PCM only, add `--first-chunk-ms 160` to request 160 ms of audio on the
+first pull. Choose 20–500 ms in 20 ms steps. The default first stride and all
+later strides are 500 ms. The decoder still uses 100 ms of lookahead and a
+40 ms triangular overlap. At EOF the last pull emits the entire remaining
+tail, which can be shorter or longer than the stride. Moving the boundaries
+changes the bidirectional decoder's context and can change PCM, not the token
+sequence. Supply the full text up front; chunk duration is not a latency or
+real-time playback guarantee.
+
+In PCM mode `--bench` adds `pcm_chunks`, `audio_ms` and `rtf` (synthesis
+time excluding model load divided by audio duration). `cold_to_first_pcm_ms`
+includes model load and the first write. With multiple chunks it reports
+`gap_p50_ms`, `gap_p95_ms` and `gap_max_ms` between deliveries, plus
+`sustained_samples_per_second` for samples after the first chunk when the
+elapsed time is positive. Delivery times include output sink backpressure.
+
 ```zig
 const n = speech.nano;
 var model = try n.Model.init(a, io, nano_dir);
@@ -261,6 +277,15 @@ buffer)` returns IPA in caller storage; use separate buffers. `PcmStream`
 borrows the token stream and decoder exclusively and copies reference history
 at init. It emits 480 samples per generated code, normally 25 codes per pull.
 For codes alone, omit codec, decoder and audio and pull `try tokens.next()`.
+
+For a shorter first stride, replace `n.PcmStream.init(...)` with
+`n.PcmStream.initWithOptions(a, tokens, decoder, codes, .{ .first_chunk_ms = 160 })`.
+For successive utterances, keep both models, the decoder, token stream and
+any worker pool resident. Join all pulls and `cancel()` callers, deinitialize
+`audio`, then call `try tokens.restart(req)` and create a new `PcmStream`
+with the new request's reference codes. Only the exact shared prefix of
+already committed prompt tokens is reused. The target text precedes the
+reference codes, so changing it prevents reuse of the whole reference.
 
 ## Optional model tests and benchmarks
 

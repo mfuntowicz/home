@@ -5,22 +5,37 @@ const ops = @import("../ops.zig");
 const threadpool = @import("../threadpool.zig");
 const testing = std.testing;
 
-test "Nano FP32 unaligned projections preserve scalar order across tiles and tails" {
+test "Nano FP32 projections preserve scalar order across aligned panels and unaligned tails" {
+    var pool: threadpool.Pool = undefined;
+    try pool.init(testing.io, 3);
+    defer pool.deinit();
+    try checkDense(&pool, 259, 33, 1, &.{ 1, 11, 13 });
+    try checkDense(&pool, 576, 33, 0, &.{ 1, 11, 30 });
+    try checkDense(&pool, 1024, 33, 0, &.{81});
+    try checkDense(&pool, 1027, 33, 1, &.{81});
+    try checkDense(&pool, 1057, 33, 1, &.{16}); // Last panel: two cache lines and one float.
+    try checkDense(&pool, 2048, 33, 0, &.{ 60, 63, 64 });
+    // Multiple shared input stripes, unaligned weights and a final token tail.
+    try checkDense(&pool, 1024, 256, 1, &.{ 16, 17 });
+    try checkDense(&pool, 4096, 33, 1, &.{81});
+}
+
+fn checkDense(pool: *threadpool.Pool, comptime width: usize, comptime channels: usize, comptime offset: usize, comptime batches: []const usize) !void {
     @setFloatMode(.strict);
-    const width = 259;
-    const channels = 17;
-    const tokens = 13;
-    var bytes: [1 + (channels + 2) * width * 4]u8 align(4) = undefined;
-    const weights = std.mem.bytesAsSlice(f32, bytes[1..]);
-    var x: [tokens * width]f32 = undefined;
+    const tokens = batches[batches.len - 1];
+    const bytes = try testing.allocator.alignedAlloc(u8, .fromByteUnits(64), offset + (channels + 2) * width * @sizeOf(f32));
+    defer testing.allocator.free(bytes);
+    const weights = std.mem.bytesAsSlice(f32, bytes[offset..]);
+    const x = try testing.allocator.alignedAlloc(f32, .fromByteUnits(64), tokens * width);
+    defer testing.allocator.free(x);
     var random = std.Random.DefaultPrng.init(0x4e41_4e4f);
     for (weights) |*w| w.* = @as(f32, @floatFromInt(random.random().int(i16))) / 30001;
-    for (&x) |*v| v.* = @as(f32, @floatFromInt(random.random().int(i16))) / 24001;
+    for (x) |*v| v.* = @as(f32, @floatFromInt(random.random().int(i16))) / 24001;
     @memset(weights[width..][0..width], 0);
     weights[width..][0..4].* = .{ 0x1p24, 1, -0x1p24, 3 };
     @memset(x[0..4], 1);
 
-    const all = try Matrix.init(testing.allocator, weights, width, channels + 2, .f32);
+    const all = try Matrix.init(testing.failing_allocator, weights, width, channels + 2, .f32);
     const projection = all.rows(1, channels);
     var expected: [tokens * channels]f32 = @splat(0);
     for (&expected, 0..) |*sum, i| {
@@ -28,14 +43,13 @@ test "Nano FP32 unaligned projections preserve scalar order across tiles and tai
         for (w, x[i / channels * width ..][0..width]) |a, b| sum.* += a * b;
     }
     try testing.expectEqual(3, expected[0]);
-    var pool: threadpool.Pool = undefined;
-    try pool.init(testing.io, 3);
-    defer pool.deinit();
     var actual: [tokens * channels]f32 = undefined;
-    try projection.mul(&x, &actual, &pool, null);
-    try testing.expectEqualSlices(f32, &expected, &actual);
-    try projection.mul(x[0..width], actual[0..channels], null, null);
-    try testing.expectEqualSlices(f32, expected[0..channels], actual[0..channels]);
+    for (batches) |n| {
+        const out = actual[0 .. n * channels];
+        @memset(out, std.math.nan(f32));
+        try projection.mul(x[0 .. n * width], out, if (n == 1) null else pool, null);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0..out.len]), std.mem.sliceAsBytes(out));
+    }
     var row: [width]f32 = undefined;
     projection.row(channels - 1, &row);
     for (weights[channels * width ..][0..width], row) |a, b| try testing.expectEqual(a, b);
@@ -52,6 +66,7 @@ test "Nano Q8 paired projections and single-token decode agree on signed groups 
         const sign: f32 = if (i % 2 == 0) 1 else -1;
         w[0] = 128 * sign;
         w[1] = -127 * sign;
+        w[8] = 128 * sign;
         w[63] = @floatFromInt(i);
         w[64..].* = .{ -4 * sign, 0.5, 0.125 };
     }
@@ -59,6 +74,7 @@ test "Nano Q8 paired projections and single-token decode agree on signed groups 
         const sign: f32 = if (i % 2 == 0) 1 else -1;
         v[0] = -64 * sign;
         v[1] = 63.5 * sign;
+        v[8] = -63.5 * sign; // The two products in this byte pair reach 32640.
         v[63] = @floatFromInt(i);
         v[64..].* = .{ 2, -0.5 * sign, 0.25 };
     }
@@ -81,6 +97,67 @@ test "Nano Q8 paired projections and single-token decode agree on signed groups 
             for (w, v) |a, b| expected += a * b;
             try testing.expectEqual(expected, single[r]);
             try testing.expectEqual(expected, batched[t * channels + r]);
+        }
+    }
+}
+
+test "Nano Q8 batched projections match scalar signed group dots bit for bit" {
+    @setFloatMode(.strict);
+    const width = 576;
+    const channels = 129;
+    const tokens = 30;
+    const weight_rows = channels + 2;
+    const stride = width / group_size;
+    var values: [(weight_rows + tokens) * width]f32 align(64) = undefined;
+    var codes: [values.len / group_size][group_size]i8 = undefined;
+    var scales: [codes.len]f32 = undefined;
+    var random = std.Random.DefaultPrng.init(0x5138);
+    // Construct both operands from known codes, independent of the packer.
+    const steps = [_]f32{ 1, -0.317, 0.017, 3.125, -1.03 };
+    for (&codes, &scales, 0..) |*q, *scale, i| {
+        scale.* = steps[i % steps.len];
+        for (q) |*c| c.* = @divTrunc(random.random().int(i8), 2);
+        q[0] = -128;
+        // Ten input rows allow paired products; the next row contains
+        // two -128 lanes that would overflow an i16 partial sum.
+        q[8] = if (i >= weight_rows * stride and i < (weight_rows + 10) * stride) -127 else -128;
+        const src = values[i * group_size ..][0..group_size];
+        for (src, q) |*v, c| v.* = @as(f32, @floatFromInt(c)) * scale.*;
+        if (scale.* == 1) {
+            // Equal peaks and half steps of both signs.
+            src[0..4].* = .{ -127, 127, 2.5, -2.5 };
+            q[0..4].* = .{ -127, 127, 3, -3 };
+            src[8] = 0;
+            q[8] = 0;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const all = try Matrix.init(arena.allocator(), values[0 .. weight_rows * width], width, weight_rows, .q8);
+    const projection = all.rows(1, channels);
+    var expected: [tokens * channels]f32 = @splat(0);
+    for (&expected, 0..) |*sum, i| {
+        for (0..stride) |g| {
+            const w = (1 + i % channels) * stride + g;
+            const x = (weight_rows + i / channels) * stride + g;
+            var dot: i32 = 0;
+            for (codes[w], codes[x]) |a, b| dot += @as(i32, a) * b;
+            sum.* += @as(f32, @floatFromInt(dot)) * (scales[w] * scales[x]);
+        }
+    }
+    var actual: [tokens * channels]f32 = undefined;
+    // Alternate decode and prefill jobs on the same workers. The last row
+    // remains unpaired even when each worker has a full 32-row grain.
+    var pool: threadpool.Pool = undefined;
+    try pool.init(testing.io, 4);
+    defer pool.deinit();
+    // End with a single unsafe token, then a safe token on the same pool.
+    for ([_]usize{ 1, 10, 11, tokens, 1, 1 }, [_]usize{ 0, 0, 0, 0, 10, 0 }) |n, start| {
+        const out = actual[0 .. n * channels];
+        for ([_]?*threadpool.Pool{ null, &pool }) |workers| {
+            @memset(out, std.math.nan(f32));
+            try projection.mul(values[(weight_rows + start) * width ..][0 .. n * width], out, workers, null);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[start * channels ..][0..out.len]), std.mem.sliceAsBytes(out));
         }
     }
 }
@@ -166,6 +243,10 @@ pub const Matrix = struct {
         q8: Packed,
     },
 
+    // Bridge short packing, normalization, and attention gaps. The pool
+    // disables this hint unless ARM workers have a CPU each.
+    pub const worker_linger_ns = 500 * std.time.ns_per_us;
+
     /// FP32 borrows the mapped tensor. Q8 storage belongs to the model arena.
     pub fn init(a: std.mem.Allocator, values: []align(1) const f32, input: usize, output: usize, precision: Precision) !Matrix {
         if (input == 0 or input > max_input or output == 0 or
@@ -233,8 +314,29 @@ pub const Matrix = struct {
         switch (self.weights) {
             .f32 => |w| {
                 try ops.checkFinite(x);
-                var job: Dense = .{ .w = w, .x = x, .out = out, .input = self.input, .output = self.output, .tokens = count };
-                try dispatch(pool, cancel, self.output, x.len, &job, Dense.run);
+                // Pair four-row banks only when every worker can own a full pair.
+                const workers: usize = if (pool) |p| p.spawned + 1 else 1;
+                var job: Dense = .{
+                    .w = w,
+                    .x = x,
+                    .out = out,
+                    .input = self.input,
+                    .weight_stride = self.input,
+                    .output = self.output,
+                    .tokens = count,
+                    .cancel = cancel,
+                    .paired = self.input >= 1024 and count >= 16 and self.output >= 8 * workers,
+                };
+                // Amortize each stripe barrier over at least eight complete
+                // eight-row jobs per worker. Clipped jobs use ordinary panels.
+                if (cpu.tier != .scalar and job.paired and self.output >= 64 * workers and
+                    self.output % 8 == 0 and self.input % Dense.stripe_width == 0)
+                {
+                    try job.stripes(pool);
+                } else {
+                    const grain = if (job.paired) 8 else rowGrain(x.len);
+                    try dispatchRows(pool, cancel, self.output, grain, &job, Dense.run, 0);
+                }
             },
             .q8 => |w| try self.mulQ8(w, x, out, count, pool, cancel),
         }
@@ -265,73 +367,94 @@ pub const Matrix = struct {
                 .output = self.output,
                 .tokens = n,
             };
-            try dispatch(pool, cancel, self.output, n * self.input, &job, Quantized.run);
+            if (cpu.tier == .neon and n >= 2) job.folded = cpu.Folded64.init(job.x.codes);
+            const kernel: threadpool.Kernel = if (cpu.tier == .neon and job.folded != null) Quantized.runFolded else Quantized.run;
+            try dispatchRows(pool, cancel, self.output, rowGrain(n * self.input), &job, kernel, worker_linger_ns);
             first += n;
         }
     }
 };
 
-fn dispatch(pool: ?*threadpool.Pool, cancel: ?*const threadpool.CancelToken, channels: usize, span: usize, job: *anyopaque, kernel: threadpool.Kernel) !void {
+fn rowGrain(span: usize) usize {
     // Keep complete SIMD rows together even at a worker boundary.
-    const grain = @min(32, @max(4, 65536 / span / 4 * 4));
-    if (pool) |p| return p.run(channels, grain, job, kernel, cancel);
+    return @min(32, @max(4, 65536 / span / 4 * 4));
+}
+
+fn dispatchRows(pool: ?*threadpool.Pool, cancel: ?*const threadpool.CancelToken, channels: usize, grain: usize, job: *anyopaque, kernel: threadpool.Kernel, linger_ns: u32) !void {
+    if (pool) |p| return p.runHot(channels, grain, job, kernel, cancel, linger_ns);
     return threadpool.runSerial(channels, grain, job, kernel, cancel);
 }
 
 const Extrema = struct { positive: f32, negative: f32 };
 
-// Positive IEEE encodings increase with magnitude. Taking the two signed
-// maxima also catches both signs of infinity and every NaN before conversion.
-fn extrema(values: []align(1) const f32) !Extrema {
-    var high: I4 = @splat(0);
-    var low: I4 = @splat(0);
+const F16 = @Vector(16, f32);
+
+// Signed max selects positive IEEE encodings, unsigned max selects negative
+// ones. Seed with +0 and -0 so only the final negative peak needs a sign flip.
+inline fn extrema(values: []align(1) const f32) !Extrema {
+    const sign = 0x80000000;
+    const Signed = @Vector(16, i32);
+    const Unsigned = @Vector(16, u32);
+    var high: Signed = @splat(0);
+    var low: Unsigned = @splat(sign);
     var i: usize = 0;
-    while (values.len - i >= 4) : (i += 4) {
-        const v: F4 = values[i..][0..4].*;
-        high = @max(high, @as(I4, @bitCast(v)));
-        low = @max(low, @as(I4, @bitCast(-v)));
+    while (values.len - i >= 16) : (i += 16) {
+        const v: F16 = values[i..][0..16].*;
+        high = @max(high, @as(Signed, @bitCast(v)));
+        low = @max(low, @as(Unsigned, @bitCast(v)));
     }
     var pos = @reduce(.Max, high);
-    var neg = @reduce(.Max, low);
+    var raw_neg = @reduce(.Max, low);
     for (values[i..]) |v| {
         pos = @max(pos, @as(i32, @bitCast(v)));
-        neg = @max(neg, @as(i32, @bitCast(-v)));
+        raw_neg = @max(raw_neg, @as(u32, @bitCast(v)));
     }
+    const neg: i32 = @bitCast(raw_neg ^ sign);
     if (@max(pos, neg) >= 0x7f800000) return error.NonFinite;
     return .{ .positive = @bitCast(pos), .negative = @bitCast(neg) };
 }
 
 fn pack(values: []align(1) const f32, codes: []Codes, scales: []f32) !void {
-    @setFloatMode(.strict);
-    for (codes, scales, 0..) |*dst, *scale, i| {
-        const src = values[i * group_size .. @min((i + 1) * group_size, values.len)];
-        const e = try extrema(src);
-        const peak = @max(e.positive, e.negative);
-        if (peak == 0) {
-            scale.* = 0;
-            @memset(dst, 0);
-            continue;
-        }
-        // Map the larger side onto -128, reserving room for the other side
-        // at +127. Bound both the smallest step and the reconstructed peak.
-        const step = @min(std.math.floatMax(f32) / 128, @max(peak / 128, @min(e.positive, e.negative) / 127, 0x1p-149));
-        scale.* = if (e.positive > e.negative) -step else step;
-        const inverse = 1.0 / scale.*;
-        var j: usize = 0;
-        if (std.math.isFinite(inverse)) {
-            while (src.len - j >= 4) : (j += 4) {
-                const v: F4 = src[j..][0..4].*;
-                const q = @round(v * @as(F4, @splat(inverse)));
-                const clamped = @max(@as(F4, @splat(-128)), @min(@as(F4, @splat(127)), q));
-                dst[j..][0..4].* = @as(@Vector(4, i8), @intFromFloat(clamped));
-            }
-        }
-        while (j < src.len) : (j += 1) {
-            const q = if (std.math.isFinite(inverse)) src[j] * inverse else src[j] / scale.*;
-            dst[j] = @intFromFloat(std.math.clamp(@round(q), -128, 127));
-        }
-        @memset(dst[j..], 0);
+    const full = values.len / group_size;
+    for (0..full) |i| {
+        scales[i] = try packGroup(values[i * group_size ..][0..group_size], &codes[i]);
     }
+    if (values.len % group_size != 0) {
+        scales[full] = try packGroup(values[full * group_size ..], &codes[full]);
+    }
+}
+
+inline fn packGroup(src: []align(1) const f32, dst: *Codes) !f32 {
+    @setFloatMode(.strict);
+    const e = try extrema(src);
+    const peak = @max(e.positive, e.negative);
+    if (peak == 0) {
+        @memset(dst, 0);
+        return 0;
+    }
+    // Map the larger side onto -128, reserving room for the other side
+    // at +127. Bound both the smallest step and the reconstructed peak.
+    const step = @min(std.math.floatMax(f32) / 128, @max(peak / 128, @min(e.positive, e.negative) / 127, 0x1p-149));
+    const scale = if (e.positive > e.negative) -step else step;
+    const inverse = 1.0 / scale;
+    var j: usize = 0;
+    if (std.math.isFinite(inverse)) {
+        // A finite reciprocal keeps the scaled peak near 128 or below.
+        // Round into halfwords and saturate as we narrow a full byte vector.
+        const Wide = @Vector(16, i16);
+        while (src.len - j >= 16) : (j += 16) {
+            const v: F16 = src[j..][0..16].*;
+            const q: Wide = @intFromFloat(@round(v * @as(F16, @splat(inverse))));
+            const clamped = @max(@as(Wide, @splat(-128)), @min(@as(Wide, @splat(127)), q));
+            dst[j..][0..16].* = @as(@Vector(16, i8), @intCast(clamped));
+        }
+    }
+    while (j < src.len) : (j += 1) {
+        const q = if (std.math.isFinite(inverse)) src[j] * inverse else src[j] / scale;
+        dst[j] = @intFromFloat(std.math.clamp(@round(q), -128, 127));
+    }
+    @memset(dst[j..], 0);
+    return scale;
 }
 
 const Quantized = struct {
@@ -341,8 +464,17 @@ const Quantized = struct {
     out: []f32,
     output: usize,
     tokens: usize,
+    folded: ?cpu.Folded64 = null,
 
     fn run(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+        runRows(false, raw, begin, end);
+    }
+
+    fn runFolded(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
+        runRows(true, raw, begin, end);
+    }
+
+    inline fn runRows(comptime fold: bool, raw: *anyopaque, begin: usize, end: usize) void {
         @setFloatMode(.strict);
         const self: *const Quantized = @ptrCast(@alignCast(raw));
         var r = begin;
@@ -356,7 +488,10 @@ const Quantized = struct {
                 var sums: F4 = @splat(0);
                 for (0..self.stride) |i| {
                     // Fixed, equally sized 64-code groups cannot overflow i32.
-                    const dots: I4 = cpu.dot2x2(&a.codes[i], &b.codes[i], &u.codes[i], &v.codes[i]) catch unreachable;
+                    const dots: I4 = if (fold)
+                        self.folded.?.dot2x2(&a.codes[i], &b.codes[i], t * self.stride + i, (t + 1) * self.stride + i)
+                    else
+                        cpu.dot2x2(&a.codes[i], &b.codes[i], &u.codes[i], &v.codes[i]) catch unreachable;
                     const ws: F4 = .{ a.scales[i], a.scales[i], b.scales[i], b.scales[i] };
                     const xs: F4 = .{ u.scales[i], v.scales[i], u.scales[i], v.scales[i] };
                     sums += @as(F4, @floatFromInt(dots)) * (ws * xs);
@@ -374,6 +509,17 @@ const Quantized = struct {
                 const u = self.x.slice(t * self.stride, self.stride);
                 var sums: F2 = @splat(0);
                 for (0..self.stride) |i| {
+                    if (cpu.tier == .neon) {
+                        // Keep both streams three groups ahead. At a row
+                        // boundary skip its partner and stay inside this job.
+                        const next = i + 3;
+                        const skip = if (next < self.stride) @as(usize, 0) else self.stride;
+                        const pos = r * self.stride + skip + next;
+                        if (pos + self.stride < end * self.stride) {
+                            @prefetch(&self.w.codes[pos], .{ .locality = 1 });
+                            @prefetch(&self.w.codes[pos + self.stride], .{ .locality = 1 });
+                        }
+                    }
                     const dots: @Vector(2, i32) = cpu.dot2x1(&a.codes[i], &b.codes[i], &u.codes[i]) catch unreachable;
                     const ws: F2 = .{ a.scales[i], b.scales[i] };
                     sums += @as(F2, @floatFromInt(dots)) * (ws * @as(F2, @splat(u.scales[i])));
@@ -391,27 +537,65 @@ const Dense = struct {
     x: []const f32,
     out: []f32,
     input: usize,
+    weight_stride: usize,
     output: usize,
     tokens: usize,
+    cancel: ?*const threadpool.CancelToken,
+    paired: bool,
+    accumulate: bool = false,
+
+    const stripe_width = 256;
+
+    fn stripes(self: *const Dense, pool: ?*threadpool.Pool) !void {
+        // Compact widely spaced input rows once for all output banks. The
+        // synchronous join releases this 96 KiB scratch before the next copy.
+        var inputs: [max_tokens * stripe_width]f32 align(64) = undefined;
+        var job = self.*;
+        job.input = stripe_width;
+        job.x = inputs[0 .. self.tokens * stripe_width];
+        var k: usize = 0;
+        while (k < self.input) : (k += stripe_width) {
+            for (0..self.tokens) |t| {
+                @memcpy(inputs[t * stripe_width ..][0..stripe_width], self.x[t * self.input + k ..][0..stripe_width]);
+            }
+            job.w = self.w[k..];
+            job.accumulate = k != 0;
+            try dispatchRows(pool, self.cancel, self.output, 8, &job, run, Matrix.worker_linger_ns);
+        }
+    }
+
+    // One stripe per pair of ARM weight banks (8 KiB per worker).
+    fn Panel(comptime banks: usize) type {
+        return [banks][if (cpu.tier == .scalar) 256 / banks else stripe_width]F4;
+    }
 
     fn run(raw: *anyopaque, _: usize, begin: usize, end: usize) void {
         @setFloatMode(.strict);
         const self: *const Dense = @ptrCast(@alignCast(raw));
+        // A 32 KiB four-way L1D repeats its sets every 8 KiB. Limit
+        // concurrent activation streams once rows span a whole way.
+        const tile_limit: usize = if (self.input * @sizeOf(f32) >= 8 * 1024) 4 else 8;
+        if (self.paired and end - begin == 8) {
+            return self.panels(2, begin, @min(6, tile_limit));
+        }
         var r = begin;
-        while (end - r >= 4) : (r += 4) {
-            // Four weight rows and eight activation rows span at most 12 KiB
-            // per inner tile. Reuse the same weight lines for the next tokens.
-            var k: usize = 0;
-            while (k < self.input) : (k += 256) {
-                const limit = @min(k + 256, self.input);
-                var t: usize = 0;
-                inline for (.{ 8, 4, 1 }) |n| {
-                    while (self.tokens - t >= n) : (t += n) self.tile(n, r, t, k, limit);
-                }
+        // For short batches, stream whole rows in the scalar tail below.
+        while (self.tokens >= 4 and end - r >= 4) : (r += 4) {
+            // A single tile can consume the borrowed rows directly.
+            switch (self.tokens) {
+                inline 4, 8 => |n| if (n <= tile_limit) {
+                    self.tile(1, n, r, 0, 0, self.input, null);
+                    continue;
+                },
+                else => {},
             }
+            self.panels(1, r, tile_limit);
+        }
+        if (r != begin and r < end) {
+            if (self.cancel) |token| token.check() catch return;
         }
         while (r < end) : (r += 1) {
-            const weights = self.w[r * self.input ..][0..self.input];
+            const weights = self.w[r * self.weight_stride ..][0..self.input];
             for (0..self.tokens) |t| {
                 var sum: f32 = 0;
                 for (weights, self.x[t * self.input ..][0..self.input]) |a, b| sum += a * b;
@@ -420,31 +604,81 @@ const Dense = struct {
         }
     }
 
-    // Lanes are output rows, not partial sums. Every lane accumulates from
-    // left to right with a separately rounded product, including block tails.
-    fn tile(self: *const Dense, comptime n: usize, r: usize, t: usize, first: usize, limit: usize) void {
-        @setFloatMode(.strict);
-        const w = self.w[r * self.input ..];
-        const x = self.x[t * self.input ..];
-        const out = self.out[t * self.output + r ..];
-        var sums: [n]F4 = @splat(@splat(0));
-        if (first != 0) {
-            inline for (0..n) |i| sums[i] = out[i * self.output ..][0..4].*;
-        }
-        var k = first;
-        while (limit - k >= 4) : (k += 4) {
-            const columns = transpose(w[k..], self.input);
-            var inputs: [n]F4 = undefined;
-            inline for (0..n) |i| inputs[i] = x[i * self.input + k ..][0..4].*;
-            inline for (columns, 0..) |column, j| {
-                inline for (0..n) |i| sums[i] += column * @as(F4, @splat(inputs[i][j]));
+    fn panels(self: *const Dense, comptime banks: usize, r: usize, tile_limit: usize) void {
+        var panel: Panel(banks) align(64) = undefined;
+        const depth = panel[0].len;
+        var k: usize = 0;
+        while (k < self.input) : (k += depth) {
+            // Eight rows per dispatch instead of four: poll between panels.
+            // The pool (or serial dispatcher) reports the error at the barrier.
+            if (banks == 2 and k != 0) {
+                if (self.cancel) |token| token.check() catch return;
+            }
+            const len = @min(depth, self.input - k);
+            // Pack four rows at a time so an 8 KiB stride needn't keep eight
+            // lines from the same L1 set resident during the transpose.
+            inline for (&panel, 0..) |*bank, h| {
+                const w = self.w[(r + 4 * h) * self.weight_stride + k ..];
+                var i: usize = 0;
+                while (len - i >= 4) : (i += 4) {
+                    // Fetch the next cache line of each mapped row while
+                    // transposing the current line into a paired panel.
+                    const line = 64 / @sizeOf(f32);
+                    if (banks == 2 and cpu.tier == .neon and i % line == 0 and i + line < len) {
+                        inline for (0..4) |j| @prefetch(&w[j * self.weight_stride + i + line], .{ .locality = 1 });
+                    }
+                    bank[i..][0..4].* = transpose(w[i..], self.weight_stride);
+                }
+                while (i < len) : (i += 1) bank[i] = gather(w[i..], self.weight_stride);
+            }
+            var t: usize = 0;
+            const tiles = if (banks == 2) .{ 6, 4, 2, 1 } else .{ 8, 4, 1 };
+            inline for (tiles) |n| {
+                if (n <= tile_limit) {
+                    while (self.tokens - t >= n) : (t += n) self.tile(banks, n, r, t, k, len, &panel);
+                }
             }
         }
-        while (k < limit) : (k += 1) {
-            const column: F4 = .{ w[k], w[self.input + k], w[2 * self.input + k], w[3 * self.input + k] };
-            inline for (0..n) |i| sums[i] += column * @as(F4, @splat(x[i * self.input + k]));
+    }
+
+    // Lanes are output rows, not partial sums. Every lane accumulates from
+    // left to right with a separately rounded product, including block tails.
+    inline fn tile(self: *const Dense, comptime banks: usize, comptime n: usize, r: usize, t: usize, first: usize, len: usize, panel: ?*const Panel(banks)) void {
+        @setFloatMode(.strict);
+        const w = self.w[r * self.weight_stride + first ..];
+        const x = self.x[t * self.input + first ..];
+        const out = self.out[t * self.output + r ..];
+        var sums: [banks][n]F4 = @splat(@splat(@splat(0)));
+        if (self.accumulate or first != 0) {
+            inline for (0..banks) |h| {
+                inline for (0..n) |i| sums[h][i] = out[i * self.output + 4 * h ..][0..4].*;
+            }
         }
-        inline for (0..n) |i| out[i * self.output ..][0..4].* = sums[i];
+        var k: usize = 0;
+        while (len - k >= 4) : (k += 4) {
+            const direct = if (panel == null) transpose(w[k..], self.weight_stride) else undefined;
+            var inputs: [n]F4 = undefined;
+            inline for (0..n) |i| inputs[i] = x[i * self.input + k ..][0..4].*;
+            inline for (0..4) |j| {
+                inline for (0..banks) |h| {
+                    const column = if (panel) |p| p[h][k + j] else direct[j];
+                    inline for (0..n) |i| sums[h][i] += column * @as(F4, @splat(inputs[i][j]));
+                }
+            }
+        }
+        while (k < len) : (k += 1) {
+            inline for (0..banks) |h| {
+                const column = if (panel) |p| p[h][k] else gather(w[k..], self.weight_stride);
+                inline for (0..n) |i| sums[h][i] += column * @as(F4, @splat(x[i * self.input + k]));
+            }
+        }
+        inline for (0..banks) |h| {
+            inline for (0..n) |i| out[i * self.output + 4 * h ..][0..4].* = sums[h][i];
+        }
+    }
+
+    inline fn gather(w: []align(1) const f32, stride: usize) F4 {
+        return .{ w[0], w[stride], w[2 * stride], w[3 * stride] };
     }
 
     inline fn transpose(w: []align(1) const f32, stride: usize) [4]F4 {

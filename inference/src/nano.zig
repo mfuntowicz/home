@@ -1,5 +1,5 @@
 //! NeuTTS Nano French. A model shares its read-only weights and tokenizer;
-//! each stream owns one utterance's prompt, sampling state and KV cache.
+//! each stream owns a reusable KV cache and one turn's prompt and sampler.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -14,14 +14,14 @@ pub const istft = @import("nano/istft.zig");
 pub const codec = @import("nano/codec.zig");
 pub const PcmStream = @import("nano/pcm.zig").PcmStream;
 
-const context = 2048;
+/// Total token budget shared by the prompt and generated speech.
+pub const context = 2048;
 const eos_id: u32 = 128261;
 const logit_count = 1 + (1 << 16); // EOS, then speech_0 through speech_65535.
 const min_codes = 50;
 
 test "Nano masks EOS for 50 generated codes and preserves both endpoints" {
-    var sampler = try Sampler.init(testing.allocator, 42, 0, 50);
-    defer sampler.deinit(testing.allocator);
+    var sampler = Sampler.init(42, 0, &.{});
     const logits = try testing.allocator.alloc(f32, logit_count);
     defer testing.allocator.free(logits);
     @memset(logits, -1);
@@ -49,12 +49,10 @@ test "Nano samples in ID order with a stable softmax and all top-k threshold tie
 }
 
 test "Nano samplers replay independently and respect the request seed" {
-    var first = try Sampler.init(testing.allocator, 42, 1, 2);
-    defer first.deinit(testing.allocator);
-    var replay = try Sampler.init(testing.allocator, 42, 1, 2);
-    defer replay.deinit(testing.allocator);
-    var other = try Sampler.init(testing.allocator, 43, 1, 2);
-    defer other.deinit(testing.allocator);
+    var heaps: [3][2]f32 = undefined;
+    var first = Sampler.init(42, 1, &heaps[0]);
+    var replay = Sampler.init(42, 1, &heaps[1]);
+    var other = Sampler.init(43, 1, &heaps[2]);
     var differs = false;
     for (0..32) |i| {
         var a = [_]f32{ 100, -1, 5, 5 };
@@ -70,9 +68,9 @@ test "Nano samplers replay independently and respect the request seed" {
 
 test "Nano rejects invalid sampling parameters and non-finite logits" {
     for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32) }) |bad| {
-        try testing.expectError(error.InvalidTemperature, Sampler.init(testing.allocator, 0, bad, 1));
+        try testing.expectError(error.InvalidTemperature, Sampler.heapSize(bad, 1));
     }
-    try testing.expectError(error.InvalidTopK, Sampler.init(testing.allocator, 0, 1, logit_count + 1));
+    try testing.expectError(error.InvalidTopK, Sampler.heapSize(1, logit_count + 1));
     var scores = [_]f32{ 1, std.math.nan(f32) };
     try testing.expectError(error.NonFinite, choose(&scores, 0, 0, &.{}));
 }
@@ -145,44 +143,91 @@ pub const Request = struct {
     top_k: usize = 50,
     precision: llama.Precision = .q8,
     pool: ?*threadpool.Pool = null,
+
+    fn validate(self: Request) !usize {
+        if (self.max_tokens == 0) return error.InvalidTokenLimit;
+        return Sampler.heapSize(self.temperature, self.top_k);
+    }
+
+    fn prompt(self: Request, model: *const Model, out: []u32) ![]const u32 {
+        const ids = try model.prompt(self.reference_ipa, self.text_ipa, self.codes, out);
+        if (self.max_tokens > context - ids.len) return error.SequenceTooLong;
+        return ids;
+    }
+
+    fn weights(self: Request, model: *const Model) *const llama.Weights {
+        return switch (self.precision) {
+            .f32 => &model.fp32,
+            .q8 => &model.q8,
+        };
+    }
 };
 
 pub const Stream = struct {
     allocator: Allocator,
+    model: *const Model,
     session: *llama.Session,
     token: threadpool.CancelToken,
     sampler: Sampler,
     ids: [context]u32,
+    prompt_len: usize,
     pending: []const u32,
     logits: [logit_count]f32,
     generated: usize,
     limit: usize,
 
-    /// The model and optional pool must outlive the stream at stable addresses.
-    /// All input slices are consumed here. Prefill runs on the first pull.
+    /// Keep the model at a stable address until deinit, and the optional pool
+    /// until the next successful restart or deinit. All request slices are
+    /// consumed here. Prefill runs on the first pull.
     pub fn init(a: Allocator, model: *const Model, req: Request) !*Stream {
-        if (req.max_tokens == 0) return error.InvalidTokenLimit;
+        const k = try req.validate();
         const self = try a.create(Stream);
         errdefer a.destroy(self);
-        self.sampler = try Sampler.init(a, req.seed, req.temperature, req.top_k);
-        errdefer self.sampler.deinit(a);
-        self.pending = try model.prompt(req.reference_ipa, req.text_ipa, req.codes, &self.ids);
-        if (req.max_tokens > context - self.pending.len) return error.SequenceTooLong;
-        const weights = switch (req.precision) {
-            .f32 => &model.fp32,
-            .q8 => &model.q8,
-        };
-        self.session = try llama.Session.init(a, weights, req.pool);
+        const ids = try req.prompt(model, &self.ids);
+        const heap = try a.alloc(f32, k);
+        errdefer a.free(heap);
+        self.session = try llama.Session.init(a, req.weights(model), req.pool);
         self.allocator = a;
+        self.model = model;
+        self.begin(req, heap, ids.len, 0);
+        return self;
+    }
+
+    /// Join all workers (including cancellation callers) and release any
+    /// PcmStream before restarting. As in init, slices are consumed here and
+    /// the new pool is borrowed for this turn. Failure leaves the old turn
+    /// untouched, including pending output and cancellation.
+    pub fn restart(self: *Stream, req: Request) !void {
+        const k = try req.validate();
+        var storage: [context]u32 = undefined;
+        const ids = try req.prompt(self.model, &storage);
+        var heap = self.sampler.heap;
+        if (k != heap.len) {
+            // The cutoff heap is scratch: never copy old scores on growth.
+            heap = self.allocator.remap(heap, k) orelse blk: {
+                const replacement = try self.allocator.alloc(f32, k);
+                self.allocator.free(heap);
+                break :blk replacement;
+            };
+        }
+
+        const prefix = self.session.restart(req.weights(self.model), req.pool, self.ids[0..self.prompt_len], ids);
+        @memcpy(self.ids[prefix..ids.len], ids[prefix..]);
+        self.begin(req, heap, ids.len, prefix);
+    }
+
+    fn begin(self: *Stream, req: Request, heap: []f32, len: usize, prefix: usize) void {
+        self.prompt_len = len;
+        self.pending = self.ids[prefix..len];
+        self.sampler = Sampler.init(req.seed, req.temperature, heap);
         self.token = .{};
         self.generated = 0;
         self.limit = req.max_tokens;
-        return self;
     }
 
     pub fn deinit(self: *Stream) void {
         self.session.deinit();
-        self.sampler.deinit(self.allocator);
+        self.allocator.free(self.sampler.heap);
         self.allocator.destroy(self);
     }
 
@@ -195,7 +240,8 @@ pub const Stream = struct {
         return &self.token;
     }
 
-    /// One speech code, or null at EOS or the token limit. Errors are terminal.
+    /// One speech code, or null at EOS or the token limit. A pull error is
+    /// terminal for this turn; restart or deinit instead of retrying.
     pub fn next(self: *Stream) !?u16 {
         try self.token.check();
         const ids = self.pending;
@@ -209,8 +255,9 @@ pub const Stream = struct {
         const code = sampled orelse return null;
         self.generated += 1;
         if (self.generated < self.limit) {
-            self.ids[0] = eos_id + 1 + @as(u32, code);
-            self.pending = self.ids[0..1];
+            // A positive token budget always leaves this slot outside the prompt.
+            self.ids[context - 1] = eos_id + 1 + @as(u32, code);
+            self.pending = self.ids[context - 1 ..];
         }
         return code;
     }
@@ -221,15 +268,14 @@ const Sampler = struct {
     temperature: f32,
     heap: []f32,
 
-    fn init(a: Allocator, seed: u64, temperature: f32, top_k: usize) !Sampler {
+    fn heapSize(temperature: f32, top_k: usize) !usize {
         if (!std.math.isFinite(temperature) or temperature < 0) return error.InvalidTemperature;
         if (top_k > logit_count) return error.InvalidTopK;
-        const k = if (temperature == 0 or top_k == logit_count) 0 else top_k;
-        return .{ .rng = .init(seed), .temperature = temperature, .heap = try a.alloc(f32, k) };
+        return if (temperature == 0 or top_k == logit_count) 0 else top_k;
     }
 
-    fn deinit(self: *Sampler, a: Allocator) void {
-        a.free(self.heap);
+    fn init(seed: u64, temperature: f32, heap: []f32) Sampler {
+        return .{ .rng = .init(seed), .temperature = temperature, .heap = heap };
     }
 
     fn sample(self: *Sampler, logits: []f32, generated: usize) !?u16 {

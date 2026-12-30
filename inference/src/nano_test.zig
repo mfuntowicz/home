@@ -65,31 +65,49 @@ fn checkPrompt(model: *nano.Model) !void {
     try testing.expectEqualSlices(u32, &prompt_ids, ids);
 }
 
+// Independent FP32 forward passes on the French weights, starting with prompt_ids.
+const greedy = [_]u16{ 52722, 52450, 64166, 19188 };
+
+fn expectCodes(stream: *nano.Stream, expected: []const u16) !void {
+    for (expected) |code| try testing.expectEqual(@as(?u16, code), try stream.next());
+    try testing.expect(try stream.next() == null);
+    try testing.expect(try stream.next() == null);
+}
+
 fn checkGreedy(model: *const nano.Model) !void {
-    // Independent FP32 forward passes on the French weights, starting with prompt_ids.
-    const expected = [_]u16{ 52722, 52450, 64166, 19188 };
     var ref_ipa = reference.*;
     var text_ipa = text.*;
     var ref_codes = codes;
     var counter = testing.FailingAllocator.init(testing.allocator, .{});
-    const stream = try nano.Stream.init(counter.allocator(), model, .{
+    const req: nano.Request = .{
         .reference_ipa = &ref_ipa,
         .text_ipa = &text_ipa,
         .codes = &ref_codes,
-        .max_tokens = expected.len,
+        .max_tokens = greedy.len,
         .seed = 42,
         .temperature = 0,
         .precision = .f32,
-    });
+    };
+    const stream = try nano.Stream.init(counter.allocator(), model, req);
     defer stream.deinit();
     // Neither prefill nor decoding may borrow the request buffers or allocate.
     @memset(&ref_ipa, 0);
     @memset(&text_ipa, 0);
     @memset(&ref_codes, 1);
     counter.fail_index = counter.alloc_index;
-    for (expected) |code| try testing.expectEqual(@as(?u16, code), try stream.next());
-    try testing.expect(try stream.next() == null);
-    try testing.expect(try stream.next() == null);
+    try testing.expectEqual(@as(?u16, greedy[0]), try stream.next());
+    var sampled = req;
+    sampled.reference_ipa = reference;
+    sampled.text_ipa = text;
+    sampled.codes = &codes;
+    sampled.temperature = 1;
+    try testing.expectError(error.OutOfMemory, stream.restart(sampled));
+    try expectCodes(stream, greedy[1..]);
+
+    // Greedy replay must not need a fresh session or sampler allocation.
+    sampled.temperature = 0;
+    try stream.restart(sampled);
+    try expectCodes(stream, &greedy);
 }
 
 fn q8Stream(model: *const nano.Model, ipa: []const u8, limit: usize) !*nano.Stream {
@@ -127,6 +145,90 @@ fn checkReplay(model: *const nano.Model) !void {
             try testing.expect(try stream.next() == null);
         }
     }
+    try checkRestart(model, &recorded);
+}
+
+fn checkRestart(model: *const nano.Model, recorded: []const u16) !void {
+    const longer = codes ++ [_]u16{ 1234, 5678 };
+    var sampled: [3]u16 = undefined;
+    var req: nano.Request = .{
+        .reference_ipa = reference,
+        .text_ipa = text,
+        .codes = &longer,
+        .max_tokens = sampled.len,
+        .seed = 713,
+        .top_k = 17,
+    };
+    {
+        const fresh = try nano.Stream.init(testing.allocator, model, req);
+        defer fresh.deinit();
+        for (&sampled) |*code| code.* = try fresh.next() orelse return error.TruncatedSpeech;
+    }
+
+    var pool: @import("speech.zig").threadpool.Pool = undefined;
+    try pool.init(testing.io, 2);
+    defer pool.deinit();
+    const stream = try q8Stream(model, reference, 2);
+    defer stream.deinit();
+    const other = try stream.next() orelse return error.TruncatedSpeech;
+    stream.cancel();
+    try testing.expectError(error.Cancelled, stream.next());
+
+    // Replace the text and sampler, and consume all borrowed inputs before the first pull.
+    req.pool = &pool;
+    var ref_ipa = reference.*;
+    var text_ipa = text.*;
+    var ref_codes = longer;
+    var borrowed = req;
+    borrowed.reference_ipa = &ref_ipa;
+    borrowed.text_ipa = &text_ipa;
+    borrowed.codes = &ref_codes;
+    try stream.restart(borrowed);
+    @memset(&ref_ipa, 0);
+    @memset(&text_ipa, 0);
+    @memset(&ref_codes, 0);
+    try stream.cancellation().check();
+
+    // A late validation failure must not overwrite the pending prompt or a pending code.
+    var invalid = req;
+    invalid.text_ipa = reference;
+    invalid.max_tokens = context;
+    try testing.expectError(error.SequenceTooLong, stream.restart(invalid));
+    try testing.expectEqual(@as(?u16, sampled[0]), try stream.next());
+    try testing.expectError(error.SequenceTooLong, stream.restart(invalid));
+    try expectCodes(stream, sampled[1..]);
+
+    // Replay the identical prompt after decoding, then truncate inside its code suffix.
+    try stream.restart(req);
+    try expectCodes(stream, &sampled);
+    const short: nano.Request = .{
+        .reference_ipa = reference,
+        .text_ipa = text,
+        .codes = &codes,
+        .max_tokens = recorded.len,
+        .temperature = 0,
+    };
+    try stream.restart(short);
+    try expectCodes(stream, recorded);
+
+    // Repeated unpulled requests cannot make their changed text a committed prefix.
+    var changed = short;
+    changed.text_ipa = reference;
+    changed.max_tokens = 1;
+    try stream.restart(changed);
+    stream.cancel();
+    try testing.expectError(error.Cancelled, stream.next());
+    try stream.restart(changed);
+    try stream.restart(changed);
+    try expectCodes(stream, &.{other});
+
+    try stream.restart(short);
+    try testing.expectEqual(@as(?u16, recorded[0]), try stream.next());
+    var fp32 = short;
+    fp32.precision = .f32;
+    fp32.max_tokens = greedy.len;
+    try stream.restart(fp32);
+    try expectCodes(stream, &greedy);
 }
 
 fn cancelBeforePrefill(a: std.mem.Allocator, model: *const nano.Model) !void {
