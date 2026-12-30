@@ -41,6 +41,7 @@
   const allowed = $derived(climateAllowed(ui.levelId))
   const isSolar = $derived(isSolarZoneId(ui.selectedZoneId))
   const reading = $derived(isSolar ? solar : sensor)
+  const quality = $derived(reading.quality === 'ok' && (!domain.connected || domain.needsResync) ? 'stale' : reading.quality)
 </script>
 
 <div class="controls">
@@ -59,7 +60,7 @@
     {:else}
       <span class="roomstats"><Sun /> {solar.watts === null ? 'Generation unavailable' : solar.watts + ' W now'}</span>
     {/if}
-    <small>{reading.observedAt ? readingAge(reading.observedAt,now) : 'No observation'}{reading.quality === 'ok' ? '' : ' · ' + reading.quality}</small>
+    <small>{reading.observedAt && (quality === 'ok' || quality === 'stale') ? readingAge(reading.observedAt,now) : 'No observation'}{quality === 'ok' ? '' : ' · ' + quality}</small>
     {#if pending}<small class="pending" aria-live="polite">{pending}</small>{/if}
   </div>
 

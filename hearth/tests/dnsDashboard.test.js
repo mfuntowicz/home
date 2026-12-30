@@ -18,8 +18,8 @@ const first = last - 1439 * minute
 const now = () => new Date(last+30_000)
 const ready = rows => ({status:'ready',rows})
 const text = html => html.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim()
-const html = session => render(App,{props:{session,now}}).body
-const panel = session => html(session).match(/<section [^>]*aria-label="24 h DNS"[\s\S]*?<\/section>/)?.[0] ?? ''
+const html = (session,initialView = 'overview') => render(App,{props:{session,now,initialView}}).body
+const panel = session => html(session,'network').match(/<section [^>]*aria-label="24 h DNS"[\s\S]*?<\/section>/)?.[0] ?? ''
 
 async function open(dns) {
   const seed = mapLiveSnapshot({epoch:'home',revision:'1',areas:[],devices:[],descriptors:[],observations:[]},{now})
@@ -36,7 +36,7 @@ async function open(dns) {
   return {session,streams}
 }
 
-test('live exterior defaults to signed DNS counts and Paris intervals, even before a meter arrives', async () => {
+test('only Network shows signed DNS counts and Paris intervals, independently of the selected room or meter', async () => {
   const {session} = await open(ready([[first,0,0,0],[last-179*minute,11,8,2],[last-119*minute,15,12,3],
     [last-52*minute,40,30,7],[last,34,25,8]]))
   try {
@@ -55,14 +55,18 @@ test('live exterior defaults to signed DNS counts and Paris intervals, even befo
     assert.equal((chart.match(/tabindex="0"/g) ?? []).length,1)
     assert.match(chart,/aria-label="DNS interval"/)
     const page = html(session)
-    assert.ok(page.indexOf('aria-label="24 h DNS"') > page.indexOf('<canvas'))
+    assert.match(page,/<canvas/)
+    for (const view of ['overview','lights','climate'])
+      assert.doesNotMatch(html(session,view),/aria-label="24 h DNS"|Number of Queries/)
+    const network = html(session,'network')
+    assert.doesNotMatch(network,/<canvas|Home scenes|By device|% cached|12 ms|sample data/i)
     assert.ok(page.includes('data-zone="outside.solar"'))
     assert.doesNotMatch(page, /<footer|aria-label="Home scenes"|All off/)
-    assert.ok(!page.includes('Solar generation and outdoor lights') && !page.includes('aria-label="Selected zone"'))
+    assert.match(page,/aria-label="Selected zone"/)
     session.inspectZone('outside.garden')
     assert.ok(html(session).includes('aria-label="Selected zone"'))
     session.selectLevel('ground')
-    assert.equal(panel(session),'')
+    assert.match(text(panel(session)),/Number of Queries 100/)
     assert.ok(html(session).includes('Living room'))
     session.selectLevel('outside')
     assert.match(text(panel(session)),/Number of Queries 100/)
@@ -71,7 +75,8 @@ test('live exterior defaults to signed DNS counts and Paris intervals, even befo
   demo.selectLevel('outside')
   assert.ok(html(demo).includes('Solar generation and outdoor lights'))
   assert.ok(html(demo).includes('aria-label="Home scenes"'))
-  assert.equal(panel(demo),'')
+  assert.doesNotMatch(html(demo),/aria-label="24 h DNS"/)
+  assert.match(text(html(demo,'network')),/DNS/)
 })
 
 test('disabled, waiting, empty, expired, malformed and measured-zero histories never impersonate each other', async () => {
@@ -107,6 +112,8 @@ test('DNS history cannot keep a silent SSE session alive or survive disconnect, 
     streams[0].onView({...session.liveView,dns:ready([[last,20,19,1]])},'history')
     assert.equal(session.liveView.dns.rows[0][1],20)
     await jest.advanceTimersByTimeAsync(5_000)
+    assert.match(text(panel(session)),/DNS history unavailable/)
+    assert.doesNotMatch(text(panel(session)),/Number of Queries 20/)
     assert.equal(session.connectionLabel,'Offline')
     assert.ok(!session.liveView?.dns)
     await session.refresh()
@@ -145,5 +152,6 @@ test('a sign-out reported during DNS polling clears the entire private view and 
     assert.equal(session.domain.status,'auth')
     assert.equal(session.liveView,null)
     assert.equal(panel(session),'')
+    assert.doesNotMatch(html(session,'network'),/Ask Janitor|Janitor conversation|Number of Queries/)
   } finally { session.stop() }
 })

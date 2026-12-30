@@ -28,6 +28,8 @@ test('dashboard renders the energy, forecast, room and activity controls togethe
   const html=render(App).body
   for(const text of ['6.46','11.91','−5.35','Paris','Import','Solar','Export','Calendar','To do','AI suggestion','Humidity','Lights','Heat','Cool','Living room','12:00','Forecast','Today','Partly cloudy','Movie','All off'])
     assert.ok(html.includes(text),text)
+  assert.match(html,/aria-label="Home scenes"/)
+  assert.doesNotMatch(html,/<footer|aria-label="24 h DNS"/)
   const card=html.slice(html.indexOf('class="timeRow'),html.indexOf('class="house surface'))
   assert.ok(card.indexOf('<time')>0 && card.indexOf('<time')<card.indexOf('class="dial') && card.indexOf('class="dial')<card.indexOf('class="forecast'))
   assert.equal(card.match(/<button /g)?.length,5)
@@ -85,6 +87,66 @@ test('LiveActivity converts Wh readouts to 3-decimal kWh and leaves real power i
 })
 
 const visibleText = html => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g,' ').trim()
+const sections = ['Overview','Lights','Climate','Network']
+
+test('initialView selects the section and renders one Janitor conversation on every page', () => {
+  for (const section of sections) {
+    const initialView = section.toLowerCase()
+    const html = render(App,{props:{initialView}}).body
+    const nav = html.match(/<nav [^>]*aria-label="Home sections"[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? ''
+    assert.equal(visibleText(nav),sections.join(' '))
+    const active = nav.match(/<(?:a|button) [^>]*(?:aria-current="page"|aria-pressed="true")[^>]*>[\s\S]*?<\/(?:a|button)>/g)
+    assert.deepEqual(active?.map(visibleText),[section])
+    assert.equal(html.match(/<textarea [^>]*aria-label="Ask Janitor"/g)?.length,1)
+    assert.equal(html.match(/<[^>]+(?=[^>]*role="log")(?=[^>]*aria-label="Janitor conversation")[^>]*>/g)?.length,1)
+    assert.match(html,/aria-label="Expand conversation"/)
+    assert.match(html,/aria-label="Send"/)
+    assert.equal(html.includes('<canvas'),section === 'Overview')
+    if (section === 'Lights' || section === 'Climate') {
+      assert.match(visibleText(html),/Kitchen/)
+      assert.match(visibleText(html),/Upstairs/)
+      if (section === 'Lights') assert.match(html,/type="range"/)
+      else assert.match(visibleText(html),/Heat.*Cool/)
+    }
+    if (section === 'Network') assert.match(visibleText(html),/DNS/)
+  }
+})
+
+test('live room views use measured values and do not inherit demo controls or readings', async () => {
+  const {HomeSession} = await server.ssrLoadModule('/src/lib/session/home.svelte.js')
+  const now = () => new Date(updated)
+  const readings = [['brightness','percent',37],['temperature','tenths_c',183],
+    ['climate_mode','symbol','heat'],['target_temperature','tenths_c',225]]
+  const devices = [{id:'d1',name:'Kitchen',available:true}]
+  const descriptors = readings.map(([kind,unit]) => ({target:`d1.${kind}`,device_id:'d1',kind,unit}))
+  const observations = descriptors.map(({target,device_id},i) => ({
+    target,device_id,value:readings[i][2],quality:'confirmed',observed_utc_ms:updated,revision:'2'
+  }))
+  const seed = mapLiveSnapshot({epoch:'live',revision:'2',areas:[],devices,descriptors,observations},{now})
+  const view = {revision:'2',devices:[{...devices[0],signals:descriptors.map((d,i) => ({...d,...observations[i]}))}],activity:[]}
+  const session = new HomeSession({now:now(),gateway:{
+    kind:'live',snapshot:async () => seed,getLiveView:() => view,subscribe:() => () => {}
+  }})
+  session.start()
+  try {
+    await Promise.resolve()
+    for (const section of sections) {
+      const html = render(App,{props:{session,now,initialView:section.toLowerCase()}}).body
+      const text = visibleText(html)
+      assert.doesNotMatch(text,/Garden motion detected|Check the air filters|School pickup|Partly cloudy|740 W|21\.4\s*°|12 ms|% cached|sample data/i)
+      assert.match(html,/<textarea (?=[^>]*aria-label="Ask Janitor")(?=[^>]*\bdisabled\b)[^>]*>/)
+      assert.doesNotMatch(html,/aria-label="Home scenes"/)
+      if (section === 'Lights') {
+        assert.match(text,/Kitchen.*37\s*%/)
+        assert.doesNotMatch(html,/<input (?![^>]*\bdisabled\b)[^>]*type="range"/)
+      }
+      if (section === 'Climate') {
+        assert.match(text,/Kitchen.*18\.3\s*°/)
+        assert.match(text,/22\.5\s*°/)
+      }
+    }
+  } finally { session.stop() }
+})
 
 test('live weather follows Paris dates and ages independently of device reports and the 3D view', async () => {
   const {HomeSession} = await server.ssrLoadModule('/src/lib/session/home.svelte.js')

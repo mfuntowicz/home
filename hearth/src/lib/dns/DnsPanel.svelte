@@ -24,6 +24,7 @@
   })
   const message = $derived.by(() => {
     if (status === 'offline') return 'DNS history unavailable · home offline'
+    if (status === 'unavailable') return 'DNS history unavailable'
     if (status !== 'ready' || dns?.status === 'loading') return 'Loading DNS history'
     if (!dns) return 'DNS history not enabled'
     if (!period) return 'DNS history unavailable'
@@ -79,13 +80,15 @@
 
 <style>
   .dns{--served:#80e2ce;--blocked:#ff9e92;column-gap:clamp(12px,1.5cqw,20px)}
+  .dns.energyBlock{padding:0}
+  .dns :global(.dnsChart){height:88px}
   .history{min-width:0;align-self:center}
   .queries{--series:var(--ice)}
   .served{--series:var(--served)}
   .blocked{--series:var(--blocked)}
   .resolution,.summary,.value{display:flex;align-items:center}
   .resolution{padding:2px;gap:2px;background:#0b132b99;border:1px solid #91b9ef30;border-radius:9px}
-  .resolution button{min-height:26px;padding:0 10px;font-size:12px;border-radius:6px;color:#c3d4ef;white-space:nowrap}
+  .resolution button{min-height:34px;padding:0 10px;font-size:12px;border-radius:6px;color:#c3d4ef;white-space:nowrap}
   .resolution button[aria-pressed=true]{background:#354e76;color:#fff}
   .waiting{min-height:68px;margin:13px 0 24px;display:grid;place-items:center;color:#c3d4ef;font-size:13px;text-align:center;
     background:repeating-linear-gradient(0deg,#3a506b 0 1px,transparent 1px 33.33333%)}
