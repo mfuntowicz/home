@@ -563,7 +563,7 @@ def main():
         check(step_a["type"] == "physical_button", "setup starts with a physical button step", str(step_a))
         expect_error_frame(
             setup_advance(rpc, setup_a, "0" * 32, {"type": "confirmation", "confirmed": True}, "req-setup-stale"),
-            "invalid_request",
+            "conflict",
             "stale setup step token is rejected",
         )
         expect_error_frame(
@@ -588,9 +588,10 @@ def main():
                 str(frame),
             )
             token = frame["body"]["step"]["step_token"]
+        check(not frame["body"]["step"]["retryable"], "closed setup does not offer a dead retry")
         expect_error_frame(
             setup_advance(rpc, setup_a, token, {"type": "fields", "values": {}}, "req-setup-cap"),
-            "invalid_request",
+            "conflict",
             "setup flow is closed after five failed submissions",
         )
 

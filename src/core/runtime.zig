@@ -13,6 +13,7 @@ const hue_sim = @import("runtime_hue_sim.zig");
 const somfy_sim = @import("runtime_somfy_sim.zig");
 const daikin_sim = @import("runtime_daikin_sim.zig");
 const discovery_helpers = @import("runtime_discovery.zig");
+const GatewayTable = @import("runtime_gateway.zig").Table;
 const secrets_file = @import("runtime_secrets.zig");
 const ble_host = @import("ble_host");
 const ble_sim = @import("runtime_ble_sim.zig");
@@ -1465,6 +1466,13 @@ const UniFi = enum {
         return null;
     }
 
+    fn gatewayEndpoint(integration: []const u8, ad: h.Advertisement) ?[]const u8 {
+        if (fromIntegration(integration) != .network or ad.transport != .vendor or
+            !std.mem.eql(u8, ad.service_type, "unifi_default_gateway") or
+            ad.addresses.len != 1 or ad.port != 443) return null;
+        return ad.addresses[0];
+    }
+
     fn probeKey(self: UniFi) []const u8 {
         return switch (self) {
             .network => "GET /proxy/network/api/s/default/stat/device",
@@ -1508,8 +1516,8 @@ fn hostnameAllowedForIntegration(integration: []const u8) bool {
     return std.mem.eql(u8, integration, "smartthings") or UniFi.fromIntegration(integration) != null;
 }
 
-// Borrow only this invocation's typed form. A driver cannot substitute a
-// different (even otherwise allowed) LAN host, credential or leaf pin.
+// The endpoint comes either from the manual form or from the owner's chosen
+// gateway. Neither a driver nor a second form field may redirect the key.
 const UniFiProbe = struct {
     endpoint: []const u8,
     port: u16,
@@ -1517,9 +1525,9 @@ const UniFiProbe = struct {
     pin: [64]u8,
     verified: bool = false,
 
-    fn fromFields(fields: []const h.FieldValue) ?UniFiProbe {
-        var endpoint: ?[]const u8 = null;
-        var port: ?u16 = null;
+    fn fromFields(fields: []const h.FieldValue, gateway: ?[]const u8) ?UniFiProbe {
+        var endpoint = gateway;
+        var port: ?u16 = if (gateway != null) 443 else null;
         var api_key: ?[]const u8 = null;
         var pin: [64]u8 = undefined;
         var digits: usize = 0;
@@ -1605,12 +1613,15 @@ const SetupFlowHost = struct {
         const session = host.session;
         const ad = session.advertisement;
         if (UniFi.fromIntegration(session.integration)) |product| {
-            if (ad.transport != .manual) return error.Unauthorized;
+            if (ad.transport != .manual and UniFi.gatewayEndpoint(session.integration, ad) == null)
+                return error.Unauthorized;
             const probe = if (host.probe) |*binding| binding else return error.Unauthorized;
             probe.verified = false;
             if (!probe.permits(product, request)) return error.Unauthorized;
             try host.ready();
             host.runtime.validateSetupDestination(session, probe.endpoint, probe.port) catch return error.InvalidConfig;
+            if (ad.transport == .vendor and !host.runtime.currentGateway(ad))
+                return error.Offline;
             var reply: h.TransportResponse = .{ .status = 0, .body = "" };
             try host.runtime.transport.send(request, &reply);
             if (!std.mem.eql(u8, reply.verified_peer_id orelse return error.Unauthorized, request.tls_peer.?.external_id))
@@ -1948,6 +1959,8 @@ pub const Runtime = struct {
     discovery_index: lan.OwnedIndex = undefined,
     discovery_index_initialized: bool = false,
     discovery_interfaces: []h.Interface = &.{},
+    gateway_routes_path: ?[]const u8 = null,
+    scanned_gateways: GatewayTable = .{},
     discovery_integration_policies: []lan.IntegrationPolicy = &.{},
     discovery_mdns: lan.backend.SocketBackend = undefined,
     discovery_ssdp: lan.backend.SocketBackend = undefined,
@@ -2320,43 +2333,7 @@ pub const Runtime = struct {
         // than being treated as a fresh unpaired candidate.
         for (active_specs.items) |active| {
             const manifest = self.manifestAt(active.driver_index) orelse continue;
-            var transport: ?h.TransportKind = null;
-            var service_type: []const u8 = "";
-            for (manifest.matches) |match| {
-                switch (match) {
-                    .mdns => |service| {
-                        transport = .mdns;
-                        service_type = service;
-                        break;
-                    },
-                    .ssdp => |service| {
-                        transport = .ssdp;
-                        service_type = service;
-                        break;
-                    },
-                    .vendor => |service| {
-                        transport = .vendor;
-                        service_type = service;
-                        break;
-                    },
-                    .ble => {},
-                }
-            }
-            const transport_kind = transport orelse continue;
-            if (active.config.endpoint.len == 0) continue;
-            const addresses = [_][]const u8{active.config.endpoint};
-            const interface_name = if (self.discovery_interfaces.len != 0) self.discovery_interfaces[0].name else "eth0";
-            const seed_ad = h.Advertisement{
-                .transport = transport_kind,
-                .interface = interface_name,
-                .service_type = service_type,
-                .instance_name = active.config.external_id,
-                .addresses = &addresses,
-                .port = active.config.port,
-                .attributes = active.config.settings,
-                .expires_mono_ms = self.clock_view.mono_ms + 24 * 60 * 60 * 1000,
-            };
-            self.discovery_engine.seedVerified(active.config.integration_id, active.config.external_id, seed_ad) catch {};
+            self.seedConfiguredLocator(manifest, active.config);
         }
 
         try self.restoreBleEnrollments(active_specs.items);
@@ -2443,6 +2420,33 @@ pub const Runtime = struct {
         const list: []const h.Manifest = registry.manifests[0..];
         if (index >= list.len) return null;
         return list[index];
+    }
+
+    fn seedConfiguredLocator(self: *Runtime, manifest: h.Manifest, config: h.InstanceConfig) void {
+        if (config.endpoint.len == 0) return;
+        for (manifest.matches) |match| {
+            const transport: h.TransportKind = switch (match) {
+                .mdns => .mdns,
+                .ssdp => .ssdp,
+                .vendor => .vendor,
+                .ble => continue,
+            };
+            const service = switch (match) {
+                .mdns, .ssdp, .vendor => |name| name,
+                .ble => unreachable,
+            };
+            self.discovery_engine.seedVerified(config.integration_id, config.external_id, .{
+                .transport = transport,
+                .interface = self.discovery_interfaces[0].name,
+                .service_type = service,
+                .instance_name = config.external_id,
+                .addresses = &.{config.endpoint},
+                .port = config.port,
+                .attributes = config.settings,
+                .expires_mono_ms = self.clock_view.mono_ms + std.time.ms_per_day,
+            }) catch {};
+            break;
+        }
     }
 
     fn metaAt(_: *Runtime, index: usize) ?registry.DriverMeta {
@@ -3506,7 +3510,23 @@ pub const Runtime = struct {
         return registry.identify(driver_index, ad);
     }
 
-    fn discoveryDiscoverHook(_: ?*anyopaque, driver_index: usize, discovery_context: *h.DiscoveryContext) h.DriverError!void {
+    fn readGateways(self: *Runtime) GatewayTable {
+        const path = self.gateway_routes_path orelse return .{};
+        return GatewayTable.read(self.io, path, self.discovery_interfaces) catch |err| {
+            self.logger.warn("Default route discovery unavailable: {s}", .{@errorName(err)});
+            return .{};
+        };
+    }
+
+    fn currentGateway(self: *Runtime, ad: h.Advertisement) bool {
+        const address = ad.addresses[0];
+        return self.scanned_gateways.contains(ad.interface, address) and
+            self.readGateways().contains(ad.interface, address);
+    }
+
+    fn discoveryDiscoverHook(ptr: ?*anyopaque, driver_index: usize, discovery_context: *h.DiscoveryContext) h.DriverError!void {
+        const self: *Runtime = @ptrCast(@alignCast(ptr.?));
+        discovery_context.default_gateways = self.scanned_gateways.gateways();
         return registry.discover(driver_index, discovery_context);
     }
 
@@ -3574,6 +3594,7 @@ pub const Runtime = struct {
         } else if (!self.options.simulator_enabled and self.options.simulate_bluez_path == null and
             (self.options.ble_bus == null or self.options.interfaces.len != 0))
         {
+            self.gateway_routes_path = "/proc/net/route";
             self.discovery_backends = self.allocator.alloc(lan.Backend, 2) catch return error.OutOfMemory;
             self.discovery_backends[0] = self.discovery_mdns.asBackend();
             self.discovery_backends[1] = self.discovery_ssdp.asBackend();
@@ -7032,9 +7053,11 @@ pub const Runtime = struct {
         };
         switch (body) {
             .scan => |scan| {
+                var include_gateways = scan.integrations == null;
                 if (scan.integrations) |requested| {
                     for (requested) |name| {
                         if (registry.driverIndex(name) == null) return error.InvalidRequest;
+                        if (UniFi.fromIntegration(name) == .network) include_gateways = true;
                     }
                 }
                 self.updateClock();
@@ -7046,7 +7069,10 @@ pub const Runtime = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                 };
                 const scan_id = switch (result) {
-                    .started => |id| id,
+                    .started => |id| blk: {
+                        self.scanned_gateways = if (include_gateways) self.readGateways() else .{};
+                        break :blk id;
+                    },
                     .reused => |id| id,
                 };
                 self.pollDiscovery();
@@ -7165,7 +7191,7 @@ pub const Runtime = struct {
         const snapshot = try self.discovery_engine.snapshot(arena);
         for (snapshot.items) |view| {
             if (view.identity_verified or !view.active or view.withdrawn or view.expires_mono_ms <= self.clock_view.mono_ms) continue;
-            const id = try discovery_helpers.candidateId(arena, view.key);
+            const id = try discovery_helpers.candidateId(arena, &view);
             if (!std.mem.eql(u8, id, request.candidate_id)) continue;
             if (!view.stable_key) return error.InvalidCandidate;
             const identity = candidateStableIdentity(&view) orelse return error.InvalidCandidate;
@@ -7173,6 +7199,20 @@ pub const Runtime = struct {
             return self.setIgnored(view.integration_id, identity, request.ignored);
         }
         return error.InvalidCandidate;
+    }
+
+    fn offerGateway(self: *Runtime, view: *const lan.CandidateView, candidates: []const lan.CandidateView) bool {
+        const ad = view.advertisement;
+        const address = UniFi.gatewayEndpoint(view.integration_id, ad) orelse return false;
+        if (view.stable_key or !self.scanned_gateways.contains(ad.interface, address)) return false;
+        // Suppress a redundant suggestion, never bind or move an existing
+        // instance by address. Only the authenticated gateway ID can do that.
+        for (candidates) |other| {
+            if (other.identity_verified and other.driver_index == view.driver_index and
+                (other.advertisement.port orelse 443) == 443 and advertises(other.advertisement, address))
+                return false;
+        }
+        return true;
     }
 
     fn sendDiscoveryCandidates(self: *Runtime, call: *ipc.Call, ignored: bool) ipc.HandlerError!void {
@@ -7194,7 +7234,8 @@ pub const Runtime = struct {
                 if (self.isIgnored(view.integration_id, identity) != ignored) continue;
                 if (self.instanceExistsFor(view.integration_id, identity)) continue;
             } else if (ignored) continue;
-            const id_value = discovery_helpers.candidateId(arena, view.key) catch return error.OutOfMemory;
+            if (UniFi.fromIntegration(view.integration_id) == .network and !self.offerGateway(&view, snapshot.items)) continue;
+            const id_value = discovery_helpers.candidateId(arena, &view) catch return error.OutOfMemory;
             if (!first) writer.writeByte(',') catch return error.OutOfMemory;
             first = false;
             writer.writeAll("{\"id\":") catch return error.OutOfMemory;
@@ -7394,12 +7435,19 @@ pub const Runtime = struct {
         const arena = arena_state.allocator();
         const snapshot = self.discovery_engine.snapshot(arena) catch return error.OutOfMemory;
         for (snapshot.items) |view| {
-            const id_value = discovery_helpers.candidateId(arena, view.key) catch return error.OutOfMemory;
+            const id_value = discovery_helpers.candidateId(arena, &view) catch return error.OutOfMemory;
             if (!std.mem.eql(u8, id_value, candidate_id)) continue;
             if (!std.mem.eql(u8, view.integration_id, integration)) return error.InvalidRequest;
-            if (view.identity_verified) return error.InvalidRequest;
-            var identity: ?[]const u8 = candidateStableIdentity(&view);
-            if (identity == null) {
+            if (view.identity_verified or !view.active or view.withdrawn or view.expires_mono_ms <= self.clock_view.mono_ms)
+                return error.InvalidRequest;
+            var identity = candidateStableIdentity(&view);
+            if (UniFi.fromIntegration(integration) == .network) {
+                if (!self.offerGateway(&view, snapshot.items) or !self.currentGateway(view.advertisement))
+                    return error.InvalidRequest;
+                // This candidate has no advertised identity. The pinned
+                // Network response must establish it before persistence.
+                identity = "";
+            } else if (identity == null) {
                 if (registry.identify(view.driver_index, view.advertisement)) |hint| identity = hint.external_id;
             }
             const identity_text = identity orelse return error.InvalidRequest;
@@ -7436,6 +7484,7 @@ pub const Runtime = struct {
                 const driver_index = registry.driverIndex(start.integration) orelse return error.InvalidRequest;
                 if (start.candidate_id.len == 0) return error.InvalidRequest;
                 if (self.setup_sessions.items.len >= max_setup_sessions) return error.Unavailable;
+                self.updateClock();
                 const found = self.findSetupCandidate(start.integration, start.candidate_id) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidRequest,
@@ -7459,7 +7508,6 @@ pub const Runtime = struct {
                     }
                 }
                 self.setup_counter += 1;
-                self.updateClock();
                 const session = self.allocator.create(SetupSession) catch return error.OutOfMemory;
                 const session_id = generatePrefixedId(self.allocator, "setup") catch {
                     self.allocator.destroy(session);
@@ -7508,21 +7556,19 @@ pub const Runtime = struct {
                 try self.respondSetupStep(call, session, step);
             },
             .advance => |advance| {
-                const session = self.findSetupSession(advance.setup_id) orelse return error.InvalidRequest;
+                const session = self.findSetupSession(advance.setup_id) orelse return call.sendError(.conflict, false);
                 if (session.ble_wait != null) return error.Unavailable;
                 self.updateClock();
-                if (setupSessionExpired(session.last_activity_mono_ms, self.clock_view.mono_ms)) {
+                if (setupSessionExpired(session.last_activity_mono_ms, self.clock_view.mono_ms) or
+                    session.failures >= max_setup_failed_submissions)
+                {
                     self.removeSetupSession(session.id);
-                    return error.InvalidRequest;
-                }
-                if (session.failures >= max_setup_failed_submissions) {
-                    self.removeSetupSession(session.id);
-                    return error.InvalidRequest;
+                    return call.sendError(.conflict, false);
                 }
                 if (!session.has_token or !std.mem.eql(u8, advance.step_token, &session.token_text)) {
                     session.failures += 1;
                     if (session.failures >= max_setup_failed_submissions) self.removeSetupSession(session.id);
-                    return error.InvalidRequest;
+                    return call.sendError(.conflict, false);
                 }
                 var mapped_values = std.ArrayList(h.FieldValue).empty;
                 defer mapped_values.deinit(self.allocator);
@@ -7544,7 +7590,16 @@ pub const Runtime = struct {
                 try self.finishSetupAdvance(call, session, step);
             },
             .cancel => |cancel| {
-                const session = self.findSetupSession(cancel.setup_id) orelse return error.InvalidRequest;
+                const session = self.findSetupSession(cancel.setup_id) orelse {
+                    // Closing a form must also work after expiry, a terminal
+                    // failure or a controller restart. Never start a new flow.
+                    const reply = std.json.Stringify.valueAlloc(self.allocator, .{
+                        .action = "cancel",
+                        .setup_id = cancel.setup_id,
+                    }, .{}) catch return error.OutOfMemory;
+                    defer self.allocator.free(reply);
+                    return call.sendJsonBody(.setup, reply);
+                };
                 defer self.removeSetupSession(session.id);
                 const step = self.invokeSetup(call, session, .cancel) catch return error.Internal;
                 if (session.ble_wait) |*pending| {
@@ -7559,13 +7614,15 @@ pub const Runtime = struct {
     }
 
     fn finishSetupAdvance(self: *Runtime, call: anytype, session: *SetupSession, step: h.Step) ipc.HandlerError!void {
+        var result = step;
         var remove_after = step == .completion;
         if (step == .failure) {
             session.failures += 1;
-            remove_after = !step.failure.recoverable or session.failures >= max_setup_failed_submissions;
+            if (session.failures >= max_setup_failed_submissions) result.failure.recoverable = false;
+            remove_after = !result.failure.recoverable;
         }
         defer if (remove_after) self.removeSetupSession(session.id);
-        try self.respondSetupStep(call, session, step);
+        try self.respondSetupStep(call, session, result);
     }
 
     fn generatePrefixedId(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
@@ -7707,7 +7764,9 @@ pub const Runtime = struct {
         defer span.finish(outcome);
         var host = SetupFlowHost{ .runtime = self, .session = session };
         const unifi = UniFi.fromIntegration(session.integration) != null;
-        if (unifi and input == .fields) host.probe = UniFiProbe.fromFields(input.fields.values);
+        if (unifi and input == .fields) {
+            host.probe = UniFiProbe.fromFields(input.fields.values, UniFi.gatewayEndpoint(session.integration, session.advertisement));
+        }
         var flow = h.Flow{
             .ptr = &host,
             .integration_id = session.integration,
@@ -8287,7 +8346,11 @@ pub const Runtime = struct {
         } else if (ad.transport != .manual and ad.expires_mono_ms <= self.clock_view.mono_ms) {
             return error.InvalidCandidate;
         }
-        if (ad.transport != .manual) {
+        if (UniFi.gatewayEndpoint(session.integration, ad) != null) {
+            // invokeSetup has already matched the authenticated probe to the
+            // completion. Recheck the route before initializing with the key.
+            if (session.identity.len != 0 or !self.currentGateway(ad)) return error.InvalidCandidate;
+        } else if (ad.transport != .manual) {
             if (!std.mem.eql(u8, session.identity, identity)) return error.IdentityMismatch;
             const meta = self.metaAt(session.driver_index) orelse return error.InvalidConfig;
             if (meta.has(.identify)) {
@@ -8410,6 +8473,8 @@ pub const Runtime = struct {
             verified.addresses = &.{endpoint};
             verified.port = port;
             self.discovery_engine.seedVerified(session.integration, identity, verified) catch {};
+        } else if (UniFi.fromIntegration(session.integration) == .network) {
+            self.seedConfiguredLocator(manifest, config);
         }
 
         self.enumerateDriver(entry) catch {};
@@ -9040,7 +9105,7 @@ test "manual UniFi setup only sends the submitted pinned read-only identity prob
             .headers = &.{ key_header, accept },
             .tls_peer = .{ .endpoint = endpoint, .port = port, .external_id = "sha256:" ++ pin, .certificate_sha256 = pin },
         };
-        host.probe = UniFiProbe.fromFields(&fields);
+        host.probe = UniFiProbe.fromFields(&fields, null);
         recorder = .{};
         var bad = valid;
         bad.tls_peer.?.certificate_sha256 = null;
@@ -9083,20 +9148,20 @@ test "manual UniFi setup only sends the submitted pinned read-only identity prob
         bad = valid;
         for ([_][]const u8{ "8.8.8.8", "localhost", "example.com", "169.254.169.254", "fd00:ec2::254", "fe80::1%eth0" }) |blocked| {
             fields[0].value.host = blocked;
-            host.probe = UniFiProbe.fromFields(&fields);
+            host.probe = UniFiProbe.fromFields(&fields, null);
             bad.tls_peer.?.endpoint = blocked;
             try testing.expectError(error.InvalidConfig, transport.send(bad, &response));
         }
         fields[0].value.host = endpoint;
         fields[1].value.text = "8080";
-        host.probe = UniFiProbe.fromFields(&fields);
+        host.probe = UniFiProbe.fromFields(&fields, null);
         bad = valid;
         bad.tls_peer.?.port = 8080;
         try testing.expectError(error.InvalidConfig, transport.send(bad, &response));
         try testing.expectEqual(@as(usize, 0), recorder.calls);
 
         fields[1].value.text = if (network) "" else "8443";
-        host.probe = UniFiProbe.fromFields(&fields);
+        host.probe = UniFiProbe.fromFields(&fields, null);
         var completion = h.Step.Completion{
             .token = @splat(1),
             .external_id = "vendor-controller",

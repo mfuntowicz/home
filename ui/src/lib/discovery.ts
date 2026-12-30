@@ -1,26 +1,43 @@
 import type { HomeClient } from "./api";
-import type { DiscoveryResponse, PendingLocator, SetupFormField, SetupInput } from "./types";
+import type { Candidate, DiscoveryResponse, PendingLocator, SetupFormField, SetupInput } from "./types";
 
-export function buildSetupFields(
+/** Display only. The controller binds the candidate ID to the selected route. */
+export function unifiGatewayEndpoint(candidate: Candidate): string | null {
+  if (
+    candidate.transport !== "vendor" || candidate.integration !== "unifi_network" ||
+    candidate.service_type !== "unifi_default_gateway" || !candidate.interface ||
+    candidate.addresses.length !== 1 || candidate.port !== 443
+  ) return null;
+  return `${candidate.addresses[0]}:${candidate.port} on ${candidate.interface}`;
+}
+
+/** Consume secrets on every submit attempt, including local validation failures. */
+export function takeSetupFields(
   fields: readonly SetupFormField[],
-  current: Readonly<Record<string, string | boolean>>,
+  current: Record<string, string | boolean>,
 ): Extract<SetupInput, { type: "fields" }> {
   const values: Record<string, string | boolean> = {};
-  for (const field of fields) {
-    const value = current[field.name] ?? (field.kind === "boolean" ? false : "");
-    if (value === "") {
-      if (field.required) {
-        throw new Error(`Field "${field.label ?? field.name}" is required.`);
+  try {
+    for (const field of fields) {
+      const value = current[field.name] ?? (field.kind === "boolean" ? false : "");
+      if (value === "") {
+        if (field.required) {
+          throw new Error(`Field "${field.label ?? field.name}" is required.`);
+        }
+        // Presence is meaningful: local-only setup must not send empty cloud credentials.
+        continue;
       }
-      // Presence is meaningful: local-only setup must not send empty cloud credentials.
-      continue;
+      if (field.kind === "enum" && !field.options?.some((option) => option.value === value)) {
+        throw new Error(`Choose a valid option for "${field.label ?? field.name}".`);
+      }
+      values[field.name] = value;
     }
-    if (field.kind === "enum" && !field.options?.some((option) => option.value === value)) {
-      throw new Error(`Choose a valid option for "${field.label ?? field.name}".`);
+    return { type: "fields", values };
+  } finally {
+    for (const field of fields) {
+      if (field.kind === "secret" || field.kind === "pin") delete current[field.name];
     }
-    values[field.name] = value;
   }
-  return { type: "fields", values };
 }
 
 export async function setCandidateIgnored(

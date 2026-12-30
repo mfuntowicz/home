@@ -133,15 +133,44 @@ A Shelly energy meter is configured without a secret reference:
 
 These are separate **read-only** integrations, even when both applications run
 on one console. They poll fixed local HTTPS endpoints through `home-http
-transport`; there is no auto-discovery, cloud login, device write or camera
-media access. Hardware compatibility is unverified. First
+transport`. Neither uses cloud login or allows device writes or camera media
+access. Firmware compatibility is unverified. First
 [create application keys and verify the leaf certificate](hardware-matrix.md#unifi-setup-and-hardware-checks).
 
-In the local dashboard, open **Discovery → Manual setup**. Enter
-`unifi_network` or `unifi_protect` as the integration ID. For API clients the
-equivalent start is `POST /v1/setup` with
-`{"integration":"unifi_network","candidate_id":"manual"}`. Use the returned
-typed form; repeat for the other application if needed.
+For a **UDM Pro that routes the board's LAN**, open **Discovery → Scan LAN**
+on the local owner dashboard. On each approved interface (`HOME_INTERFACES`
+or `--interface`), the board can suggest the private IPv4 default gateway
+on port 443. It reads local routes, not other hosts. A suggestion is **not**
+proof that the router is a UniFi console. Check the displayed interface and
+address, select the gateway, then enter only the Network API key and the
+independently verified certificate fingerprint. Pairing is read-only. The
+board rechecks the route before sending the key over pinned HTTPS. If the
+route changes, cancel and scan again. The gateway suggestion expires five
+minutes **after the scan**, not five minutes after you open the form. Have
+the key and trusted fingerprint ready before scanning. Setup also closes
+after five idle minutes or five failed attempts. **Cancel** dismisses an
+expired form. A timeout or HTTPS connection error is different: check that
+the board can reach the console and that `home-http-transport` is running.
+The form clears the key on submission; a failed request is never replayed.
+
+To troubleshoot a timeout before TLS, check board → console management TCP/443.
+If the board is in a DMZ, the rule belongs in the board's zone row under the
+Gateway column, not the reverse; a return-only policy cannot start the
+connection. When appropriate, allow only the board as source, with any source
+port, to the verified local gateway address on TCP destination 443, ordered
+above the relevant drop; do not open WAN access or relax isolation. See
+[Zone-Based Firewalls in UniFi](https://help.ui.com/hc/en-us/articles/115003173168-Zone-Based-Firewalls-in-UniFi).
+An independent self-signed CA warning differs from a timeout: TLS reached the
+peer, but that does not prove identity or require disabling verification.
+After setup, confirm fresh quality in Rooms.
+
+Use **Discovery → Manual setup** for Protect, a separate controller, port
+8443, or if the gateway is not listed (for example, equal-cost routes to
+different gateways on one interface). Enter `unifi_network` or
+`unifi_protect` as the integration ID. For API clients, `POST /v1/setup`
+with `{"integration":"unifi_network","candidate_id":"manual"}` or replace
+`manual` with the selected candidate ID from `GET /v1/discovery`. Use the
+returned typed form. The full manual form is:
 
 | Field | What to enter |
 |---|---|

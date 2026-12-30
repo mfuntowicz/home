@@ -767,9 +767,16 @@ pub const DiscoveryContext = struct {
     cancellation: *Cancellation,
     deadline_mono_ms: u64,
     interfaces: []const Interface,
+    /// Borrowed for this scan only. A route is a locator, not a device ID.
+    default_gateways: []const Gateway = &.{},
     limits: DiscoveryLimits,
     transport: Transport,
     sink: DiscoverySink,
+
+    pub const Gateway = struct {
+        interface: []const u8,
+        address: [4]u8,
+    };
 
     pub fn remainingMs(self: *const DiscoveryContext) u32 {
         const clock = Clock{ .mono_ms = self.clock.mono_ms, .utc_ms = 0 };

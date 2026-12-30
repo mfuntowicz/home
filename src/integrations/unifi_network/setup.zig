@@ -1,8 +1,6 @@
-//! Manual-only UniFi Network setup and persisted pinned-TLS configuration.
-//!
-//! Setup validates a local host, one of the two UDM-Pro HTTPS ports, a scoped
-//! API key and a leaf-certificate SHA-256 pin. A pinned GET discovers the
-//! gateway identity independently of the rotatable certificate.
+//! Manual and default-gateway UniFi Network setup. A gateway route only
+//! supplies the endpoint. Both flows require an owner-provided key and leaf
+//! certificate pin before a pinned GET can establish the vendor identity.
 
 const std = @import("std");
 const h = @import("home");
@@ -12,6 +10,8 @@ pub const integration_id = codec.integration_id;
 pub const secret_scope = codec.integration_id;
 pub const secret_key = codec.secret_key;
 pub const credential_key = codec.secret_key;
+pub const gateway_service = "unifi_default_gateway";
+pub const gateway_name = "Default gateway";
 
 pub const field_host = "host";
 pub const field_port = "port";
@@ -25,10 +25,17 @@ pub const manual_form_fields = [_]h.FormField{
     .{ .id = field_certificate_sha256, .label = "Pinned TLS certificate SHA-256", .kind = .text, .required = true },
 };
 
+const gateway_form_fields = [_]h.FormField{
+    .{ .id = field_api_key, .label = "Dedicated UniFi Network API key", .kind = .secret },
+    .{ .id = field_certificate_sha256, .label = "Independently verified leaf certificate SHA-256", .kind = .text },
+};
+const gateway_description = "A default gateway is not a verified UniFi controller. Confirm the endpoint and obtain its certificate fingerprint independently before submitting a dedicated key.";
+const gateway_fields_message = "Enter a dedicated API key and the independently verified SHA-256 leaf certificate fingerprint.";
+
 pub const form_title = "Ubiquiti UniFi Network";
 pub const form_description = "Manual UDM-Pro setup. Enter the local host, HTTPS port (443 or 8443), API key and leaf-certificate SHA-256 pin. Only read-only GET requests are used; the API key is stored as a scoped secret.";
 pub const cancelled_message = "UniFi Network setup cancelled.";
-pub const invalid_candidate_message = "Select a manually entered UniFi Network controller.";
+pub const invalid_candidate_message = "Select a default gateway from a new LAN scan or enter the controller manually.";
 pub const rejected_confirmation_message = "Complete the UniFi Network host, port, API key and certificate pin form before confirming.";
 pub const invalid_fields_message = "Enter a valid local host, port 443 or 8443 (blank defaults to 443), a printable API key and exactly 64 hexadecimal certificate-pin digits.";
 
@@ -92,14 +99,25 @@ pub fn parseConfig(allocator: std.mem.Allocator, config: h.InstanceConfig) h.Dri
     };
 }
 
-fn candidateValid(candidate: h.Candidate) bool {
-    const advertisement = candidate.advertisement;
-    if (advertisement.transport != .manual) return false;
-    if (advertisement.service_type.len != 0) return false;
-    if (advertisement.addresses.len != 0) return false;
-    if (advertisement.port != null) return false;
-    return true;
-}
+const Target = union(enum) {
+    manual,
+    gateway: []const u8,
+
+    fn fromCandidate(candidate: h.Candidate) ?Target {
+        const ad = candidate.advertisement;
+        if (ad.transport == .manual) {
+            if (ad.service_type.len != 0 or ad.addresses.len != 0 or ad.port != null) return null;
+            return .manual;
+        }
+        if (ad.transport != .vendor or ad.interface.len == 0 or candidate.hint != null or
+            !std.mem.eql(u8, ad.service_type, gateway_service) or !std.mem.eql(u8, ad.instance_name, gateway_name) or
+            ad.attributes.len != 0 or ad.addresses.len != 1 or ad.port != codec.default_port) return null;
+        const address = ad.addresses[0];
+        const ip = std.Io.net.Ip4Address.parse(address, 0) catch return null;
+        if (!h.lan_address.privateIpv4(ip.bytes)) return null;
+        return .{ .gateway = address };
+    }
+};
 
 const ValidatedFields = struct {
     host: []const u8,
@@ -116,9 +134,9 @@ fn parsePortText(text: []const u8) ?u16 {
     return null;
 }
 
-fn validateFields(values: []const h.FieldValue) ?ValidatedFields {
+fn validateFields(target: Target, values: []const h.FieldValue) ?ValidatedFields {
     if (values.len > manual_form_fields.len) return null;
-    var host: ?[]const u8 = null;
+    var host: ?[]const u8 = if (target == .gateway) target.gateway else null;
     var port: u16 = codec.default_port;
     var api_key: ?[]const u8 = null;
     var pin: ?[64]u8 = null;
@@ -127,14 +145,14 @@ fn validateFields(values: []const h.FieldValue) ?ValidatedFields {
         for (values[outer + 1 ..]) |other| {
             if (std.mem.eql(u8, field.id, other.id)) return null;
         }
-        if (std.mem.eql(u8, field.id, field_host)) {
+        if (target == .manual and std.mem.eql(u8, field.id, field_host)) {
             const text = switch (field.value) {
                 .host => |value| value,
                 else => return null,
             };
             if (!h.lan_address.validEndpoint(text)) return null;
             host = text;
-        } else if (std.mem.eql(u8, field.id, field_port)) {
+        } else if (target == .manual and std.mem.eql(u8, field.id, field_port)) {
             const text = switch (field.value) {
                 .text => |value| value,
                 else => return null,
@@ -173,12 +191,12 @@ fn failure(flow: *h.Flow, message: []const u8, recoverable: bool) h.Step {
     } };
 }
 
-fn formStep(flow: *h.Flow) h.Step {
+fn formStep(flow: *h.Flow, target: Target) h.Step {
     return .{ .form = .{
         .token = flow.nextToken(),
         .title = form_title,
-        .description = form_description,
-        .fields = &manual_form_fields,
+        .description = if (target == .gateway) gateway_description else form_description,
+        .fields = if (target == .gateway) &gateway_form_fields else &manual_form_fields,
     } };
 }
 
@@ -216,7 +234,16 @@ fn completeForm(flow: *h.Flow, fields: ValidatedFields) h.DriverError!h.Step {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return failure(flow, cancelled_message, false),
         error.Unauthorized => return failure(flow, "Cannot verify the UniFi Network certificate. Check the SHA-256 pin.", true),
-        else => return failure(flow, "Cannot reach UniFi Network. Check the host and HTTPS port.", true),
+        error.Offline => return if (flow.candidate.advertisement.transport == .vendor)
+            failure(flow, "The selected gateway changed or its five-minute scan expired. Cancel and scan again.", false)
+        else
+            failure(flow, "Cannot reach UniFi Network. Check the host and HTTPS port.", true),
+        error.Timeout => return failure(flow, "The HTTPS request to UniFi Network timed out. Check that the board can reach the console.", true),
+        error.Transport => return failure(flow, "Could not connect to UniFi Network over HTTPS. Check the board’s network and device transport service.", true),
+        error.InvalidResponse => return failure(flow, "UniFi Network returned an invalid or incomplete HTTPS response.", true),
+        error.InvalidConfig => return failure(flow, "The UniFi HTTPS destination or request was rejected by the board. Check the interface, host and port.", true),
+        error.Busy => return failure(flow, "The device transport is busy. Try again.", true),
+        error.Unsupported => return failure(flow, "The device transport does not support this UniFi request.", false),
     };
     if (response.status == 401 or response.status == 403) return failure(flow, "UniFi Network rejected the API key.", true);
     if (response.status < 200 or response.status >= 300) return failure(flow, "Cannot read UniFi Network devices.", true);
@@ -246,20 +273,15 @@ fn completeForm(flow: *h.Flow, fields: ValidatedFields) h.DriverError!h.Step {
 
 pub fn setup(flow: *h.Flow, input: h.Input) h.DriverError!h.Step {
     if (!std.mem.eql(u8, flow.integration_id, integration_id)) return error.InvalidConfig;
-    const valid_candidate = candidateValid(flow.candidate);
+    if (input == .cancel) return failure(flow, cancelled_message, false);
+    const target = Target.fromCandidate(flow.candidate) orelse return failure(flow, invalid_candidate_message, true);
     return switch (input) {
-        .cancel => failure(flow, cancelled_message, false),
-        .start, .retry => if (valid_candidate)
-            formStep(flow)
-        else
-            failure(flow, invalid_candidate_message, true),
-        .confirmation => if (valid_candidate)
-            failure(flow, rejected_confirmation_message, true)
-        else
-            failure(flow, invalid_candidate_message, true),
+        .cancel => unreachable,
+        .start, .retry => formStep(flow, target),
+        .confirmation => failure(flow, if (target == .gateway) gateway_fields_message else rejected_confirmation_message, true),
         .fields => |submitted| blk: {
-            if (!valid_candidate) break :blk failure(flow, invalid_candidate_message, true);
-            const fields = validateFields(submitted.values) orelse break :blk failure(flow, invalid_fields_message, true);
+            const fields = validateFields(target, submitted.values) orelse
+                break :blk failure(flow, if (target == .gateway) gateway_fields_message else invalid_fields_message, true);
             break :blk try completeForm(flow, fields);
         },
     };
@@ -288,6 +310,221 @@ fn normalizedColonPin(buffer: []u8, uppercase: bool) []const u8 {
 fn initFlowWithTransport(flow: *@import("fixtures.zig").FakeFlow, candidate: h.Candidate, transport: *@import("fixtures.zig").FakeTransport) void {
     flow.init(integration_id, candidate);
     flow.flow.transport = transport.asTransport();
+}
+
+const gateway_candidate: h.Candidate = .{ .advertisement = .{
+    .transport = .vendor,
+    .service_type = "unifi_default_gateway",
+    .instance_name = "Default gateway",
+    .interface = "lan0",
+    .addresses = &.{"192.168.10.1"},
+    .port = 443,
+} };
+
+const gateway_credentials = [_]h.FieldValue{
+    .{ .id = "api_key", .value = .{ .secret = @import("fixtures.zig").api_key } },
+    .{ .id = "certificate_sha256", .value = .{ .text = @import("fixtures.zig").certificate_sha256 } },
+};
+
+test "discovered default gateway requires owner credentials before learning identity" {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    var transport = fx.FakeTransport.init(std.testing.allocator);
+    defer transport.deinit();
+    transport.expected_endpoint = gateway_candidate.advertisement.addresses[0];
+    transport.expected_port = 443;
+    var flow: fx.FakeFlow = .{};
+    initFlowWithTransport(&flow, gateway_candidate, &transport);
+    const start = try flow.dispatchSetup(root, .start);
+    try std.testing.expect(start == .form);
+    try std.testing.expectEqual(@as(usize, 2), start.form.fields.len);
+    try std.testing.expectEqualStrings("api_key", start.form.fields[0].id);
+    try std.testing.expectEqual(h.FieldKind.secret, start.form.fields[0].kind);
+    try std.testing.expectEqualStrings("certificate_sha256", start.form.fields[1].id);
+    try std.testing.expectEqual(h.FieldKind.text, start.form.fields[1].kind);
+    try std.testing.expect(start.form.fields[0].required and start.form.fields[1].required);
+    try std.testing.expectEqual(@as(usize, 0), transport.send_attempts);
+
+    var buffer: [96]u8 = undefined;
+    var credentials = gateway_credentials;
+    credentials[1].value = .{ .text = normalizedColonPin(&buffer, true) };
+    try fx.scriptEnumeration(&transport);
+    const result = try flow.dispatchSetup(root, .{ .fields = .{ .token = start.form.token, .values = &credentials } });
+    try std.testing.expect(result == .completion);
+    try std.testing.expectEqualStrings(fx.external_id, result.completion.external_id.?);
+    try std.testing.expectEqualStrings(transport.expected_endpoint, result.completion.endpoint.?);
+    try std.testing.expectEqual(@as(?u16, 443), result.completion.port);
+    try std.testing.expectEqualStrings(fx.settings, result.completion.settings_json.?);
+    try std.testing.expectEqualStrings(secret_key, result.completion.secret_key.?);
+    try std.testing.expectEqualStrings(fx.api_key, result.completion.secret_value.?);
+    try std.testing.expectEqual(@as(usize, 1), transport.requestCount());
+    const request = transport.lastRequest().?;
+    try std.testing.expectEqualStrings(codec.request_devices, request.key);
+    try std.testing.expectEqualStrings(fx.tls_id, request.peer_external_id);
+    try std.testing.expectEqualStrings(fx.certificate_sha256, request.peer_certificate_sha256);
+    try std.testing.expect(request.api_key_ok and request.accept_ok and request.body.len == 0);
+}
+
+test "gateway setup rejects changed or ambiguous candidates before sending credentials" {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    var transport = fx.FakeTransport.init(std.testing.allocator);
+    defer transport.deinit();
+    inline for (.{
+        .{ "transport", .mdns },
+        .{ "service_type", "other" },
+        .{ "interface", "" },
+        .{ "instance_name", "Trusted UDM-Pro" },
+        .{ "attributes", "id=stale" },
+        .{ "port", null },
+        .{ "port", 8443 },
+        .{ "addresses", &.{} },
+        .{ "addresses", &.{ "192.168.10.1", "192.168.10.1" } },
+        .{ "addresses", &.{ "192.168.10.1", "192.168.10.2" } },
+    }) |change| {
+        var candidate = gateway_candidate;
+        @field(candidate.advertisement, change[0]) = change[1];
+        try expectRejectedGateway(candidate, &transport);
+    }
+    for ([_][]const u8{
+        "",        "gateway.lan", "https://192.168.10.1", "192.168.10.1:443", "192.168.10.256", "fd00::1",
+        "0.0.0.0", "8.8.8.8",     "127.0.0.1",            "169.254.169.254",  "100.64.0.1",     "192.0.2.1",
+    }) |address| {
+        var candidate = gateway_candidate;
+        candidate.advertisement.addresses = &.{address};
+        try expectRejectedGateway(candidate, &transport);
+    }
+    for ([_]h.Hint{ .{ .external_id = fx.external_id }, .{ .model = "UDM-Pro" } }) |hint| {
+        var candidate = gateway_candidate;
+        candidate.hint = hint;
+        try expectRejectedGateway(candidate, &transport);
+    }
+
+    var flow: fx.FakeFlow = .{};
+    initFlowWithTransport(&flow, gateway_candidate, &transport);
+    flow.flow.integration_id = "unifi_protect";
+    try std.testing.expectError(error.InvalidConfig, flow.dispatchSetup(root, .start));
+    try std.testing.expectEqual(@as(usize, 0), transport.send_attempts);
+}
+
+fn expectRejectedGateway(candidate: h.Candidate, transport: *@import("fixtures.zig").FakeTransport) !void {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    var flow: fx.FakeFlow = .{};
+    initFlowWithTransport(&flow, candidate, transport);
+    const rejected = try flow.dispatchSetup(root, .start);
+    try std.testing.expect(rejected == .failure);
+    initFlowWithTransport(&flow, gateway_candidate, transport);
+    const start = try flow.dispatchSetup(root, .start);
+    flow.flow.candidate = candidate;
+    const submitted = try flow.dispatchSetup(root, .{ .fields = .{ .token = start.form.token, .values = &gateway_credentials } });
+    try std.testing.expect(submitted == .failure);
+}
+
+test "gateway form denies endpoint overrides, malformed credentials and confirmation without a probe" {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    var transport = fx.FakeTransport.init(std.testing.allocator);
+    defer transport.deinit();
+    var flow: fx.FakeFlow = .{};
+    initFlowWithTransport(&flow, gateway_candidate, &transport);
+    const start = try flow.dispatchSetup(root, .start);
+    const confirmation = try flow.dispatchSetup(root, .{ .confirmation = .{ .token = start.form.token } });
+    try std.testing.expect(confirmation == .failure and confirmation.failure.recoverable);
+    const key = gateway_credentials[0];
+    const pin = gateway_credentials[1];
+    const manual = fx.fieldValues("192.168.10.2", "8443", fx.api_key, fx.certificate_sha256);
+    for ([_][]const h.FieldValue{
+        &manual,
+        &.{ manual[0], key, pin },
+        &.{ manual[1], key, pin },
+        &.{key},
+        &.{pin},
+        &.{ key, key, pin },
+        &.{ key, pin, pin },
+        &.{ .{ .id = key.id, .value = .{ .text = fx.api_key } }, pin },
+        &.{ key, .{ .id = pin.id, .value = .{ .secret = fx.certificate_sha256 } } },
+        &.{ .{ .id = key.id, .value = .{ .secret = "bad\nkey" } }, pin },
+        &.{ key, .{ .id = pin.id, .value = .{ .text = "bad-pin" } } },
+    }) |values| {
+        const retry = try flow.dispatchSetup(root, .{ .retry = .{ .token = flow.current_token.? } });
+        try std.testing.expect(retry == .form and retry.form.fields.len == 2);
+        const result = try flow.dispatchSetup(root, .{ .fields = .{ .token = retry.form.token, .values = values } });
+        try std.testing.expect(result == .failure and result.failure.recoverable);
+    }
+    const cancelled = try flow.dispatchSetup(root, .cancel);
+    try std.testing.expect(cancelled == .failure and !cancelled.failure.recoverable);
+    try std.testing.expectEqual(@as(usize, 0), transport.send_attempts);
+}
+
+test "only a stale gateway asks the owner to rescan, not a transport failure" {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    var transport = fx.FakeTransport.init(std.testing.allocator);
+    defer transport.deinit();
+    transport.expected_endpoint = gateway_candidate.advertisement.addresses[0];
+    transport.expected_port = 443;
+    var flow: fx.FakeFlow = .{};
+    initFlowWithTransport(&flow, gateway_candidate, &transport);
+    var step = try flow.dispatchSetup(root, .start);
+    const Case = struct { err: h.DriverError, hint: []const u8 };
+    for ([_]Case{
+        .{ .err = error.Timeout, .hint = "timed out" },
+        .{ .err = error.Transport, .hint = "connect" },
+        .{ .err = error.InvalidResponse, .hint = "response" },
+        .{ .err = error.InvalidConfig, .hint = "destination" },
+        .{ .err = error.Offline, .hint = "scan again" },
+    }) |case| {
+        try transport.scriptError(codec.request_devices, case.err);
+        const failed = try flow.dispatchSetup(root, .{ .fields = .{ .token = step.form.token, .values = &gateway_credentials } });
+        const message = failed.failure.message;
+        try std.testing.expect(std.mem.find(u8, message, case.hint) != null);
+        try std.testing.expectEqual(case.err == error.Offline, std.mem.find(u8, message, "scan again") != null);
+        try std.testing.expect(std.mem.find(u8, message, fx.api_key) == null);
+        try std.testing.expect(std.mem.find(u8, message, fx.certificate_sha256) == null);
+        if (case.err == error.Offline) {
+            try std.testing.expect(!failed.failure.recoverable);
+            break;
+        }
+        step = try flow.dispatchSetup(root, .{ .retry = .{ .token = failed.failure.token } });
+    }
+}
+
+test "gateway probe rejects unverified peers, denied keys and nonunique vendor identity until retry" {
+    const fx = @import("fixtures.zig");
+    const root = @import("root.zig");
+    var transport = fx.FakeTransport.init(std.testing.allocator);
+    defer transport.deinit();
+    transport.expected_endpoint = gateway_candidate.advertisement.addresses[0];
+    transport.expected_port = 443;
+    var flow: fx.FakeFlow = .{};
+    initFlowWithTransport(&flow, gateway_candidate, &transport);
+    var step = try flow.dispatchSetup(root, .start);
+    const Case = struct { peer: ?[]const u8 = fx.tls_id, status: u16 = 200, body: []const u8 = fx.devices_json, message: []const u8 };
+    const cases = [_]Case{
+        .{ .peer = null, .message = "certificate" },
+        .{ .peer = "sha256:" ++ fx.other_pin, .message = "certificate" },
+        .{ .status = 401, .message = "API key" },
+        .{ .status = 403, .message = "API key" },
+        .{ .body = fx.devices_malformed_json, .message = "gateway" },
+        .{ .body = fx.devices_ports_out_of_order_json, .message = "gateway" },
+        .{ .body = "{\"data\":[{\"type\":\"udm\"}]}", .message = "gateway" },
+        .{ .body = "{\"data\":[{\"type\":\"udm\",\"_id\":\"one\"},{\"type\":\"udm\",\"_id\":\"two\"}]}", .message = "gateway" },
+    };
+    for (cases, 0..) |case, index| {
+        transport.verified_peer_id = case.peer;
+        try transport.script(codec.request_devices, case.status, case.body);
+        const failed = try flow.dispatchSetup(root, .{ .fields = .{ .token = step.form.token, .values = &gateway_credentials } });
+        try std.testing.expect(failed == .failure and failed.failure.recoverable);
+        try std.testing.expect(std.mem.find(u8, failed.failure.message, case.message) != null);
+        try std.testing.expect(std.mem.find(u8, failed.failure.message, fx.api_key) == null);
+        step = try flow.dispatchSetup(root, .{ .retry = .{ .token = failed.failure.token } });
+        try std.testing.expect(step == .form and step.form.fields.len == 2);
+        try std.testing.expectEqual(index + 1, transport.send_attempts);
+    }
+    try fx.scriptEnumeration(&transport);
+    const done = try flow.dispatchSetup(root, .{ .fields = .{ .token = step.form.token, .values = &gateway_credentials } });
+    try std.testing.expectEqualStrings(fx.external_id, done.completion.external_id.?);
 }
 
 test "manual setup exposes exact typed fields and rejects unsupported candidates" {

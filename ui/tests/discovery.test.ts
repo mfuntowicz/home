@@ -1,8 +1,40 @@
 import { describe, expect, test, vi } from "bun:test";
-import { watchDiscoveryScan } from "../src/lib/discovery";
+import { takeSetupFields, unifiGatewayEndpoint, watchDiscoveryScan } from "../src/lib/discovery";
 import { protocolFixtures } from "../src/lib/fixtures";
-import type { DiscoveryResponse } from "../src/lib/types";
+import type { Candidate, DiscoveryResponse, SetupFormField } from "../src/lib/types";
 import { flushMicrotasks } from "./helpers";
+
+describe("discovered gateway setup", () => {
+  const fields: SetupFormField[] = [
+    { name: "certificate_sha256", kind: "text", required: true },
+    { name: "api_key", kind: "secret", required: true },
+  ];
+
+  test("only the provisional UniFi service gets the selected gateway context", () => {
+    const candidate: Candidate = {
+      id: "route-1", transport: "vendor", integration: "unifi_network",
+      service_type: "unifi_default_gateway", instance_name: "Default gateway",
+      interface: "lan0", addresses: ["192.168.10.1"], port: 443, expires_mono_ms: 5000,
+    };
+    expect(unifiGatewayEndpoint(candidate)).toBe("192.168.10.1:443 on lan0");
+    expect(unifiGatewayEndpoint({ ...candidate, integration: "unifi_protect" })).toBeNull();
+    expect(unifiGatewayEndpoint({ ...candidate, service_type: "_https._tcp" })).toBeNull();
+    expect(unifiGatewayEndpoint({ ...candidate, transport: "mdns" })).toBeNull();
+  });
+
+  test("submitting consumes the key even when the owner must retry", () => {
+    const form = { certificate_sha256: "ab".repeat(32), api_key: "test-value" };
+    const input = takeSetupFields(fields, form);
+    expect(input.values).toEqual({ certificate_sha256: "ab".repeat(32), api_key: "test-value" });
+    expect(() => takeSetupFields(fields, form)).toThrow(/api_key/);
+  });
+
+  test("a missing fingerprint clears the key before correcting the form", () => {
+    const form = { api_key: "test-value" };
+    expect(() => takeSetupFields(fields, form)).toThrow(/certificate_sha256/);
+    expect(form).not.toHaveProperty("api_key");
+  });
+});
 
 function watch(getDiscovery: (signal?: AbortSignal) => Promise<DiscoveryResponse>) {
   const events: string[] = [];

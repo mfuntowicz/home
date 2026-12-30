@@ -293,11 +293,19 @@ fn requiredString(object: std.json.ObjectMap, name: []const u8) ![]const u8 {
     };
 }
 
-pub fn candidateId(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
+pub fn candidateId(allocator: std.mem.Allocator, view: *const discovery.CandidateView) ![]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("home.candidate.v1");
     hasher.update(&[_]u8{0});
-    hasher.update(key);
+    hasher.update(view.key);
+    // A provisional vendor slot can change address between display and Add.
+    // Invalidate that choice without promoting a locator to a device ID.
+    if (!view.stable_key and view.advertisement.transport == .vendor) {
+        for (view.advertisement.addresses) |address| {
+            hasher.update(&.{0});
+            hasher.update(address);
+        }
+    }
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest[0..16], .lower);

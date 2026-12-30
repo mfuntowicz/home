@@ -292,6 +292,7 @@ pub const FakeTransport = struct {
     allocator: std.mem.Allocator,
     replies: std.ArrayList(Reply) = .empty,
     requests: std.ArrayList(RequestRecord) = .empty,
+    send_attempts: usize = 0,
     expected_endpoint: []const u8 = host,
     expected_port: u16 = port,
     expected_external_id: []const u8 = tls_id,
@@ -387,6 +388,7 @@ pub const FakeTransport = struct {
 
     fn send(ptr: *anyopaque, request: h.TransportRequest, response: *h.TransportResponse) h.DriverError!void {
         const self: *FakeTransport = @ptrCast(@alignCast(ptr));
+        self.send_attempts += 1;
         if (request.body.len != 0 or !std.mem.startsWith(u8, request.key, "GET ")) return error.InvalidConfig;
         if (request.http_peer != null) return error.InvalidConfig;
         const peer = request.tls_peer orelse return error.Unauthorized;

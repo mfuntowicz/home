@@ -2590,7 +2590,12 @@ async fn post_setup_step(
             input,
         }))
         .await
-        .map_err(ApiError::from_ipc)?;
+        .map_err(|error| match error {
+            IpcCallError::Remote { code, .. } if code == "conflict" => ApiError::conflict(
+                "This setup step expired or is no longer current. Cancel and restart setup. For a discovered device, scan again first.",
+            ),
+            other => ApiError::from_ipc(other),
+        })?;
     let (setup_id, step) = match response.body {
         EnvelopeBody::Setup(SetupBody::Step { setup_id, step }) => (setup_id, step),
         _ => return Err(protocol_error()),

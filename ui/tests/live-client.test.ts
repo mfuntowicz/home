@@ -3,7 +3,7 @@ import { ApiError } from "../src/lib/api";
 import { createLiveClient, type FetchLike } from "../src/lib/client";
 import { protocolFixtures } from "../src/lib/fixtures";
 import { ProtocolError } from "../src/lib/json";
-import { buildSetupFields, confirmPendingLocator, setCandidateIgnored } from "../src/lib/discovery";
+import { confirmPendingLocator, setCandidateIgnored, takeSetupFields } from "../src/lib/discovery";
 import type { EventHandlers } from "../src/lib/api";
 import type { SseEvent } from "../src/lib/types";
 import { flushMicrotasks, readProtocolText } from "./helpers";
@@ -183,9 +183,9 @@ describe("live HTTP client", () => {
     if (step.type !== "typed_form") throw new Error("expected a setup form");
     const option = step.fields[0]!.options![0]!;
     expect(option.label).toBe(local.label);
-    expect(() => buildSetupFields(step.fields, { protocol: option.label })).toThrow(/option/);
-    expect(() => buildSetupFields(step.fields, { protocol: "" })).toThrow(/required/);
-    const input = buildSetupFields(step.fields, {
+    expect(() => takeSetupFields(step.fields, { protocol: option.label })).toThrow(/option/);
+    expect(() => takeSetupFields(step.fields, { protocol: "" })).toThrow(/required/);
+    const input = takeSetupFields(step.fields, {
       protocol: option.value, host: "192.0.2.1", onecta_token: "", enabled: true,
     });
     await client.stepSetup(setup_id, { step_token: step.step_token, input });
@@ -194,7 +194,7 @@ describe("live HTTP client", () => {
       step_token: "configure",
       input: { type: "fields", values: { protocol: "local_lan", host: "192.0.2.1", enabled: true } },
     });
-    expect(buildSetupFields(step.fields, {
+    expect(takeSetupFields(step.fields, {
       protocol: cloud.value, host: "", onecta_token: "test-token", enabled: false,
     }).values).toEqual({ protocol: "onecta_cloud", onecta_token: "test-token", enabled: false });
   });

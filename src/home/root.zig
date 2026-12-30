@@ -120,13 +120,18 @@ pub const lan_address = struct {
         return b[0] == 0xfe and b[1] & 0xc0 == 0x80 and metadataIpv4(b[12..16].*);
     }
 
+    /// Only RFC 1918 addresses qualify for automatic router suggestions.
+    pub fn privateIpv4(b: [4]u8) bool {
+        return b[0] == 10 or
+            (b[0] == 172 and b[1] >= 16 and b[1] <= 31) or
+            (b[0] == 192 and b[1] == 168);
+    }
+
     pub fn localIpv4(b: [4]u8) bool {
         if (metadataIpv4(b)) return false;
         // RFC 1918, CGNAT and RFC 5737 offline fixtures. IPv4 link-local
         // peers, including mapped variants, are never control endpoints.
-        return b[0] == 10 or
-            (b[0] == 172 and b[1] >= 16 and b[1] <= 31) or
-            (b[0] == 192 and b[1] == 168) or
+        return privateIpv4(b) or
             (b[0] == 100 and b[1] >= 64 and b[1] <= 127) or
             std.mem.eql(u8, b[0..3], &.{ 192, 0, 2 }) or
             std.mem.eql(u8, b[0..3], &.{ 198, 51, 100 }) or

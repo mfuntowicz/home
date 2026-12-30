@@ -2,9 +2,10 @@
   import { onMount } from "svelte";
   import { ApiError, type HomeClient } from "$lib/api";
   import {
-    buildSetupFields,
     confirmPendingLocator,
     setCandidateIgnored,
+    takeSetupFields,
+    unifiGatewayEndpoint,
     watchDiscoveryScan,
   } from "$lib/discovery";
   import type {
@@ -38,6 +39,7 @@
   let instanceBusy = $state<string | null>(null);
 
   let setupId = $state<string | null>(null);
+  let selectedGateway = $state<string | null>(null);
   let setupStep = $state<SetupStep | null>(null);
   let setupBusy = $state(false);
   let setupError = $state<string | null>(null);
@@ -161,15 +163,16 @@
     }
   }
 
-  async function startSetup(integration: string, candidate_id = "manual"): Promise<void> {
+  async function startSetup(integration: string, candidate?: Candidate): Promise<void> {
     if (!canSetup || stale || setupBusy || setupId !== null) return;
     setupBusy = true;
     setupError = null;
     try {
-      const response = await client.startSetup({ integration, candidate_id });
+      const response = await client.startSetup({ integration, candidate_id: candidate?.id ?? "manual" });
+      selectedGateway = candidate ? unifiGatewayEndpoint(candidate) : null;
       setupId = response.setup_id;
       applyStep(response.step);
-      if (response.step.type === "completion") await loadInstances();
+      if (response.step.type === "completion") await refreshAll();
     } catch (cause) {
       setupError = describeError(cause);
     } finally {
@@ -178,7 +181,7 @@
   }
 
   async function submitInput(input: SetupInput): Promise<void> {
-    if (setupId === null || setupStep === null || setupBusy || stale) {
+    if (!canSetup || setupId === null || setupStep === null || setupBusy || stale) {
       return;
     }
     const currentSetupId = setupId;
@@ -192,9 +195,7 @@
       });
       setupId = response.setup_id;
       applyStep(response.step);
-      if (response.step.type === "completion") {
-        await loadInstances();
-      }
+      if (response.step.type === "completion") await refreshAll();
     } catch (cause) {
       setupError = describeError(cause);
     } finally {
@@ -204,7 +205,7 @@
 
   function submitTypedForm(step: Extract<SetupStep, { type: "typed_form" }>): void {
     try {
-      void submitInput(buildSetupFields(step.fields, fieldValues));
+      void submitInput(takeSetupFields(step.fields, fieldValues));
     } catch (cause) {
       setupError = describeError(cause);
     }
@@ -224,11 +225,12 @@
     }
     setupBusy = true;
     setupError = null;
+    fieldValues = {};
     try {
       await client.cancelSetup(setupId);
       setupId = null;
       setupStep = null;
-      fieldValues = {};
+      selectedGateway = null;
       selection = "";
       await loadInstances();
     } catch (cause) {
@@ -239,7 +241,7 @@
   }
 
   function updateField(field: SetupFormField, value: string | boolean): void {
-    fieldValues = { ...fieldValues, [field.name]: value };
+    fieldValues[field.name] = value;
   }
 
   function stringValue(field: SetupFormField): string {
@@ -299,10 +301,20 @@
     <p class="error" role="alert">{setupError}</p>
   {/if}
 
-  {#if setupId !== null && setupStep !== null}
+  {#if canSetup && setupId !== null && setupStep !== null}
     <section class="setup-card" aria-label="Setup flow">
-      <h3>Setup {setupId}</h3>
-      <p class="hint">Step token: <span class="mono">{setupStep.step_token}</span></p>
+      {#if selectedGateway && setupStep.type !== "completion"}
+        <h3 tabindex="-1" {@attach (heading) => heading.focus()}>Pair with UniFi Network</h3>
+        <p>Unverified default gateway: <strong class="mono">{selectedGateway}</strong></p>
+        <p>
+          Before entering a dedicated read-only API key, compare the SHA-256 fingerprint
+          of the console’s leaf certificate with an independent, trusted record.
+          If they differ, cancel. Pairing grants read-only access.
+        </p>
+      {:else}
+        <h3>Setup {setupId}</h3>
+        <p class="hint">Step token: <span class="mono">{setupStep.step_token}</span></p>
+      {/if}
       {#if setupStep.type === "information" || setupStep.type === "physical_button"}
         <p>{setupStep.text}</p>
         <div class="row">
@@ -365,7 +377,9 @@
             </label>
           {/each}
           <div class="row">
-            <button type="submit" disabled={setupBusy || stale}>Submit</button>
+            <button type="submit" disabled={setupBusy || stale}>
+              {selectedGateway ? "Pair read-only" : "Submit"}
+            </button>
             <button type="button" disabled={setupBusy} onclick={() => void cancelSetup()}>
               Cancel
             </button>
@@ -403,6 +417,7 @@
           type="button"
           onclick={() => {
             setupId = null;
+            selectedGateway = null;
             setupStep = null;
           }}
         >
@@ -431,41 +446,49 @@
   {#snippet candidateList(candidates: Candidate[], ignored: boolean)}
     <ul class="candidate-list">
       {#each candidates as candidate (candidate.id)}
+        {const gateway = $derived(unifiGatewayEndpoint(candidate))}
         <li class="candidate-card">
           <div class="candidate-head">
-            <strong>{candidate.instance_name}</strong>
+            <strong>{gateway ? "Default gateway" : candidate.instance_name}</strong>
             <span class="badge">{candidate.transport}</span>
           </div>
-          <p class="meta">
-            Integration: {candidate.integrations?.join(", ") ?? candidate.integration}
-            · Service: {candidate.service_type}
-            {#if candidate.interface}· Interface: {candidate.interface}{/if}
-            {#if candidate.port !== undefined}· Port: {candidate.port}{/if}
-          </p>
-          <p class="meta">
-            Addresses: {candidate.addresses.length > 0
-              ? candidate.addresses.join(", ")
-              : "none"}
-          </p>
+          {#if gateway}
+            <p class="mono">{gateway}</p>
+            <p><strong>Unverified UniFi suggestion.</strong> Any router can be the default gateway.</p>
+          {:else}
+            <p class="meta">
+              Integration: {candidate.integrations?.join(", ") ?? candidate.integration}
+              · Service: {candidate.service_type}
+              {#if candidate.interface}· Interface: {candidate.interface}{/if}
+              {#if candidate.port !== undefined}· Port: {candidate.port}{/if}
+            </p>
+            <p class="meta">
+              Addresses: {candidate.addresses.length > 0
+                ? candidate.addresses.join(", ")
+                : "none"}
+            </p>
+          {/if}
           <div class="row">
             {#if canSetup && !ignored}
               {#each candidate.integrations ?? [candidate.integration] as integration (integration)}
                 <button
                   type="button"
                   disabled={loading || stale || setupBusy || setupId !== null}
-                  onclick={() => void startSetup(integration, candidate.id)}
+                  onclick={() => void startSetup(integration, candidate)}
                 >
-                  {candidate.driver_selection_required ? `Add with ${integration}` : "Add device"}
+                  {gateway ? "Add with UniFi Network" : candidate.driver_selection_required ? `Add with ${integration}` : "Add device"}
                 </button>
               {/each}
             {/if}
-            <button
-              type="button"
-              disabled={loading || stale || cancelScan !== null}
-              onclick={() => void setIgnored(candidate, !ignored)}
-            >
-              {ignored ? "Restore" : "Ignore"}
-            </button>
+            {#if !gateway}
+              <button
+                type="button"
+                disabled={loading || stale || cancelScan !== null}
+                onclick={() => void setIgnored(candidate, !ignored)}
+              >
+                {ignored ? "Restore" : "Ignore"}
+              </button>
+            {/if}
           </div>
         </li>
       {/each}
@@ -584,3 +607,29 @@
     {/each}
   </section>
 </div>
+
+<style>
+  .setup-card {
+    padding: 0.75rem;
+    background: white;
+    border: 1px solid #d3dae3;
+    border-radius: 0.35rem;
+    overflow-wrap: anywhere;
+  }
+
+  .setup-card h3 {
+    margin-top: 0;
+  }
+
+  .field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.25rem;
+    max-width: 42rem;
+    margin-bottom: 0.75rem;
+  }
+
+  .field input[type="checkbox"] {
+    justify-self: start;
+  }
+</style>

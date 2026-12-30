@@ -11,9 +11,41 @@ pub const manifest: h.Manifest = .{
     .name = "Ubiquiti UniFi Network",
     .config_version = 1,
     .link = .local_poll,
-    .matches = &.{},
+    .matches = &.{.{ .vendor = setup_mod.gateway_service }},
     .capabilities = &client_mod.supported_kinds,
 };
+
+/// Publish only provisional endpoints supplied by the host for this scan.
+/// The sink consumes the borrowed address before this call returns.
+pub fn discover(ctx: *h.DiscoveryContext) h.DriverError!void {
+    var remaining = ctx.limits.max_candidates;
+    for (ctx.default_gateways) |gateway| {
+        try ctx.cancellation.check();
+        if (ctx.remainingMs() == 0) return error.Timeout;
+        if (remaining == 0) break;
+        if (gateway.interface.len == 0 or !h.lan_address.privateIpv4(gateway.address)) continue;
+        for (ctx.interfaces) |allowed| {
+            if (std.mem.eql(u8, allowed.name, gateway.interface)) break;
+        } else continue;
+
+        var buffer: [15]u8 = undefined;
+        const ip = gateway.address;
+        const address = std.fmt.bufPrint(&buffer, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch unreachable;
+        const metadata = manifest.id.len + setup_mod.gateway_service.len + setup_mod.gateway_name.len +
+            gateway.interface.len + address.len;
+        if (metadata > ctx.limits.max_metadata_bytes) continue;
+        try ctx.sink.candidate(.{
+            .transport = .vendor,
+            .interface = gateway.interface,
+            .service_type = setup_mod.gateway_service,
+            .instance_name = setup_mod.gateway_name,
+            .addresses = &.{address},
+            .port = codec.default_port,
+            .expires_mono_ms = ctx.clock.mono_ms +| 5 * std.time.ms_per_min,
+        });
+        remaining -= 1;
+    }
+}
 
 pub const Driver = struct {
     client: Client,
@@ -44,7 +76,8 @@ test "manifest declares exact read-only UniFi Network polling contract" {
     try std.testing.expectEqualStrings("Ubiquiti UniFi Network", manifest.name);
     try std.testing.expectEqual(@as(u16, 1), manifest.config_version);
     try std.testing.expectEqual(h.Link.local_poll, manifest.link);
-    try std.testing.expectEqual(@as(usize, 0), manifest.matches.len);
+    try std.testing.expectEqual(@as(usize, 1), manifest.matches.len);
+    try std.testing.expectEqualStrings("unifi_default_gateway", manifest.matches[0].vendor);
     const expected = [_]h.Kind{
         .device_status,
         .wan_status,
@@ -68,6 +101,72 @@ test "manifest declares exact read-only UniFi Network polling contract" {
     try std.testing.expect(@hasDecl(Driver, "enumerate"));
     try std.testing.expect(@hasDecl(Driver, "refresh"));
     try std.testing.expect(@hasDecl(Driver, "deinit"));
+}
+
+test "gateway discovery publishes only bounded scoped endpoints without transport or identity" {
+    const fx = @import("fixtures.zig");
+    const Recorder = struct {
+        count: usize = 0,
+
+        fn record(ptr: *anyopaque, ad: h.Advertisement) h.DriverError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const expected = [_][]const u8{ "192.168.10.1", "172.31.0.254" };
+            const interfaces = [_][]const u8{ "lan0", "lan1" };
+            if (self.count >= expected.len or ad.transport != .vendor or
+                !std.mem.eql(u8, ad.service_type, "unifi_default_gateway") or
+                !std.mem.eql(u8, ad.instance_name, "Default gateway") or
+                !std.mem.eql(u8, ad.interface, interfaces[self.count]) or
+                ad.addresses.len != 1 or !std.mem.eql(u8, ad.addresses[0], expected[self.count]) or
+                ad.port != 443 or ad.attributes.len != 0 or ad.expires_mono_ms != 300_123)
+                return error.InvalidResponse;
+            self.count += 1;
+        }
+    };
+    var recorder: Recorder = .{};
+    var cancellation: h.Cancellation = .{};
+    var transport = fx.FakeTransport.init(std.testing.allocator);
+    defer transport.deinit();
+    const interfaces = [_]h.Interface{ .{ .name = "lan0" }, .{ .name = "lan1" }, .{ .name = "wan" }, .{ .name = "" } };
+    var ctx: h.DiscoveryContext = .{
+        .allocator = .failing,
+        .clock = .{ .mono_ms = 123 },
+        .deadline_mono_ms = 1_000,
+        .cancellation = &cancellation,
+        .interfaces = &interfaces,
+        .limits = .{},
+        .transport = transport.asTransport(),
+        .sink = .{ .ptr = &recorder, .candidate_fn = Recorder.record },
+    };
+    try discover(&ctx);
+    ctx.default_gateways = &.{
+        .{ .interface = "", .address = .{ 10, 0, 0, 1 } },
+        .{ .interface = "unselected", .address = .{ 10, 0, 0, 1 } },
+        .{ .interface = "wan", .address = .{ 8, 8, 8, 8 } },
+        .{ .interface = "lan0", .address = .{ 192, 168, 10, 1 } },
+        .{ .interface = "lan1", .address = .{ 172, 31, 0, 254 } },
+    };
+    cancellation.cancel();
+    try std.testing.expectError(error.Cancelled, discover(&ctx));
+    cancellation.reset();
+    ctx.deadline_mono_ms = ctx.clock.mono_ms;
+    try std.testing.expectError(error.Timeout, discover(&ctx));
+    ctx.deadline_mono_ms = 1_000;
+    ctx.interfaces = &.{};
+    try discover(&ctx);
+    ctx.interfaces = &interfaces;
+    ctx.limits = .{ .max_metadata_bytes = 1 };
+    try discover(&ctx);
+    ctx.limits = .{ .max_candidates = 0 };
+    try discover(&ctx);
+    try std.testing.expectEqual(@as(usize, 0), recorder.count);
+    ctx.limits = .{ .max_candidates = 1 };
+    try discover(&ctx);
+    try std.testing.expectEqual(@as(usize, 1), recorder.count);
+    recorder.count = 0;
+    ctx.limits = .{};
+    try discover(&ctx);
+    try std.testing.expectEqual(@as(usize, 2), recorder.count);
+    try std.testing.expectEqual(@as(usize, 0), transport.send_attempts);
 }
 
 test "driver wiring initializes enumerates refreshes and deinitializes idempotently" {

@@ -840,6 +840,43 @@ async fn locator_confirmation_requires_owner_csrf_and_the_exact_reviewed_tuple()
 }
 
 #[tokio::test]
+async fn expired_gateway_form_has_specific_recovery_without_replaying_credentials() {
+    let id = "setup-0123456789abcdef0123456789abcdef";
+    let token = "a".repeat(32);
+    let key = "test-only-network-key";
+    let input =
+        json!({"type":"fields","values":{"api_key":key,"certificate_sha256":"ab".repeat(32)}});
+    let advance = json!({"action":"advance","setup_id":id,"step_token":token,"input":input});
+    let cancel = json!({"action":"cancel","setup_id":id});
+    let (env, session) = admin_session(
+        "gateway-step",
+        "setup",
+        vec![(advance, board_error("conflict")), (cancel.clone(), cancel)],
+    )
+    .await;
+    let path = format!("/v1/setup/{id}");
+    let (status, _, body) = env
+        .send_json(
+            Method::POST,
+            &format!("{path}/steps"),
+            Some(&session),
+            Some(json!({"step_token":token,"input":input})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_error_shape(&body, "conflict");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("setup") && message.contains("Cancel") && message.contains("scan"));
+    assert!(!body.to_string().contains(key));
+    assert!(!message.contains("private device detail"));
+    let (status, _, body) = env
+        .send_json(Method::DELETE, &path, Some(&session), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"setup_id":id,"cancelled":true}));
+}
+
+#[tokio::test]
 async fn setup_typed_form_preserves_display_labels_and_wire_values() {
     let form = ipc_client::parse_frame(&read_fixture("ipc/valid/setup-typed-form.json")).unwrap();
     let handler: support::FrameHandler = std::sync::Arc::new(move |request, peer| {

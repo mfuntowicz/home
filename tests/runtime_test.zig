@@ -6320,6 +6320,225 @@ test "UniFi Protect retries a full event window after queue pressure without rep
     try std.testing.expectEqual(@as(u64, 2), engine.state.capabilityById(motion).?.state.revision);
 }
 
+const GatewayFixture = struct {
+    const header = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n";
+    const original = header ++
+        "eth0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n" ++
+        "lan0\t00000000\t014DA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+    const moved = header ++ "lan0\t00000000\t024DA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+    const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const key = "synthetic-network-key";
+    const fields = .{ .api_key = key, .certificate_sha256 = pin };
+    const list = .{ .action = "candidates", .candidates = @as([]const ipc.Candidate, &.{}) };
+    const site = "GET /proxy/network/api/s/default/stat/";
+
+    calls: usize = 0,
+    wrong_peer: bool = false,
+    address: []const u8 = "192.168.77.1",
+
+    fn prepare(home: *TestHome) ![]const u8 {
+        try home.prepare();
+        home.options.interfaces = &.{"lan0"};
+        try writeTestText(home.options.config_path.?, "[]");
+        const path = try std.fs.path.join(home.arena.allocator(), &.{ home.options.socket_dir, "routes" });
+        try writeTestText(path, original);
+        return path;
+    }
+
+    fn send(ptr: *anyopaque, req: h.TransportRequest, out: *h.TransportResponse) h.DriverError!void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        const peer = req.tls_peer orelse return error.Unauthorized;
+        if (!std.mem.eql(u8, self.address, peer.endpoint) or peer.port != 443 or
+            !std.mem.eql(u8, pin, peer.certificate_sha256 orelse "") or
+            !std.mem.eql(u8, peer.external_id, "sha256:" ++ pin) or req.body.len != 0) return error.Unauthorized;
+        for (req.headers) |field| {
+            if (std.mem.eql(u8, field.name, "X-API-KEY") and std.mem.eql(u8, field.value, key)) break;
+        } else return error.Unauthorized;
+        const body: []const u8 = if (std.mem.eql(u8, req.key, site ++ "device"))
+            \\{"data":[{"_id":"gateway-77","mac":"02:11:22:33:44:01","model":"UDM-Pro","type":"udm","state":1,"adopted":true}]}
+        else if (std.mem.eql(u8, req.key, site ++ "health"))
+            \\{"data":[{"subsystem":"wan","status":"ok"}]}
+        else if (std.mem.eql(u8, req.key, site ++ "sta") or std.mem.eql(u8, req.key, site ++ "event?_limit=100&_sort=-time"))
+            \\{"data":[]}
+        else
+            return error.Unsupported;
+        out.* = .{ .status = 200, .body = body, .verified_peer_id = if (self.wrong_peer) "other" else peer.external_id };
+    }
+
+    fn scan(home: *TestHome, rt: *runtime.Runtime) ![]const ipc.Candidate {
+        _ = try home.admin(rt, .discovery, .{ .action = "scan" });
+        return (try home.admin(rt, .discovery, list)).discovery.candidates.candidates;
+    }
+
+    fn start(home: *TestHome, rt: *runtime.Runtime, id: []const u8) !ipc.Body {
+        return home.admin(rt, .setup, .{ .action = "start", .integration = "unifi_network", .candidate_id = id });
+    }
+
+    fn submit(home: *TestHome, rt: *runtime.Runtime, form: ipc.SetupBody, values: anytype) !ipc.Body {
+        return home.admin(rt, .setup, .{
+            .action = "advance",
+            .setup_id = form.step.setup_id,
+            .step_token = form.step.step.typed_form.step_token,
+            .input = .{ .type = "fields", .values = values },
+        });
+    }
+};
+
+test "an expired UniFi form rejects its key, can be dismissed and requires a fresh scan" {
+    const F = GatewayFixture;
+    var home = TestHome.init();
+    defer home.deinit();
+    const routes = try F.prepare(&home);
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    rt.gateway_routes_path = routes;
+    var peer = F{};
+    rt.transport = .{ .ptr = &peer, .send_fn = F.send };
+    const form = (try F.start(&home, rt, (try F.scan(&home, rt))[0].id)).setup;
+    try home.tick(rt, runtime.setup_idle_timeout_ms + 1);
+    const expired = try F.submit(&home, rt, form, F.fields);
+    try std.testing.expectEqualStrings("conflict", expired.@"error".code);
+    try std.testing.expectEqual(0, peer.calls);
+    const cancel = .{ .action = "cancel", .setup_id = form.step.setup_id };
+    const cancelled = try home.admin(rt, .setup, cancel);
+    try std.testing.expectEqualStrings(form.step.setup_id, cancelled.setup.cancel.setup_id);
+    const fresh = (try F.start(&home, rt, (try F.scan(&home, rt))[0].id)).setup;
+    try std.testing.expect(!std.mem.eql(u8, form.step.setup_id, fresh.step.setup_id));
+    _ = try home.admin(rt, .setup, cancel);
+    try std.testing.expectEqual(0, peer.calls);
+    const result = try F.submit(&home, rt, fresh, F.fields);
+    try std.testing.expect(result.setup.step.step == .completion);
+}
+
+test "a LAN scan proposes only an approved gateway; a pinned owner read supplies its permanent identity" {
+    const F = GatewayFixture;
+    var home = TestHome.init();
+    defer home.deinit();
+    const routes = try F.prepare(&home);
+    const alloc = home.arena.allocator();
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    rt.gateway_routes_path = routes;
+    var peer = F{};
+    rt.transport = .{ .ptr = &peer, .send_fn = F.send };
+    const found = try F.scan(&home, rt);
+    try std.testing.expectEqual(1, found.len);
+    try std.testing.expectEqualStrings("unifi_network", found[0].integration);
+    try std.testing.expectEqualStrings("lan0", found[0].interface.?);
+    try std.testing.expectEqualStrings(peer.address, found[0].addresses[0]);
+    try std.testing.expectEqualStrings(found[0].id, (try F.scan(&home, rt))[0].id);
+    const start = (try F.start(&home, rt, found[0].id)).setup;
+    try std.testing.expectEqual(2, start.step.step.typed_form.fields.len);
+    try std.testing.expect((try F.start(&home, rt, found[0].id)) == .@"error");
+    const forged = try F.submit(&home, rt, start, .{ .host = "192.168.77.2", .api_key = F.key, .certificate_sha256 = F.pin });
+    try std.testing.expect(forged == .@"error");
+    try std.testing.expectEqual(0, peer.calls);
+
+    peer.wrong_peer = true;
+    const rejected = (try F.submit(&home, rt, start, F.fields)).setup.step.step.recoverable_failure;
+    try std.testing.expectEqual(1, peer.calls);
+    try std.testing.expectEqual(0, try dbCount(rt, "SELECT count(*) FROM instances;"));
+    try std.testing.expect(std.mem.find(u8, try readTestText(alloc, home.options.secret_store_path.?), F.key) == null);
+    peer.wrong_peer = false;
+    const retry = (try home.admin(rt, .setup, .{
+        .action = "advance",
+        .setup_id = start.step.setup_id,
+        .step_token = rejected.step_token,
+        .input = .{ .type = "retry" },
+    })).setup;
+    const paired = (try F.submit(&home, rt, retry, F.fields)).setup.step.step.completion;
+    const expected = core.state.instanceId("unifi_network", "gateway-77");
+    try std.testing.expect(runtime.decodePublicId(paired.instance_id).?.eql(expected));
+    const config = (try dbTextAlloc(rt, alloc, "SELECT config_json FROM instances WHERE integration='unifi_network';")).?;
+    try std.testing.expect(std.mem.find(u8, config, F.key) == null);
+    try std.testing.expect(std.mem.find(u8, config, peer.address) != null);
+    try std.testing.expect(std.mem.find(u8, try readTestText(alloc, home.options.secret_store_path.?), "unifi_network:api_key-") != null);
+    const wan = rt.engine.state.resolveKey(expected, .{ .external_device = "device:021122334401", .endpoint = "main", .kind = .wan_status }).?;
+    try std.testing.expectEqualStrings("up", rt.engine.state.capabilityById(wan).?.state.reported.?.symbol);
+    try std.testing.expect((try F.submit(&home, rt, retry, F.fields)) == .@"error");
+    try home.tick(rt, 31_000);
+    try std.testing.expectEqual(0, (try F.scan(&home, rt)).len);
+    try std.testing.expect((try F.start(&home, rt, found[0].id)) == .@"error");
+}
+
+test "changed default routes invalidate the displayed choice and open UniFi form before any key is sent" {
+    const F = GatewayFixture;
+    var home = TestHome.init();
+    defer home.deinit();
+    const routes = try F.prepare(&home);
+    const rt = try home.start();
+    defer rt.deinit();
+    try rt.startServer();
+    rt.gateway_routes_path = routes;
+    var peer = F{};
+    rt.transport = .{ .ptr = &peer, .send_fn = F.send };
+    const old = (try F.scan(&home, rt))[0];
+    const form = (try F.start(&home, rt, old.id)).setup;
+    try writeTestText(routes, F.moved);
+    const rejected = try F.submit(&home, rt, form, F.fields);
+    try std.testing.expect(rejected.setup.step.step == .recoverable_failure);
+    try std.testing.expect(std.mem.find(u8, rejected.setup.step.step.recoverable_failure.message, "scan again") != null);
+    _ = try home.admin(rt, .setup, .{ .action = "cancel", .setup_id = form.step.setup_id });
+    try home.tick(rt, 31_000);
+    const fresh = try F.scan(&home, rt);
+    try std.testing.expectEqual(1, fresh.len);
+    try std.testing.expectEqualStrings("192.168.77.2", fresh[0].addresses[0]);
+    try std.testing.expect(!std.mem.eql(u8, old.id, fresh[0].id));
+    try std.testing.expect((try F.start(&home, rt, old.id)) == .@"error");
+    try home.tick(rt, 35_000);
+    const late = (try F.start(&home, rt, fresh[0].id)).setup;
+    try home.tick(rt, 332_000);
+    try std.testing.expect((try F.submit(&home, rt, late, F.fields)).setup.step.step == .recoverable_failure);
+    _ = try home.admin(rt, .setup, .{ .action = "cancel", .setup_id = late.step.setup_id });
+    const expired = (try home.admin(rt, .discovery, F.list)).discovery.candidates.candidates;
+    try std.testing.expectEqual(0, expired.len);
+    const renewed = (try F.scan(&home, rt))[0];
+    try writeTestText(routes, F.header);
+    try std.testing.expect((try F.start(&home, rt, renewed.id)) == .@"error");
+    try home.tick(rt, 363_000);
+    try std.testing.expectEqual(0, (try F.scan(&home, rt)).len);
+    try std.testing.expect((try F.start(&home, rt, fresh[0].id)) == .@"error");
+    try std.testing.expectEqual(0, peer.calls);
+    try std.testing.expectEqual(0, try dbCount(rt, "SELECT count(*) FROM instances;"));
+}
+
+test "manual UniFi setup suppresses the same gateway before and after restart but does not follow a moved route" {
+    const F = GatewayFixture;
+    var home = TestHome.init();
+    defer home.deinit();
+    const routes = try F.prepare(&home);
+    {
+        const rt = try home.start();
+        defer rt.deinit();
+        try rt.startServer();
+        rt.gateway_routes_path = routes;
+        var peer = F{};
+        rt.transport = .{ .ptr = &peer, .send_fn = F.send };
+        const manual = (try F.start(&home, rt, "manual")).setup;
+        const result = try F.submit(&home, rt, manual, .{ .host = peer.address, .api_key = F.key, .certificate_sha256 = F.pin });
+        try std.testing.expect(result.setup.step.step == .completion);
+        try std.testing.expectEqual(0, (try F.scan(&home, rt)).len);
+    }
+    const restarted = try home.start();
+    defer restarted.deinit();
+    try restarted.startServer();
+    restarted.gateway_routes_path = routes;
+    var peer = F{ .address = "192.168.77.2" };
+    restarted.transport = .{ .ptr = &peer, .send_fn = F.send };
+    try std.testing.expectEqual(0, (try F.scan(&home, restarted)).len);
+    try writeTestText(routes, F.moved);
+    try home.tick(restarted, 31_000);
+    const new = (try F.scan(&home, restarted))[0];
+    const reviewed = (try F.start(&home, restarted, new.id)).setup;
+    try std.testing.expectEqual(0, peer.calls);
+    const duplicate = try F.submit(&home, restarted, reviewed, F.fields);
+    try std.testing.expectEqualStrings("Device is already configured.", duplicate.setup.step.step.recoverable_failure.message);
+    try std.testing.expectEqual(1, try dbCount(restarted, "SELECT count(*) FROM instances WHERE json_extract(config_json, '$.endpoint') = '192.168.77.1';"));
+}
+
 test "unifi setup and instance destinations accept manual local hostnames on TLS ports only" {
     var home = TestHome.init();
     defer home.deinit();
